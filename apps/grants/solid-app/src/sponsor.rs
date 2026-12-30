@@ -47,6 +47,9 @@ const ALLOWED_DAO_SIGNATURES: &[&str] = &[
     "linkDisplayAddress(bytes32,bytes,bytes)",
     "updateReceivingAddress(bytes32,bytes,bytes4)",
     "syncDecayedReputation(tag32)",
+    "refreshMyActivity()",
+    "proposeGovAction(u8,tag32,u16,u64,u16)",
+    "govUpdateReputation(u64)",
     "submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)",
     "castVote(u64,u8)",
     "queueProposal(u64)",
@@ -552,6 +555,27 @@ fn validate_simulation_response(resp: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn build_simulation_request(
+    dao_contract: &str,
+    caller_tag: &[u8; 32],
+    payload: &[u8],
+    gas_limit: u64,
+    disclosed_value: Option<u128>,
+) -> Value {
+    let val = disclosed_value.unwrap_or(0);
+    let mut req = json!({
+        "to": dao_contract,
+        "caller_tag": format!("0x{}", hex::encode(caller_tag)),
+        "data": format!("0x{}", hex::encode(payload)),
+        "gas_limit": gas_limit,
+        "value": val.to_string(),
+    });
+    if let Some(v) = disclosed_value {
+        req["disclosed_value"] = json!(v.to_string());
+    }
+    req
+}
+
 fn simulate_dao_call(
     chain_id: u64,
     dao_contract: &str,
@@ -560,15 +584,7 @@ fn simulate_dao_call(
     gas_limit: u64,
     disclosed_value: Option<u128>,
 ) -> Result<(), (u16, Value)> {
-    let mut req = json!({
-        "to": dao_contract,
-        "caller_tag": format!("0x{}", hex::encode(caller_tag)),
-        "data": format!("0x{}", hex::encode(payload)),
-        "gas_limit": gas_limit,
-    });
-    if let Some(v) = disclosed_value {
-        req["value"] = json!(v.to_string());
-    }
+    let req = build_simulation_request(dao_contract, caller_tag, payload, gas_limit, disclosed_value);
     let resp = rpc_post_json(chain_id, "/call", &req).map_err(|e| {
         (
             502,
@@ -589,9 +605,147 @@ fn simulate_dao_call(
     })
 }
 
-/// `[DAO-006]` Atomic, fail-closed per-IP AND per-`caller_tag` hourly rate limiter.
-/// Writes unique-SK attempt records via `db::transact_write` BEFORE ML-DSA-65 signing so:
-/// 1. Concurrent requests cannot race/clobber a shared counter,
+/// `[DAO-005]` Result of attempting an atomic conditional put / `transact_write` for bounded
+/// rate-limit slots (`attribute_not_exists(pk)` semantics).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SlotClaimOutcome {
+    Claimed,
+    /// Conditional check failed (another concurrent request claimed one of the slots first).
+    Contended,
+    /// Storage backend error (fail closed with 503).
+    StorageError(String),
+}
+
+const MAX_SLOT_CLAIM_ATTEMPTS: usize = 8;
+
+fn parse_slot_index(sk: &str) -> Option<u64> {
+    sk.strip_prefix("S#").and_then(|s| s.parse::<u64>().ok())
+}
+
+fn first_free_slot(occupied: &std::collections::HashSet<u64>, limit: u64) -> Option<u64> {
+    (0..limit).find(|idx| !occupied.contains(idx))
+}
+
+/// `[DAO-005]` Generic atomic bounded-slot rate-limit reservation engine over deterministic slot
+/// indices `0..ip_limit` and `0..tag_limit` using atomic conditional `transact_write`
+/// (`attribute_not_exists(pk)`) + post-claim ownership verification so concurrent requests cannot
+/// race past the hourly cap.
+#[allow(clippy::too_many_arguments)]
+fn reserve_rate_limit_slots_with<Q, C, G>(
+    ip_pk: &str,
+    tag_pk: &str,
+    ip_limit: u64,
+    tag_limit: u64,
+    hour_bucket: u64,
+    now_ms: u64,
+    claim_id: &str,
+    mut query_occupied_slots: Q,
+    mut atomic_claim_pair: C,
+    mut read_slot_claim_id: G,
+) -> Result<(u64, u64), (u16, Value)>
+where
+    Q: FnMut(&str, u64) -> Result<std::collections::HashSet<u64>, String>,
+    C: FnMut(&str, u64, &str, u64, &str) -> SlotClaimOutcome,
+    G: FnMut(&str, u64) -> Result<Option<String>, String>,
+{
+    let storage_err = |msg: &str| {
+        (
+            503,
+            json!({
+                "ok": false,
+                "error": msg
+            }),
+        )
+    };
+    let ip_429 = || {
+        (
+            429,
+            json!({
+                "ok": false,
+                "error": format!("Rate limit exceeded ({ip_limit} sponsored attempts per hour per IP). Try again shortly.")
+            }),
+        )
+    };
+    let tag_429 = || {
+        (
+            429,
+            json!({
+                "ok": false,
+                "error": format!("Rate limit exceeded ({tag_limit} sponsored attempts per hour per account). Try again shortly.")
+            }),
+        )
+    };
+
+    for _attempt in 0..MAX_SLOT_CLAIM_ATTEMPTS {
+        let ip_occ = query_occupied_slots(ip_pk, ip_limit)
+            .map_err(|_| storage_err("sponsor rate-limit storage temporarily unavailable"))?;
+        let Some(ip_slot) = first_free_slot(&ip_occ, ip_limit) else {
+            return Err(ip_429());
+        };
+
+        let tag_occ = query_occupied_slots(tag_pk, tag_limit)
+            .map_err(|_| storage_err("sponsor rate-limit storage temporarily unavailable"))?;
+        let Some(tag_slot) = first_free_slot(&tag_occ, tag_limit) else {
+            return Err(tag_429());
+        };
+
+        let attrs = json!({
+            "_condition": "attribute_not_exists(pk)",
+            "hour": hour_bucket,
+            "ts_ms": now_ms,
+            "claim_id": claim_id,
+            "ip_slot": ip_slot,
+            "tag_slot": tag_slot,
+        })
+        .to_string();
+
+        match atomic_claim_pair(ip_pk, ip_slot, tag_pk, tag_slot, &attrs) {
+            SlotClaimOutcome::Claimed => {
+                // Defense-in-depth: confirm our unique `claim_id` owns BOTH bounded slots under
+                // consistent read so even on a non-conditional backend a concurrent overwrite
+                // retries on the next free slot instead of silently double-admitting!
+                let ip_owner = read_slot_claim_id(ip_pk, ip_slot)
+                    .map_err(|_| storage_err("sponsor rate-limit verification unavailable"))?;
+                let tag_owner = read_slot_claim_id(tag_pk, tag_slot)
+                    .map_err(|_| storage_err("sponsor rate-limit verification unavailable"))?;
+                if ip_owner.as_deref() == Some(claim_id) && tag_owner.as_deref() == Some(claim_id) {
+                    return Ok((ip_slot, tag_slot));
+                }
+                // Lost a concurrent race for one of the slots; retry on next free bounded index.
+                continue;
+            }
+            SlotClaimOutcome::Contended => continue,
+            SlotClaimOutcome::StorageError(_) => {
+                return Err(storage_err("failed to reserve sponsor rate-limit slot"));
+            }
+        }
+    }
+
+    // Re-check whether contention was due to bucket exhaustion -> return accurate 429 vs 429 contention.
+    if let Ok(ip_occ) = query_occupied_slots(ip_pk, ip_limit) {
+        if first_free_slot(&ip_occ, ip_limit).is_none() {
+            return Err(ip_429());
+        }
+    }
+    if let Ok(tag_occ) = query_occupied_slots(tag_pk, tag_limit) {
+        if first_free_slot(&tag_occ, tag_limit).is_none() {
+            return Err(tag_429());
+        }
+    }
+    Err((
+        429,
+        json!({
+            "ok": false,
+            "error": "High concurrent sponsorship rate; please retry shortly."
+        }),
+    ))
+}
+
+/// `[DAO-005]` Atomic, fail-closed per-IP AND per-`caller_tag` hourly rate limiter over bounded
+/// slot indices `0..ip_limit` and `0..tag_limit`.
+/// Uses deterministic slot keys (`S#0000..S#<limit-1>`) via `db::transact_write` with
+/// `attribute_not_exists(pk)` semantics BEFORE ML-DSA-65 signing so:
+/// 1. Concurrent requests cannot race past the hourly cap by writing unbounded random SKs,
 /// 2. DB errors fail closed (`503`) rather than allowing unlimited sponsorship, and
 /// 3. ML-DSA-65 rejection-loop `retry: true` attempts count against the caller's quota.
 fn reserve_rate_limit_slot(
@@ -611,95 +765,84 @@ fn reserve_rate_limit_slot(
     let tag_hash = hex::encode(&sha3_256(caller_tag)[0..8]);
     let ip_pk = format!("rl:ip:{ip_hash}:{hour_bucket}");
     let tag_pk = format!("rl:tag:{tag_hash}:{hour_bucket}");
+    let claim_id = format!(
+        "{:016x}{:016x}",
+        wasi_random::get_random_u64(),
+        wasi_random::get_random_u64()
+    );
 
-    let ip_count = db::query(&db::QueryRequest {
-        table: TABLE_SPONSOR.to_string(),
-        pk: ip_pk.clone(),
-        sk_prefix: Some("A#".to_string()),
-        limit: Some((ip_limit.saturating_add(1)).min(1000) as u32),
-        consistent_read: true,
-    })
-    .map_err(|_| {
-        (
-            503,
-            json!({
-                "ok": false,
-                "error": "sponsor rate-limit storage temporarily unavailable"
-            }),
-        )
-    })?
-    .items
-    .len() as u64;
-
-    if ip_count >= ip_limit {
-        return Err((
-            429,
-            json!({
-                "ok": false,
-                "error": format!("Rate limit exceeded ({ip_limit} sponsored attempts per hour per IP). Try again shortly.")
-            }),
-        ));
-    }
-
-    let tag_count = db::query(&db::QueryRequest {
-        table: TABLE_SPONSOR.to_string(),
-        pk: tag_pk.clone(),
-        sk_prefix: Some("A#".to_string()),
-        limit: Some((tag_limit.saturating_add(1)).min(1000) as u32),
-        consistent_read: true,
-    })
-    .map_err(|_| {
-        (
-            503,
-            json!({
-                "ok": false,
-                "error": "sponsor rate-limit storage temporarily unavailable"
-            }),
-        )
-    })?
-    .items
-    .len() as u64;
-
-    if tag_count >= tag_limit {
-        return Err((
-            429,
-            json!({
-                "ok": false,
-                "error": format!("Rate limit exceeded ({tag_limit} sponsored attempts per hour per account). Try again shortly.")
-            }),
-        ));
-    }
-
-    let rnd = wasi_random::get_random_u64();
-    let sk = format!("A#{now_ms:013}#{rnd:016x}");
-    let attrs = json!({ "hour": hour_bucket, "ts_ms": now_ms }).to_string();
-    let ops = vec![
-        db::TransactItem {
-            table: TABLE_SPONSOR.to_string(),
-            op: db::WriteOp::Put(db::Item {
-                pk: ip_pk,
-                sk: Some(sk.clone()),
-                attributes_json: attrs.clone(),
-            }),
+    reserve_rate_limit_slots_with(
+        &ip_pk,
+        &tag_pk,
+        ip_limit,
+        tag_limit,
+        hour_bucket,
+        now_ms,
+        &claim_id,
+        |pk, limit| {
+            let res = db::query(&db::QueryRequest {
+                table: TABLE_SPONSOR.to_string(),
+                pk: pk.to_string(),
+                sk_prefix: Some("S#".to_string()),
+                limit: Some((limit.saturating_add(1)).min(1000) as u32),
+                consistent_read: true,
+            })?;
+            let mut set = std::collections::HashSet::with_capacity(res.items.len());
+            for item in res.items {
+                if let Some(idx) = item.sk.as_deref().and_then(parse_slot_index) {
+                    set.insert(idx);
+                }
+            }
+            Ok(set)
         },
-        db::TransactItem {
-            table: TABLE_SPONSOR.to_string(),
-            op: db::WriteOp::Put(db::Item {
-                pk: tag_pk,
-                sk: Some(sk),
-                attributes_json: attrs,
-            }),
+        |ip_pk, ip_slot, tag_pk, tag_slot, attrs| {
+            let ops = vec![
+                db::TransactItem {
+                    table: TABLE_SPONSOR.to_string(),
+                    op: db::WriteOp::Put(db::Item {
+                        pk: ip_pk.to_string(),
+                        sk: Some(format!("S#{ip_slot:04}")),
+                        attributes_json: attrs.to_string(),
+                    }),
+                },
+                db::TransactItem {
+                    table: TABLE_SPONSOR.to_string(),
+                    op: db::WriteOp::Put(db::Item {
+                        pk: tag_pk.to_string(),
+                        sk: Some(format!("S#{tag_slot:04}")),
+                        attributes_json: attrs.to_string(),
+                    }),
+                },
+            ];
+            match db::transact_write(&ops) {
+                Ok(()) => SlotClaimOutcome::Claimed,
+                Err(e) => {
+                    let low = e.to_ascii_lowercase();
+                    if low.contains("condition") || low.contains("exists") || low.contains("conflict") {
+                        SlotClaimOutcome::Contended
+                    } else {
+                        SlotClaimOutcome::StorageError(e)
+                    }
+                }
+            }
         },
-    ];
-    db::transact_write(&ops).map_err(|_| {
-        (
-            503,
-            json!({
-                "ok": false,
-                "error": "failed to reserve sponsor rate-limit slot"
-            }),
-        )
-    })
+        |pk, slot| {
+            let item = db::get_item(
+                TABLE_SPONSOR,
+                &db::KeyValue {
+                    pk: pk.to_string(),
+                    sk: Some(format!("S#{slot:04}")),
+                },
+                true,
+            )?;
+            Ok(item.and_then(|it| {
+                serde_json::from_str::<Value>(&it.attributes_json)
+                    .ok()
+                    .and_then(|v| v.get("claim_id").and_then(Value::as_str).map(String::from))
+            }))
+        },
+    )
+    .map(|_| ())
 }
 
 /// `[PRIVACY-005]` Generates a pure CSPRNG 53-bit JS-safe unique sponsor ticket nonce
@@ -1383,5 +1526,151 @@ mod tests {
         assert!(validate_simulation_response(&json!({ "status": "Reverted" })).is_err());
         assert!(validate_simulation_response(&json!({ "status": { "Reverted": "G" } })).is_err());
         assert!(validate_simulation_response(&json!({ "status": "OutOfGas" })).is_err());
+    }
+
+    #[test]
+    fn dao005_simulation_request_forwards_exact_gas_limit_and_value() {
+        let tag = [0xABu8; 32];
+        let payload = [0x11, 0x22, 0x33, 0x44];
+        let req_zero = build_simulation_request(DEFAULT_DAO_CONTRACT_4314, &tag, &payload, 350_000, None);
+        assert_eq!(req_zero["gas_limit"], json!(350_000));
+        assert_eq!(req_zero["value"], json!("0"));
+        assert!(req_zero.get("disclosed_value").is_none());
+
+        let req_val = build_simulation_request(
+            DEFAULT_DAO_CONTRACT_4314,
+            &tag,
+            &payload,
+            1_250_000,
+            Some(500_000_000_000_000_000),
+        );
+        assert_eq!(req_val["gas_limit"], json!(1_250_000));
+        assert_eq!(req_val["value"], json!("500000000000000000"));
+        assert_eq!(req_val["disclosed_value"], json!("500000000000000000"));
+    }
+
+    #[test]
+    fn dao005_atomic_rate_limit_slot_contention_never_exceeds_limit() {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::{Arc, Barrier, Mutex};
+
+        // Atomic in-memory conditional-put store simulating DynamoDB `TransactWriteItems`
+        // with `attribute_not_exists(pk)` on each `(pk, slot)` pair.
+        let store: Arc<Mutex<HashMap<(String, u64), String>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let ip_limit = 5u64;
+        let tag_limit = 3u64;
+        let threads = 16usize;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let st = Arc::clone(&store);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                let claim_id = format!("claim-{t}");
+                reserve_rate_limit_slots_with(
+                    "rl:ip:deadbeef:100",
+                    "rl:tag:cafebabe:100",
+                    ip_limit,
+                    tag_limit,
+                    100,
+                    1_900_000_000_000,
+                    &claim_id,
+                    |pk, _lim| {
+                        let g = st.lock().unwrap();
+                        let occ: HashSet<u64> = g
+                            .keys()
+                            .filter(|(k, _)| k == pk)
+                            .map(|(_, s)| *s)
+                            .collect();
+                        Ok(occ)
+                    },
+                    |ip_pk, ip_slot, tag_pk, tag_slot, attrs| {
+                        let mut g = st.lock().unwrap();
+                        let k1 = (ip_pk.to_string(), ip_slot);
+                        let k2 = (tag_pk.to_string(), tag_slot);
+                        if g.contains_key(&k1) || g.contains_key(&k2) {
+                            return SlotClaimOutcome::Contended;
+                        }
+                        g.insert(k1, attrs.to_string());
+                        g.insert(k2, attrs.to_string());
+                        SlotClaimOutcome::Claimed
+                    },
+                    |pk, slot| {
+                        let g = st.lock().unwrap();
+                        Ok(g.get(&(pk.to_string(), slot)).and_then(|raw| {
+                            serde_json::from_str::<Value>(raw)
+                                .ok()
+                                .and_then(|v| v.get("claim_id").and_then(Value::as_str).map(String::from))
+                        }))
+                    },
+                )
+            }));
+        }
+
+        let mut ok_count = 0usize;
+        let mut rate_limited = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(_) => ok_count += 1,
+                Err((429, _)) => rate_limited += 1,
+                Err((code, val)) => panic!("unexpected status {code}: {val}"),
+            }
+        }
+        assert_eq!(ok_count, tag_limit as usize, "exact tag_limit slots must be granted under contention");
+        assert_eq!(rate_limited, threads - tag_limit as usize);
+
+        // Now launch 10 more concurrent requests from a SECOND caller_tag sharing the SAME IP:
+        // Only `ip_limit - tag_limit = 2` remaining IP slots may succeed!
+        let barrier2 = Arc::new(Barrier::new(10));
+        let mut handles2 = Vec::new();
+        for t in 0..10usize {
+            let st = Arc::clone(&store);
+            let bar = Arc::clone(&barrier2);
+            handles2.push(std::thread::spawn(move || {
+                bar.wait();
+                let claim_id = format!("claim2-{t}");
+                reserve_rate_limit_slots_with(
+                    "rl:ip:deadbeef:100",
+                    "rl:tag:otheruser:100",
+                    ip_limit,
+                    tag_limit,
+                    100,
+                    1_900_000_000_000,
+                    &claim_id,
+                    |pk, _lim| {
+                        let g = st.lock().unwrap();
+                        Ok(g.keys().filter(|(k, _)| k == pk).map(|(_, s)| *s).collect())
+                    },
+                    |ip_pk, ip_slot, tag_pk, tag_slot, attrs| {
+                        let mut g = st.lock().unwrap();
+                        let k1 = (ip_pk.to_string(), ip_slot);
+                        let k2 = (tag_pk.to_string(), tag_slot);
+                        if g.contains_key(&k1) || g.contains_key(&k2) {
+                            return SlotClaimOutcome::Contended;
+                        }
+                        g.insert(k1, attrs.to_string());
+                        g.insert(k2, attrs.to_string());
+                        SlotClaimOutcome::Claimed
+                    },
+                    |pk, slot| {
+                        let g = st.lock().unwrap();
+                        Ok(g.get(&(pk.to_string(), slot)).and_then(|raw| {
+                            serde_json::from_str::<Value>(raw)
+                                .ok()
+                                .and_then(|v| v.get("claim_id").and_then(Value::as_str).map(String::from))
+                        }))
+                    },
+                )
+            }));
+        }
+        let ok2 = handles2
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(Result::is_ok)
+            .count();
+        assert_eq!(ok2, (ip_limit - tag_limit) as usize, "shared IP cap must stop second tag at exact ip_limit");
     }
 }

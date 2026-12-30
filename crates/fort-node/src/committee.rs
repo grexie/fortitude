@@ -24,6 +24,53 @@ pub const MIN_OPERATORS_FOR_WEIGHTED_CAP: usize = 10;
 /// Single-operator maximum weight share in basis points (`10% = 1,000 / 10,000`).
 pub const MAX_OPERATOR_WEIGHT_BPS: u128 = 1_000;
 pub const COMMITTEE_BPS_DENOM: u128 = 10_000;
+/// Mainnet `FIP-109` hand-over capacity floor (`320` × 32 GiB sectors = 10 TiB total verified storage, `CONSENSUS-003`).
+pub const MAINNET_MIN_HANDOVER_TOTAL_SECTORS: u64 = 320;
+/// Mainnet `FIP-109` 24-epoch rolling warm-up window before sectors count toward committee hand-over (`CONSENSUS-003`).
+pub const MAINNET_MIN_HANDOVER_WARMUP_EPOCHS: u64 = 24;
+/// Testnet `FIP-109` hand-over capacity floor (`32` × 32 GiB sectors = 1 TiB, `CONSENSUS-003`).
+pub const TESTNET_MIN_HANDOVER_TOTAL_SECTORS: u64 = 32;
+/// Testnet `FIP-109` warm-up window (`2` epochs, `CONSENSUS-003`).
+pub const TESTNET_MIN_HANDOVER_WARMUP_EPOCHS: u64 = 2;
+
+/// Consensus-enforced `FIP-109` bootstrap-to-weighted committee hand-over safeguards (`CONSENSUS-003`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitteeHandoverPolicy {
+    /// Minimum aggregate verified active sectors across eligible candidates before leaving bootstrap.
+    pub min_total_sectors: u64,
+    /// Minimum settled epochs a sector must have been continuously active (`epoch - activated_epoch >= warmup`).
+    pub min_sector_warmup_epochs: u64,
+    /// Earliest settled epoch permitted to activate weighted committee hand-over.
+    pub min_handover_epoch: u64,
+}
+
+impl CommitteeHandoverPolicy {
+    /// Permissive policy for isolated unit tests & synthetic devnets (`min_total_sectors = 10`, 0 warm-up).
+    pub const fn permissive() -> Self {
+        Self {
+            min_total_sectors: MIN_OPERATORS_FOR_WEIGHTED_CAP as u64,
+            min_sector_warmup_epochs: 0,
+            min_handover_epoch: 0,
+        }
+    }
+
+    /// Canonical network policy (`4134` Mainnet: 10 TiB floor + 24-epoch warm-up; `4314` Testnet: 1 TiB + 2 epochs).
+    pub const fn for_chain(chain_id: u64) -> Self {
+        match chain_id {
+            fort_state::treasury::MAINNET_CHAIN_ID => Self {
+                min_total_sectors: MAINNET_MIN_HANDOVER_TOTAL_SECTORS,
+                min_sector_warmup_epochs: MAINNET_MIN_HANDOVER_WARMUP_EPOCHS,
+                min_handover_epoch: MAINNET_MIN_HANDOVER_WARMUP_EPOCHS,
+            },
+            crate::FINAL_TESTNET_CHAIN_ID => Self {
+                min_total_sectors: TESTNET_MIN_HANDOVER_TOTAL_SECTORS,
+                min_sector_warmup_epochs: TESTNET_MIN_HANDOVER_WARMUP_EPOCHS,
+                min_handover_epoch: TESTNET_MIN_HANDOVER_WARMUP_EPOCHS,
+            },
+            _ => Self::permissive(),
+        }
+    }
+}
 
 /// One active seat in the V13 storage-weighted BFT committee.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,6 +389,24 @@ pub fn select_weighted_committee(
     prev_committee: &[WeightedSeat],
     bootstrap_fallback: &[Address],
 ) -> SelectedCommittee {
+    select_weighted_committee_with_policy(
+        epoch,
+        candidates,
+        prev_committee,
+        bootstrap_fallback,
+        CommitteeHandoverPolicy::permissive(),
+    )
+}
+
+/// Deterministic `FIP-109` 100-seat storage-weighted BFT committee selection enforcing explicit
+/// bootstrap hand-over capacity floor, warm-up window, and incumbent-loss freeze safeguards (`CONSENSUS-003`).
+pub fn select_weighted_committee_with_policy(
+    epoch: u64,
+    candidates: &[StorageCandidate],
+    prev_committee: &[WeightedSeat],
+    bootstrap_fallback: &[Address],
+    policy: CommitteeHandoverPolicy,
+) -> SelectedCommittee {
     let mut eligible: Vec<&StorageCandidate> = candidates
         .iter()
         .filter(|c| !c.equivocated && c.verified_active_sectors > 0)
@@ -387,6 +452,19 @@ pub fn select_weighted_committee(
             churn_replaced: 0,
         }
     };
+
+    // `CONSENSUS-003`: Enforce hand-over epoch warm-up and aggregate network storage floor before
+    // transitioning off the bootstrap set (or sustaining weighted selection).
+    if prev_committee.is_empty() && epoch < policy.min_handover_epoch {
+        return make_frozen_fallback();
+    }
+    let total_eligible_sectors: u128 = eligible
+        .iter()
+        .map(|c| u128::from(c.verified_active_sectors))
+        .sum();
+    if total_eligible_sectors < u128::from(policy.min_total_sectors) {
+        return make_frozen_fallback();
+    }
 
     let distinct_ops: BTreeSet<[u8; 32]> = eligible.iter().map(|c| c.operator_id).collect();
     if distinct_ops.len() < MIN_OPERATORS_FOR_WEIGHTED_CAP {
@@ -484,6 +562,16 @@ pub fn select_weighted_committee(
                     weight: inc.verified_active_sectors,
                 });
             }
+        }
+        // `CONSENSUS-003`: Prevent abrupt full-committee wipeout if a large fraction of incumbents
+        // suddenly drops to 0 active sectors in a single epoch (retain frozen previous committee
+        // whenever surviving eligible incumbents fall below `prev_committee.len() - max_churn`).
+        let retained_incumbents = next_seats
+            .iter()
+            .filter(|s| prev_set.contains(&s.validator))
+            .count();
+        if retained_incumbents < prev_committee.len().saturating_sub(max_churn) {
+            return make_frozen_fallback();
         }
         next_seats
     };

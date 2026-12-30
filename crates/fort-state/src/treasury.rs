@@ -255,9 +255,9 @@ fn validate_fip101_dao_v2_structure(m: &Fip101DaoV2Manifest) -> Result<()> {
     );
     let dao_pools = [
         ("ecosystem_grants", 1u8, 15_000_000u64, &m.pools.ecosystem_grants),
-        ("community_adoption", 2u8, 5_000_000u64, &m.pools.community_adoption),
-        ("security_research", 3u8, 5_000_000u64, &m.pools.security_research),
-        ("sponsored_transactions", 4u8, 5_000_000u64, &m.pools.sponsored_transactions),
+        ("community_adoption", 2u8, 6_000_000u64, &m.pools.community_adoption),
+        ("security_research", 3u8, 7_000_000u64, &m.pools.security_research),
+        ("sponsored_transactions", 4u8, 2_000_000u64, &m.pools.sponsored_transactions),
     ];
     let mut sum_fort = g.allocation_fort;
     for (name, expected_role, expected_alloc, p) in dao_pools {

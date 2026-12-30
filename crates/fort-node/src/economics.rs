@@ -420,16 +420,16 @@ impl SupplySnapshot {
             "ecosystem_grants_emitted exceeds 15M FORT cap"
         );
         ensure!(
-            self.community_adoption_emitted <= 5_000_000 * FORT,
-            "community_adoption_emitted exceeds 5M FORT cap"
+            self.community_adoption_emitted <= 6_000_000 * FORT,
+            "community_adoption_emitted exceeds 6M FORT cap"
         );
         ensure!(
-            self.security_research_emitted <= 5_000_000 * FORT,
-            "security_research_emitted exceeds 5M FORT cap"
+            self.security_research_emitted <= 7_000_000 * FORT,
+            "security_research_emitted exceeds 7M FORT cap"
         );
         ensure!(
-            self.sponsored_transactions_emitted <= 5_000_000 * FORT,
-            "sponsored_transactions_emitted exceeds 5M FORT cap"
+            self.sponsored_transactions_emitted <= 2_000_000 * FORT,
+            "sponsored_transactions_emitted exceeds 2M FORT cap"
         );
         let rewards_committed = self
             .validator_rewards_emitted
@@ -508,16 +508,16 @@ impl SupplySnapshot {
             "ecosystem_grants_emitted exceeds 15M FORT cap"
         );
         ensure!(
-            self.community_adoption_emitted <= 5_000_000 * FORT,
-            "community_adoption_emitted exceeds 5M FORT cap"
+            self.community_adoption_emitted <= 6_000_000 * FORT,
+            "community_adoption_emitted exceeds 6M FORT cap"
         );
         ensure!(
-            self.security_research_emitted <= 5_000_000 * FORT,
-            "security_research_emitted exceeds 5M FORT cap"
+            self.security_research_emitted <= 7_000_000 * FORT,
+            "security_research_emitted exceeds 7M FORT cap"
         );
         ensure!(
-            self.sponsored_transactions_emitted <= 5_000_000 * FORT,
-            "sponsored_transactions_emitted exceeds 5M FORT cap"
+            self.sponsored_transactions_emitted <= 2_000_000 * FORT,
+            "sponsored_transactions_emitted exceeds 2M FORT cap"
         );
         let rewards_committed = self
             .validator_rewards_emitted
@@ -579,16 +579,16 @@ impl SupplySnapshot {
             "ecosystem_grants_emitted exceeds 15M FORT cap"
         );
         ensure!(
-            self.community_adoption_emitted <= 5_000_000 * FORT,
-            "community_adoption_emitted exceeds 5M FORT cap"
+            self.community_adoption_emitted <= 6_000_000 * FORT,
+            "community_adoption_emitted exceeds 6M FORT cap"
         );
         ensure!(
-            self.security_research_emitted <= 5_000_000 * FORT,
-            "security_research_emitted exceeds 5M FORT cap"
+            self.security_research_emitted <= 7_000_000 * FORT,
+            "security_research_emitted exceeds 7M FORT cap"
         );
         ensure!(
-            self.sponsored_transactions_emitted <= 5_000_000 * FORT,
-            "sponsored_transactions_emitted exceeds 5M FORT cap"
+            self.sponsored_transactions_emitted <= 2_000_000 * FORT,
+            "sponsored_transactions_emitted exceeds 2M FORT cap"
         );
         let rewards_committed = self
             .validator_rewards_emitted
@@ -914,9 +914,9 @@ pub fn preview_with_active(serving_chain: u64, active: bool) -> Value {
                 "monthly_vesting_fort": 112_500u64,
                 "pools": {
                     "ecosystem_grants_fort": 15_000_000u64,
-                    "community_adoption_fort": 5_000_000u64,
-                    "security_research_fort": 5_000_000u64,
-                    "sponsored_transactions_fort": 5_000_000u64,
+                    "community_adoption_fort": 6_000_000u64,
+                    "security_research_fort": 7_000_000u64,
+                    "sponsored_transactions_fort": 2_000_000u64,
                 }
             },
             "grexie_development_treasury": {

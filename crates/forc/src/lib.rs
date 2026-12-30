@@ -87,6 +87,7 @@ pub fn compile_for_with_imports(
         vec![]
     };
     let gen = codegen::generate_for(&unit, &contract, target, &layout, &circuits)?;
+    abi.deferred_opcodes = gen.deferred_opcodes;
     let solid_bytes =
         SolidArtifact::build_from_bytes(&gen.component_wasm, &contract.name, None, None)?
             .to_bytes()?;
@@ -94,7 +95,11 @@ pub fn compile_for_with_imports(
     if target == StorageTarget::Slots
         && (gen.component_wasm.len() > 65536 || solid_bytes.len() > 65536)
     {
-        anyhow::bail!("draft V7 deployment exceeds 65,536 bytes");
+        anyhow::bail!(
+            "draft V7 deployment exceeds 65,536 bytes (wasm={}, solid={})",
+            gen.component_wasm.len(),
+            solid_bytes.len()
+        );
     }
     Ok(CompileOutput {
         layout,

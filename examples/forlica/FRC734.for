@@ -70,7 +70,7 @@ contract FRC734 is IFRC734, IFRC165 {
     uint64 public totalBurned;
     bytes32 public minterCommitment;
 
-    shielded mapping(bytes32 => bytes32) private ownership;
+    noteset private ownership;
     mapping(bytes32 => bool) private mintedTokens;
     mapping(bytes32 => string) private tokenUris;
     mapping(bytes32 => bool) private seenCommitments;
@@ -124,7 +124,7 @@ contract FRC734 is IFRC734, IFRC165 {
     /// @notice Mints a unique indivisible NFT into the shielded ownership tree without revealing
     ///         either the minter's or the recipient's wallet address. Binds both `uri` and
     ///         `encryptedNote` into `auxHash` so relayers/front-runners cannot hijack `tokenURI`.
-    shielded external function shieldedMintNFT(
+    function shieldedMintNFT(
         private bytes32 minterSk,
         private bytes32 outStealth,
         private bytes32 metaHash,
@@ -137,7 +137,7 @@ contract FRC734 is IFRC734, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNote,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             require(poseidon2(DOM_SPEND_PK, minterSk) == minterComm);
             require(
@@ -168,7 +168,7 @@ contract FRC734 is IFRC734, IFRC165 {
     /// @notice Transfers a unique NFT privately while hiding the owner address, recipient address,
     ///         AND which `tokenIdHash` moved — while cryptographically preserving the exact same
     ///         `(tokenIdHash, metaHash)` from input commitment to output commitment!
-    shielded external function shieldedTransferNFT(
+    function shieldedTransferNFT(
         private bytes32 spendSk,
         private bytes32 tokenIdHash,
         private bytes32 metaHash,
@@ -184,7 +184,7 @@ contract FRC734 is IFRC734, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNote,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
             bytes32 stealthIn = poseidon2(DOM_FRC34_OWNER, ownerPk, tweakIn);
@@ -209,7 +209,7 @@ contract FRC734 is IFRC734, IFRC165 {
     }
 
     /// @notice Permanently burns an owned shielded NFT without exposing owner address or tokenId.
-    shielded external function shieldedBurnNFT(
+    function shieldedBurnNFT(
         private bytes32 spendSk,
         private bytes32 tokenIdHash,
         private bytes32 metaHash,
@@ -221,7 +221,7 @@ contract FRC734 is IFRC734, IFRC165 {
         bytes32 nf,
         bytes32 auxHash,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
             bytes32 stealthIn = poseidon2(DOM_FRC34_OWNER, ownerPk, tweakIn);

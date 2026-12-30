@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Fortitude v0.8.7 Testnet (Chain 4314) — Low-Resource AWS ECS Fargate + Public Requester-Pays S3 Bootstrap
+# Fortitude v0.8.9 Testnet (Chain 4314, Protocol V16) — Low-Resource AWS ECS Fargate + Public Requester-Pays S3 Bootstrap
 #
 # Topology:
 #   1. Public Requester-Pays S3 archive bucket (`testnet-maranaia`)
@@ -38,6 +38,6 @@ aws ecr create-repository --repository-name "$ECR_REPO" --region "$REGION" 2>/de
 echo "==> 3. Ensuring ECS Fargate cluster: ${CLUSTER}"
 aws ecs create-cluster --cluster-name "$CLUSTER" --region "$REGION" >/dev/null
 
-echo "✓ Base AWS infrastructure ready for Fortitude v0.8.7 Testnet (Chain 4314)."
-echo "  Build & push linux/arm64 image from parent directory containing fort/ and solid-wasm/:"
-echo "  docker buildx build --platform linux/arm64 --build-arg SOLID_WASM_GIT_SHA=\$(git -C solid-wasm rev-parse HEAD) -f fort/deploy/ecs-fargate/Dockerfile -t <ACCOUNT>.dkr.ecr.${REGION}.amazonaws.com/${ECR_REPO}:v0.8.7 --push ."
+echo "✓ Base AWS infrastructure ready for Fortitude v0.8.9 Testnet (Chain 4314)."
+echo "  Build & push linux/arm64 image directly from the standalone fort repository:"
+echo "  docker buildx build --platform linux/arm64 -f deploy/ecs-fargate/Dockerfile -t <ACCOUNT>.dkr.ecr.${REGION}.amazonaws.com/${ECR_REPO}:v0.8.9 --push ."

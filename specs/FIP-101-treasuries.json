@@ -24,7 +24,7 @@
     },
     "community_adoption": {
       "role_index": 2,
-      "allocation_fort": 5000000,
+      "allocation_fort": 6000000,
       "vesting_years": 20,
       "term_ms": "630720000000",
       "beneficiary_kind": "grants_dao_pool",
@@ -32,7 +32,7 @@
     },
     "security_research": {
       "role_index": 3,
-      "allocation_fort": 5000000,
+      "allocation_fort": 7000000,
       "vesting_years": 20,
       "term_ms": "630720000000",
       "beneficiary_kind": "grants_dao_pool",
@@ -40,7 +40,7 @@
     },
     "sponsored_transactions": {
       "role_index": 4,
-      "allocation_fort": 5000000,
+      "allocation_fort": 2000000,
       "vesting_years": 20,
       "term_ms": "630720000000",
       "beneficiary_kind": "grants_dao_pool",

@@ -106,12 +106,12 @@ contract FRC34 is IFRC34, IFRC165 {
     uint128 public maxSupply;
     bytes32 public minterCommitment;
 
-    /// Depth-20 KoalaBear Poseidon2-16 shielded balance map + historical roots + nullifier set.
-    shielded mapping(bytes32 => uint128) private entries;
+    /// Depth-20 KoalaBear Poseidon2-16 shielded balance commitment tree + historical roots + nullifier set.
+    noteset private entries;
 
-    /// Isolated depth-20 KoalaBear Poseidon2-16 wallet-private keyed KV map (`DOM_FRC34_KV`).
+    /// Isolated depth-20 KoalaBear Poseidon2-16 wallet-private keyed KV commitment tree (`DOM_FRC34_KV`).
     /// Strictly separated from `entries` so KV writes can never exhaust the token balance tree.
-    shielded mapping(bytes32 => bytes32) private kvEntries;
+    noteset private kvEntries;
     mapping(bytes32 => bool) private seenCommitments;
     mapping(bytes32 => bool) private seenKvCommitments;
 
@@ -174,7 +174,7 @@ contract FRC34 is IFRC34, IFRC165 {
 
     /// @notice Mints `amount` into two distinct shielded map entries without revealing the minter's
     ///         or recipient's wallet address. Replay-protected via unique `mintNf` and `domainSep`.
-    shielded external function shieldedMint(
+    function shieldedMint(
         private bytes32 minterSk,
         private bytes32 mintNonce,
         private bytes32 outMap0,
@@ -196,7 +196,7 @@ contract FRC34 is IFRC34, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             require(poseidon2(DOM_SPEND_PK, minterSk) == minterComm);
             require(poseidon2(DOM_FRC34_MINT_NF, domainSep, minterSk, mintNonce) == mintNf);
@@ -235,7 +235,7 @@ contract FRC34 is IFRC34, IFRC165 {
     ///         `(mapId, slotKey)` buckets, or send funds to another wallet while completely hiding
     ///         all wallet addresses, map keys, and amounts from the contract and validators.
     ///         Cryptographically prevents any other wallet from spending owned funds.
-    shielded external function shieldedTransfer(
+    function shieldedTransfer(
         private bytes32 spendSk,
         private bool active1,
         private bytes32 tweak0,
@@ -269,7 +269,7 @@ contract FRC34 is IFRC34, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             require_zero_if_inactive(active1, valIn1);
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
@@ -321,7 +321,7 @@ contract FRC34 is IFRC34, IFRC165 {
 
     /// @notice Burns `burnAmount` from owned shielded entries and returns shielded change without
     ///         exposing the burner's wallet address.
-    shielded external function shieldedBurn(
+    function shieldedBurn(
         private bytes32 spendSk,
         private bool active1,
         private bytes32 tweak0,
@@ -350,7 +350,7 @@ contract FRC34 is IFRC34, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             require_zero_if_inactive(active1, valIn1);
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
@@ -398,7 +398,7 @@ contract FRC34 is IFRC34, IFRC165 {
     ///         inside the isolated `kvEntries` tree. Enforces `newStealth = poseidon2(DOM_FRC34_OWNER, ownerPk, newTweak)`
     ///         and nullifies deterministic `initNf = poseidon2(DOM_FRC34_KV_INIT, domainSep, spendSk, mtag)` so no
     ///         other wallet can spoof entries under a victim's `ownerPk` and no slot can be forked into two live entries.
-    shielded external function shieldedMapCreate(
+    function shieldedMapCreate(
         private bytes32 spendSk,
         private bytes32 mapId,
         private bytes32 slotKey,
@@ -411,7 +411,7 @@ contract FRC34 is IFRC34, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedEntry,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
             bytes32 mtag = poseidon2(DOM_FRC34_MAP, domainSep, mapId, slotKey);
@@ -433,7 +433,7 @@ contract FRC34 is IFRC34, IFRC165 {
 
     /// @notice Mutates an EXISTING wallet-private shielded map slot in `kvEntries` by unconditionally proving
     ///         ownership (`spendSk`), Merkle inclusion in `kvEntries`, and nullifying `prevNf` before inserting `newCm`.
-    shielded external function shieldedMapUpdate(
+    function shieldedMapUpdate(
         private bytes32 spendSk,
         private bytes32 mapId,
         private bytes32 slotKey,
@@ -451,7 +451,7 @@ contract FRC34 is IFRC34, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedEntry,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
             bytes32 mtag = poseidon2(DOM_FRC34_MAP, domainSep, mapId, slotKey);

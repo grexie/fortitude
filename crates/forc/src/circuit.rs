@@ -39,6 +39,8 @@ pub enum PublicBinding {
     CanonicalDigest { param_name: String },
     /// Raw 32-byte parameter (`bytes32` / `uint256` / `tag32`) hashed via `poseidon2-hash(raw32)`.
     HashedBytes32 { param_name: String },
+    /// Dynamic `bytes` / `string` parameter hashed via `poseidon2-hash(payload)` (`Grok FORLICA-005`).
+    HashedDynamic { param_name: String },
     /// Public `uint128` parameter encoded as canonical `limbs5_pad8(v)` (`5 × u32 LE || 12 zero bytes`).
     Uint128Limbs { param_name: String },
     /// Public scalar (`uint64` / `uint32` / `uint16` / `uint8` / `bool`) encoded as `limbs5_pad8(v)`.
@@ -51,6 +53,7 @@ impl PublicBinding {
             Self::ContractAddress => "contract_address(poseidon2)".into(),
             Self::CanonicalDigest { param_name } => format!("digest:{param_name}"),
             Self::HashedBytes32 { param_name } => format!("hashed32:{param_name}"),
+            Self::HashedDynamic { param_name } => format!("hashed_dyn:{param_name}"),
             Self::Uint128Limbs { param_name } => format!("u128:{param_name}"),
             Self::ScalarU64Limbs { param_name } => format!("u64:{param_name}"),
         }
@@ -188,7 +191,7 @@ fn compile_contract_circuits_inner(
 }
 
 /// Exhaustive recursive check for any `Stmt::CircuitBlock` inside ANY nested statement (`FORLICA-009`).
-fn contains_circuit_block(stmts: &[Stmt]) -> bool {
+pub(crate) fn contains_circuit_block(stmts: &[Stmt]) -> bool {
     for s in stmts {
         match s {
             Stmt::CircuitBlock(_) => return true,
@@ -950,13 +953,21 @@ impl<'a> CircuitLowering<'a> {
                     .pub_param_types
                     .get(name)
                     .ok_or_else(|| anyhow!("poseidon2Bytes(`{name}`) requires a public parameter"))?;
-                ensure!(
-                    matches!(ty, Type::Bytes32 | Type::Tag32 | Type::Uint(256)),
-                    "poseidon2Bytes(`{name}`) requires bytes32/tag32/uint256 parameter"
-                );
-                let idx = self.intern_public(PublicBinding::HashedBytes32 {
-                    param_name: name.clone(),
-                })?;
+                let pb = match ty {
+                    Type::Bytes32 | Type::Tag32 | Type::Uint(256) | Type::ContractRef(_) => {
+                        PublicBinding::HashedBytes32 {
+                            param_name: name.clone(),
+                        }
+                    }
+                    Type::Bytes | Type::String => PublicBinding::HashedDynamic {
+                        param_name: name.clone(),
+                    },
+                    other => bail!(
+                        "poseidon2Bytes(`{name}`) requires bytes32/tag32/uint256/bytes/string parameter (found {:?})",
+                        other
+                    ),
+                };
+                let idx = self.intern_public(pb)?;
                 Ok(DigestSrc::Pub(idx))
             }
             Expr::Call { callee, args } if callee == "bytes32" => {
@@ -1208,6 +1219,9 @@ impl<'a> CircuitLowering<'a> {
                                         param_name: name.clone(),
                                     }
                                 }
+                                Type::Bytes | Type::String => PublicBinding::HashedDynamic {
+                                    param_name: name.clone(),
+                                },
                                 Type::Uint(128) => PublicBinding::Uint128Limbs {
                                     param_name: name.clone(),
                                 },
@@ -1503,6 +1517,876 @@ fn canonical_circuit_program_name(
     }
 }
 
+/// Enforces the check-then-effect rule for `shielded` functions:
+/// NO state change, event emission, deferred scheduling, external state-mutating call,
+/// inline assembly, parameter mutation, or early `return` may occur before the unique
+/// top-level `circuit { ... }` block (including inside expanded modifier prologues).
+/// Pure/view checks (`require`, `revert`, state reads, `noteset` view methods, `view`/`pure`
+/// internal or external helpers) ARE permitted before `circuit { ... }`.
+fn check_before_circuit_purity(
+    unit: Option<&SourceUnit>,
+    contract: &ContractDecl,
+    f: &FunctionDecl,
+    body: &[Stmt],
+) -> Result<()> {
+    struct PurityCtx<'a> {
+        fn_name: &'a str,
+        unit: Option<&'a SourceUnit>,
+        contract: &'a ContractDecl,
+        state_vars: HashMap<&'a str, &'a StateVarDecl>,
+        fn_muts: HashMap<&'a str, Mutability>,
+        fn_transitively_has_assembly: HashSet<&'a str>,
+        param_names: HashSet<String>,
+        local_vars: HashSet<String>,
+        storage_ref_locals: HashSet<String>,
+        type_names: HashSet<String>,
+    }
+
+    impl<'a> PurityCtx<'a> {
+        fn is_type_or_pure_builtin(callee: &str) -> bool {
+            if matches!(
+                callee,
+                "bool"
+                    | "tag32"
+                    | "address"
+                    | "bytes4"
+                    | "bytes32"
+                    | "timer"
+                    | "string"
+                    | "bytes"
+                    | "payable"
+                    | "sha3"
+                    | "keccak256"
+                    | "sha256"
+                    | "ripemd160"
+                    | "gasleft"
+                    | "blockhash"
+                    | "addmod"
+                    | "mulmod"
+                    | "ecrecover"
+                    | "abi.encode"
+                    | "abi.encodePacked"
+                    | "abi.encodeWithSelector"
+                    | "abi.encodeWithSignature"
+                    | "abi.encodeCall"
+                    | "abi.decode"
+                    | "bytes.concat"
+                    | "string.concat"
+                    | "crypto.sha3"
+                    | "crypto.poseidon2"
+                    | "crypto.poseidon2Compress"
+                    | "crypto.verifyMlDsa65"
+                    | "crypto.verifySlhDsa"
+                    | "crypto.verifyStark"
+                    | "custody.balances"
+                    | "custody.balanceOf"
+                    | "custody.feeBalances"
+                    | "custody.spendableBalance"
+                    | "custody.escrowedBalance"
+                    | "custody.isPaused"
+                    | "fort.balance"
+                    | "fort.codehash"
+                    | "fort.codesize"
+                    | "fort.storageRead"
+                    | "fort.staticcall"
+            ) {
+                return true;
+            }
+            if let Some(rest) = callee.strip_prefix("uint").or_else(|| callee.strip_prefix("int")) {
+                if rest.is_empty()
+                    || rest
+                        .parse::<u16>()
+                        .is_ok_and(|b| (8..=256).contains(&b) && b % 8 == 0)
+                {
+                    return true;
+                }
+            }
+            if let Some(rest) = callee.strip_prefix("bytes") {
+                if rest.parse::<u8>().is_ok_and(|n| (1..=32).contains(&n)) {
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn is_read_only_noteset_method(method: &str) -> bool {
+            matches!(
+                method,
+                "root" | "nextIndex" | "epoch" | "isValidRoot" | "isNullified"
+            )
+        }
+
+        fn is_external_method_read_only(&self, method: &str) -> bool {
+            let Some(u) = self.unit else {
+                return false;
+            };
+            let mut saw_any = false;
+            for iface in &u.interfaces {
+                for sig in &iface.functions {
+                    if sig.name == method {
+                        saw_any = true;
+                        if !matches!(sig.mutability, Mutability::View | Mutability::Pure) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            for c in &u.contracts {
+                for cf in &c.functions {
+                    if cf.sig.name == method
+                        && matches!(cf.sig.visibility, Visibility::External | Visibility::Public)
+                    {
+                        saw_any = true;
+                        if !matches!(cf.sig.mutability, Mutability::View | Mutability::Pure) {
+                            return false;
+                        }
+                    }
+                }
+                for sv in &c.state_vars {
+                    if sv.name == method && sv.visibility == Visibility::Public {
+                        saw_any = true;
+                    }
+                }
+            }
+            // Synthesized FRC-165 `supportsInterface` is `view`, so permit it only when NO
+            // interface or contract in the compilation unit declared a mutable override above.
+            saw_any || method == "supportsInterface"
+        }
+
+        fn check_lvalue_mutable_target(&self, lv: &LValue) -> Result<()> {
+            fn walk_lv<'b>(
+                ctx: &PurityCtx<'b>,
+                lv: &LValue,
+            ) -> Result<(&'static str, String, bool)> {
+                match lv {
+                    LValue::Var(name) => Ok(("var", name.clone(), false)),
+                    LValue::Index { base, index } => {
+                        ctx.check_expr(index)?;
+                        let (k, r, _) = walk_lv(ctx, base)?;
+                        Ok((k, r, true))
+                    }
+                    LValue::Member { base, field } => {
+                        if matches!(base.as_ref(), LValue::Var(b) if b == "this") {
+                            return Ok(("this", field.clone(), false));
+                        }
+                        walk_lv(ctx, base)
+                    }
+                }
+            }
+            let (kind, root, has_index) = walk_lv(self, lv)?;
+            if kind == "this" {
+                bail!(
+                    "shielded function `{}` cannot modify contract state `{root}` before `circuit {{ ... }}` (check-then-effect rule)",
+                    self.fn_name
+                );
+            }
+            if self.param_names.contains(&root) {
+                bail!(
+                    "shielded function `{}` cannot mutate parameter `{root}` before `circuit {{ ... }}`",
+                    self.fn_name
+                );
+            }
+            if has_index {
+                bail!(
+                    "shielded function `{}` cannot perform indexed mutation on `{root}` before `circuit {{ ... }}` (could mutate storage or aliased public array parameter)",
+                    self.fn_name
+                );
+            }
+            if self.storage_ref_locals.contains(&root) {
+                bail!(
+                    "shielded function `{}` cannot modify storage reference `{root}` before `circuit {{ ... }}` (check-then-effect rule)",
+                    self.fn_name
+                );
+            }
+            if self.state_vars.contains_key(root.as_str()) && !self.local_vars.contains(&root) {
+                bail!(
+                    "shielded function `{}` cannot modify contract state `{root}` before `circuit {{ ... }}` (check-then-effect rule)",
+                    self.fn_name
+                );
+            }
+            Ok(())
+        }
+
+        fn expr_is_storage_root(&self, expr: &Expr) -> bool {
+            match expr {
+                Expr::Ident(n) => {
+                    self.storage_ref_locals.contains(n)
+                        || (self.state_vars.contains_key(n.as_str())
+                            && !self.local_vars.contains(n))
+                }
+                Expr::Member { object, .. } => {
+                    matches!(object.as_ref(), Expr::Ident(b) if b == "this")
+                        || self.expr_is_storage_root(object)
+                }
+                Expr::Index { target, .. } => self.expr_is_storage_root(target),
+                _ => false,
+            }
+        }
+
+        fn check_expr(&self, expr: &Expr) -> Result<()> {
+            match expr {
+                Expr::IntLit(_)
+                | Expr::BoolLit(_)
+                | Expr::StrLit(_)
+                | Expr::HexLit(_)
+                | Expr::Ident(_)
+                | Expr::TypeMeta { .. } => Ok(()),
+                Expr::Member { object, .. } => self.check_expr(object),
+                Expr::Index { target, index } => {
+                    self.check_expr(target)?;
+                    self.check_expr(index)
+                }
+                Expr::Unary { expr: inner, .. } => self.check_expr(inner),
+                Expr::Binary { lhs, rhs, .. } => {
+                    self.check_expr(lhs)?;
+                    self.check_expr(rhs)
+                }
+                Expr::Ternary {
+                    cond,
+                    then_expr,
+                    else_expr,
+                } => {
+                    self.check_expr(cond)?;
+                    self.check_expr(then_expr)?;
+                    self.check_expr(else_expr)
+                }
+                Expr::Tuple(elems) => {
+                    for e in elems {
+                        self.check_expr(e)?;
+                    }
+                    Ok(())
+                }
+                Expr::NewArray { len, .. } => self.check_expr(len),
+                Expr::StructLit { fields, .. } => {
+                    for (_, v) in fields {
+                        self.check_expr(v)?;
+                    }
+                    Ok(())
+                }
+                Expr::Update { target, .. } => self.check_lvalue_mutable_target(target),
+                Expr::Call { callee, args } => {
+                    for a in args {
+                        self.check_expr(a)?;
+                    }
+                    if Self::is_type_or_pure_builtin(callee) {
+                        return Ok(());
+                    }
+                    if let Some((obj, method)) = callee.split_once('.') {
+                        if let Some(sv) = self.state_vars.get(obj) {
+                            if sv.is_noteset() {
+                                if Self::is_read_only_noteset_method(method) {
+                                    return Ok(());
+                                }
+                                bail!(
+                                    "shielded function `{}` cannot call state-mutating `noteset` method `{obj}.{method}()` before `circuit {{ ... }}` (check-then-effect rule)",
+                                    self.fn_name
+                                );
+                            }
+                            if method == "cancel" {
+                                bail!(
+                                    "shielded function `{}` cannot cancel timer `{obj}` before `circuit {{ ... }}` (check-then-effect rule)",
+                                    self.fn_name
+                                );
+                            }
+                            if matches!(method, "push" | "pop") {
+                                bail!(
+                                    "shielded function `{}` cannot mutate storage array `{obj}.{method}()` before `circuit {{ ... }}` (check-then-effect rule)",
+                                    self.fn_name
+                                );
+                            }
+                        }
+                        if self.storage_ref_locals.contains(obj)
+                            && matches!(method, "push" | "pop" | "cancel")
+                        {
+                            bail!(
+                                "shielded function `{}` cannot mutate storage `{obj}.{method}()` before `circuit {{ ... }}` (check-then-effect rule)",
+                                self.fn_name
+                            );
+                        }
+                        if method == "cancel" {
+                            bail!(
+                                "shielded function `{}` cannot call `{callee}()` before `circuit {{ ... }}` (check-then-effect rule)",
+                                self.fn_name
+                            );
+                        }
+                        if obj == "custody" || obj == "shielded" || obj == "fort" {
+                            bail!(
+                                "shielded function `{}` cannot call state-mutating host operation `{callee}()` before `circuit {{ ... }}` (check-then-effect rule)",
+                                self.fn_name
+                            );
+                        }
+                        if matches!(method, "call" | "delegatecall" | "transfer" | "send") {
+                            bail!(
+                                "shielded function `{}` cannot perform external call `{callee}()` before `circuit {{ ... }}` (check-then-effect rule)",
+                                self.fn_name
+                            );
+                        }
+                        if method == "staticcall" {
+                            return Ok(());
+                        }
+                        if self.is_external_method_read_only(method) {
+                            return Ok(());
+                        }
+                        bail!(
+                            "shielded function `{}` cannot call non-view method `{callee}()` before `circuit {{ ... }}` (check-then-effect rule)",
+                            self.fn_name
+                        );
+                    }
+                    // Check internal/contract functions BEFORE `type_names` so a mutable function
+                    // colliding with a declared interface/contract/struct/enum name cannot slip past!
+                    if let Some(mutability) = self.fn_muts.get(callee.as_str()) {
+                        if !matches!(mutability, Mutability::View | Mutability::Pure) {
+                            bail!(
+                                "shielded function `{}` cannot call state-mutating function `{callee}()` before `circuit {{ ... }}` (mark `{callee}` `view`/`pure` or move it after `circuit {{ ... }}`)",
+                                self.fn_name
+                            );
+                        }
+                        if self.fn_transitively_has_assembly.contains(callee.as_str()) {
+                            bail!(
+                                "shielded function `{}` cannot call helper `{callee}()` containing inline `assembly` before `circuit {{ ... }}` (Yul `return`/`stop` could bypass STARK proof verification)",
+                                self.fn_name
+                            );
+                        }
+                        return Ok(());
+                    }
+                    if self.type_names.contains(callee) && args.len() == 1 {
+                        return Ok(());
+                    }
+                    // Also allow contract's own public state variable getters if called unqualified
+                    if self
+                        .contract
+                        .state_vars
+                        .iter()
+                        .any(|sv| sv.name == callee.as_str() && sv.visibility == Visibility::Public)
+                    {
+                        return Ok(());
+                    }
+                    bail!(
+                        "shielded function `{}` cannot call `{callee}()` before `circuit {{ ... }}` (cannot prove zero state changes)",
+                        self.fn_name
+                    )
+                }
+                Expr::MethodCall {
+                    receiver,
+                    method,
+                    value_opt,
+                    gas_opt,
+                    args,
+                } => {
+                    self.check_expr(receiver)?;
+                    if let Some(v) = value_opt {
+                        self.check_expr(v)?;
+                        bail!(
+                            "shielded function `{}` cannot send value in `.{method}{{value: ...}}()` before `circuit {{ ... }}` (check-then-effect rule)",
+                            self.fn_name
+                        );
+                    }
+                    if let Some(g) = gas_opt {
+                        self.check_expr(g)?;
+                    }
+                    for a in args {
+                        self.check_expr(a)?;
+                    }
+                    if method == "cancel" {
+                        bail!(
+                            "shielded function `{}` cannot call `.cancel()` before `circuit {{ ... }}` (check-then-effect rule)",
+                            self.fn_name
+                        );
+                    }
+                    if matches!(method.as_str(), "insert" | "nullify") {
+                        bail!(
+                            "shielded function `{}` cannot call `noteset.{method}()` before `circuit {{ ... }}` (check-then-effect rule)",
+                            self.fn_name
+                        );
+                    }
+                    if let Expr::Member { object, field } = receiver.as_ref() {
+                        if matches!(object.as_ref(), Expr::Ident(b) if b == "this")
+                            && self
+                                .state_vars
+                                .get(field.as_str())
+                                .is_some_and(|sv| sv.is_noteset())
+                            && Self::is_read_only_noteset_method(method)
+                        {
+                            return Ok(());
+                        }
+                    }
+                    if matches!(method.as_str(), "push" | "pop")
+                        && self.expr_is_storage_root(receiver)
+                    {
+                        bail!(
+                            "shielded function `{}` cannot mutate storage array via `.{method}()` before `circuit {{ ... }}` (check-then-effect rule)",
+                            self.fn_name
+                        );
+                    }
+                    if method == "staticcall" {
+                        return Ok(());
+                    }
+                    if matches!(method.as_str(), "call" | "delegatecall" | "transfer" | "send") {
+                        bail!(
+                            "shielded function `{}` cannot perform external call `.{method}()` before `circuit {{ ... }}` (check-then-effect rule)",
+                            self.fn_name
+                        );
+                    }
+                    if self.is_external_method_read_only(method) {
+                        return Ok(());
+                    }
+                    bail!(
+                        "shielded function `{}` cannot call non-view method `.{method}()` before `circuit {{ ... }}` (check-then-effect rule)",
+                        self.fn_name
+                    )
+                }
+            }
+        }
+
+        /// Walks statements before `Stmt::CircuitBlock`. Returns `Ok(true)` once `Stmt::CircuitBlock`
+        /// is reached (halting further checks); returns `Ok(false)` while still before `circuit`.
+        fn walk_before_circuit(&mut self, stmts: &[Stmt], allow_top_circuit: bool) -> Result<bool> {
+            for s in stmts {
+                match s {
+                    Stmt::CircuitBlock(_) => {
+                        if allow_top_circuit {
+                            return Ok(true);
+                        }
+                        unreachable!("nested circuit blocks are rejected earlier");
+                    }
+                    Stmt::Block(inner) => {
+                        let saved_locals = self.local_vars.clone();
+                        let saved_srefs = self.storage_ref_locals.clone();
+                        let reached = self.walk_before_circuit(inner, allow_top_circuit)?;
+                        self.local_vars = saved_locals;
+                        self.storage_ref_locals = saved_srefs;
+                        if reached {
+                            return Ok(true);
+                        }
+                    }
+                    Stmt::Unchecked(inner) => {
+                        let saved_locals = self.local_vars.clone();
+                        let saved_srefs = self.storage_ref_locals.clone();
+                        self.walk_before_circuit(inner, false)?;
+                        self.local_vars = saved_locals;
+                        self.storage_ref_locals = saved_srefs;
+                    }
+                    Stmt::VarDecl {
+                        name,
+                        init,
+                        is_storage_ref,
+                        ..
+                    } => {
+                        if let Some(e) = init {
+                            self.check_expr(e)?;
+                        }
+                        self.local_vars.insert(name.clone());
+                        if *is_storage_ref {
+                            self.storage_ref_locals.insert(name.clone());
+                        }
+                    }
+                    Stmt::Assign { target, value, .. } => {
+                        self.check_expr(value)?;
+                        self.check_lvalue_mutable_target(target)?;
+                    }
+                    Stmt::TupleAssign { targets, value } => {
+                        self.check_expr(value)?;
+                        for t in targets {
+                            match t {
+                                TupleTarget::Ignore => {}
+                                TupleTarget::Decl {
+                                    name,
+                                    is_storage_ref,
+                                    ..
+                                } => {
+                                    self.local_vars.insert(name.clone());
+                                    if *is_storage_ref {
+                                        self.storage_ref_locals.insert(name.clone());
+                                    }
+                                }
+                                TupleTarget::Existing(lv) => {
+                                    self.check_lvalue_mutable_target(lv)?;
+                                }
+                            }
+                        }
+                    }
+                    Stmt::Delete(lv) => {
+                        self.check_lvalue_mutable_target(lv)?;
+                    }
+                    Stmt::Require { cond, .. } | Stmt::Assert { cond } => {
+                        self.check_expr(cond)?;
+                    }
+                    Stmt::Revert { .. } => {}
+                    Stmt::RevertCustom { args, .. } => {
+                        for a in args {
+                            self.check_expr(a)?;
+                        }
+                    }
+                    Stmt::Emit { event, .. } => {
+                        bail!(
+                            "shielded function `{}` cannot `emit {event}(...)` before `circuit {{ ... }}` (check-then-effect rule)",
+                            self.fn_name
+                        );
+                    }
+                    Stmt::Defer { .. } => {
+                        bail!(
+                            "shielded function `{}` cannot schedule `defer(...)` before `circuit {{ ... }}` (check-then-effect rule)",
+                            self.fn_name
+                        );
+                    }
+                    Stmt::Assembly(_) => {
+                        bail!(
+                            "shielded function `{}` cannot execute inline `assembly` before `circuit {{ ... }}` (check-then-effect rule)",
+                            self.fn_name
+                        );
+                    }
+                    Stmt::TryCatch { .. } => {
+                        bail!(
+                            "shielded function `{}` cannot execute `try`/`catch` before `circuit {{ ... }}` (check-then-effect rule)",
+                            self.fn_name
+                        );
+                    }
+                    Stmt::Return(_) => {
+                        bail!(
+                            "shielded function `{}` cannot `return` before `circuit {{ ... }}` (every non-reverting path must verify the circuit proof)",
+                            self.fn_name
+                        );
+                    }
+                    Stmt::If {
+                        cond,
+                        then_body,
+                        else_body,
+                    } => {
+                        self.check_expr(cond)?;
+                        let saved_locals = self.local_vars.clone();
+                        let saved_srefs = self.storage_ref_locals.clone();
+                        self.walk_before_circuit(then_body, false)?;
+                        self.local_vars = saved_locals.clone();
+                        self.storage_ref_locals = saved_srefs.clone();
+                        self.walk_before_circuit(else_body, false)?;
+                        self.local_vars = saved_locals;
+                        self.storage_ref_locals = saved_srefs;
+                    }
+                    Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+                        self.check_expr(cond)?;
+                        let saved_locals = self.local_vars.clone();
+                        let saved_srefs = self.storage_ref_locals.clone();
+                        self.walk_before_circuit(body, false)?;
+                        self.local_vars = saved_locals;
+                        self.storage_ref_locals = saved_srefs;
+                    }
+                    Stmt::For { var, body, .. } => {
+                        let saved_locals = self.local_vars.clone();
+                        let saved_srefs = self.storage_ref_locals.clone();
+                        self.local_vars.insert(var.clone());
+                        self.walk_before_circuit(body, false)?;
+                        self.local_vars = saved_locals;
+                        self.storage_ref_locals = saved_srefs;
+                    }
+                    Stmt::GeneralFor {
+                        init,
+                        cond,
+                        post,
+                        body,
+                    } => {
+                        let saved_locals = self.local_vars.clone();
+                        let saved_srefs = self.storage_ref_locals.clone();
+                        if let Some(i) = init {
+                            self.walk_before_circuit(std::slice::from_ref(i), false)?;
+                        }
+                        if let Some(c) = cond {
+                            self.check_expr(c)?;
+                        }
+                        if let Some(p) = post {
+                            self.walk_before_circuit(std::slice::from_ref(p), false)?;
+                        }
+                        self.walk_before_circuit(body, false)?;
+                        self.local_vars = saved_locals;
+                        self.storage_ref_locals = saved_srefs;
+                    }
+                    Stmt::ExprStmt(e) => {
+                        self.check_expr(e)?;
+                    }
+                    Stmt::Break | Stmt::Continue | Stmt::ModifierPlaceholder => {}
+                }
+            }
+            Ok(false)
+        }
+    }
+
+    let state_vars: HashMap<&str, &StateVarDecl> = contract
+        .state_vars
+        .iter()
+        .map(|s| (s.name.as_str(), s))
+        .collect();
+    let fn_muts: HashMap<&str, Mutability> = contract
+        .functions
+        .iter()
+        .map(|cf| (cf.sig.name.as_str(), cf.sig.mutability.clone()))
+        .collect();
+    let param_names: HashSet<String> = f.sig.params.iter().map(|p| p.name.clone()).collect();
+    let mut type_names: HashSet<String> = HashSet::new();
+    for s in &contract.structs {
+        type_names.insert(s.name.clone());
+    }
+    for e in &contract.enums {
+        type_names.insert(e.name.clone());
+    }
+    for u in &contract.udvts {
+        type_names.insert(u.name.clone());
+    }
+    if let Some(u) = unit {
+        for iface in &u.interfaces {
+            type_names.insert(iface.name.clone());
+        }
+        for c in &u.contracts {
+            type_names.insert(c.name.clone());
+        }
+        for s in &u.structs {
+            type_names.insert(s.name.clone());
+        }
+        for e in &u.enums {
+            type_names.insert(e.name.clone());
+        }
+        for ud in &u.udvts {
+            type_names.insert(ud.name.clone());
+        }
+    }
+
+    // Compute transitive inline-assembly reachability across contract functions so a `view`/`pure`
+    // helper using Yul `return()`/`stop()` can NEVER bypass STARK verification before `circuit {}`!
+    fn scan_fn_asm_and_calls<'b>(
+        stmts: &'b [Stmt],
+        has_asm: &mut bool,
+        calls: &mut Vec<&'b str>,
+    ) {
+        fn scan_expr<'b>(e: &'b Expr, calls: &mut Vec<&'b str>) {
+            match e {
+                Expr::Call { callee, args } => {
+                    calls.push(callee.as_str());
+                    for a in args {
+                        scan_expr(a, calls);
+                    }
+                }
+                Expr::MethodCall {
+                    receiver,
+                    value_opt,
+                    gas_opt,
+                    args,
+                    ..
+                } => {
+                    scan_expr(receiver, calls);
+                    if let Some(v) = value_opt {
+                        scan_expr(v, calls);
+                    }
+                    if let Some(g) = gas_opt {
+                        scan_expr(g, calls);
+                    }
+                    for a in args {
+                        scan_expr(a, calls);
+                    }
+                }
+                Expr::Member { object, .. } => scan_expr(object, calls),
+                Expr::Index { target, index } => {
+                    scan_expr(target, calls);
+                    scan_expr(index, calls);
+                }
+                Expr::Unary { expr: inner, .. } => scan_expr(inner, calls),
+                Expr::Binary { lhs, rhs, .. } => {
+                    scan_expr(lhs, calls);
+                    scan_expr(rhs, calls);
+                }
+                Expr::Ternary {
+                    cond,
+                    then_expr,
+                    else_expr,
+                } => {
+                    scan_expr(cond, calls);
+                    scan_expr(then_expr, calls);
+                    scan_expr(else_expr, calls);
+                }
+                Expr::Tuple(es) => {
+                    for x in es {
+                        scan_expr(x, calls);
+                    }
+                }
+                Expr::NewArray { len, .. } => scan_expr(len, calls),
+                Expr::StructLit { fields, .. } => {
+                    for (_, v) in fields {
+                        scan_expr(v, calls);
+                    }
+                }
+                Expr::Update { target, .. } => scan_lv(target, calls),
+                Expr::IntLit(_)
+                | Expr::BoolLit(_)
+                | Expr::StrLit(_)
+                | Expr::HexLit(_)
+                | Expr::Ident(_)
+                | Expr::TypeMeta { .. } => {}
+            }
+        }
+        fn scan_lv<'b>(lv: &'b LValue, calls: &mut Vec<&'b str>) {
+            match lv {
+                LValue::Var(_) => {}
+                LValue::Index { base, index } => {
+                    scan_lv(base, calls);
+                    scan_expr(index, calls);
+                }
+                LValue::Member { base, .. } => scan_lv(base, calls),
+            }
+        }
+        for s in stmts {
+            match s {
+                Stmt::Assembly(_) => *has_asm = true,
+                Stmt::VarDecl { init: Some(e), .. }
+                | Stmt::Require { cond: e, .. }
+                | Stmt::Assert { cond: e }
+                | Stmt::ExprStmt(e)
+                | Stmt::Return(Some(e)) => scan_expr(e, calls),
+                Stmt::Assign { target, value, .. } => {
+                    scan_lv(target, calls);
+                    scan_expr(value, calls);
+                }
+                Stmt::TupleAssign { targets, value } => {
+                    scan_expr(value, calls);
+                    for t in targets {
+                        if let TupleTarget::Existing(lv) = t {
+                            scan_lv(lv, calls);
+                        }
+                    }
+                }
+                Stmt::Delete(lv) => scan_lv(lv, calls),
+                Stmt::RevertCustom { args, .. } | Stmt::Emit { args, .. } => {
+                    for a in args {
+                        scan_expr(a, calls);
+                    }
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    scan_expr(cond, calls);
+                    scan_fn_asm_and_calls(then_body, has_asm, calls);
+                    scan_fn_asm_and_calls(else_body, has_asm, calls);
+                }
+                Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+                    scan_expr(cond, calls);
+                    scan_fn_asm_and_calls(body, has_asm, calls);
+                }
+                Stmt::For { body, .. }
+                | Stmt::Block(body)
+                | Stmt::Unchecked(body)
+                | Stmt::CircuitBlock(body) => scan_fn_asm_and_calls(body, has_asm, calls),
+                Stmt::GeneralFor {
+                    init,
+                    cond,
+                    post,
+                    body,
+                } => {
+                    if let Some(i) = init {
+                        scan_fn_asm_and_calls(std::slice::from_ref(i), has_asm, calls);
+                    }
+                    if let Some(c) = cond {
+                        scan_expr(c, calls);
+                    }
+                    if let Some(p) = post {
+                        scan_fn_asm_and_calls(std::slice::from_ref(p), has_asm, calls);
+                    }
+                    scan_fn_asm_and_calls(body, has_asm, calls);
+                }
+                Stmt::Defer {
+                    timestamp,
+                    gas_limit,
+                    guard,
+                    body,
+                    target,
+                } => {
+                    scan_expr(timestamp, calls);
+                    if let Some(g) = gas_limit {
+                        scan_expr(g, calls);
+                    }
+                    if let Some(g) = guard {
+                        scan_expr(g, calls);
+                    }
+                    if let Some(lv) = target {
+                        scan_lv(lv, calls);
+                    }
+                    scan_fn_asm_and_calls(body, has_asm, calls);
+                }
+                Stmt::TryCatch {
+                    call,
+                    then_body,
+                    catch_clauses,
+                    ..
+                } => {
+                    scan_expr(call, calls);
+                    scan_fn_asm_and_calls(then_body, has_asm, calls);
+                    for cl in catch_clauses {
+                        match cl {
+                            CatchClause::Error { body, .. }
+                            | CatchClause::Bytes { body, .. }
+                            | CatchClause::Any { body } => {
+                                scan_fn_asm_and_calls(body, has_asm, calls);
+                            }
+                        }
+                    }
+                }
+                Stmt::VarDecl { init: None, .. }
+                | Stmt::Revert { .. }
+                | Stmt::Return(None)
+                | Stmt::Break
+                | Stmt::Continue
+                | Stmt::ModifierPlaceholder => {}
+            }
+        }
+    }
+    let mut fn_transitively_has_assembly: HashSet<&str> = HashSet::new();
+    let mut fn_callees: HashMap<&str, Vec<&str>> = HashMap::new();
+    for cf in &contract.functions {
+        let mut has_asm = false;
+        let mut calls = Vec::new();
+        if let Some(b) = &cf.body {
+            scan_fn_asm_and_calls(b, &mut has_asm, &mut calls);
+        }
+        if has_asm {
+            fn_transitively_has_assembly.insert(cf.sig.name.as_str());
+        }
+        fn_callees.insert(cf.sig.name.as_str(), calls);
+    }
+    loop {
+        let mut changed = false;
+        for (&caller, callees) in &fn_callees {
+            if !fn_transitively_has_assembly.contains(caller)
+                && callees
+                    .iter()
+                    .any(|c| fn_transitively_has_assembly.contains(c))
+            {
+                fn_transitively_has_assembly.insert(caller);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut ctx = PurityCtx {
+        fn_name: &f.sig.name,
+        unit,
+        contract,
+        state_vars,
+        fn_muts,
+        fn_transitively_has_assembly,
+        param_names,
+        local_vars: HashSet::new(),
+        storage_ref_locals: HashSet::new(),
+        type_names,
+    };
+    let reached = ctx.walk_before_circuit(body, true)?;
+    ensure!(
+        reached,
+        "internal error: top-level `circuit {{ ... }}` block not reached in `{}`",
+        f.sig.name
+    );
+    Ok(())
+}
+
 fn compile_shielded_function(
     unit: Option<&SourceUnit>,
     contract: &ContractDecl,
@@ -1519,6 +2403,8 @@ fn compile_shielded_function(
         contract.name,
         circuit_blocks.len()
     );
+    // Check-then-effect rule: `circuit { ... }` MUST precede any state change or early return.
+    check_before_circuit_purity(unit, contract, f, body)?;
     let stmts = unroll_circuit_stmts(circuit_blocks[0])?;
 
     // Compute exact liveness (`last_use`) and reference counts across unrolled statements,
@@ -1677,35 +2563,50 @@ fn compile_shielded_function(
         f.sig.name
     );
 
-    // `Grok FORLICA-005`: reject unbound non-dynamic public parameters so callers/relayers cannot
-    // malleate public inputs that drive on-chain settlement without circuit authorization!
+    // `Grok FORLICA-005`: reject ALL unbound public parameters — including dynamic `bytes`,
+    // `string`, and `T[]` — unless either:
+    //  1. It is the trailing `bytes memory zkProof` proof transport parameter (BOTH name `zkProof`
+    //     AND type `bytes`, in the final public parameter slot), OR
+    //  2. It is directly bound inside `circuit { ... }` (via constraint, `bind(p)`, or
+    //     `poseidon2Bytes(p)`), OR
+    //  3. (Dynamic params only) It is unconditionally committed to a circuit-bound `bytes32`
+    //     parameter via a top-level settlement `require(boundHash == hash(...param...))` before
+    //     either variable is mutated (the canonical FRC-34/734/2634/3455/4634 `auxHash` pattern).
     let bound_names: HashSet<&str> = lowering
         .pub_bindings
         .iter()
         .filter_map(|b| match b {
             PublicBinding::CanonicalDigest { param_name }
             | PublicBinding::HashedBytes32 { param_name }
+            | PublicBinding::HashedDynamic { param_name }
             | PublicBinding::Uint128Limbs { param_name }
             | PublicBinding::ScalarU64Limbs { param_name } => Some(param_name.as_str()),
             PublicBinding::ContractAddress => None,
         })
         .collect();
-    for p in &f.sig.params {
-        if p.is_private {
+    let pub_params_list: Vec<&Param> = f.sig.params.iter().filter(|p| !p.is_private).collect();
+    for (idx, p) in pub_params_list.iter().enumerate() {
+        let is_trailing_zk_proof =
+            idx + 1 == pub_params_list.len() && p.name == "zkProof" && p.ty == Type::Bytes;
+        if is_trailing_zk_proof {
             continue;
         }
-        if p.name == "zkProof" || p.ty.is_dynamic() {
+        if bound_names.contains(p.name.as_str()) {
             continue;
         }
-        if !bound_names.contains(p.name.as_str()) {
-            bail!(
-                "Grok FORLICA-005: public parameter `{}` of shielded function `{}` is not bound inside `circuit {{ ... }}`; reference `{}` in a constraint or call `bind({});`",
-                p.name,
-                f.sig.name,
-                p.name,
-                p.name
-            );
+        if p.ty.is_dynamic() && is_dynamic_param_committed_in_settlement(body, &p.name, &bound_names) {
+            continue;
         }
+        bail!(
+            "Grok FORLICA-005: public parameter `{}` of type {:?} in shielded function `{}` is not bound inside `circuit {{ ... }}`; reference `{}` in a constraint, call `bind({});` / `poseidon2Bytes({})`, or commit it unconditionally via `require(boundHash == crypto.poseidon2({}))`",
+            p.name,
+            p.ty,
+            f.sig.name,
+            p.name,
+            p.name,
+            p.name,
+            p.name
+        );
     }
 
     let pub_params = public_abi_params(&f.sig);
@@ -1759,4 +2660,359 @@ fn compile_shielded_function(
         private_bindings: lowering.priv_bindings,
         program,
     })
+}
+
+/// Checks whether a dynamic public parameter (`bytes`, `string`, `T[]`) is unconditionally committed
+/// to a circuit-bound `bytes32` parameter via a top-level settlement `require(...)` before either
+/// variable is mutated (`Grok FORLICA-005`).
+///
+/// Matches canonical patterns such as:
+/// - `require(auxHash == crypto.poseidon2(encryptedNotes), "...");`
+/// - `require(auxHash == crypto.poseidon2Compress(crypto.poseidon2(uri), crypto.poseidon2(encryptedNote)), "...");`
+fn is_dynamic_param_committed_in_settlement(
+    stmts: &[Stmt],
+    param_name: &str,
+    bound_names: &HashSet<&str>,
+) -> bool {
+    let mut mutated = HashSet::<String>::new();
+    scan_settlement_commitments(stmts, param_name, bound_names, &mut mutated)
+}
+
+fn scan_settlement_commitments(
+    stmts: &[Stmt],
+    param_name: &str,
+    bound_names: &HashSet<&str>,
+    mutated: &mut HashSet<String>,
+) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Stmt::CircuitBlock(_) => {}
+            Stmt::Block(inner) => {
+                if scan_settlement_commitments(inner, param_name, bound_names, mutated) {
+                    return true;
+                }
+            }
+            Stmt::Require { cond, .. } | Stmt::Assert { cond } => {
+                if expr_unconditionally_commits_param(cond, param_name, bound_names, mutated) {
+                    return true;
+                }
+                record_mutated_in_expr(cond, mutated);
+            }
+            Stmt::Assign { target, value, .. } => {
+                record_mutated_in_expr(value, mutated);
+                record_mutated_lvalue(target, mutated);
+            }
+            Stmt::TupleAssign { targets, value } => {
+                record_mutated_in_expr(value, mutated);
+                for t in targets {
+                    if let TupleTarget::Existing(lv) = t {
+                        record_mutated_lvalue(lv, mutated);
+                    }
+                }
+            }
+            Stmt::Delete(lv) => record_mutated_lvalue(lv, mutated),
+            Stmt::VarDecl { init, .. } => {
+                if let Some(e) = init {
+                    record_mutated_in_expr(e, mutated);
+                }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                record_mutated_in_expr(cond, mutated);
+                record_mutated_in_stmts(then_body, mutated);
+                record_mutated_in_stmts(else_body, mutated);
+            }
+            Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+                record_mutated_in_expr(cond, mutated);
+                record_mutated_in_stmts(body, mutated);
+            }
+            Stmt::For { body, .. } | Stmt::Unchecked(body) | Stmt::Defer { body, .. } => {
+                record_mutated_in_stmts(body, mutated);
+            }
+            Stmt::GeneralFor {
+                init,
+                cond,
+                post,
+                body,
+            } => {
+                if let Some(i) = init {
+                    record_mutated_in_stmts(std::slice::from_ref(i.as_ref()), mutated);
+                }
+                if let Some(c) = cond {
+                    record_mutated_in_expr(c, mutated);
+                }
+                if let Some(p) = post {
+                    record_mutated_in_stmts(std::slice::from_ref(p.as_ref()), mutated);
+                }
+                record_mutated_in_stmts(body, mutated);
+            }
+            Stmt::TryCatch {
+                call,
+                then_body,
+                catch_clauses,
+                ..
+            } => {
+                record_mutated_in_expr(call, mutated);
+                record_mutated_in_stmts(then_body, mutated);
+                for cl in catch_clauses {
+                    match cl {
+                        CatchClause::Error { body, .. }
+                        | CatchClause::Bytes { body, .. }
+                        | CatchClause::Any { body } => record_mutated_in_stmts(body, mutated),
+                    }
+                }
+            }
+            Stmt::Return(_) | Stmt::Revert { .. } | Stmt::RevertCustom { .. } => {
+                // Unconditional exit: later statements are unreachable.
+                return false;
+            }
+            Stmt::ExprStmt(e) => record_mutated_in_expr(e, mutated),
+            Stmt::Emit { args, .. } => {
+                for a in args {
+                    record_mutated_in_expr(a, mutated);
+                }
+            }
+            Stmt::Assembly(_) => {
+                // Conservative: inline assembly can mutate arbitrary outer locals.
+                return false;
+            }
+            Stmt::Break | Stmt::Continue | Stmt::ModifierPlaceholder => {}
+        }
+    }
+    false
+}
+
+fn record_mutated_lvalue(lv: &LValue, mutated: &mut HashSet<String>) {
+    match lv {
+        LValue::Var(n) => {
+            mutated.insert(n.clone());
+        }
+        LValue::Index { base, index } => {
+            record_mutated_lvalue(base, mutated);
+            record_mutated_in_expr(index, mutated);
+        }
+        LValue::Member { base, .. } => record_mutated_lvalue(base, mutated),
+    }
+}
+
+fn record_mutated_in_expr(expr: &Expr, mutated: &mut HashSet<String>) {
+    match expr {
+        Expr::Update { target, .. } => record_mutated_lvalue(target, mutated),
+        Expr::Member { object, .. } | Expr::Unary { expr: object, .. } => {
+            record_mutated_in_expr(object, mutated);
+        }
+        Expr::Index { target, index } => {
+            record_mutated_in_expr(target, mutated);
+            record_mutated_in_expr(index, mutated);
+        }
+        Expr::Call { args, .. } | Expr::Tuple(args) => {
+            for a in args {
+                record_mutated_in_expr(a, mutated);
+            }
+        }
+        Expr::MethodCall {
+            receiver,
+            value_opt,
+            gas_opt,
+            args,
+            ..
+        } => {
+            record_mutated_in_expr(receiver, mutated);
+            if let Some(v) = value_opt {
+                record_mutated_in_expr(v, mutated);
+            }
+            if let Some(g) = gas_opt {
+                record_mutated_in_expr(g, mutated);
+            }
+            for a in args {
+                record_mutated_in_expr(a, mutated);
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            record_mutated_in_expr(lhs, mutated);
+            record_mutated_in_expr(rhs, mutated);
+        }
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            record_mutated_in_expr(cond, mutated);
+            record_mutated_in_expr(then_expr, mutated);
+            record_mutated_in_expr(else_expr, mutated);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                record_mutated_in_expr(v, mutated);
+            }
+        }
+        Expr::NewArray { len, .. } => record_mutated_in_expr(len, mutated),
+        _ => {}
+    }
+}
+
+fn record_mutated_in_stmts(stmts: &[Stmt], mutated: &mut HashSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::Assign { target, value, .. } => {
+                record_mutated_in_expr(value, mutated);
+                record_mutated_lvalue(target, mutated);
+            }
+            Stmt::TupleAssign { targets, value } => {
+                record_mutated_in_expr(value, mutated);
+                for t in targets {
+                    if let TupleTarget::Existing(lv) = t {
+                        record_mutated_lvalue(lv, mutated);
+                    }
+                }
+            }
+            Stmt::Delete(lv) => record_mutated_lvalue(lv, mutated),
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                record_mutated_in_expr(cond, mutated);
+                record_mutated_in_stmts(then_body, mutated);
+                record_mutated_in_stmts(else_body, mutated);
+            }
+            Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+                record_mutated_in_expr(cond, mutated);
+                record_mutated_in_stmts(body, mutated);
+            }
+            Stmt::For { body, .. }
+            | Stmt::Block(body)
+            | Stmt::Unchecked(body)
+            | Stmt::Defer { body, .. } => record_mutated_in_stmts(body, mutated),
+            Stmt::GeneralFor {
+                init,
+                cond,
+                post,
+                body,
+            } => {
+                if let Some(i) = init {
+                    record_mutated_in_stmts(std::slice::from_ref(i.as_ref()), mutated);
+                }
+                if let Some(c) = cond {
+                    record_mutated_in_expr(c, mutated);
+                }
+                if let Some(p) = post {
+                    record_mutated_in_stmts(std::slice::from_ref(p.as_ref()), mutated);
+                }
+                record_mutated_in_stmts(body, mutated);
+            }
+            Stmt::TryCatch {
+                call,
+                then_body,
+                catch_clauses,
+                ..
+            } => {
+                record_mutated_in_expr(call, mutated);
+                record_mutated_in_stmts(then_body, mutated);
+                for cl in catch_clauses {
+                    match cl {
+                        CatchClause::Error { body, .. }
+                        | CatchClause::Bytes { body, .. }
+                        | CatchClause::Any { body } => record_mutated_in_stmts(body, mutated),
+                    }
+                }
+            }
+            Stmt::VarDecl { init: Some(e), .. }
+            | Stmt::Return(Some(e))
+            | Stmt::ExprStmt(e)
+            | Stmt::Require { cond: e, .. }
+            | Stmt::Assert { cond: e } => record_mutated_in_expr(e, mutated),
+            _ => {}
+        }
+    }
+}
+
+fn expr_unconditionally_commits_param(
+    cond: &Expr,
+    param_name: &str,
+    bound_names: &HashSet<&str>,
+    mutated: &HashSet<String>,
+) -> bool {
+    match cond {
+        Expr::Binary {
+            op: BinaryOp::And,
+            lhs,
+            rhs,
+        } => {
+            expr_unconditionally_commits_param(lhs, param_name, bound_names, mutated)
+                || expr_unconditionally_commits_param(rhs, param_name, bound_names, mutated)
+        }
+        Expr::Binary {
+            op: BinaryOp::Eq,
+            lhs,
+            rhs,
+        } => {
+            let check_pair = |bound_side: &Expr, hash_side: &Expr| -> bool {
+                let Expr::Ident(bname) = bound_side else {
+                    return false;
+                };
+                bound_names.contains(bname.as_str())
+                    && !mutated.contains(bname.as_str())
+                    && is_crypto_hash_binding_param(hash_side, param_name, mutated)
+            };
+            check_pair(lhs, rhs) || check_pair(rhs, lhs)
+        }
+        _ => false,
+    }
+}
+
+fn is_crypto_hash_binding_param(
+    expr: &Expr,
+    param_name: &str,
+    mutated: &HashSet<String>,
+) -> bool {
+    let Expr::Call { callee, args } = expr else {
+        return false;
+    };
+    let is_hash = matches!(
+        callee.as_str(),
+        "crypto.poseidon2"
+            | "crypto.poseidon2Compress"
+            | "poseidon2"
+            | "poseidon2Compress"
+            | "sha3"
+            | "keccak256"
+            | "crypto.blake3"
+    );
+    if !is_hash {
+        return false;
+    }
+    args.iter()
+        .any(|a| hash_arg_binds_param(a, param_name, mutated))
+}
+
+fn hash_arg_binds_param(expr: &Expr, param_name: &str, mutated: &HashSet<String>) -> bool {
+    match expr {
+        Expr::Ident(n) => n == param_name && !mutated.contains(param_name),
+        Expr::Call { callee, args }
+            if matches!(
+                callee.as_str(),
+                "crypto.poseidon2"
+                    | "crypto.poseidon2Compress"
+                    | "poseidon2"
+                    | "poseidon2Compress"
+                    | "sha3"
+                    | "keccak256"
+                    | "crypto.blake3"
+                    | "abi.encode"
+                    | "abi.encodePacked"
+                    | "bytes.concat"
+                    | "string.concat"
+                    | "bytes"
+                    | "string"
+            ) =>
+        {
+            args.iter()
+                .any(|a| hash_arg_binds_param(a, param_name, mutated))
+        }
+        _ => false,
+    }
 }

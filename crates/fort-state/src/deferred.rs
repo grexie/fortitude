@@ -55,6 +55,14 @@ pub const MAX_DEFERRED_PER_BLOCK: usize = 64;
 pub const MAX_DEFERRED_GAS_PER_BLOCK: u64 = 32_000_000;
 /// Maximum future scheduling horizon in slots (~365 days).
 pub const MAX_DEFERRED_HORIZON_SLOTS: u64 = 31_536_000;
+/// Bounded forward overflow window (slots) when the requested target slot is at capacity (`CONSENSUS-010`).
+pub const MAX_DEFERRED_OVERFLOW_SLOTS: u64 = 60;
+/// Non-refundable holding-horizon fuel surcharge per hour of future scheduling (`CONSENSUS-010`).
+pub const DEFERRED_HORIZON_FUEL_PER_HOUR: u64 = 500;
+/// Global queue occupancy percentage above which quadratic congestion surcharges activate (`CONSENSUS-010`).
+pub const DEFERRED_OCCUPANCY_CONGESTION_START_PCT: usize = 25;
+/// Quadratic occupancy congestion surcharge unit in non-refundable fuel (`CONSENSUS-010`).
+pub const DEFERRED_OCCUPANCY_FUEL_QUAD_UNIT: u64 = 1_000;
 /// Global anti-state-bloat ceiling on simultaneously pending deferred entries.
 pub const MAX_TOTAL_PENDING_DEFERRED: usize = 65_536;
 /// Per-contract ceiling on simultaneously pending deferred entries.
@@ -65,6 +73,27 @@ pub const MAX_DEFERRED_INLINE_DEPTH: u8 = 4;
 pub const FUEL_DEFERRED_ENTER_OPCODE: u64 = 1_000;
 /// Fuel cost of `in-deferred-context()` check.
 pub const FUEL_DEFERRED_IN_CONTEXT: u64 = 200;
+/// Fuel cost of `cancel-deferred(defer-id)` (`timer.cancel()`).
+pub const FUEL_DEFERRED_CANCEL: u64 = 5_000;
+/// Fuel cost of read-only `is-deferred-pending(defer-id)` (`if (_timer)`).
+pub const FUEL_DEFERRED_IS_PENDING: u64 = 1_500;
+
+/// Deterministic non-refundable scheduling surcharge fuel (`CONSENSUS-010`) pricing both
+/// holding horizon (`delta_slots = assigned_slot - current_slot`) and global queue occupancy
+/// so long-horizon or queue-filling DoS reservations cannot be cheaply refunded.
+#[inline]
+pub fn deferred_scheduling_surcharge_fuel(delta_slots: u64, total_pending: usize) -> u64 {
+    let horizon_hours = delta_slots / 3_600;
+    let horizon_fuel = horizon_hours.saturating_mul(DEFERRED_HORIZON_FUEL_PER_HOUR);
+    let occ_pct = total_pending
+        .saturating_mul(100)
+        / MAX_TOTAL_PENDING_DEFERRED.max(1);
+    let excess_pct = occ_pct.saturating_sub(DEFERRED_OCCUPANCY_CONGESTION_START_PCT) as u64;
+    let occupancy_fuel = excess_pct
+        .saturating_mul(excess_pct)
+        .saturating_mul(DEFERRED_OCCUPANCY_FUEL_QUAD_UNIT);
+    horizon_fuel.saturating_add(occupancy_fuel)
+}
 
 /// Converts a requested target timestamp (ms) into its reserved consensus execution slot.
 ///
@@ -174,10 +203,13 @@ impl DeferredExecution {
             self.scheduled_timestamp_ms > 0 && self.target_slot > 0,
             "FIP-117: scheduled_timestamp_ms and target_slot must be > 0"
         );
+        let base_slot = timestamp_to_target_slot(self.scheduled_timestamp_ms);
         ensure!(
-            self.target_slot == timestamp_to_target_slot(self.scheduled_timestamp_ms),
-            "FIP-117: target_slot ({}) does not match scheduled_timestamp_ms ({})",
+            self.target_slot >= base_slot
+                && self.target_slot <= base_slot.saturating_add(MAX_DEFERRED_OVERFLOW_SLOTS),
+            "FIP-117: target_slot ({}) outside allowed overflow window [{base_slot}, {}] for scheduled_timestamp_ms ({})",
             self.target_slot,
+            base_slot.saturating_add(MAX_DEFERRED_OVERFLOW_SLOTS),
             self.scheduled_timestamp_ms
         );
         Ok(())

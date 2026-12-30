@@ -4,9 +4,9 @@
 //! - Role `0` (`grexie_treasury`): `10,000,000 FORT` (`10%`), **10-year** linear vesting (`TERM_MS_10Y`),
 //!   sole exception retaining a 10-year horizon.
 //! - Role `1` (`ecosystem_grants`): `15,000,000 FORT` (`15%`), **20-year** linear vesting (`TERM_MS_20Y`).
-//! - Role `2` (`community_adoption`): `5,000,000 FORT` (`5%`), **20-year** linear vesting (`TERM_MS_20Y`).
-//! - Role `3` (`security_research`): `5,000,000 FORT` (`5%`), **20-year** linear vesting (`TERM_MS_20Y`).
-//! - Role `4` (`sponsored_transactions`): `5,000,000 FORT` (`5%`), **20-year** linear vesting (`TERM_MS_20Y`).
+//! - Role `2` (`community_adoption`): `6,000,000 FORT` (`6%`), **20-year** linear vesting (`TERM_MS_20Y`).
+//! - Role `3` (`security_research`): `7,000,000 FORT` (`7%`), **20-year** linear vesting (`TERM_MS_20Y`).
+//! - Role `4` (`sponsored_transactions`): `2,000,000 FORT` (`2%`), **20-year** linear vesting (`TERM_MS_20Y`).
 //!
 //! Total genesis vesting principal: `40,000,000 FORT` (`4M` immediately claimable at genesis: `1M` Grexie
 //! + `3M` Fortitude Grants DAO; `36M` time-locked: `9M` Grexie over 10y + `27M` DAO over 20y).
@@ -24,11 +24,11 @@ pub const TOTAL_GENESIS_VESTING_FORT: u128 = 40_000_000 * FORT;
 pub const CAPS: [u128; 5] = [
     10_000_000 * FORT, // 0: grexie_treasury (10%, 10y)
     15_000_000 * FORT, // 1: ecosystem_grants (15%, 20y)
-    5_000_000 * FORT,  // 2: community_adoption (5%, 20y)
-    5_000_000 * FORT,  // 3: security_research (5%, 20y)
-    5_000_000 * FORT,  // 4: sponsored_transactions (5%, 20y)
+    6_000_000 * FORT,  // 2: community_adoption (6%, 20y)
+    7_000_000 * FORT,  // 3: security_research (7%, 20y)
+    2_000_000 * FORT,  // 4: sponsored_transactions (2%, 20y)
 ];
-/// Initial 10% releasable slice of Role 4 Pool 4 (`500,000 FORT`), upper bound for Mainnet Block-0
+/// Initial 10% releasable slice of Role 4 Pool 4 (`200,000 FORT`), upper bound for Mainnet Block-0
 /// protocol-carved bootstrap sponsor allowance (`MONETARY-006`).
 pub const ROLE4_INITIAL_RELEASE_FORT: u128 = CAPS[4] / 10;
 

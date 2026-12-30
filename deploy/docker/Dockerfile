@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Standalone multi-arch (linux/amd64, linux/arm64) Fortitude v0.8.8 Operator & Compiler Image (fort + forc)
+# Standalone multi-arch (linux/amd64, linux/arm64) Fortitude v0.8.9 Operator & Compiler Image (fort + forc)
 # Zero AWS/S3 dependency required (pure-Rust SigV4 built in for optional S3 archival; no awscli).
 # Base images are pinned by immutable multi-arch OCI manifest digest (`NETWORK-014`).
 
@@ -17,17 +17,25 @@ ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 ENV RUSTFLAGS=${RUSTFLAGS}
 WORKDIR /src
 
-COPY fort ./fort
-COPY solid-wasm ./solid-wasm
+COPY . ./fort
+
+# NETWORK-003: Enforce pinned public grexie/solid revision in Cargo.toml & optional build-arg
+RUN PINNED=$(sed -n 's/.*"solid_wasm_revision"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' /src/fort/release.json) && \
+    test -n "${PINNED}" && \
+    grep -q "https://github.com/grexie/solid.git.*${PINNED}" /src/fort/Cargo.toml && \
+    if [ "${SOLID_WASM_GIT_SHA}" != "unknown" ]; then \
+      test "${SOLID_WASM_GIT_SHA}" = "${PINNED}"; \
+    fi
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
     cargo build --manifest-path /src/fort/Cargo.toml --release --locked -p fort-cli -p forc -j "${CARGO_BUILD_JOBS}"
 
 FROM ${RUNTIME_BASE_IMAGE}
 ARG FORT_GIT_SHA=unknown
 ARG SOLID_WASM_GIT_SHA=unknown
 LABEL org.opencontainers.image.title="Fortitude Node & Forlica Compiler" \
-      org.opencontainers.image.version="0.8.8" \
+      org.opencontainers.image.version="0.8.9" \
       org.opencontainers.image.revision="${FORT_GIT_SHA}" \
       com.fortitude.solid-wasm.revision="${SOLID_WASM_GIT_SHA}"
 

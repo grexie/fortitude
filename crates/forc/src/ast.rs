@@ -141,6 +141,11 @@ pub enum Type {
     /// Fixed-size byte array `bytes1`..`bytes31` (stored right-aligned in i64 for <=8B or 32B heap word).
     FixedBytes(u8),
     Tag32,
+    /// FIP-117 deferred execution handle (`32-byte` `defer_id`, default all-zero; supports `.cancel()`).
+    Timer,
+    /// FIP-114 Level 2 depth-20 KoalaBear Poseidon2 commitment Merkle tree + 64-root ring buffer
+    /// + nullifier set + automatic epoch rollover (state variable only).
+    NoteSet,
     String,
     Bytes,
     Array(Box<Type>),
@@ -178,7 +183,8 @@ impl Type {
             Type::Int(256) => "int256".into(),
             Type::Int(bits) => format!("int{bits}"),
             Type::Bytes4 => "bytes4".into(),
-            Type::Bytes32 => "bytes32".into(),
+            Type::Bytes32 | Type::Timer => "bytes32".into(),
+            Type::NoteSet => "noteset".into(),
             Type::FixedBytes(n) => format!("bytes{n}"),
             Type::Tag32 | Type::ContractRef(_) => "tag32".into(),
             Type::String => "string".into(),
@@ -219,7 +225,7 @@ impl Type {
     pub fn is_bytes32_like(&self) -> bool {
         matches!(
             self,
-            Type::Tag32 | Type::Bytes32 | Type::ContractRef(_) | Type::FixedBytes(9..=32)
+            Type::Tag32 | Type::Bytes32 | Type::Timer | Type::ContractRef(_) | Type::FixedBytes(9..=32)
         )
     }
 
@@ -234,6 +240,17 @@ impl Type {
             Type::Array(inner) | Type::FixedArray(inner, _) => inner.contains_merkle_path(),
             Type::Mapping(k, v) => k.contains_merkle_path() || v.contains_merkle_path(),
             Type::Tuple(ts) => ts.iter().any(Type::contains_merkle_path),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if `self` is or transitively contains a state-only `noteset` type.
+    pub fn contains_noteset(&self) -> bool {
+        match self {
+            Type::NoteSet => true,
+            Type::Array(inner) | Type::FixedArray(inner, _) => inner.contains_noteset(),
+            Type::Mapping(k, v) => k.contains_noteset() || v.contains_noteset(),
+            Type::Tuple(ts) => ts.iter().any(Type::contains_noteset),
             _ => false,
         }
     }
@@ -272,11 +289,16 @@ pub struct StateVarDecl {
     pub visibility: Visibility,
     pub is_constant: bool,
     pub is_immutable: bool,
-    /// `FIP-114` Level 2: `shielded mapping(K => V)` lowers to a depth-20 KoalaBear Poseidon2
-    /// commitment Merkle tree + historical valid-roots set + nullifier registry (never plaintext!).
-    pub is_shielded: bool,
     pub name: String,
     pub init: Option<Expr>,
+}
+
+impl StateVarDecl {
+    /// Returns `true` when this state variable is a `FIP-114` Level 2 `noteset`
+    /// (depth-20 KoalaBear Poseidon2 commitment Merkle tree + 64-root ring buffer + nullifier set).
+    pub fn is_noteset(&self) -> bool {
+        matches!(self.ty, Type::NoteSet)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -301,6 +323,8 @@ pub struct FunctionSig {
     pub returns: Option<Type>,
     /// Named return parameter names (empty string if unnamed), parallel to single/tuple return.
     pub return_names: Vec<String>,
+    /// Parallel to single/tuple return types: true when the return explicitly specified `storage` (`Grok FORLICA-001`).
+    pub return_storage_refs: Vec<bool>,
     /// `FIP-114` Level 2: `shielded external` function split-compiled into a KoalaBear STARK
     /// circuit (`Fip114Program`) + WASI P2 public settlement wrapper with pinned `verifier_id`.
     pub is_shielded: bool,
@@ -328,7 +352,11 @@ pub struct FunctionDecl {
 #[derive(Debug, Clone)]
 pub enum TupleTarget {
     Ignore,
-    Decl { ty: Type, name: String },
+    Decl {
+        ty: Type,
+        name: String,
+        is_storage_ref: bool,
+    },
     Existing(LValue),
 }
 
@@ -392,12 +420,13 @@ pub enum Stmt {
         else_body: Vec<Stmt>,
     },
     /// FIP-117 native deferred execution statement:
-    /// `defer(timestamp[, gasLimit]) [if (guard)] { body }`
+    /// `[target = ] defer(timestamp[, gasLimit]) [if (guard)] { body }`
     Defer {
         timestamp: Expr,
         gas_limit: Option<Expr>,
         guard: Option<Expr>,
         body: Vec<Stmt>,
+        target: Option<LValue>,
     },
     While {
         cond: Expr,

@@ -37,6 +37,7 @@ pub struct GeneratedArtifact {
     pub wat: String,
     pub core_wasm: Vec<u8>,
     pub component_wasm: Vec<u8>,
+    pub deferred_opcodes: Vec<crate::abi::DeferredOpcodeAbi>,
 }
 
 /// Compile a parsed contract from `unit` into a deployable `fort:contract@0.1.0` WASI P2 Component.
@@ -68,7 +69,7 @@ pub(crate) fn generate_for(
     if !cg.slots && cg.uses_custody {
         bail!("FIP-115 custody requires `--storage slots`");
     }
-    let world_name = if cg.uses_deferred {
+    let world_name = if cg.uses_deferred || cg.uses_deferred_cancel || cg.uses_deferred_is_pending {
         if cg.slots {
             "contract-v15"
         } else {
@@ -100,10 +101,27 @@ pub(crate) fn generate_for(
         .encode()
         .context("wit-component failed to encode Forlica contract component")?;
 
+    let deferred_opcodes = cg
+        .deferred_sites
+        .iter()
+        .map(|s| crate::abi::DeferredOpcodeAbi {
+            enclosing_function: s.enclosing_fn.clone(),
+            fn_local_index: s.fn_local_index,
+            capture_types: s
+                .captures
+                .iter()
+                .map(|(_, ty)| ty.canonical_fip4())
+                .collect(),
+            body_opcode: format!("0x{:08x}", s.body_opcode),
+            guard_opcode: s.guard_opcode.map(|op| format!("0x{:08x}", op)),
+        })
+        .collect();
+
     Ok(GeneratedArtifact {
         wat,
         core_wasm,
         component_wasm,
+        deferred_opcodes,
     })
 }
 
@@ -149,6 +167,205 @@ pub fn parse_u256_limbs(lit: &str) -> Result<[u64; 4]> {
     }
 }
 
+/// Deterministically strips unreachable top-level `(func $name ...)` helper definitions from the
+/// generated WAT runtime preamble via exact transitive call-graph reachability from `roots` and
+/// exported helpers (e.g. `cabi_realloc`).
+fn prune_unused_wat_helpers(helpers_wat: &str, roots: &[&str]) -> String {
+    fn is_wat_id_byte(b: u8) -> bool {
+        b.is_ascii_graphic() && !matches!(b, b'(' | b')' | b'"' | b';')
+    }
+
+    fn collect_wat_calls(src: &str, out: &mut HashSet<String>) {
+        let bytes = src.as_bytes();
+        let n = bytes.len();
+        let mut i = 0usize;
+        while i < n {
+            match bytes[i] {
+                b';' if i + 1 < n && bytes[i + 1] == b';' => {
+                    i += 2;
+                    while i < n && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'"' => {
+                    i += 1;
+                    while i < n {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                        } else if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                b'c' if i + 4 <= n
+                    && &bytes[i..i + 4] == b"call"
+                    && (i == 0 || !is_wat_id_byte(bytes[i - 1]))
+                    && (i + 4 == n || bytes[i + 4].is_ascii_whitespace()) =>
+                {
+                    let mut j = i + 4;
+                    while j < n && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < n && bytes[j] == b'$' {
+                        let start = j;
+                        j += 1;
+                        while j < n && is_wat_id_byte(bytes[j]) {
+                            j += 1;
+                        }
+                        if j > start + 1 {
+                            out.insert(src[start..j].to_string());
+                        }
+                        i = j;
+                    } else {
+                        i += 4;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+    }
+
+    // Parse top-level S-expressions in `helpers_wat`
+    struct Chunk<'a> {
+        name: Option<String>,
+        always_keep: bool,
+        text: &'a str,
+    }
+    let mut chunks: Vec<Chunk<'_>> = Vec::new();
+    let bytes = helpers_wat.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        // Skip whitespace and line comments between top-level items
+        while i < n {
+            if bytes[i].is_ascii_whitespace() {
+                i += 1;
+            } else if bytes[i] == b';' && i + 1 < n && bytes[i + 1] == b';' {
+                i += 2;
+                while i < n && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        if i >= n {
+            break;
+        }
+        if bytes[i] != b'(' {
+            // Unexpected raw text: fall back to unpruned helpers_wat cleanly
+            return helpers_wat.to_string();
+        }
+        let start = i;
+        let mut depth = 0i32;
+        while i < n {
+            match bytes[i] {
+                b';' if i + 1 < n && bytes[i + 1] == b';' => {
+                    i += 2;
+                    while i < n && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'"' => {
+                    i += 1;
+                    while i < n {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                        } else if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                b'(' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b')' => {
+                    depth -= 1;
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        if depth != 0 {
+            return helpers_wat.to_string();
+        }
+        let text = &helpers_wat[start..i];
+        let mut name = None;
+        let mut always_keep = true;
+        if let Some(rest) = text.strip_prefix("(func") {
+            let trimmed = rest.trim_start();
+            if trimmed.starts_with('$') {
+                let end = trimmed
+                    .as_bytes()
+                    .iter()
+                    .position(|&b| !is_wat_id_byte(b))
+                    .unwrap_or(trimmed.len());
+                name = Some(trimmed[..end].to_string());
+                always_keep = text.contains("(export ");
+            }
+        }
+        chunks.push(Chunk {
+            name,
+            always_keep,
+            text,
+        });
+    }
+
+    let mut by_name: HashMap<&str, usize> = HashMap::new();
+    for (idx, c) in chunks.iter().enumerate() {
+        if let Some(ref nm) = c.name {
+            by_name.insert(nm.as_str(), idx);
+        }
+    }
+
+    let mut reachable: HashSet<String> = HashSet::new();
+    for root in roots {
+        collect_wat_calls(root, &mut reachable);
+    }
+    for c in &chunks {
+        if c.always_keep {
+            collect_wat_calls(c.text, &mut reachable);
+        }
+    }
+
+    let mut queue: std::collections::VecDeque<String> = reachable.iter().cloned().collect();
+    while let Some(callee) = queue.pop_front() {
+        if let Some(&idx) = by_name.get(callee.as_str()) {
+            let mut newly = HashSet::new();
+            collect_wat_calls(chunks[idx].text, &mut newly);
+            for next in newly {
+                if reachable.insert(next.clone()) {
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(helpers_wat.len());
+    for c in &chunks {
+        let keep = c.always_keep
+            || c.name
+                .as_deref()
+                .is_some_and(|nm| reachable.contains(nm));
+        if keep {
+            out.push_str("  ");
+            out.push_str(c.text);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Wasm value type category used by `forc` codegen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ValRep {
@@ -174,6 +391,8 @@ fn wasm_ty(ty: &Type) -> &'static str {
 #[derive(Debug, Clone)]
 struct DeferredContinuationSpec {
     index: u32,
+    enclosing_fn: String,
+    fn_local_index: u32,
     guard_opcode: Option<u32>,
     body_opcode: u32,
     captures: Vec<(String, Type)>,
@@ -203,6 +422,10 @@ struct Codegen<'a> {
     in_constructor: bool,
     /// Whether codegen is currently inside a `shielded` function (`FORLICA-009`).
     in_shielded_fn: bool,
+    /// Name of the currently emitting `shielded` function (used when emitting STARK verify at `Stmt::CircuitBlock`).
+    current_shielded_fn: Option<String>,
+    /// Tracks that `Stmt::CircuitBlock` emitted STARK proof verification exactly once per shielded function.
+    emitted_circuit_verify: bool,
     /// Compiled FIP-114 Level 2 circuits keyed by function name.
     circuits: HashMap<String, CompiledForlicaCircuit>,
     /// Interned revert message `(ptr, len)` for dynamic ABI length > u16::MAX (`[FORC-02]`).
@@ -243,10 +466,14 @@ struct Codegen<'a> {
     uses_custody_emit_sealed: bool,
     uses_custody_notes: bool,
     uses_deferred: bool,
+    uses_deferred_cancel: bool,
+    uses_deferred_is_pending: bool,
     deferred_sites: Vec<DeferredContinuationSpec>,
     used_selectors: HashSet<u32>,
     declared_locals: HashSet<String>,
     in_deferred_body: bool,
+    current_fn_scope: String,
+    current_fn_defer_idx: u32,
     // Solidity (.sol) & inline Yul assembly -> Solid IR on-demand flags
     uses_keccak256: bool,
     uses_yul: bool,
@@ -305,6 +532,8 @@ impl<'a> Codegen<'a> {
             current_ret_ty: None,
             in_constructor: false,
             in_shielded_fn: false,
+            current_shielded_fn: None,
+            emitted_circuit_verify: false,
             err_len16: (0, 0),
             circuits,
             uses_caller_tag: false,
@@ -341,10 +570,14 @@ impl<'a> Codegen<'a> {
             uses_custody_emit_sealed: false,
             uses_custody_notes: false,
             uses_deferred: false,
+            uses_deferred_cancel: false,
+            uses_deferred_is_pending: false,
             deferred_sites: Vec::new(),
             used_selectors: HashSet::new(),
             declared_locals: HashSet::new(),
             in_deferred_body: false,
+            current_fn_scope: String::new(),
+            current_fn_defer_idx: 0,
             uses_keccak256: false,
             uses_yul: false,
             uses_yul_call: false,
@@ -453,6 +686,12 @@ impl<'a> Codegen<'a> {
             writeln!(out, "    (call $get_bytes)")?;
         } else if ty.is_bytes32_like() {
             writeln!(out, "    (call $get_word)")?;
+        } else if offset == 0 && matches!(ty, Type::Uint(64)) {
+            writeln!(out, "    (call $get_u64)")?;
+        } else if offset == 0 && matches!(ty, Type::Uint(8) | Type::Bool) {
+            writeln!(out, "    (call $get_u8)")?;
+        } else if offset == 0 && matches!(ty, Type::Uint(128)) {
+            writeln!(out, "    (call $get_u128)")?;
         } else {
             let n = width(ty)?;
             writeln!(
@@ -473,6 +712,12 @@ impl<'a> Codegen<'a> {
             writeln!(out, "    (call $put_bytes)")?;
         } else if ty.is_bytes32_like() {
             writeln!(out, "    (call $put_word)")?;
+        } else if offset == 0 && matches!(ty, Type::Uint(64)) {
+            writeln!(out, "    (call $put_u64)")?;
+        } else if offset == 0 && matches!(ty, Type::Uint(8) | Type::Bool) {
+            writeln!(out, "    (call $put_u8)")?;
+        } else if offset == 0 && matches!(ty, Type::Uint(128)) {
+            writeln!(out, "    (call $put_u128)")?;
         } else {
             let n = width(ty)?;
             if ty.is_scalar_int() {
@@ -493,6 +738,14 @@ impl<'a> Codegen<'a> {
                 out,
                 "    (local.set $tmp_i32)\n    (call $hash_sha3 (i32.add (local.get $tmp_i32) (i32.const 4)) (i32.load (local.get $tmp_i32)))\n    (call $child)"
             )?;
+            return Ok(());
+        }
+        if matches!(ty, Type::Uint(64)) {
+            writeln!(out, "    (call $child_u64)")?;
+            return Ok(());
+        }
+        if matches!(ty, Type::Uint(8)) {
+            writeln!(out, "    (call $child_u8)")?;
             return Ok(());
         }
         if !ty.is_bytes32_like() {
@@ -805,6 +1058,12 @@ impl<'a> Codegen<'a> {
             out.push_str("  (import \"solid:chain-ctx/deferred@0.1.0\" \"deferred\" (func $ctx_deferred (param i64 i32 i32 i32 i32 i32 i64 i32)))\n");
             out.push_str("  (import \"solid:chain-ctx/deferred@0.1.0\" \"enter-deferred-opcode\" (func $ctx_enter_deferred_opcode (param i32) (result i32)))\n");
         }
+        if self.uses_deferred_cancel {
+            out.push_str("  (import \"solid:chain-ctx/deferred@0.1.0\" \"cancel-deferred\" (func $ctx_cancel_deferred (param i32 i32 i32)))\n");
+        }
+        if self.uses_deferred_is_pending {
+            out.push_str("  (import \"solid:chain-ctx/deferred@0.1.0\" \"is-deferred-pending\" (func $ctx_is_deferred_pending (param i32 i32) (result i32)))\n");
+        }
         out.push('\n');
 
         // Fixed bounded linear memory (32 pages = 2 MiB when STARK verification is used so large
@@ -839,8 +1098,14 @@ impl<'a> Codegen<'a> {
         }
         out.push('\n');
 
-        // Runtime helpers (alloc, cabi_realloc, memcpy, memeq, u256 arithmetic, kv helpers)
-        self.emit_runtime_helpers(&mut out, err_ovf, err_udf, err_div0);
+        // Runtime helpers (alloc, cabi_realloc, memcpy, memeq, u256 arithmetic, kv/slots helpers)
+        // Prune unreachable helper functions deterministically to keep V7 contract bytecode compact!
+        let mut helpers_wat = String::new();
+        self.emit_runtime_helpers(&mut helpers_wat, err_ovf, err_udf, err_div0);
+        out.push_str(&prune_unused_wat_helpers(
+            &helpers_wat,
+            &[&user_funcs_wat, &dispatch_wat],
+        ));
 
         // User functions & constructor
         out.push_str(&user_funcs_wat);
@@ -2203,7 +2468,12 @@ impl<'a> Codegen<'a> {
             self.uses_static_call_gas,
             self.uses_delegate_call_gas,
         );
-        crate::v080_wat::emit_v15_deferred_wrappers(out, self.uses_deferred);
+        crate::v080_wat::emit_v15_deferred_wrappers(
+            out,
+            self.uses_deferred,
+            self.uses_deferred_cancel,
+            self.uses_deferred_is_pending,
+        );
     }
 
     fn emit_constructor_fn(
@@ -2231,7 +2501,11 @@ impl<'a> Codegen<'a> {
         self.current_ret_ty = None;
         self.in_constructor = true;
         self.in_shielded_fn = false;
+        self.current_shielded_fn = None;
+        self.emitted_circuit_verify = false;
         self.in_deferred_body = false;
+        self.current_fn_scope = "constructor".to_string();
+        self.current_fn_defer_idx = 0;
         self.declared_locals = ctor.params.iter().map(|p| p.name.clone()).collect();
 
         let mut body_wat = String::new();
@@ -2299,90 +2573,26 @@ impl<'a> Codegen<'a> {
         self.current_ret_ty = f.sig.returns.clone();
         self.in_constructor = false;
         self.in_shielded_fn = f.sig.is_shielded;
+        self.current_shielded_fn = if f.sig.is_shielded {
+            Some(f.sig.name.clone())
+        } else {
+            None
+        };
+        self.emitted_circuit_verify = false;
         self.in_deferred_body = false;
+        self.current_fn_scope = f.sig.name.clone();
+        self.current_fn_defer_idx = 0;
         self.declared_locals = effective_params.iter().map(|p| p.name.clone()).collect();
 
         let mut body_wat = String::new();
-        // FIP-114 Level 2 (`ZK-010`): Automatically verify the pinned KoalaBear STARK circuit proof
-        // against the canonical domain-bound `FTL2ST02` envelope
-        // (`"FTL2ST02"(8) || chain_id(8 LE) || contract_address(32) || descriptor(556) || pub_blocks...`)
-        // BEFORE any settlement code runs!
-        if f.sig.is_shielded {
-            let circ = self
-                .circuits
-                .get(&f.sig.name)
-                .cloned()
-                .ok_or_else(|| anyhow!("missing compiled FIP-114 L2 circuit for `{}`", f.sig.name))?;
-            self.uses_verify_stark = true;
-            self.uses_chain_id = true;
-            let vid = circ.verifier_id_bytes();
-            let desc = circ.descriptor_bytes();
-            let (vid_p, _) = self.intern_bytes(&vid);
-            let (magic_p, _) = self.intern_bytes(L2_STMT_MAGIC_V2);
-            let (desc_p, desc_l) = self.intern_bytes(&desc);
-            let header_len = 48usize; // magic(8) + chain_id(8) + contract_address(32)
-            let total_stmt_len = header_len + desc_l as usize + circ.public_bindings.len() * 32;
-            let stmt_buf = self.alloc_extra_local("l2_stmt", "i32");
-            let (err_pf_p, err_pf_l) = self.intern_str("FIP-114 L2: invalid shielded proof");
-
-            let _ = writeln!(
-                body_wat,
-                "    (local.set {stmt_buf} (call $alloc (i32.const {})))\n    (i32.store (local.get {stmt_buf}) (i32.const {total_stmt_len}))\n    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const 4)) (i32.const {magic_p}) (i32.const 8))\n    (i64.store (i32.add (local.get {stmt_buf}) (i32.const 12)) (call $ctx_chain_id))\n    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const 20)) (call $get_contract_address) (i32.const 32))\n    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const 52)) (i32.const {desc_p}) (i32.const {desc_l}))",
-                4 + total_stmt_len
-            );
-            for (idx, binding) in circ.public_bindings.iter().enumerate() {
-                let dst_off = 4 + header_len + desc_l as usize + idx * 32;
-                match binding {
-                    PublicBinding::ContractAddress => {
-                        self.uses_poseidon2_hash = true;
-                        let _ = writeln!(
-                            body_wat,
-                            "    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const {dst_off})) (call $hash_poseidon2 (call $get_contract_address) (i32.const 32)) (i32.const 32))"
-                        );
-                    }
-                    PublicBinding::CanonicalDigest { param_name } => {
-                        let _ = writeln!(
-                            body_wat,
-                            "    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const {dst_off})) (local.get $l_{param_name}) (i32.const 32))"
-                        );
-                    }
-                    PublicBinding::HashedBytes32 { param_name } => {
-                        self.uses_poseidon2_hash = true;
-                        let _ = writeln!(
-                            body_wat,
-                            "    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const {dst_off})) (call $hash_poseidon2 (local.get $l_{param_name}) (i32.const 32)) (i32.const 32))"
-                        );
-                    }
-                    PublicBinding::Uint128Limbs { param_name } => {
-                        self.uses_l2_limbs = true;
-                        let _ = writeln!(
-                            body_wat,
-                            "    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const {dst_off})) (call $u128_to_limbs5_b32 (local.get $l_{param_name})) (i32.const 32))"
-                        );
-                    }
-                    PublicBinding::ScalarU64Limbs { param_name } => {
-                        self.uses_l2_limbs = true;
-                        let _ = writeln!(
-                            body_wat,
-                            "    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const {dst_off})) (call $u64_to_limbs5_b32 (local.get $l_{param_name})) (i32.const 32))"
-                        );
-                    }
-                }
-            }
-            let _ = writeln!(
-                body_wat,
-                "    (if (i64.eqz (call $host_verify_stark (i32.const {vid_p}) (local.get $l_zkProof) (local.get {stmt_buf})))\n      (then\n        (call $set_revert (i32.const {err_pf_p}) (i32.const {err_pf_l}))"
-            );
-            if let Some(rt) = &f.sig.returns {
-                self.emit_default_val(&mut body_wat, rt);
-                body_wat.push_str("\n        (return)\n");
-            } else {
-                body_wat.push_str("        (return)\n");
-            }
-            body_wat.push_str("      )\n    )\n");
-        }
         for stmt in fbody {
             self.emit_stmt(&mut body_wat, stmt, &locals, f.sig.returns.as_ref())?;
+        }
+        if f.sig.is_shielded && !self.emitted_circuit_verify {
+            bail!(
+                "internal error: shielded function `{}` never emitted STARK proof verification",
+                f.sig.name
+            );
         }
         // Fallback default return if control falls off end
         if let Some(rt) = &f.sig.returns {
@@ -2390,6 +2600,8 @@ impl<'a> Codegen<'a> {
             body_wat.push('\n');
         }
         self.in_shielded_fn = false;
+        self.current_shielded_fn = None;
+        self.emitted_circuit_verify = false;
 
         let extra = self.extra_locals.concat();
         let _ = writeln!(
@@ -2400,16 +2612,120 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
-    fn alloc_deferred_opcode(&mut self, kind: &str, index: u32) -> u32 {
+    /// Emits the pinned `FIP-114` Level 2 KoalaBear STARK circuit proof verification against
+    /// the canonical domain-bound `FTL2ST02` envelope right at the `Stmt::CircuitBlock` site.
+    fn emit_l2_circuit_verify(
+        &mut self,
+        body_wat: &mut String,
+        fn_name: &str,
+        ret_ty: Option<&Type>,
+    ) -> Result<()> {
+        let circ = self
+            .circuits
+            .get(fn_name)
+            .cloned()
+            .ok_or_else(|| anyhow!("missing compiled FIP-114 L2 circuit for `{fn_name}`"))?;
+        self.uses_verify_stark = true;
+        self.uses_chain_id = true;
+        let vid = circ.verifier_id_bytes();
+        let desc = circ.descriptor_bytes();
+        let (vid_p, _) = self.intern_bytes(&vid);
+        let (magic_p, _) = self.intern_bytes(L2_STMT_MAGIC_V2);
+        let (desc_p, desc_l) = self.intern_bytes(&desc);
+        let header_len = 48usize; // magic(8) + chain_id(8) + contract_address(32)
+        let total_stmt_len = header_len + desc_l as usize + circ.public_bindings.len() * 32;
+        let stmt_buf = self.alloc_extra_local("l2_stmt", "i32");
+        let (err_pf_p, err_pf_l) = self.intern_str("FIP-114 L2: invalid shielded proof");
+
+        let _ = writeln!(
+            body_wat,
+            "    (local.set {stmt_buf} (call $alloc (i32.const {})))\n    (i32.store (local.get {stmt_buf}) (i32.const {total_stmt_len}))\n    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const 4)) (i32.const {magic_p}) (i32.const 8))\n    (i64.store (i32.add (local.get {stmt_buf}) (i32.const 12)) (call $ctx_chain_id))\n    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const 20)) (call $get_contract_address) (i32.const 32))\n    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const 52)) (i32.const {desc_p}) (i32.const {desc_l}))",
+            4 + total_stmt_len
+        );
+        for (idx, binding) in circ.public_bindings.iter().enumerate() {
+            let dst_off = 4 + header_len + desc_l as usize + idx * 32;
+            match binding {
+                PublicBinding::ContractAddress => {
+                    self.uses_poseidon2_hash = true;
+                    let _ = writeln!(
+                        body_wat,
+                        "    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const {dst_off})) (call $hash_poseidon2 (call $get_contract_address) (i32.const 32)) (i32.const 32))"
+                    );
+                }
+                PublicBinding::CanonicalDigest { param_name } => {
+                    let _ = writeln!(
+                        body_wat,
+                        "    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const {dst_off})) (local.get $l_{param_name}) (i32.const 32))"
+                    );
+                }
+                PublicBinding::HashedBytes32 { param_name } => {
+                    self.uses_poseidon2_hash = true;
+                    let _ = writeln!(
+                        body_wat,
+                        "    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const {dst_off})) (call $hash_poseidon2 (local.get $l_{param_name}) (i32.const 32)) (i32.const 32))"
+                    );
+                }
+                PublicBinding::HashedDynamic { param_name } => {
+                    self.uses_poseidon2_hash = true;
+                    let _ = writeln!(
+                        body_wat,
+                        "    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const {dst_off})) (call $hash_poseidon2 (i32.add (local.get $l_{param_name}) (i32.const 4)) (i32.load (local.get $l_{param_name}))) (i32.const 32))"
+                    );
+                }
+                PublicBinding::Uint128Limbs { param_name } => {
+                    self.uses_l2_limbs = true;
+                    let _ = writeln!(
+                        body_wat,
+                        "    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const {dst_off})) (call $u128_to_limbs5_b32 (local.get $l_{param_name})) (i32.const 32))"
+                    );
+                }
+                PublicBinding::ScalarU64Limbs { param_name } => {
+                    self.uses_l2_limbs = true;
+                    let _ = writeln!(
+                        body_wat,
+                        "    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const {dst_off})) (call $u64_to_limbs5_b32 (local.get $l_{param_name})) (i32.const 32))"
+                    );
+                }
+            }
+        }
+        let _ = writeln!(
+            body_wat,
+            "    (if (i64.eqz (call $host_verify_stark (i32.const {vid_p}) (local.get $l_zkProof) (local.get {stmt_buf})))\n      (then\n        (call $set_revert (i32.const {err_pf_p}) (i32.const {err_pf_l}))"
+        );
+        if let Some(rt) = ret_ty {
+            self.emit_default_val(body_wat, rt);
+            body_wat.push_str("\n        (return)\n");
+        } else {
+            body_wat.push_str("        (return)\n");
+        }
+        body_wat.push_str("      )\n    )\n");
+        Ok(())
+    }
+
+    fn alloc_deferred_opcode(
+        &mut self,
+        kind: &str,
+        enclosing_fn: &str,
+        capture_sig: &str,
+        fn_local_index: u32,
+    ) -> u32 {
+        // FORLICA-006: Scope continuation opcodes to `(contract.name, enclosing_fn, canonical_capture_types_sig, fn_local_index)`
+        // rather than a global file-order counter so inserting a `defer` in another function or
+        // changing capture types during a FIP-1967 proxy upgrade can NEVER collide with or misroute
+        // pending V1 deferred entries into a different V2 body!
         let mut attempt: u32 = 0;
         loop {
-            let mut input = Vec::with_capacity(64);
+            let mut input = Vec::with_capacity(96);
             input.extend_from_slice(b"fort:defer:");
             input.extend_from_slice(kind.as_bytes());
-            input.extend_from_slice(b":v1:");
+            input.extend_from_slice(b":v2:");
             input.extend_from_slice(self.contract.name.as_bytes());
             input.push(b':');
-            input.extend_from_slice(&index.to_le_bytes());
+            input.extend_from_slice(enclosing_fn.as_bytes());
+            input.push(b':');
+            input.extend_from_slice(capture_sig.as_bytes());
+            input.push(b':');
+            input.extend_from_slice(&fn_local_index.to_le_bytes());
             if attempt > 0 {
                 input.extend_from_slice(b":retry:");
                 input.extend_from_slice(&attempt.to_le_bytes());
@@ -2482,7 +2798,12 @@ impl<'a> Codegen<'a> {
                     "    (local.set $tmp_i32 (local.get $l_{name}))\n    (if (i32.eqz (local.get $tmp_i32)) (then (local.set $tmp_i32 (call $b32_zero))))\n    (local.set {buf_local} (call $key_concat (i32.add (local.get {buf_local}) (i32.const 4)) (i32.load (local.get {buf_local})) (local.get $tmp_i32) (i32.const {n})))"
                 );
             }
-            Type::Uint(256) | Type::Int(256) | Type::Tag32 | Type::Bytes32 | Type::ContractRef(_) => {
+            Type::Uint(256)
+            | Type::Int(256)
+            | Type::Tag32
+            | Type::Bytes32
+            | Type::Timer
+            | Type::ContractRef(_) => {
                 let _ = writeln!(
                     out,
                     "    (local.set $tmp_i32 (local.get $l_{name}))\n    (if (i32.eqz (local.get $tmp_i32)) (then (local.set $tmp_i32 (call $b32_zero))))\n    (local.set {buf_local} (call $key_concat (i32.add (local.get {buf_local}) (i32.const 4)) (i32.load (local.get {buf_local})) (local.get $tmp_i32) (i32.const 32)))"
@@ -2561,13 +2882,20 @@ impl<'a> Codegen<'a> {
             self.current_ret_ty = Some(Type::Bool);
             self.in_constructor = false;
             self.in_shielded_fn = false;
+            self.current_shielded_fn = None;
+            self.emitted_circuit_verify = false;
             self.in_deferred_body = false;
             self.declared_locals = spec.captures.iter().map(|(n, _)| n.clone()).collect();
 
             let mut guard_wat = String::new();
             let gty = self.emit_expr(&mut guard_wat, guard_expr, &base_locals, Some(&Type::Bool))?;
-            if gty != Type::Bool {
-                bail!("defer(...) guard expression must have type `bool`, found {:?}", gty);
+            if gty == Type::Timer {
+                self.emit_coerce(&mut guard_wat, &gty, &Type::Bool)?;
+            } else if gty != Type::Bool {
+                bail!(
+                    "defer(...) guard expression must have type `bool` or `timer`, found {:?}",
+                    gty
+                );
             }
             guard_wat.push_str("    (i64.const 0)\n    (i64.ne)\n    (i64.extend_i32_u)\n");
 
@@ -2591,7 +2919,11 @@ impl<'a> Codegen<'a> {
         self.current_ret_ty = None;
         self.in_constructor = false;
         self.in_shielded_fn = false;
+        self.current_shielded_fn = None;
+        self.emitted_circuit_verify = false;
         self.in_deferred_body = true;
+        self.current_fn_scope = format!("{}::defer{}", spec.enclosing_fn, spec.fn_local_index);
+        self.current_fn_defer_idx = 0;
         self.declared_locals = spec.captures.iter().map(|(n, _)| n.clone()).collect();
 
         let mut body_wat = String::new();
@@ -2647,10 +2979,7 @@ impl<'a> Codegen<'a> {
             }
             Stmt::Require { cond, reason } => {
                 let (rp, rl) = self.intern_str(reason);
-                let cty = self.emit_expr(out, cond, locals, Some(&Type::Bool))?;
-                if !cty.is_scalar_int() {
-                    bail!("require condition must be boolean/scalar");
-                }
+                self.emit_cond_i64(out, cond, locals, "require condition")?;
                 let cond_local = self.alloc_extra_local("req", "i64");
                 let _ = writeln!(out, "    (local.set {cond_local})");
                 self.emit_revert_guard(out, ret_ty);
@@ -2721,7 +3050,7 @@ impl<'a> Codegen<'a> {
                     let aty = self.emit_expr(out, arg, locals, Some(&param.ty))?;
                     self.emit_coerce(out, &aty, &param.ty)?;
                     match &param.ty {
-                        Type::Tag32 | Type::Bytes32 | Type::ContractRef(_) => {
+                        Type::Tag32 | Type::Bytes32 | Type::Timer | Type::ContractRef(_) => {
                             let _ = writeln!(
                                 out,
                                 "    (local.set $tmp_i32)\n    (local.set {ev_buf} (call $key_concat (i32.add (local.get {ev_buf}) (i32.const 4)) (i32.load (local.get {ev_buf})) (local.get $tmp_i32) (i32.const 32)))"
@@ -2800,10 +3129,7 @@ impl<'a> Codegen<'a> {
                 then_body,
                 else_body,
             } => {
-                let cty = self.emit_expr(out, cond, locals, Some(&Type::Bool))?;
-                if !cty.is_scalar_int() {
-                    bail!("if condition must be boolean/scalar");
-                }
+                self.emit_cond_i64(out, cond, locals, "if condition")?;
                 let cond_local = self.alloc_extra_local("if", "i64");
                 let _ = writeln!(out, "    (local.set {cond_local})");
                 self.emit_revert_guard(out, ret_ty);
@@ -2833,9 +3159,20 @@ impl<'a> Codegen<'a> {
                 gas_limit,
                 guard,
                 body,
+                target,
             } => {
                 self.check_can_write_state("defer(...)")?;
                 self.uses_deferred = true;
+
+                if let Some(lv) = target {
+                    let tty = self.resolve_lvalue_type(lv, locals)?;
+                    if !matches!(tty, Type::Timer | Type::Bytes32) {
+                        bail!(
+                            "defer(...) assignment target must have type `timer` or `bytes32`, found {:?}",
+                            tty
+                        );
+                    }
+                }
 
                 // Analyze ONLY lexically-declared free local variables captured by value from
                 // enclosing scope (never hoisting forward-declared depth-0 locals declared after `defer`).
@@ -2850,15 +3187,35 @@ impl<'a> Codegen<'a> {
                 }
 
                 let defer_index = self.deferred_sites.len() as u32;
-                let body_opcode = self.alloc_deferred_opcode("body", defer_index);
+                let enclosing_fn = self.current_fn_scope.clone();
+                let fn_local_index = self.current_fn_defer_idx;
+                self.current_fn_defer_idx = self.current_fn_defer_idx.wrapping_add(1);
+                let capture_sig: String = captures
+                    .iter()
+                    .map(|(_, ty)| ty.canonical_fip4())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let body_opcode = self.alloc_deferred_opcode(
+                    "body",
+                    &enclosing_fn,
+                    &capture_sig,
+                    fn_local_index,
+                );
                 let guard_opcode = if guard.is_some() {
-                    Some(self.alloc_deferred_opcode("guard", defer_index))
+                    Some(self.alloc_deferred_opcode(
+                        "guard",
+                        &enclosing_fn,
+                        &capture_sig,
+                        fn_local_index,
+                    ))
                 } else {
                     None
                 };
 
                 self.deferred_sites.push(DeferredContinuationSpec {
                     index: defer_index,
+                    enclosing_fn,
+                    fn_local_index,
                     guard_opcode,
                     body_opcode,
                     captures: captures.clone(),
@@ -2907,7 +3264,15 @@ impl<'a> Codegen<'a> {
                     out,
                     "    (call $host_deferred (local.get {ts_loc}) (i32.const {has_guard_i32}) (i32.const {guard_op_i32}) (i32.const {body_op_i32}) (local.get {params_buf}) (local.get {gl_loc}))"
                 );
-                self.emit_revert_guard(out, ret_ty);
+                if let Some(lv) = target {
+                    let tid_loc = self.alloc_extra_local("def_id", "i32");
+                    let _ = writeln!(out, "    (local.set {tid_loc})");
+                    self.emit_revert_guard(out, ret_ty);
+                    self.emit_store_timer_lvalue(out, lv, &tid_loc, locals, ret_ty)?;
+                } else {
+                    out.push_str("    (drop)\n");
+                    self.emit_revert_guard(out, ret_ty);
+                }
                 Ok(())
             }
             Stmt::While { cond, body } => {
@@ -2915,10 +3280,7 @@ impl<'a> Codegen<'a> {
                 let lp = self.next_label("wlp");
                 let cond_local = self.alloc_extra_local("wcond", "i64");
                 let _ = writeln!(out, "    (block {brk}\n      (loop {lp}");
-                let cty = self.emit_expr(out, cond, locals, Some(&Type::Bool))?;
-                if !cty.is_scalar_int() {
-                    bail!("while condition must be boolean/scalar");
-                }
+                self.emit_cond_i64(out, cond, locals, "while condition")?;
                 let _ = writeln!(out, "        (local.set {cond_local})");
                 self.emit_revert_guard(out, ret_ty);
                 let _ = writeln!(out, "        (br_if {brk} (i64.eqz (local.get {cond_local})))");
@@ -2948,10 +3310,7 @@ impl<'a> Codegen<'a> {
                 self.loop_stack.pop();
                 let _ = writeln!(out, "        )");
                 self.emit_revert_guard(out, ret_ty);
-                let cty = self.emit_expr(out, cond, locals, Some(&Type::Bool))?;
-                if !cty.is_scalar_int() {
-                    bail!("do-while condition must be boolean/scalar");
-                }
+                self.emit_cond_i64(out, cond, locals, "do-while condition")?;
                 let _ = writeln!(out, "        (local.set {cond_local})");
                 self.emit_revert_guard(out, ret_ty);
                 let _ = writeln!(out, "        (br_if {lp} (i64.ne (local.get {cond_local}) (i64.const 0)))\n      )\n    )");
@@ -3015,10 +3374,7 @@ impl<'a> Codegen<'a> {
                 let cont = self.next_label("gfcont");
                 let _ = writeln!(out, "    (block {brk}\n      (loop {lp}");
                 if let Some(c) = cond {
-                    let cty = self.emit_expr(out, c, locals, Some(&Type::Bool))?;
-                    if !cty.is_scalar_int() {
-                        bail!("for-loop condition must be boolean/scalar");
-                    }
+                    self.emit_cond_i64(out, c, locals, "for-loop condition")?;
                     let cloc = self.alloc_extra_local("gfcond", "i64");
                     let _ = writeln!(out, "        (local.set {cloc})");
                     self.emit_revert_guard(out, ret_ty);
@@ -3079,10 +3435,7 @@ impl<'a> Codegen<'a> {
             }
             Stmt::Assert { cond } => {
                 let (rp, rl) = self.intern_str("assertion failed");
-                let cty = self.emit_expr(out, cond, locals, Some(&Type::Bool))?;
-                if !cty.is_scalar_int() {
-                    bail!("assert condition must be boolean/scalar");
-                }
+                self.emit_cond_i64(out, cond, locals, "assert condition")?;
                 let cloc = self.alloc_extra_local("asrt", "i64");
                 let _ = writeln!(out, "    (local.set {cloc})");
                 self.emit_revert_guard(out, ret_ty);
@@ -3101,6 +3454,9 @@ impl<'a> Codegen<'a> {
             }
             Stmt::Delete(lv) => {
                 let target_ty = self.resolve_lvalue_type(lv, locals)?;
+                if matches!(target_ty, Type::NoteSet) {
+                    bail!("cannot `delete` a `noteset` state variable");
+                }
                 // `[COMP-M09]` Deleting a local dynamic array clears it to an empty array buffer.
                 if matches!(target_ty, Type::Array(_)) {
                     if let LValue::Var(name) = lv {
@@ -3118,7 +3474,7 @@ impl<'a> Codegen<'a> {
                     Type::Bool => Expr::BoolLit(false),
                     Type::String => Expr::StrLit(String::new()),
                     Type::Bytes => Expr::HexLit(Vec::new()),
-                    Type::Tag32 | Type::Bytes32 | Type::ContractRef(_) => Expr::Call {
+                    Type::Tag32 | Type::Bytes32 | Type::Timer | Type::ContractRef(_) => Expr::Call {
                         callee: "bytes32".into(),
                         args: vec![Expr::IntLit("0".into())],
                     },
@@ -3146,7 +3502,7 @@ impl<'a> Codegen<'a> {
                     let off = i * 8;
                     match tgt {
                         TupleTarget::Ignore => {}
-                        TupleTarget::Decl { ty, name } => {
+                        TupleTarget::Decl { ty, name, .. } => {
                             if val_rep(ety) == ValRep::I64 {
                                 let _ = writeln!(out, "    (i64.load offset={off} (local.get {tup_loc}))");
                             } else {
@@ -3175,6 +3531,9 @@ impl<'a> Codegen<'a> {
                                 LValue::Var(vname) if self.state_vars.contains_key(vname) => {
                                     self.check_can_write_state("state variable write")?;
                                     if let Some(sv) = self.state_vars.get(vname) {
+                                        if sv.is_noteset() {
+                                            bail!("`{vname}` is a `noteset` and cannot be assigned directly; use `.insert()` / `.nullify()`");
+                                        }
                                         // `[COMP-C01]` Block tuple-destructuring writes into `constant` or post-ctor `immutable` vars!
                                         if sv.is_constant || (sv.is_immutable && !self.in_constructor) {
                                             bail!("cannot assign to constant/immutable state variable `{vname}`");
@@ -3202,6 +3561,9 @@ impl<'a> Codegen<'a> {
                                 {
                                     self.check_can_write_state("state variable write")?;
                                     if let Some(sv) = self.state_vars.get(field) {
+                                        if sv.is_noteset() {
+                                            bail!("`{field}` is a `noteset` and cannot be assigned directly; use `.insert()` / `.nullify()`");
+                                        }
                                         if sv.is_constant || (sv.is_immutable && !self.in_constructor) {
                                             bail!("cannot assign to constant/immutable state variable `{field}`");
                                         }
@@ -3390,7 +3752,7 @@ impl<'a> Codegen<'a> {
                             Type::Uint(72..=256) | Type::Int(72..=256) => {
                                 let _ = writeln!(out, "    (local.set {rarg} (call $fmt_u256))");
                             }
-                            Type::Bytes32 | Type::Tag32 | Type::ContractRef(_) => {
+                            Type::Bytes32 | Type::Tag32 | Type::Timer | Type::ContractRef(_) => {
                                 let ploc = self.alloc_extra_local("rcb32", "i32");
                                 let _ = writeln!(
                                     out,
@@ -3445,7 +3807,15 @@ impl<'a> Codegen<'a> {
                 if !self.in_shielded_fn {
                     bail!("internal error: uncompiled `circuit {{ ... }}` block reached codegen outside a `shielded` function");
                 }
-                // Compiled into a pinned FIP-114 Level 2 KoalaBear STARK circuit and verified at function entry.
+                if self.emitted_circuit_verify {
+                    bail!("internal error: duplicate `circuit {{ ... }}` block reached codegen");
+                }
+                let fn_name = self
+                    .current_shielded_fn
+                    .clone()
+                    .ok_or_else(|| anyhow!("missing shielded function name at `circuit {{ ... }}`"))?;
+                self.emit_l2_circuit_verify(out, &fn_name, ret_ty)?;
+                self.emitted_circuit_verify = true;
                 Ok(())
             }
             Stmt::Assembly(yul_block) => {
@@ -3489,6 +3859,255 @@ impl<'a> Codegen<'a> {
                 Ok(())
             }
         }
+    }
+
+    fn emit_cond_i64(
+        &mut self,
+        out: &mut String,
+        expr: &Expr,
+        locals: &HashMap<String, Type>,
+        ctx: &str,
+    ) -> Result<()> {
+        let cty = self.emit_expr(out, expr, locals, Some(&Type::Bool))?;
+        if cty == Type::Timer {
+            self.emit_coerce(out, &cty, &Type::Bool)?;
+            Ok(())
+        } else if cty.is_scalar_int() {
+            Ok(())
+        } else {
+            bail!("{ctx} must be boolean/scalar or timer, found {:?}", cty)
+        }
+    }
+
+    fn emit_store_timer_lvalue(
+        &mut self,
+        out: &mut String,
+        target: &LValue,
+        val_loc: &str,
+        locals: &HashMap<String, Type>,
+        ret_ty: Option<&Type>,
+    ) -> Result<()> {
+        match target {
+            LValue::Var(name) => {
+                if locals.contains_key(name) {
+                    let _ = writeln!(out, "    (local.set $l_{name} (local.get {val_loc}))");
+                    Ok(())
+                } else if let Some(sv) = self.state_vars.get(name).cloned() {
+                    self.check_can_write_state("state variable assignment")?;
+                    if sv.is_constant || (sv.is_immutable && !self.in_constructor) {
+                        bail!("cannot assign to constant/immutable state variable `{name}`");
+                    }
+                    let _ = writeln!(out, "    (local.get {val_loc})");
+                    self.emit_kv_store_for_type(out, name, &sv.ty)?;
+                    self.emit_revert_guard(out, ret_ty);
+                    Ok(())
+                } else {
+                    bail!("unknown variable `{name}`")
+                }
+            }
+            LValue::Member { base, field }
+                if matches!(base.as_ref(), LValue::Var(b) if b == "this") =>
+            {
+                let sv = self
+                    .state_vars
+                    .get(field)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("unknown state variable `{field}`"))?;
+                self.check_can_write_state("state variable assignment")?;
+                if sv.is_constant || (sv.is_immutable && !self.in_constructor) {
+                    bail!("cannot assign to constant/immutable state variable `{field}`");
+                }
+                let _ = writeln!(out, "    (local.get {val_loc})");
+                self.emit_kv_store_for_type(out, field, &sv.ty)?;
+                self.emit_revert_guard(out, ret_ty);
+                Ok(())
+            }
+            LValue::Index { .. } => {
+                let (map_name, is_this, indices) = flatten_lvalue_indices(target)?;
+                if !is_this {
+                    if let Some(Type::Array(inner)) = locals.get(&map_name).cloned() {
+                        if indices.len() != 1 || fixed_elem_byte_width(&inner)? != 32 {
+                            bail!(
+                                "local array defer assignment requires single-index 32-byte element"
+                            );
+                        }
+                        let idx_ty =
+                            self.emit_expr(out, &indices[0], locals, Some(&Type::Uint(64)))?;
+                        self.emit_coerce(out, &idx_ty, &Type::Uint(64))?;
+                        let idx_loc = self.alloc_extra_local("aidx", "i64");
+                        let _ = writeln!(out, "    (local.set {idx_loc})");
+                        self.emit_revert_guard(out, ret_ty);
+                        let (oob_p, oob_l) = self.intern_str("array index out of bounds");
+                        let _ = writeln!(
+                            out,
+                            "    (if (i32.eqz (local.get $l_{map_name}))\n      (then (call $set_revert (i32.const {oob_p}) (i32.const {oob_l})))\n      (else\n        (if (i64.ge_u (local.get {idx_loc}) (i64.extend_i32_u (i32.div_u (i32.load (local.get $l_{map_name})) (i32.const 32))))\n          (then (call $set_revert (i32.const {oob_p}) (i32.const {oob_l})))\n          (else\n            (call $memcpy (i32.add (i32.add (local.get $l_{map_name}) (i32.const 4)) (i32.mul (i32.wrap_i64 (local.get {idx_loc})) (i32.const 32))) (local.get {val_loc}) (i32.const 32))\n          )\n        )\n      )\n    )"
+                        );
+                        self.emit_revert_guard(out, ret_ty);
+                        return Ok(());
+                    }
+                }
+                self.check_can_write_state("mapping assignment")?;
+                let sv = self
+                    .state_vars
+                    .get(&map_name)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("unknown mapping `{map_name}`"))?;
+                if sv.is_noteset() || sv.is_constant {
+                    bail!("cannot assign defer timer to noteset/constant `{map_name}`");
+                }
+                let (key_tys, val_ty) = unwrap_mapping(&sv.ty, indices.len())?;
+                self.emit_mapping_key_buf(out, &map_name, &indices, &key_tys, locals)?;
+                let key_loc = self.alloc_extra_local("mkey", "i32");
+                let _ = writeln!(out, "    (local.set {key_loc})");
+                self.emit_revert_guard(out, ret_ty);
+                let cond = self.early_exit_cond();
+                if self.slots {
+                    let _ = writeln!(out, "    (if (i32.eqz {cond}) (then");
+                    let _ = writeln!(
+                        out,
+                        "      (local.get {key_loc})\n      (local.get {val_loc})"
+                    );
+                    self.write_word(out, &val_ty, 0)?;
+                    out.push_str("    ))\n");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "    (if (i32.eqz {cond}) (then\n      (call $kv_set (i32.add (local.get {key_loc}) (i32.const 4)) (i32.load (local.get {key_loc})) (local.get {val_loc}) (i32.const 32))\n    ))"
+                    );
+                }
+                self.emit_revert_guard(out, ret_ty);
+                Ok(())
+            }
+            LValue::Member { field, .. } => {
+                bail!("unresolved member defer assignment target `.{field}`")
+            }
+        }
+    }
+
+    fn emit_timer_cancel(
+        &mut self,
+        out: &mut String,
+        receiver: &Expr,
+        locals: &HashMap<String, Type>,
+    ) -> Result<Type> {
+        self.check_can_write_state("timer.cancel()")?;
+        self.uses_deferred_cancel = true;
+        let cond = self.early_exit_cond();
+        let res_loc = self.alloc_extra_local("tcres", "i64");
+        let _ = writeln!(out, "    (local.set {res_loc} (i64.const 0))");
+
+        let emit_nonzero_check = |old_loc: &str| {
+            format!(
+                "(i64.ne (i64.or (i64.or (i64.load (local.get {old_loc})) (i64.load offset=8 (local.get {old_loc}))) (i64.or (i64.load offset=16 (local.get {old_loc})) (i64.load offset=24 (local.get {old_loc})))) (i64.const 0))"
+            )
+        };
+
+        // 1. Local `timer` variable
+        if let Expr::Ident(name) = receiver {
+            if matches!(locals.get(name), Some(Type::Timer)) {
+                let _ = writeln!(
+                    out,
+                    "    (local.set {res_loc} (call $host_cancel_deferred (local.get $l_{name})))\n    (if (i32.eqz {cond}) (then (local.set $l_{name} (call $b32_zero))))\n    (local.get {res_loc})"
+                );
+                return Ok(Type::Bool);
+            }
+        }
+
+        // 2. State `timer` variable (`_timer` or `this._timer` or lowered struct field `__sf_*`)
+        let state_var_name = match receiver {
+            Expr::Ident(n) if self.state_vars.contains_key(n) => Some(n.as_str()),
+            Expr::Member { object, field }
+                if matches!(object.as_ref(), Expr::Ident(o) if o == "this")
+                    && self.state_vars.contains_key(field) =>
+            {
+                Some(field.as_str())
+            }
+            _ => None,
+        };
+        if let Some(name) = state_var_name {
+            let sv = self.state_vars.get(name).unwrap().clone();
+            let old_loc = self.alloc_extra_local("tcold", "i32");
+            self.emit_state_var_read(out, name, &sv.ty)?;
+            let _ = writeln!(
+                out,
+                "    (local.set {old_loc})\n    (local.set {res_loc} (call $host_cancel_deferred (local.get {old_loc})))"
+            );
+            if !sv.is_constant && (!sv.is_immutable || self.in_constructor) {
+                let nz = emit_nonzero_check(&old_loc);
+                let _ = writeln!(out, "    (if (i32.and (i32.eqz {cond}) {nz}) (then");
+                out.push_str("      (call $b32_zero)\n");
+                self.emit_kv_store_for_type(out, name, &sv.ty)?;
+                out.push_str("    ))\n");
+            }
+            let _ = writeln!(out, "    (local.get {res_loc})");
+            return Ok(Type::Bool);
+        }
+
+        // 3. Indexed `timer` (`_timers[k]`, lowered struct map `__sm_*[k]`, lowered storage array `__arrdata_*[i]`, or local `timer[]`)
+        if matches!(receiver, Expr::Index { .. }) {
+            let (map_name, is_this, indices) = flatten_expr_indices(receiver)?;
+            if !is_this {
+                if let Some(Type::Array(inner)) = locals.get(&map_name).cloned() {
+                    if indices.len() == 1 && *inner == Type::Timer {
+                        let idx_ty =
+                            self.emit_expr(out, &indices[0], locals, Some(&Type::Uint(64)))?;
+                        self.emit_coerce(out, &idx_ty, &Type::Uint(64))?;
+                        let idx_loc = self.alloc_extra_local("tcidx", "i64");
+                        let ptr_loc = self.alloc_extra_local("tcptr", "i32");
+                        let (oob_p, oob_l) = self.intern_str("array index out of bounds");
+                        let _ = writeln!(
+                            out,
+                            "    (local.set {idx_loc})\n    (if (i32.eqz {cond}) (then\n      (if (i32.eqz (local.get $l_{map_name}))\n        (then (call $set_revert (i32.const {oob_p}) (i32.const {oob_l})))\n        (else\n          (if (i64.ge_u (local.get {idx_loc}) (i64.extend_i32_u (i32.div_u (i32.load (local.get $l_{map_name})) (i32.const 32))))\n            (then (call $set_revert (i32.const {oob_p}) (i32.const {oob_l})))\n            (else\n              (local.set {ptr_loc} (i32.add (i32.add (local.get $l_{map_name}) (i32.const 4)) (i32.mul (i32.wrap_i64 (local.get {idx_loc})) (i32.const 32))))\n              (local.set {res_loc} (call $host_cancel_deferred (local.get {ptr_loc})))\n              (if (i32.eqz {cond}) (then (call $memcpy (local.get {ptr_loc}) (call $b32_zero) (i32.const 32))))\n            )\n          )\n        )\n      )\n    ))\n    (local.get {res_loc})"
+                        );
+                        return Ok(Type::Bool);
+                    }
+                }
+            }
+            if let Some(sv) = self.state_vars.get(&map_name).cloned() {
+                if !sv.is_noteset() {
+                    let (key_tys, val_ty) = unwrap_mapping(&sv.ty, indices.len())?;
+                    if val_ty == Type::Timer {
+                        self.emit_mapping_key_buf(out, &map_name, &indices, &key_tys, locals)?;
+                        let key_loc = self.alloc_extra_local("tcmk", "i32");
+                        let old_loc = self.alloc_extra_local("tcold", "i32");
+                        let _ = writeln!(out, "    (local.set {key_loc})");
+                        let _ = writeln!(out, "    (if (i32.eqz {cond}) (then");
+                        let _ = writeln!(out, "      (local.get {key_loc})");
+                        self.emit_kv_load_from_keybuf(out, &val_ty)?;
+                        let _ = writeln!(
+                            out,
+                            "      (local.set {old_loc})\n      (local.set {res_loc} (call $host_cancel_deferred (local.get {old_loc})))"
+                        );
+                        if !sv.is_constant {
+                            let nz = emit_nonzero_check(&old_loc);
+                            let _ = writeln!(out, "      (if (i32.and (i32.eqz {cond}) {nz}) (then");
+                            if self.slots {
+                                let _ = writeln!(
+                                    out,
+                                    "        (local.get {key_loc})\n        (call $b32_zero)"
+                                );
+                                self.write_word(out, &val_ty, 0)?;
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "        (call $kv_set (i32.add (local.get {key_loc}) (i32.const 4)) (i32.load (local.get {key_loc})) (call $b32_zero) (i32.const 32))"
+                                );
+                            }
+                            out.push_str("      ))\n");
+                        }
+                        out.push_str("    ))\n");
+                        let _ = writeln!(out, "    (local.get {res_loc})");
+                        return Ok(Type::Bool);
+                    }
+                }
+            }
+        }
+
+        // 4. Arbitrary rvalue `timer` expression
+        let rty = self.emit_expr(out, receiver, locals, Some(&Type::Timer))?;
+        self.emit_coerce(out, &rty, &Type::Timer)?;
+        out.push_str("    (call $host_cancel_deferred)\n");
+        Ok(Type::Bool)
     }
 
     fn early_exit_cond(&self) -> &'static str {
@@ -3543,6 +4162,9 @@ impl<'a> Codegen<'a> {
                     Ok(())
                 } else if let Some(sv) = self.state_vars.get(name).cloned() {
                     self.check_can_write_state("state variable assignment")?;
+                    if sv.is_noteset() {
+                        bail!("`{name}` is a `noteset` and cannot be assigned directly; use `.insert()` / `.nullify()`");
+                    }
                     // `[COMP-C01]` Reject any assignment to `constant`, or to `immutable` outside constructor!
                     if sv.is_constant || (sv.is_immutable && !self.in_constructor) {
                         bail!("cannot assign to constant/immutable state variable `{name}`");
@@ -3604,9 +4226,9 @@ impl<'a> Codegen<'a> {
                     .get(&map_name)
                     .cloned()
                     .ok_or_else(|| anyhow!("unknown mapping `{map_name}`"))?;
-                if sv.is_shielded {
+                if sv.is_noteset() {
                     bail!(
-                        "`{map_name}` is a `shielded mapping` and cannot be assigned in plaintext; use `.insert()` / `.nullify()`"
+                        "`{map_name}` is a `noteset` and cannot be assigned in plaintext; use `.insert()` / `.nullify()`"
                     );
                 }
                 if sv.is_constant {
@@ -3702,6 +4324,9 @@ impl<'a> Codegen<'a> {
                 if matches!(base.as_ref(), LValue::Var(b) if b == "this") {
                     if let Some(sv) = self.state_vars.get(field).cloned() {
                         self.check_can_write_state("state variable assignment")?;
+                        if sv.is_noteset() {
+                            bail!("`{field}` is a `noteset` and cannot be assigned directly; use `.insert()` / `.nullify()`");
+                        }
                         if sv.is_constant || (sv.is_immutable && !self.in_constructor) {
                             bail!("cannot assign to constant/immutable state variable `{field}`");
                         }
@@ -3994,6 +4619,9 @@ impl<'a> Codegen<'a> {
         if matches!(from, Type::Mapping(..)) || matches!(to, Type::Mapping(..)) {
             bail!("cannot coerce mapping types {:?} and {:?}", from, to);
         }
+        if matches!(from, Type::NoteSet) || matches!(to, Type::NoteSet) {
+            bail!("cannot coerce `noteset` to/from {:?} / {:?}; call `.root()`, `.nextIndex()`, `.epoch()`, `.isValidRoot()`, or `.isNullified()`", from, to);
+        }
         // Strictly distinguish dynamic `[u32 len, bytes]` buffers from 32-byte fixed pointers
         // in BOTH Legacy and Slots modes (`[FORC-H05]`).
         if from.is_dynamic() != to.is_dynamic() {
@@ -4006,6 +4634,15 @@ impl<'a> Codegen<'a> {
             return Ok(());
         }
         if from == to {
+            return Ok(());
+        }
+        // FIP-117: `timer -> bool` live consensus truthiness check via `is-deferred-pending`.
+        // Returns `true` iff pending and owned by `this`; `false` once fired (incl. OOG/revert/guard-false),
+        // cancelled, empty (`bytes32(0)`), or foreign.
+        if *from == Type::Timer && *to == Type::Bool {
+            self.check_can_read_state("timer truthiness check")?;
+            self.uses_deferred_is_pending = true;
+            out.push_str("    (call $host_is_deferred_pending)\n");
             return Ok(());
         }
         // Helper for fixed-bytes byte width (`bytes1`..`bytes32`).
@@ -4074,7 +4711,7 @@ impl<'a> Codegen<'a> {
         }
         // `[F2]` Scalar fixed-bytes (`bytes1..=bytes8` / `bytes4`) -> `tag32` / `ContractRef`:
         // left-aligned big-endian bytes at offsets `0..fn_` (right-zero-padded), matching explicit `tag32(b4)`.
-        if matches!(to, Type::Tag32 | Type::ContractRef(_)) {
+        if matches!(to, Type::Tag32 | Type::Timer | Type::ContractRef(_)) {
             if let Some(fn_) = fixed_bytes_len(from) {
                 if fn_ <= 8 {
                     let v = self.alloc_extra_local("fbv", "i64");
@@ -4096,7 +4733,7 @@ impl<'a> Codegen<'a> {
             }
         }
         // `[F2]` `bytes32` / `tag32` -> `bytes1..bytes8` / `bytes4` when `from` is `Tag32` / `ContractRef`:
-        if matches!(from, Type::Tag32 | Type::ContractRef(_)) {
+        if matches!(from, Type::Tag32 | Type::Timer | Type::ContractRef(_)) {
             if let Some(tn) = fixed_bytes_len(to) {
                 if tn <= 8 {
                     let p = self.alloc_extra_local("fbp", "i32");
@@ -4430,6 +5067,9 @@ impl<'a> Codegen<'a> {
                     let _ = writeln!(out, "    (local.get $l_{name})");
                     Ok(lty.clone())
                 } else if let Some(sv) = self.state_vars.get(name).cloned() {
+                    if sv.is_noteset() {
+                        bail!("`{name}` is a `noteset` and cannot be read as a bare value; use `.root()`, `.nextIndex()`, `.epoch()`, `.isValidRoot()`, or `.isNullified()`");
+                    }
                     self.check_can_read_state("state variable read")?;
                     self.emit_state_var_read(out, name, &sv.ty)?;
                     Ok(sv.ty)
@@ -4488,6 +5128,9 @@ impl<'a> Codegen<'a> {
                         }
                         ("this", sv_name) => {
                             if let Some(sv) = self.state_vars.get(sv_name).cloned() {
+                                if sv.is_noteset() {
+                                    bail!("`this.{sv_name}` is a `noteset` and cannot be read as a bare value; use `.root()`, `.nextIndex()`, `.epoch()`, `.isValidRoot()`, or `.isNullified()`");
+                                }
                                 self.check_can_read_state("this.<stateVar>")?;
                                 self.emit_state_var_read(out, sv_name, &sv.ty)?;
                                 return Ok(sv.ty);
@@ -4648,9 +5291,9 @@ impl<'a> Codegen<'a> {
                     .get(&map_name)
                     .cloned()
                     .ok_or_else(|| anyhow!("unknown mapping `{map_name}`"))?;
-                if sv.is_shielded {
+                if sv.is_noteset() {
                     bail!(
-                        "`{map_name}` is a `shielded mapping` and cannot be indexed in plaintext; use `.root()`, `.nextIndex()`, `.isValidRoot()`, `.isNullified()`"
+                        "`{map_name}` is a `noteset` and cannot be indexed in plaintext; use `.root()`, `.nextIndex()`, `.isValidRoot()`, `.isNullified()`"
                     );
                 }
                 let (key_tys, val_ty) = unwrap_mapping(&sv.ty, indices.len())?;
@@ -4662,14 +5305,14 @@ impl<'a> Codegen<'a> {
                 // Built-ins: tag32(x) / address(x) / bytes32(x) / uint256(x) / bytes4(x) / sha3(x) / gasleft()
                 match callee.as_str() {
                     // [FORC-C03] & `FORLICA-001`: Big-endian 32-byte casts + strict arity check
-                    "tag32" | "address" | "bytes32" => {
+                    "tag32" | "address" | "bytes32" | "timer" => {
                         if args.len() != 1 {
                             bail!("{callee}() expects exactly 1 argument, got {}", args.len());
                         }
-                        let ret_ty = if callee == "bytes32" {
-                            Type::Bytes32
-                        } else {
-                            Type::Tag32
+                        let ret_ty = match callee.as_str() {
+                            "bytes32" => Type::Bytes32,
+                            "timer" => Type::Timer,
+                            _ => Type::Tag32,
                         };
                         if callee == "address"
                             && matches!(&args[0], Expr::Ident(id) if id == "this")
@@ -4691,7 +5334,7 @@ impl<'a> Codegen<'a> {
                             return Ok(ret_ty);
                         }
                         match ety {
-                            Type::Tag32 | Type::Bytes32 | Type::ContractRef(_) => {
+                            Type::Tag32 | Type::Bytes32 | Type::Timer | Type::ContractRef(_) => {
                                 // Already big-endian 32-byte heap pointer -> pass through
                             }
                             Type::Uint(72..=256) | Type::Int(72..=256) => {
@@ -5308,6 +5951,23 @@ impl<'a> Codegen<'a> {
                     }
                 }
 
+                // FIP-117 first-class `timer.cancel()` on local/state timer identifier (`_timer.cancel()`)
+                if let Some((obj_name, "cancel")) = callee.split_once('.') {
+                    let maybe_timer = locals
+                        .get(obj_name)
+                        .or_else(|| self.state_vars.get(obj_name).map(|s| &s.ty));
+                    if matches!(maybe_timer, Some(Type::Timer)) {
+                        if !args.is_empty() {
+                            bail!("{obj_name}.cancel() expects 0 arguments, got {}", args.len());
+                        }
+                        return self.emit_timer_cancel(
+                            out,
+                            &Expr::Ident(obj_name.to_string()),
+                            locals,
+                        );
+                    }
+                }
+
                 // Low-level Solidity address calls: `addr.call(data)`, `addr.staticcall(data)`, `addr.delegatecall(data)`
                 if let Some((obj_name, method_name)) = callee.split_once('.') {
                     if matches!(method_name, "call" | "staticcall" | "delegatecall") {
@@ -5355,134 +6015,13 @@ impl<'a> Codegen<'a> {
                     }
                 }
 
-                // FIP-114 Level 2: `shielded mapping` first-class methods:
-                // `<map>.root()`, `<map>.nextIndex()`, `<map>.isValidRoot(r)`,
-                // `<map>.isNullified(nf)`, `<map>.nullify(nf)`, `<map>.insert(leaf)`
+                // FIP-114 Level 2: `noteset` first-class methods:
+                // `<ns>.root()`, `<ns>.nextIndex()`, `<ns>.epoch()`, `<ns>.isValidRoot(r)`,
+                // `<ns>.isNullified(nf)`, `<ns>.nullify(nf)`, `<ns>.insert(leaf)`
                 if let Some((obj_name, method_name)) = callee.split_once('.') {
                     if let Some(sv) = self.state_vars.get(obj_name).cloned() {
-                        if sv.is_shielded {
-                            self.uses_shielded_mapping = true;
-                            self.uses_poseidon2_compress = true;
-                            let emit_base = |cg: &mut Self, out: &mut String| -> Result<()> {
-                                if cg.slots {
-                                    let f = cg
-                                        .layout
-                                        .iter()
-                                        .find(|f| f.name == obj_name)
-                                        .context("missing shielded mapping layout slot")?;
-                                    let _ = writeln!(out, "    (i64.const {})", f.slot);
-                                } else {
-                                    let pfx = format!("sm:{obj_name}:");
-                                    let (pp, pl) = cg.intern_str(&pfx);
-                                    let _ = writeln!(out, "    (i32.const {pp}) (i32.const {pl})");
-                                }
-                                Ok(())
-                            };
-                            match method_name {
-                                "root" => {
-                                    self.check_can_read_state("shielded mapping .root()")?;
-                                    if !args.is_empty() {
-                                        bail!("{obj_name}.root() expects 0 arguments");
-                                    }
-                                    emit_base(self, out)?;
-                                    out.push_str(if self.slots {
-                                        "    (call $smap_root)\n"
-                                    } else {
-                                        "    (call $smap_root_kv)\n"
-                                    });
-                                    return Ok(Type::Bytes32);
-                                }
-                                "nextIndex" => {
-                                    self.check_can_read_state("shielded mapping .nextIndex()")?;
-                                    if !args.is_empty() {
-                                        bail!("{obj_name}.nextIndex() expects 0 arguments");
-                                    }
-                                    emit_base(self, out)?;
-                                    out.push_str(if self.slots {
-                                        "    (call $smap_next_index)\n"
-                                    } else {
-                                        "    (call $smap_next_index_kv)\n"
-                                    });
-                                    return Ok(Type::Uint(64));
-                                }
-                                "epoch" => {
-                                    self.check_can_read_state("shielded mapping .epoch()")?;
-                                    if !args.is_empty() {
-                                        bail!("{obj_name}.epoch() expects 0 arguments");
-                                    }
-                                    emit_base(self, out)?;
-                                    out.push_str(if self.slots {
-                                        "    (call $smap_epoch)\n"
-                                    } else {
-                                        "    (call $smap_epoch_kv)\n"
-                                    });
-                                    return Ok(Type::Uint(64));
-                                }
-                                "isValidRoot" => {
-                                    self.check_can_read_state("shielded mapping .isValidRoot()")?;
-                                    if args.len() != 1 {
-                                        bail!("{obj_name}.isValidRoot(bytes32) expects 1 argument");
-                                    }
-                                    emit_base(self, out)?;
-                                    let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
-                                    self.emit_coerce(out, &t0, &Type::Bytes32)?;
-                                    out.push_str(if self.slots {
-                                        "    (call $smap_is_valid_root)\n"
-                                    } else {
-                                        "    (call $smap_is_valid_root_kv)\n"
-                                    });
-                                    return Ok(Type::Bool);
-                                }
-                                "isNullified" => {
-                                    self.check_can_read_state("shielded mapping .isNullified()")?;
-                                    if args.len() != 1 {
-                                        bail!("{obj_name}.isNullified(bytes32) expects 1 argument");
-                                    }
-                                    emit_base(self, out)?;
-                                    let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
-                                    self.emit_coerce(out, &t0, &Type::Bytes32)?;
-                                    out.push_str(if self.slots {
-                                        "    (call $smap_is_nullified)\n"
-                                    } else {
-                                        "    (call $smap_is_nullified_kv)\n"
-                                    });
-                                    return Ok(Type::Bool);
-                                }
-                                "nullify" => {
-                                    self.check_can_write_state("shielded mapping .nullify()")?;
-                                    if args.len() != 1 {
-                                        bail!("{obj_name}.nullify(bytes32) expects 1 argument");
-                                    }
-                                    emit_base(self, out)?;
-                                    let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
-                                    self.emit_coerce(out, &t0, &Type::Bytes32)?;
-                                    out.push_str(if self.slots {
-                                        "    (call $smap_nullify)\n"
-                                    } else {
-                                        "    (call $smap_nullify_kv)\n"
-                                    });
-                                    return Ok(Type::Void);
-                                }
-                                "insert" => {
-                                    self.check_can_write_state("shielded mapping .insert()")?;
-                                    if args.len() != 1 {
-                                        bail!("{obj_name}.insert(bytes32) expects 1 argument");
-                                    }
-                                    emit_base(self, out)?;
-                                    let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
-                                    self.emit_coerce(out, &t0, &Type::Bytes32)?;
-                                    out.push_str(if self.slots {
-                                        "    (call $smap_insert)\n"
-                                    } else {
-                                        "    (call $smap_insert_kv)\n"
-                                    });
-                                    return Ok(Type::Bytes32);
-                                }
-                                other => bail!(
-                                    "unknown shielded mapping method `{obj_name}.{other}()` \
-                                     (supported: root, nextIndex, epoch, isValidRoot, isNullified, nullify, insert)"
-                                ),
-                            }
+                        if sv.is_noteset() {
+                            return self.emit_noteset_method(out, obj_name, method_name, args, locals);
                         }
                     }
                 }
@@ -5533,6 +6072,26 @@ impl<'a> Codegen<'a> {
                 let recv_ty = self
                     .infer_expr_type(receiver, locals)
                     .ok_or_else(|| anyhow!("cannot infer receiver type for `.{method}()`"))?;
+                if recv_ty == Type::NoteSet {
+                    if value_opt.is_some() || gas_opt.is_some() {
+                        bail!("noteset.{method}() does not accept call options");
+                    }
+                    if let Expr::Member { object, field } = receiver.as_ref() {
+                        if matches!(object.as_ref(), Expr::Ident(b) if b == "this") {
+                            return self.emit_noteset_method(out, field, method, args, locals);
+                        }
+                    }
+                    bail!("`noteset` methods must be called directly on a contract state variable");
+                }
+                if method == "cancel" && recv_ty == Type::Timer {
+                    if value_opt.is_some() || gas_opt.is_some() {
+                        bail!("timer.cancel() does not accept call options");
+                    }
+                    if !args.is_empty() {
+                        bail!("timer.cancel() expects 0 arguments, got {}", args.len());
+                    }
+                    return self.emit_timer_cancel(out, receiver, locals);
+                }
                 if matches!(method.as_str(), "call" | "staticcall" | "delegatecall")
                     && matches!(
                         recv_ty,
@@ -5599,10 +6158,7 @@ impl<'a> Codegen<'a> {
                 then_expr,
                 else_expr,
             } => {
-                let cty = self.emit_expr(out, cond, locals, Some(&Type::Bool))?;
-                if !cty.is_scalar_int() {
-                    bail!("ternary condition must be boolean/scalar");
-                }
+                self.emit_cond_i64(out, cond, locals, "ternary condition")?;
                 let cloc = self.alloc_extra_local("tern", "i64");
                 let _ = writeln!(out, "    (local.set {cloc})");
                 let t_ty = self.infer_expr_type(then_expr, locals);
@@ -5728,10 +6284,7 @@ impl<'a> Codegen<'a> {
                     }
                 }
                 UnaryOp::Not => {
-                    let cty = self.emit_expr(out, expr, locals, Some(&Type::Bool))?;
-                    if !cty.is_scalar_int() {
-                        bail!("logical `!` requires boolean/scalar operand");
-                    }
+                    self.emit_cond_i64(out, expr, locals, "logical `!` operand")?;
                     out.push_str("    (i64.extend_i32_u (i64.eqz))\n");
                     Ok(Type::Bool)
                 }
@@ -5809,10 +6362,7 @@ impl<'a> Codegen<'a> {
             Expr::Binary { op, lhs, rhs } => {
                 // Short-circuiting `&&` and `||` with `$reverted != 0` guard (`[FORC-M02]`, `[FORC-03]`)
                 if matches!(op, BinaryOp::And | BinaryOp::Or) {
-                    let a_ty = self.emit_expr(out, lhs, locals, Some(&Type::Bool))?;
-                    if !a_ty.is_scalar_int() {
-                        bail!("logical {:?} requires boolean/scalar LHS", op);
-                    }
+                    self.emit_cond_i64(out, lhs, locals, "logical operator LHS")?;
                     let lhs_loc = self.alloc_extra_local("sc", "i64");
                     let _ = writeln!(out, "    (local.set {lhs_loc})");
                     let cond = self.early_exit_cond();
@@ -5821,20 +6371,14 @@ impl<'a> Codegen<'a> {
                             out,
                             "    (if (result i64) (i32.and (i32.eqz {cond}) (i64.ne (local.get {lhs_loc}) (i64.const 0)))\n      (then"
                         );
-                        let b_ty = self.emit_expr(out, rhs, locals, Some(&Type::Bool))?;
-                        if !b_ty.is_scalar_int() {
-                            bail!("logical && requires boolean/scalar RHS");
-                        }
+                        self.emit_cond_i64(out, rhs, locals, "logical && RHS")?;
                         out.push_str("        (i64.extend_i32_u (i64.ne (i64.const 0)))\n      )\n      (else (i64.const 0))\n    )\n");
                     } else {
                         let _ = writeln!(
                             out,
                             "    (if (result i64) (i32.or (i32.ne {cond} (i32.const 0)) (i64.ne (local.get {lhs_loc}) (i64.const 0)))\n      (then (i64.const 1))\n      (else"
                         );
-                        let b_ty = self.emit_expr(out, rhs, locals, Some(&Type::Bool))?;
-                        if !b_ty.is_scalar_int() {
-                            bail!("logical || requires boolean/scalar RHS");
-                        }
+                        self.emit_cond_i64(out, rhs, locals, "logical || RHS")?;
                         out.push_str("        (i64.extend_i32_u (i64.ne (i64.const 0)))\n      )\n    )\n");
                     }
                     return Ok(Type::Bool);
@@ -5990,6 +6534,7 @@ impl<'a> Codegen<'a> {
             Expr::Call { callee, args } => match callee.as_str() {
                 "tag32" | "address" => Some(Type::Tag32),
                 "bytes32" => Some(Type::Bytes32),
+                "timer" => Some(Type::Timer),
                 "uint256" | "uint" => Some(Type::Uint(256)),
                 "int256" | "int" => Some(Type::Int(256)),
                 "uint128" => Some(Type::Uint(128)),
@@ -6068,6 +6613,13 @@ impl<'a> Codegen<'a> {
                         }
                     }
                     if let Some((obj, method)) = other.split_once('.') {
+                        if method == "cancel" {
+                            if let Some(Type::Timer) =
+                                locals.get(obj).or_else(|| self.state_vars.get(obj).map(|s| &s.ty))
+                            {
+                                return Some(Type::Bool);
+                            }
+                        }
                         if matches!(method, "call" | "staticcall" | "delegatecall") {
                             if let Some(Type::Tag32 | Type::Bytes32 | Type::ContractRef(_)) =
                                 locals.get(obj).or_else(|| self.state_vars.get(obj).map(|s| &s.ty))
@@ -6084,7 +6636,7 @@ impl<'a> Codegen<'a> {
                             }
                         }
                         if let Some(sv) = self.state_vars.get(obj) {
-                            if sv.is_shielded {
+                            if sv.is_noteset() {
                                 return match method {
                                     "root" | "insert" => Some(Type::Bytes32),
                                     "nextIndex" | "epoch" => Some(Type::Uint(64)),
@@ -6104,6 +6656,18 @@ impl<'a> Codegen<'a> {
             Expr::MethodCall {
                 receiver, method, ..
             } => {
+                if matches!(self.infer_expr_type(receiver, locals), Some(Type::NoteSet)) {
+                    return match method.as_str() {
+                        "root" | "insert" => Some(Type::Bytes32),
+                        "nextIndex" | "epoch" => Some(Type::Uint(64)),
+                        "isValidRoot" | "isNullified" => Some(Type::Bool),
+                        "nullify" => Some(Type::Void),
+                        _ => None,
+                    };
+                }
+                if method == "cancel" && matches!(self.infer_expr_type(receiver, locals), Some(Type::Timer)) {
+                    return Some(Type::Bool);
+                }
                 if matches!(method.as_str(), "call" | "staticcall" | "delegatecall") {
                     if matches!(
                         self.infer_expr_type(receiver, locals),
@@ -6670,6 +7234,10 @@ impl<'a> Codegen<'a> {
                 continue;
             }
             let (keys, ret_ty) = public_getter_signature(&sv);
+            let mut leaf_ty = &sv.ty;
+            while let Type::Mapping(_, v) = leaf_ty {
+                leaf_ty = v;
+            }
             let sel = u32::from_be_bytes(fip4_selector(&canonical_signature(&sv.name, &keys)));
             let _ = writeln!(
                 w,
@@ -6737,7 +7305,11 @@ impl<'a> Codegen<'a> {
                     }
                     w.push_str("        (local.get $kbuf)\n");
                 }
-                self.emit_kv_load_from_keybuf(&mut w, &ret_ty)?;
+                self.emit_kv_load_from_keybuf(&mut w, leaf_ty)?;
+            }
+            if *leaf_ty == Type::Timer {
+                self.uses_deferred_is_pending = true;
+                w.push_str("        (call $host_is_deferred_pending)\n");
             }
             self.emit_encode_return(&mut w, &ret_ty)?;
             w.push_str("        (br $done)\n      ))\n");
@@ -7095,7 +7667,12 @@ impl<'a> Codegen<'a> {
                     "        (local.set $tmp_i32 (call $b32_zero))\n        (call $memcpy (local.get $tmp_i32) (local.get $cur) (i32.const {n}))\n        (local.set $tmp_i32 (call $i_wide_sext (local.get $tmp_i32) (i32.const {n})))\n        (i32.store (i32.const {slot}) (local.get $tmp_i32))\n        (local.set $cur (i32.add (local.get $cur) (i32.const {n})))"
                 );
             }
-            Type::Uint(256) | Type::Int(256) | Type::Tag32 | Type::Bytes32 | Type::ContractRef(_) => {
+            Type::Uint(256)
+            | Type::Int(256)
+            | Type::Tag32
+            | Type::Bytes32
+            | Type::Timer
+            | Type::ContractRef(_) => {
                 check(w, 32);
                 let _ = writeln!(
                     w,
@@ -7223,7 +7800,12 @@ impl<'a> Codegen<'a> {
                     "        (global.set $out_ptr)\n        (global.set $out_len (i32.const {n}))"
                 );
             }
-            Type::Uint(256) | Type::Int(256) | Type::Tag32 | Type::Bytes32 | Type::ContractRef(_) => {
+            Type::Uint(256)
+            | Type::Int(256)
+            | Type::Tag32
+            | Type::Bytes32
+            | Type::Timer
+            | Type::ContractRef(_) => {
                 w.push_str(
                     "        (global.set $out_ptr)\n        (global.set $out_len (i32.const 32))\n",
                 );
@@ -7457,7 +8039,12 @@ impl<'a> Codegen<'a> {
                     "    (local.set {v})\n    (local.set {buf_loc} (call $key_concat (i32.add (local.get {buf_loc}) (i32.const 4)) (i32.load (local.get {buf_loc})) (local.get {v}) (i32.const {n})))"
                 );
             }
-            Type::Uint(256) | Type::Int(256) | Type::Tag32 | Type::Bytes32 | Type::ContractRef(_) => {
+            Type::Uint(256)
+            | Type::Int(256)
+            | Type::Tag32
+            | Type::Bytes32
+            | Type::Timer
+            | Type::ContractRef(_) => {
                 let v = self.alloc_extra_local("pk32", "i32");
                 let _ = writeln!(
                     out,
@@ -7566,7 +8153,12 @@ impl<'a> Codegen<'a> {
                     "        (local.set $tmp_i32)\n        (local.set $kbuf (call $key_concat (i32.add (local.get $kbuf) (i32.const 4)) (i32.load (local.get $kbuf)) (local.get $tmp_i32) (i32.const {n})))"
                 );
             }
-            Type::Uint(256) | Type::Int(256) | Type::Tag32 | Type::Bytes32 | Type::ContractRef(_) => {
+            Type::Uint(256)
+            | Type::Int(256)
+            | Type::Tag32
+            | Type::Bytes32
+            | Type::Timer
+            | Type::ContractRef(_) => {
                 w.push_str("        (local.set $tmp_i32)\n        (local.set $kbuf (call $key_concat (i32.add (local.get $kbuf) (i32.const 4)) (i32.load (local.get $kbuf)) (local.get $tmp_i32) (i32.const 32)))\n");
             }
             Type::String | Type::Bytes => {
@@ -7730,7 +8322,12 @@ impl<'a> Codegen<'a> {
                 );
                 check_and_push(out, n, &body);
             }
-            Type::Uint(256) | Type::Int(256) | Type::Tag32 | Type::Bytes32 | Type::ContractRef(_) => {
+            Type::Uint(256)
+            | Type::Int(256)
+            | Type::Tag32
+            | Type::Bytes32
+            | Type::Timer
+            | Type::ContractRef(_) => {
                 let body = format!(
                     "        (local.set $tmp_i32 (call $b32_zero))\n        (call $memcpy (local.get $tmp_i32) (local.get {cur_loc}) (i32.const 32))\n        (local.set {cur_loc} (i32.add (local.get {cur_loc}) (i32.const 32)))\n        (local.get $tmp_i32)"
                 );
@@ -7802,6 +8399,7 @@ impl<'a> Codegen<'a> {
                     mutability: Mutability::View,
                     returns: Some(ret),
                     return_names: vec![],
+                    return_storage_refs: vec![],
                     is_shielded: false,
                     is_virtual: false,
                     is_override: false,
@@ -7822,6 +8420,7 @@ impl<'a> Codegen<'a> {
                 mutability: Mutability::View,
                 returns: Some(Type::Bool),
                 return_names: vec![],
+                return_storage_refs: vec![],
                 is_shielded: false,
                 is_virtual: false,
                 is_override: false,
@@ -7829,6 +8428,138 @@ impl<'a> Codegen<'a> {
             });
         }
         None
+    }
+
+    fn emit_noteset_method(
+        &mut self,
+        out: &mut String,
+        obj_name: &str,
+        method_name: &str,
+        args: &[Expr],
+        locals: &HashMap<String, Type>,
+    ) -> Result<Type> {
+        self.uses_shielded_mapping = true;
+        self.uses_poseidon2_compress = true;
+        let emit_base = |cg: &mut Self, out: &mut String| -> Result<()> {
+            if cg.slots {
+                let f = cg
+                    .layout
+                    .iter()
+                    .find(|f| f.name == obj_name)
+                    .context("missing noteset layout slot")?;
+                let _ = writeln!(out, "    (i64.const {})", f.slot);
+            } else {
+                let pfx = format!("sm:{obj_name}:");
+                let (pp, pl) = cg.intern_str(&pfx);
+                let _ = writeln!(out, "    (i32.const {pp}) (i32.const {pl})");
+            }
+            Ok(())
+        };
+        match method_name {
+            "root" => {
+                self.check_can_read_state("noteset .root()")?;
+                if !args.is_empty() {
+                    bail!("{obj_name}.root() expects 0 arguments");
+                }
+                emit_base(self, out)?;
+                out.push_str(if self.slots {
+                    "    (call $smap_root)\n"
+                } else {
+                    "    (call $smap_root_kv)\n"
+                });
+                Ok(Type::Bytes32)
+            }
+            "nextIndex" => {
+                self.check_can_read_state("noteset .nextIndex()")?;
+                if !args.is_empty() {
+                    bail!("{obj_name}.nextIndex() expects 0 arguments");
+                }
+                emit_base(self, out)?;
+                out.push_str(if self.slots {
+                    "    (call $smap_next_index)\n"
+                } else {
+                    "    (call $smap_next_index_kv)\n"
+                });
+                Ok(Type::Uint(64))
+            }
+            "epoch" => {
+                self.check_can_read_state("noteset .epoch()")?;
+                if !args.is_empty() {
+                    bail!("{obj_name}.epoch() expects 0 arguments");
+                }
+                emit_base(self, out)?;
+                out.push_str(if self.slots {
+                    "    (call $smap_epoch)\n"
+                } else {
+                    "    (call $smap_epoch_kv)\n"
+                });
+                Ok(Type::Uint(64))
+            }
+            "isValidRoot" => {
+                self.check_can_read_state("noteset .isValidRoot()")?;
+                if args.len() != 1 {
+                    bail!("{obj_name}.isValidRoot(bytes32) expects 1 argument");
+                }
+                emit_base(self, out)?;
+                let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
+                self.emit_coerce(out, &t0, &Type::Bytes32)?;
+                out.push_str(if self.slots {
+                    "    (call $smap_is_valid_root)\n"
+                } else {
+                    "    (call $smap_is_valid_root_kv)\n"
+                });
+                Ok(Type::Bool)
+            }
+            "isNullified" => {
+                self.check_can_read_state("noteset .isNullified()")?;
+                if args.len() != 1 {
+                    bail!("{obj_name}.isNullified(bytes32) expects 1 argument");
+                }
+                emit_base(self, out)?;
+                let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
+                self.emit_coerce(out, &t0, &Type::Bytes32)?;
+                out.push_str(if self.slots {
+                    "    (call $smap_is_nullified)\n"
+                } else {
+                    "    (call $smap_is_nullified_kv)\n"
+                });
+                Ok(Type::Bool)
+            }
+            "nullify" => {
+                self.check_can_write_state("noteset .nullify()")?;
+                if args.len() != 1 {
+                    bail!("{obj_name}.nullify(bytes32) expects 1 argument");
+                }
+                emit_base(self, out)?;
+                let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
+                self.emit_coerce(out, &t0, &Type::Bytes32)?;
+                out.push_str(if self.slots {
+                    "    (call $smap_nullify)\n"
+                } else {
+                    "    (call $smap_nullify_kv)\n"
+                });
+                Ok(Type::Void)
+            }
+            "insert" => {
+                self.check_can_write_state("noteset .insert()")?;
+                if args.len() != 1 {
+                    bail!("{obj_name}.insert(bytes32) expects 1 argument");
+                }
+                emit_base(self, out)?;
+                let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
+                self.emit_coerce(out, &t0, &Type::Bytes32)?;
+                out.push_str(if self.slots {
+                    "    (call $smap_insert)\n"
+                } else {
+                    "    (call $smap_insert_kv)\n"
+                });
+                Ok(Type::Bytes32)
+            }
+            other => bail!(
+                "unknown `noteset` method `{obj_name}.{other}()` \
+                 (supported: root, nextIndex, epoch, isValidRoot, isNullified, nullify, insert)"
+            ),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8812,7 +9543,7 @@ impl<'a> Codegen<'a> {
                         "    (local.set $l_{name} (call $i_wide_sext (local.get {val_loc}) (i32.const {n})))"
                     );
                 }
-                Type::Tag32 | Type::Bytes32 | Type::ContractRef(_) => {
+                Type::Tag32 | Type::Bytes32 | Type::Timer | Type::ContractRef(_) => {
                     let _ = writeln!(
                         out,
                         "    (local.set $l_{name} (call $b32_rev (local.get {val_loc})))"
@@ -8954,6 +9685,7 @@ impl<'a> Codegen<'a> {
                         }
                         Type::Tag32
                         | Type::Bytes32
+                        | Type::Timer
                         | Type::ContractRef(_)
                         | Type::FixedBytes(9..=31) => {
                             let _ = writeln!(out, "    (call $b32_rev (local.get $l_{name}))");
@@ -10025,6 +10757,7 @@ fn parse_abi_decode_type_expr(expr: &Expr) -> Result<Vec<Type>> {
             "bool" => Ok(Type::Bool),
             "bytes4" => Ok(Type::Bytes4),
             "bytes32" => Ok(Type::Bytes32),
+            "timer" => Ok(Type::Timer),
             "tag32" | "address" => Ok(Type::Tag32),
             "string" => Ok(Type::String),
             "bytes" => Ok(Type::Bytes),
@@ -10053,7 +10786,7 @@ fn fixed_elem_byte_width(ty: &Type) -> Result<usize> {
             Ok((*b / 8) as usize)
         }
         Type::Bytes4 => Ok(4),
-        Type::Tag32 | Type::Bytes32 | Type::ContractRef(_) => Ok(32),
+        Type::Tag32 | Type::Bytes32 | Type::Timer | Type::ContractRef(_) => Ok(32),
         Type::FixedBytes(n) => Ok(*n as usize),
         other => bail!("unsupported dynamic array element type {:?}", other),
     }
@@ -10122,7 +10855,7 @@ fn collect_stmt_locals(
             }
             Stmt::TupleAssign { targets, .. } => {
                 for t in targets {
-                    if let TupleTarget::Decl { ty, name } = t {
+                    if let TupleTarget::Decl { ty, name, .. } = t {
                         if locals.contains_key(name) {
                             bail!("duplicate local variable declaration `{name}`");
                         }
@@ -10259,6 +10992,9 @@ fn promote_binary_types(a: &Type, b: &Type) -> Result<Type> {
     if a == b {
         return Ok(a.clone());
     }
+    if matches!((a, b), (Type::Timer, Type::Bool) | (Type::Bool, Type::Timer)) {
+        return Ok(Type::Bool);
+    }
     if (a.is_signed() && matches!(b, Type::Uint(_)))
         || (b.is_signed() && matches!(a, Type::Uint(_)))
     {
@@ -10271,7 +11007,7 @@ fn promote_binary_types(a: &Type, b: &Type) -> Result<Type> {
     let fb_width = |t: &Type| -> Option<u8> {
         match t {
             Type::Bytes4 => Some(4),
-            Type::Bytes32 | Type::Tag32 | Type::ContractRef(_) => Some(32),
+            Type::Bytes32 | Type::Tag32 | Type::Timer | Type::ContractRef(_) => Some(32),
             Type::FixedBytes(n) => Some(*n),
             _ => None,
         }
@@ -10620,7 +11356,11 @@ fn collect_deferred_captures(
                     gas_limit,
                     guard,
                     body,
+                    target,
                 } => {
+                    if let Some(lv) = target {
+                        visit_lvalue(lv, outer, bound, captured);
+                    }
                     visit_expr(timestamp, outer, bound, captured);
                     if let Some(g) = gas_limit {
                         visit_expr(g, outer, bound, captured);
@@ -10725,6 +11465,7 @@ fn collect_deferred_captures(
             | Type::Int(_)
             | Type::Bytes4
             | Type::Bytes32
+            | Type::Timer
             | Type::FixedBytes(_)
             | Type::Tag32
             | Type::ContractRef(_)

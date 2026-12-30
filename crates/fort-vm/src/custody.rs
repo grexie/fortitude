@@ -32,16 +32,47 @@ fn copy_fuel(bytes: usize) -> u64 {
 }
 
 #[inline]
+fn missing_call_state() -> wasmtime::Error {
+    wasmtime::Error::new(HostTrapError::new(
+        HostTrapCode::HostError,
+        "missing ContractCallState",
+    ))
+}
+
+/// Propagates `fort_state::FatalStorageIoError` as a fatal `StorageIoError` aborting block execution,
+/// while preserving deterministic policy errors as guest-visible `Result::Err(String)` (`Grok SOLID-002`).
+#[inline]
+fn map_overlay_custody_err(e: anyhow::Error) -> wasmtime::Result<String> {
+    if let Some(io) = fort_state::find_fatal_storage_io_error(&e) {
+        return Err(wasmtime::Error::new(StorageIoError(io.0.clone())));
+    }
+    Ok(e.to_string())
+}
+
+/// Propagates `fort_state::FatalStorageIoError` as `StorageIoError` and maps non-IO overlay read
+/// failures to a deterministic typed `HostTrapError` (`Grok SOLID-002`).
+#[inline]
+fn map_overlay_read_trap(e: anyhow::Error) -> wasmtime::Error {
+    if let Some(io) = fort_state::find_fatal_storage_io_error(&e) {
+        return wasmtime::Error::new(StorageIoError(io.0.clone()));
+    }
+    wasmtime::Error::new(HostTrapError::new(
+        HostTrapCode::HostError,
+        "trap:custody-read",
+    ))
+}
+
+#[inline]
 fn guard_fixed_slice(
     store: &mut wasmtime::StoreContextMut<'_, WorkerState>,
     raw: &[u8],
-    label: &str,
+    _label: &str,
 ) -> wasmtime::Result<()> {
     if raw.len() > 64 {
         let _ = consume_host_fuel(store, copy_fuel(raw.len()));
-        return Err(wasmtime::Error::msg(format!(
-            "{label} length {} exceeds host fixed-argument cap (64 bytes)",
-            raw.len()
+        return Err(wasmtime::Error::new(HostTrapError::new(
+            HostTrapCode::SizeLimit,
+            "trap:custody-arg-size-limit",
         )));
     }
     Ok(())
@@ -257,12 +288,13 @@ fn ensure_v11(store: &wasmtime::StoreContextMut<'_, WorkerState>) -> wasmtime::R
     let v11 = store
         .data()
         .get_extension::<ContractCallState>()
-        .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?
+        .ok_or_else(missing_call_state)?
         .v11_fip115;
     if !v11 {
-        return Err(wasmtime::Error::msg(
+        return Err(wasmtime::Error::new(HostTrapError::new(
+            HostTrapCode::ProtocolVersionRequired,
             "FIP-115 custody requires protocol version >= 11",
-        ));
+        )));
     }
     Ok(())
 }
@@ -280,10 +312,10 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             let st = store
                 .data_mut()
                 .get_extension_mut::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             match st.overlay.accept_custody() {
                 Ok(amt) => Ok((Ok(amt.to_le_bytes().to_vec()),)),
-                Err(e) => Ok((Err(e.to_string()),)),
+                Err(e) => Ok((Err(map_overlay_custody_err(e)?),)),
             }
         },
     )?;
@@ -297,11 +329,11 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             let st = store
                 .data()
                 .get_extension::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             let (total, reserved, free) = st
                 .overlay
                 .custody_balances()
-                .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+                .map_err(map_overlay_read_trap)?;
             Ok(((
                 total.to_le_bytes().to_vec(),
                 reserved.to_le_bytes().to_vec(),
@@ -338,13 +370,13 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             let st = store
                 .data_mut()
                 .get_extension_mut::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             match st.overlay.emit_from_free_custody(value, cm, enc) {
                 Ok(()) => {
                     st.overlay.advance_emit_seq();
                     Ok((Ok(cm.to_vec()),))
                 }
-                Err(e) => Ok((Err(e.to_string()),)),
+                Err(e) => Ok((Err(map_overlay_custody_err(e)?),)),
             }
         },
     )?;
@@ -363,10 +395,10 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             let st = store
                 .data_mut()
                 .get_extension_mut::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             match st.overlay.burn_custody(value) {
                 Ok(()) => Ok((Ok(()),)),
-                Err(e) => Ok((Err(e.to_string()),)),
+                Err(e) => Ok((Err(map_overlay_custody_err(e)?),)),
             }
         },
     )?;
@@ -408,14 +440,14 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             let st = store
                 .data_mut()
                 .get_extension_mut::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             let h = st.ctx.block_height;
             match st
                 .overlay
                 .reserve_bucket(bid, oid, ben, amt, acceptance_expiry, h)
             {
                 Ok(ep) => Ok((Ok(ep),)),
-                Err(e) => Ok((Err(e.to_string()),)),
+                Err(e) => Ok((Err(map_overlay_custody_err(e)?),)),
             }
         },
     )?;
@@ -433,12 +465,12 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             let st = store
                 .data()
                 .get_extension::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             let h = st.ctx.block_height;
             let info = st
                 .overlay
                 .get_bucket(&bid)
-                .map_err(|e| wasmtime::Error::msg(e.to_string()))?
+                .map_err(map_overlay_read_trap)?
                 .map(|b| WitBucketInfo {
                     bucket_id: b.bucket_id.to_vec(),
                     epoch: b.epoch,
@@ -475,14 +507,14 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             let st = store
                 .data_mut()
                 .get_extension_mut::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             let h = st.ctx.block_height;
             match st
                 .overlay
                 .resize_bucket(bid, amt, new_acceptance_expiry, h)
             {
                 Ok(()) => Ok((Ok(()),)),
-                Err(e) => Ok((Err(e.to_string()),)),
+                Err(e) => Ok((Err(map_overlay_custody_err(e)?),)),
             }
         },
     )?;
@@ -508,14 +540,14 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             let st = store
                 .data_mut()
                 .get_extension_mut::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             let h = st.ctx.block_height;
             match st
                 .overlay
                 .encumber_bucket(bid, add_enc, new_final_reclaim, h)
             {
                 Ok(()) => Ok((Ok(()),)),
-                Err(e) => Ok((Err(e.to_string()),)),
+                Err(e) => Ok((Err(map_overlay_custody_err(e)?),)),
             }
         },
     )?;
@@ -541,10 +573,10 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             let st = store
                 .data_mut()
                 .get_extension_mut::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             match st.overlay.unencumber_bucket(bid, sub_enc) {
                 Ok(()) => Ok((Ok(()),)),
-                Err(e) => Ok((Err(e.to_string()),)),
+                Err(e) => Ok((Err(map_overlay_custody_err(e)?),)),
             }
         },
     )?;
@@ -563,11 +595,11 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             let st = store
                 .data_mut()
                 .get_extension_mut::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             let h = st.ctx.block_height;
             match st.overlay.expire_encumbrance(bid, h) {
                 Ok(cleared) => Ok((Ok(cleared.to_le_bytes().to_vec()),)),
-                Err(e) => Ok((Err(e.to_string()),)),
+                Err(e) => Ok((Err(map_overlay_custody_err(e)?),)),
             }
         },
     )?;
@@ -615,7 +647,7 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             let st = store
                 .data_mut()
                 .get_extension_mut::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             match st
                 .overlay
                 .payout_from_bucket(bid, value, from_enc, cm, enc)
@@ -624,7 +656,7 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
                     st.overlay.advance_emit_seq();
                     Ok((Ok(cm.to_vec()),))
                 }
-                Err(e) => Ok((Err(e.to_string()),)),
+                Err(e) => Ok((Err(map_overlay_custody_err(e)?),)),
             }
         },
     )?;
@@ -670,7 +702,7 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
                 let st = store
                     .data()
                     .get_extension::<ContractCallState>()
-                    .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                    .ok_or_else(missing_call_state)?;
                 (st.ctx.tx_hash, st.ctx.contract_address, st.overlay.peek_emit_seq())
             };
             let (cm, enc) = match build_deterministic_push_note(
@@ -688,7 +720,7 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             let st = store
                 .data_mut()
                 .get_extension_mut::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             match st
                 .overlay
                 .payout_from_bucket(bid, value, from_enc, cm, enc)
@@ -697,7 +729,7 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
                     st.overlay.advance_emit_seq();
                     Ok((Ok(cm.to_vec()),))
                 }
-                Err(e) => Ok((Err(e.to_string()),)),
+                Err(e) => Ok((Err(map_overlay_custody_err(e)?),)),
             }
         },
     )?;
@@ -728,10 +760,10 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             let st = store
                 .data_mut()
                 .get_extension_mut::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             match st.overlay.burn_from_bucket(bid, value, from_enc) {
                 Ok(()) => Ok((Ok(()),)),
-                Err(e) => Ok((Err(e.to_string()),)),
+                Err(e) => Ok((Err(map_overlay_custody_err(e)?),)),
             }
         },
     )?;
@@ -757,10 +789,10 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             let st = store
                 .data_mut()
                 .get_extension_mut::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             match st.overlay.release_bucket_to_free(bid, value) {
                 Ok(()) => Ok((Ok(()),)),
-                Err(e) => Ok((Err(e.to_string()),)),
+                Err(e) => Ok((Err(map_overlay_custody_err(e)?),)),
             }
         },
     )?;
@@ -784,9 +816,9 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
                     &mut store,
                     FUEL_CUSTODY_REBALANCE_BASE.saturating_add(copy_fuel(extra_bytes)),
                 )?;
-                return Err(wasmtime::Error::msg(format!(
-                    "rebalance-buckets-batch op count {} exceeds MAX_REBALANCE_OPS ({MAX_REBALANCE_OPS})",
-                    ops.len()
+                return Err(wasmtime::Error::new(HostTrapError::new(
+                    HostTrapCode::SizeLimit,
+                    "trap:rebalance-ops-limit",
                 )));
             }
             for op in &ops {
@@ -816,11 +848,11 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             let st = store
                 .data_mut()
                 .get_extension_mut::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             let h = st.ctx.block_height;
             match st.overlay.rebalance_buckets_batch(&parsed, h) {
                 Ok(()) => Ok((Ok(()),)),
-                Err(e) => Ok((Err(e.to_string()),)),
+                Err(e) => Ok((Err(map_overlay_custody_err(e)?),)),
             }
         },
     )?;
@@ -839,10 +871,10 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             let st = store
                 .data_mut()
                 .get_extension_mut::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             match st.overlay.close_bucket(bid) {
                 Ok(()) => Ok((Ok(()),)),
-                Err(e) => Ok((Err(e.to_string()),)),
+                Err(e) => Ok((Err(map_overlay_custody_err(e)?),)),
             }
         },
     )?;
@@ -884,14 +916,14 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             let st = store
                 .data_mut()
                 .get_extension_mut::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             let h = st.ctx.block_height;
             match st
                 .overlay
                 .recycle_bucket(bid, oid, ben, amt, acceptance_expiry, h)
             {
                 Ok(ep) => Ok((Ok(ep),)),
-                Err(e) => Ok((Err(e.to_string()),)),
+                Err(e) => Ok((Err(map_overlay_custody_err(e)?),)),
             }
         },
     )?;
@@ -994,12 +1026,13 @@ fn ensure_v13(store: &wasmtime::StoreContextMut<'_, WorkerState>) -> wasmtime::R
     let v13 = store
         .data()
         .get_extension::<ContractCallState>()
-        .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?
+        .ok_or_else(missing_call_state)?
         .v13_l3_composability;
     if !v13 {
-        return Err(wasmtime::Error::msg(
+        return Err(wasmtime::Error::new(HostTrapError::new(
+            HostTrapCode::ProtocolVersionRequired,
             "FIP-115 Mode B custody-notes requires protocol version >= 13",
-        ));
+        )));
     }
     Ok(())
 }
@@ -1051,7 +1084,7 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
             let st = store
                 .data_mut()
                 .get_extension_mut::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             let Some(val_cm) = st.overlay.attached_custody_val_cm() else {
                 return Ok((Err(
                     "no hidden Mode B attached_value_commitment on this frame".to_string(),
@@ -1067,7 +1100,7 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
             let h = st.ctx.block_height;
             match st.overlay.accept_custody_note(note_cm, h) {
                 Ok(rec) => Ok((Ok(rec.note_cm.to_vec()),)),
-                Err(e) => Ok((Err(e.to_string()),)),
+                Err(e) => Ok((Err(map_overlay_custody_err(e)?),)),
             }
         },
     )?;
@@ -1085,11 +1118,11 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
             let st = store
                 .data()
                 .get_extension::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             let rec = st
                 .overlay
                 .get_custody_note(&note_cm)
-                .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+                .map_err(map_overlay_read_trap)?;
             Ok((rec.map(|r| WitCustodyNoteInfo {
                 note_cm: r.note_cm.to_vec(),
                 val_cm: r.val_cm.to_vec(),
@@ -1136,10 +1169,9 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                 .saturating_add(copy_fuel(total_arg_bytes));
             consume_host_fuel(&mut store, fuel)?;
             if stark_proof.len() > MAX_CUSTODY_TRANSFORM_PROOF_BYTES {
-                return Err(wasmtime::Error::msg(format!(
-                    "transform-custody-notes proof {} exceeds limit {}",
-                    stark_proof.len(),
-                    MAX_CUSTODY_TRANSFORM_PROOF_BYTES
+                return Err(wasmtime::Error::new(HostTrapError::new(
+                    HostTrapCode::SizeLimit,
+                    "trap:custody-transform-proof-limit",
                 )));
             }
             if in_note_cms_raw.len() > 2 || out_val_cms_raw.len() > 2 || out_user_notes_raw.len() > 2
@@ -1316,7 +1348,7 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
             let st = store
                 .data_mut()
                 .get_extension_mut::<ContractCallState>()
-                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                .ok_or_else(missing_call_state)?;
             match st.overlay.apply_custody_note_transform(
                 &in_cms,
                 consume_attached,
@@ -1325,7 +1357,7 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                 burn_amount,
             ) {
                 Ok(()) => Ok((Ok(out_note_cms.into_iter().map(|c| c.to_vec()).collect()),)),
-                Err(e) => Ok((Err(e.to_string()),)),
+                Err(e) => Ok((Err(map_overlay_custody_err(e)?),)),
             }
         },
     )?;
@@ -1351,7 +1383,7 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                     let st = store
                         .data()
                         .get_extension::<ContractCallState>()
-                        .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                        .ok_or_else(missing_call_state)?;
                     (
                         st.delegate_depth,
                         st.ctx.clone(),
@@ -1415,7 +1447,7 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                     let st = store
                         .data_mut()
                         .get_extension_mut::<ContractCallState>()
-                        .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                        .ok_or_else(missing_call_state)?;
                     if !st.overlay.access_scope().allows_call(&target_addr) {
                         return Ok((Err(
                             "forward-custody-note target not declared in restricted AccessScope"
@@ -1462,7 +1494,7 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                         Ok(r) => r,
                         Err(e) => {
                             st.overlay.rollback(cp);
-                            return Ok((Err(e.to_string()),));
+                            return Ok((Err(map_overlay_custody_err(e)?),));
                         }
                     };
                     (code_hash, code, rec.val_cm, cp)

@@ -106,6 +106,8 @@ pub struct ContractCallState {
     pub v13_l3_composability: bool,
     /// Whether Protocol V15 (`v0.8.7`: FTL2ST02 required, Mode B v2 ctx hash) is active.
     pub v15_features: bool,
+    /// Whether Protocol V16 (`v0.8.9`: FIP-117 inline gasLimit cap, MONETARY-008, CONSENSUS-010) is active.
+    pub v16_features: bool,
     /// Consensus chain ID bound into `verify-stark` (`ZK-010`), `chain-id()`, Mode B v2 (`ZK-005`), and `FORT103F` PoP.
     pub chain_id: u64,
     /// Consensus genesis hash bound into Mode B v2 (`ZK-005`) and `FORT103F` PoP (`MONETARY-008`).
@@ -804,7 +806,12 @@ impl HostExtension for FortHostExtension {
                             st.overlay.advance_emit_seq();
                             Ok((Ok(cm.to_vec()),))
                         }
-                        Err(e) => Ok((Err(e.to_string()),)),
+                        Err(e) => {
+                            if let Some(io) = fort_state::find_fatal_storage_io_error(&e) {
+                                return Err(wasmtime::Error::new(StorageIoError(io.0.clone())));
+                            }
+                            Ok((Err(e.to_string()),))
+                        }
                     }
                 },
             )?;
@@ -1830,7 +1837,12 @@ async fn exec_call_contract_host(
                 pop_verified,
             ) {
                 Ok(_) => Ok((Ok(Vec::new()),)),
-                Err(e) => Ok((Err(e.to_string()),)),
+                Err(e) => {
+                    if let Some(io) = fort_state::find_fatal_storage_io_error(&e) {
+                        return Err(wasmtime::Error::new(StorageIoError(io.0.clone())));
+                    }
+                    Ok((Err(e.to_string()),))
+                }
             };
         }
         if payload.starts_with(fort_state::FIP103_SPONSOR_RECLAIM_MAGIC) {
@@ -1860,7 +1872,52 @@ async fn exec_call_contract_host(
                 true,
             ) {
                 Ok(reclaimed) => Ok((Ok(fort_state::encode_fip103_reclaim_return(reclaimed).to_vec()),)),
-                Err(e) => Ok((Err(e.to_string()),)),
+                Err(e) => {
+                    if let Some(io) = fort_state::find_fatal_storage_io_error(&e) {
+                        return Err(wasmtime::Error::new(StorageIoError(io.0.clone())));
+                    }
+                    Ok((Err(e.to_string()),))
+                }
+            };
+        }
+        if payload.len() == 9 && payload.starts_with(b"FORT101V") {
+            if forwarded_value != 0 {
+                return Ok((Err(
+                    "FORT101V vesting pull must not attach value".to_string(),
+                ),));
+            }
+            let role = payload[8];
+            if !(1..=4).contains(&role) {
+                return Ok((Err(
+                    "FORT101V vesting pull restricted to DAO pool roles 1..=4".to_string(),
+                ),));
+            }
+            if !fort_state::treasury::is_monetary_policy_chain(chain_id)
+                || !fort_state::is_fip116_grants_dao_address(chain_id, &ctx.contract_address)
+            {
+                return Ok((Ok(0u128.to_le_bytes().to_vec()),));
+            }
+            consume_host_fuel(&mut store, fort_state::FUEL_CUSTODY_MUTATE)?;
+            let st = store
+                .data_mut()
+                .get_extension_mut::<ContractCallState>()
+                .ok_or_else(|| {
+                    wasmtime::Error::new(HostTrapError::new(
+                        HostTrapCode::HostError,
+                        "missing ContractCallState",
+                    ))
+                })?;
+            return match st
+                .overlay
+                .claim_fip101_dao_vesting(chain_id, role, ctx.block_timestamp)
+            {
+                Ok(claimed) => Ok((Ok(claimed.to_le_bytes().to_vec()),)),
+                Err(e) => {
+                    if let Some(io) = fort_state::find_fatal_storage_io_error(&e) {
+                        return Err(wasmtime::Error::new(StorageIoError(io.0.clone())));
+                    }
+                    Ok((Err(e.to_string()),))
+                }
             };
         }
         return Ok((Err("unknown L1 sponsor registry opcode".to_string()),));

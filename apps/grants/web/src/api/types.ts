@@ -87,8 +87,8 @@ export const MARANAIA_GENESIS_CONTRACTS: readonly GenesisPolicyContract[] = [
     roleLabel: "Role 2, Ring-Fenced",
     address: "fort1f6k6u80mzafr5fkpyvx4faav0vq6nvmhkuq93cygswhw4wg9wt5sm7l6cl",
     standard: "FIP-101",
-    allocationLabel: "5,000,000 FORT (5%)",
-    scheduleLabel: "20-Yr Linear, 500K Genesis, 225K/yr",
+    allocationLabel: "6,000,000 FORT (6%)",
+    scheduleLabel: "20-Yr Linear, 600K Genesis, 270K/yr",
     supplyKey: "communityEmitted",
   },
   {
@@ -97,8 +97,8 @@ export const MARANAIA_GENESIS_CONTRACTS: readonly GenesisPolicyContract[] = [
     roleLabel: "Role 3, Ring-Fenced",
     address: "fort1z9y57ydhdjf4gh3gpk4eac0uq0a2rh7r9dmhhzjxr02r6gjwk8gqngqw78",
     standard: "FIP-101",
-    allocationLabel: "5,000,000 FORT (5%)",
-    scheduleLabel: "20-Yr Linear, 500K Genesis, 225K/yr",
+    allocationLabel: "7,000,000 FORT (7%)",
+    scheduleLabel: "20-Yr Linear, 700K Genesis, 315K/yr",
     supplyKey: "securityEmitted",
   },
   {
@@ -107,8 +107,8 @@ export const MARANAIA_GENESIS_CONTRACTS: readonly GenesisPolicyContract[] = [
     roleLabel: "Role 4, Non-Extractable",
     address: "fort194f9z8dhxhse8qywg355cxfztdcnxqqr5lu9dpdl9nudffn4t9ns7zhdg8",
     standard: "FIP-101 / 103",
-    allocationLabel: "5,000,000 FORT (5%)",
-    scheduleLabel: "20-Yr Linear, 500K Genesis, 225K/yr",
+    allocationLabel: "2,000,000 FORT (2%)",
+    scheduleLabel: "20-Yr Linear, 200K Genesis, 90K/yr",
     supplyKey: "sponsoredEmitted",
   },
   {
@@ -139,8 +139,14 @@ export interface PoolMeta {
   description: string;
   accent: string;
   vestingAddress4314: string;
+  vestingAddress4134: string;
   nonExtractable?: boolean;
 }
+
+export const GREXIE_VESTING_ADDRESS: Record<NetworkId, string> = {
+  4314: "fort16hq2jdgx8yuxwe73ru0wsan0p3k2g6vfmv025rpp8cafdrpvddjqq2m5vx",
+  4134: "fort1ws36qfsnf78605j2g70kwqxrsy7868j9tkzm094l449f8yacvfeszalr78",
+};
 
 export const DAO_POOLS: readonly PoolMeta[] = [
   {
@@ -158,54 +164,58 @@ export const DAO_POOLS: readonly PoolMeta[] = [
       "Core tooling, SDKs, Forlica/ZK libraries, wallets, indexers, and open-source infrastructure.",
     accent: "#4E2A9E",
     vestingAddress4314: "fort139vp02lu2tqs500pp4z4u370rkf009u8ep07nnez785r0hjzpzwqjuggce",
+    vestingAddress4134: "fort137tlhw0lxxzszpd5m9ct4waxd5xg542k89h45elq2wjdtacdnfds2a7te6",
   },
   {
     id: 2,
     key: "community_adoption",
     name: "Community Adoption",
     shortName: "Community",
-    capFort: 5_000_000,
-    sharePct: 5,
-    genesisUnlockFort: 500_000,
-    annualVestingFort: 225_000,
-    monthlyVestingFort: 18_750,
+    capFort: 6_000_000,
+    sharePct: 6,
+    genesisUnlockFort: 600_000,
+    annualVestingFort: 270_000,
+    monthlyVestingFort: 22_500,
     vestingYears: 20,
     description:
       "Developer education, documentation, regional communities, and ecosystem growth grants.",
     accent: "#7C3AED",
     vestingAddress4314: "fort1f6k6u80mzafr5fkpyvx4faav0vq6nvmhkuq93cygswhw4wg9wt5sm7l6cl",
+    vestingAddress4134: "fort1gtm5mafsy52xtyfvcny5rvp0k89xkcrcae6qdn79vksdvktgwy8q8gzusd",
   },
   {
     id: 3,
     key: "security_research",
     name: "Security, Audits & Bug Bounties",
     shortName: "Security",
-    capFort: 5_000_000,
-    sharePct: 5,
-    genesisUnlockFort: 500_000,
-    annualVestingFort: 225_000,
-    monthlyVestingFort: 18_750,
+    capFort: 7_000_000,
+    sharePct: 7,
+    genesisUnlockFort: 700_000,
+    annualVestingFort: 315_000,
+    monthlyVestingFort: 26_250,
     vestingYears: 20,
     description:
       "Independent PQ/STARK/consensus audits, formal verification, storage-proof research, and bug bounties.",
     accent: "#D97706",
     vestingAddress4314: "fort1z9y57ydhdjf4gh3gpk4eac0uq0a2rh7r9dmhhzjxr02r6gjwk8gqngqw78",
+    vestingAddress4134: "fort1ld4qq80kaw3swpajwh3rm3evs0pgkqt4gpnaa62zep88sq6htalqtrqvtc",
   },
   {
     id: 4,
     key: "sponsored_transactions",
     name: "Sponsored Transaction Pool",
     shortName: "Sponsored Tx",
-    capFort: 5_000_000,
-    sharePct: 5,
-    genesisUnlockFort: 500_000,
-    annualVestingFort: 225_000,
-    monthlyVestingFort: 18_750,
+    capFort: 2_000_000,
+    sharePct: 2,
+    genesisUnlockFort: 200_000,
+    annualVestingFort: 90_000,
+    monthlyVestingFort: 7_500,
     vestingYears: 20,
     description:
       "DAO-Approved Smart Contract Sponsorship Registry (FIP-103) allocated strictly from already-vested funds; non-extractable fee subsidy.",
     accent: "#198754",
     vestingAddress4314: "fort194f9z8dhxhse8qywg355cxfztdcnxqqr5lu9dpdl9nudffn4t9ns7zhdg8",
+    vestingAddress4134: "fort15yesn88vdnf46tszddvdr3f0naxp8c9dshag03ndt60j2x397jyqltuxp6",
     nonExtractable: true,
   },
 ] as const;
@@ -222,7 +232,14 @@ export const PROPOSAL_STATUS = {
 
 export interface PoolAccounting {
   poolId: PoolId;
+  /** Effective available vested balance (`inContractAvailable + unclaimedVesting`), auto-claimed transparently on proposal processing. */
   available: bigint;
+  /** Portion already transferred into FortitudeGrantsDAO FIP-115 custody. */
+  inContractAvailable: bigint;
+  /** Portion already linearly vested in the pool's FIP-101 vesting contract awaiting transparent auto-claim. */
+  unclaimedVesting: bigint;
+  /** Cumulative vested total for this pool (`available + allocated + claimed`). */
+  totalVested: bigint;
   allocated: bigint;
   claimed: bigint;
   quarterlyCap: bigint;
@@ -351,5 +368,6 @@ export interface DaoStateSnapshot {
   participants: ParticipantRecord[];
   proposals: GrantProposal[];
   sponsoredContracts: SponsoredContractEntry[];
+  grexieUnclaimedVesting?: bigint;
   supplySnapshot?: SupplySnapshotData;
 }

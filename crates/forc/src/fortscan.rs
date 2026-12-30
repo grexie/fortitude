@@ -808,7 +808,7 @@ contract App {
         let src = r#"
 pragma forlica ^0.8.0;
 contract ShieldedVerifySample {
-    shielded external function prove(private bytes32 sk, bytes32 pk, bytes memory zkProof) returns (bool) {
+    function prove(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
         circuit {
             require(poseidon2(DOM_SPEND_PK, sk) == pk);
         }

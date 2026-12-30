@@ -122,7 +122,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
     uint128 public virtualAssetsOffset;
     bytes32 public stewardCommitment;
 
-    shielded mapping(bytes32 => uint128) private shareBalances;
+    noteset private shareBalances;
     mapping(bytes32 => uint128) public redeemClaimAssets;
     mapping(bytes32 => bool) private usedClaimCommitments;
     mapping(bytes32 => bool) private seenCommitments;
@@ -187,7 +187,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
     ///         - Enforces custodian backing (`stewardSk` -> `stewardCommitment`) and replay protection (`depositNf`).
     ///         - Enforces slippage bounds `minSharesOut <= sharesOut <= expected` so concurrent yield/deposits
     ///           do not front-run grief legitimate depositors.
-    shielded external function shieldedDeposit(
+    function shieldedDeposit(
         private bytes32 stewardSk,
         private bytes32 depositNonce,
         private bytes32 outMap0,
@@ -209,7 +209,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
-    ) returns (uint128) {
+    ) external shielded returns (uint128) {
         circuit {
             require(poseidon2(DOM_SPEND_PK, stewardSk) == stewardComm);
             require(poseidon2(DOM_FRC4634_DEPOSIT_NF, domainSep, stewardSk, assets, depositNonce) == depositNf);
@@ -252,7 +252,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
     }
 
     /// @notice Fully private 2-in / 2-out vault share transfer & shielded sub-map move.
-    shielded external function shieldedTransferShares(
+    function shieldedTransferShares(
         private bytes32 spendSk,
         private bool active1,
         private bytes32 map0,
@@ -282,7 +282,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             require_zero_if_inactive(active1, valIn1);
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
@@ -330,7 +330,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
     /// @notice Redeems `sharesToRedeem` owned shielded vault shares for underlying assets without
     ///         revealing the shareholder's wallet address, enforcing circuit-bound `minAssetsOut`
     ///         slippage protection (`Adv FRC-007`) and binding a strict 1-to-1 unique `claimCommitment`.
-    shielded external function shieldedRedeem(
+    function shieldedRedeem(
         private bytes32 spendSk,
         private bool active1,
         private bytes32 map0,
@@ -358,7 +358,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
-    ) returns (uint128) {
+    ) external shielded returns (uint128) {
         circuit {
             require_zero_if_inactive(active1, valIn1);
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
@@ -417,7 +417,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
     /// @notice Completes a redemption by proving knowledge of `claimSecret` matching `claimCommitment`,
     ///         nullifying `claimNf`, clearing `redeemClaimAssets[claimCommitment]`, and emitting the
     ///         encrypted settlement receipt without ever exposing the claimant's wallet address.
-    shielded external function shieldedClaimRedemption(
+    function shieldedClaimRedemption(
         private bytes32 claimSecret,
         private bytes32 claimNonce,
         bytes32 domainSep,
@@ -426,7 +426,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedPayout,
         bytes memory zkProof
-    ) returns (uint128) {
+    ) external shielded returns (uint128) {
         circuit {
             require(poseidon2(DOM_FRC4634_CLAIM, domainSep, claimSecret, claimNonce) == claimCommitment);
             require(poseidon2(DOM_FRC4634_CLAIM_NF, domainSep, claimSecret, claimCommitment) == claimNf);
@@ -445,7 +445,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
     }
 
     /// @notice Credits yield to the vault via replay-protected, domain-separated shielded steward proof.
-    shielded external function shieldedAccrueYield(
+    function shieldedAccrueYield(
         private bytes32 stewardSk,
         private bytes32 yieldNonce,
         bytes32 domainSep,
@@ -454,7 +454,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
         uint128 yieldAssets,
         bytes32 auxHash,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             require(poseidon2(DOM_SPEND_PK, stewardSk) == stewardComm);
             require(poseidon2(DOM_FRC4634_YIELD_NF, domainSep, stewardSk, yieldAssets, yieldNonce) == yieldNf);

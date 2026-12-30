@@ -1,4 +1,4 @@
-# Fortitude v0.8.8 Validator + Isolated Public RPC Stack
+# Fortitude v0.8.9 Validator + Isolated Public RPC Stack
 #
 # SECURITY (NETWORK-008):
 # - `fort-validator` loads ONLY `./validator.env` (chmod 0600, contains FORT_VALIDATOR_SEED_HEX).
@@ -7,7 +7,7 @@
 
 services:
   fort-validator:
-    image: ${FORT_IMAGE:-ghcr.io/grexie/fortitude:v0.8.8}
+    image: ${FORT_IMAGE:-ghcr.io/grexie/fortitude:v0.8.9}
     user: "65532:65532"
     read_only: true
     tmpfs:
@@ -57,7 +57,7 @@ services:
       start_period: 30s
 
   fort-rpc:
-    image: ${FORT_IMAGE:-ghcr.io/grexie/fortitude:v0.8.8}
+    image: ${FORT_IMAGE:-ghcr.io/grexie/fortitude:v0.8.9}
     user: "65532:65532"
     read_only: true
     tmpfs:

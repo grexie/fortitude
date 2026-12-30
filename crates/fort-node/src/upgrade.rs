@@ -21,7 +21,7 @@ pub const PROTOCOL_VERSION_V7_DRAFT_SPONSORED: u32 = 7;
 /// native KoalaBear + Poseidon2 STARKs, V7 word slots + 64 KiB deploy cap,
 /// FIP-114 Level 1 host ZK primitives, and FIP-1967 proxy `delegate-call`.
 pub const PROTOCOL_VERSION_V8_050_KOALA: u32 = 8;
-/// Protocol Version 9 activating `FIP-114` Level 2 programmable `shielded external`
+/// Protocol Version 9 activating `FIP-114` Level 2 programmable `external shielded`
 /// KoalaBear ZK-STARK circuits and proof-weight-metered verification (`v0.5.3`+, Chain `4314`).
 pub const PROTOCOL_VERSION_V9_FIP114_L2: u32 = 9;
 /// Protocol Version 10 (`v0.6.0`, Phase 1 of Option A Mainnet Path):
@@ -31,7 +31,7 @@ pub const PROTOCOL_VERSION_V9_FIP114_L2: u32 = 9;
 /// and on-chain `EquivocationEvidence` validator exclusion.
 pub const PROTOCOL_VERSION_V10_BFT: u32 = 10;
 /// Protocol Version 11 (`v0.7.0` target): FIP-101 KoalaBear genesis economics, FIP-104 `supply_root`,
-/// FIP-100/1559 fee reconciliation, and FIP-114 L2 `shielded mapping` ring-buffer rollover.
+/// FIP-100/1559 fee reconciliation, and FIP-114 L2 `noteset` ring-buffer rollover.
 pub const PROTOCOL_VERSION_V11_GENESIS_ECON: u32 = 11;
 /// Protocol Version 12 (`v0.7.1`): Creator/copier-only contract `init` (`FORTDEP1`, `pending_creator_init`),
 /// code-copy deployment from existing contract addresses (`FORTCLN1`), and factory `clone-contract` / `init-cloned`.
@@ -57,6 +57,13 @@ pub const PROTOCOL_VERSION_V14_083: u32 = 14;
 /// - Two-layer defer-context-only continuation opcode authorization with single-entry `FIP-1967` proxy passthrough
 /// - Exact `FIP-100`/`FIP-104` deferred escrow accounting (`SupplyStateExt.deferred_escrow_total`)
 pub const PROTOCOL_VERSION_V15_088: u32 = 15;
+/// Protocol Version 16 (`v0.8.9`, Audit Hardening):
+/// - Mandatory `fort:bft:vote:v3:` binding active `committee_root` and consensus `profile` (`DOCS-001`)
+/// - Mandatory genesis-bound `DoubleProposal`/`DoubleEnvelope` evidence and v2 proposal envelopes (`CONSENSUS-004`)
+/// - Mandatory `genesis_hash` binding on `SystemTx` (`CONSENSUS-006`)
+/// - Reject FIP-117 deferred scheduling inside FIP-103 sponsored txs & root-only custody nested defer (`MONETARY-008`)
+/// - FIP-117 bounded forward slot-overflow spill & non-refundable horizon/occupancy surcharges (`CONSENSUS-010`)
+pub const PROTOCOL_VERSION_V16_089: u32 = 16;
 /// Hardcoded earliest protocol version permitted once Protocol V13 has been achieved (`v0.8.0`).
 /// Historical pre-V13 blocks still replay under V1–V12, but once a chain reaches Protocol V13
 /// downgrading below V13 is unconditionally prohibited under any circumstances.
@@ -96,10 +103,21 @@ pub fn effective_quorum_threshold(chain_id: u64, protocol_version: u32, roster_l
     }
 }
 
-/// Canonical grace delay (`CONSENSUS-005`) added after signaling supermajority quorum is reached
-/// before a protocol upgrade takes effect (`>= MAX_CHAINED_PIPELINE_DEPTH + 1`), preventing
-/// in-flight pipelined blocks from racing an activation boundary.
+/// Canonical minimum grace delay (`CONSENSUS-005`) for local/devnet chains (`>= MAX_CHAINED_PIPELINE_DEPTH + 1`).
 pub const UPGRADE_ACTIVATION_GRACE_BLOCKS: u64 = 4;
+/// Operator reaction grace delay on Mainnet Chain `4134` (`1,800` blocks ≈ 1 full epoch / ~1 hour, `CONSENSUS-008`).
+pub const UPGRADE_ACTIVATION_GRACE_BLOCKS_MAINNET: u64 = 1_800;
+/// Operator reaction grace delay on Testnet Chain `4314` (`16` blocks, `CONSENSUS-008`).
+pub const UPGRADE_ACTIVATION_GRACE_BLOCKS_TESTNET: u64 = 16;
+
+/// Returns the deterministic upgrade activation grace delay (blocks) for `chain_id` (`CONSENSUS-008`).
+pub const fn upgrade_activation_grace_blocks_for_chain(chain_id: u64) -> u64 {
+    match chain_id {
+        fort_state::treasury::MAINNET_CHAIN_ID => UPGRADE_ACTIVATION_GRACE_BLOCKS_MAINNET,
+        crate::FINAL_TESTNET_CHAIN_ID => UPGRADE_ACTIVATION_GRACE_BLOCKS_TESTNET,
+        _ => UPGRADE_ACTIVATION_GRACE_BLOCKS,
+    }
+}
 
 pub const DEFAULT_MAX_TXS_PER_BLOCK: usize = 1024;
 
@@ -354,7 +372,7 @@ impl ProtocolParams {
         self.protocol_version >= PROTOCOL_VERSION_V8_050_KOALA
     }
 
-    /// True when `FIP-114` Level 2 programmable `shielded external` circuit verification is active (V9+).
+    /// True when `FIP-114` Level 2 programmable `external shielded` circuit verification is active (V9+).
     pub fn enable_fip114_level2(&self) -> bool {
         self.protocol_version >= PROTOCOL_VERSION_V9_FIP114_L2
     }
@@ -402,6 +420,38 @@ impl ProtocolParams {
     /// True when V15 (`v0.8.8`, `FIP-117`) native deferred execution is active.
     pub fn enable_deferred_execution(&self) -> bool {
         self.allow_deferred_execution || self.protocol_version >= PROTOCOL_VERSION_V15_088
+    }
+
+    /// True when V16 (`v0.8.9`) audit hardening rules are active (`DOCS-001`, `CONSENSUS-004`,
+    /// `CONSENSUS-006`, `MONETARY-008`, `CONSENSUS-010`).
+    pub fn enable_v16_audit_hardening(&self) -> bool {
+        self.protocol_version >= PROTOCOL_VERSION_V16_089
+    }
+
+    /// Canonical SHA3-256 consensus profile digest bound into `fort:bft:vote:v3:` votes (`FIP-109`, `DOCS-001`).
+    pub fn consensus_profile_digest(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(96);
+        buf.extend_from_slice(b"fort:bft:profile:v1:");
+        buf.extend_from_slice(&self.protocol_version.to_le_bytes());
+        buf.extend_from_slice(&self.max_tx_gas.to_le_bytes());
+        buf.extend_from_slice(&self.max_block_gas.to_le_bytes());
+        buf.extend_from_slice(&(self.max_txs_per_block as u64).to_le_bytes());
+        buf.extend_from_slice(&self.min_base_fee.to_le_bytes());
+        let flags: u16 = (self.require_stark_proofs as u16)
+            | ((self.shielded_only as u16) << 1)
+            | ((self.shielded_proposer_tips as u16) << 2)
+            | ((self.allow_fee_sponsorship as u16) << 3)
+            | ((self.fixed_resource_fees as u16) << 4)
+            | ((self.allow_fip115_custody as u16) << 5)
+            | ((self.allow_clone_and_creator_init as u16) << 6)
+            | ((self.allow_cross_contract_calls as u16) << 7)
+            | ((self.allow_fip115_mode_b as u16) << 8)
+            | ((self.allow_storage_consensus as u16) << 9)
+            | ((self.allow_weighted_bft_committee as u16) << 10)
+            | ((self.allow_multi_batch_seal as u16) << 11)
+            | ((self.allow_deferred_execution as u16) << 12);
+        buf.extend_from_slice(&flags.to_le_bytes());
+        sha3_256(&buf)
     }
 
     /// Consensus-governed maximum `KoalaBatchSeal` count per block for the active capacity tier
@@ -464,7 +514,7 @@ impl ProtocolParams {
     }
 
     /// Fortitude v0.5.3+ Protocol V9 parameters activating `FIP-114` Level 2 programmable
-    /// `shielded external` KoalaBear ZK-STARK verification and proof-weight-metered fees.
+    /// `external shielded` KoalaBear ZK-STARK verification and proof-weight-metered fees.
     pub fn v9_053_fip114_l2() -> Self {
         Self {
             protocol_version: PROTOCOL_VERSION_V9_FIP114_L2,
@@ -639,6 +689,14 @@ impl ProtocolParams {
         let mut p = Self::v14_083_batch_throughput();
         p.protocol_version = PROTOCOL_VERSION_V15_088;
         p.allow_deferred_execution = true;
+        p
+    }
+
+    /// Fortitude v0.8.9 Protocol V16 parameters activating v3 BFT vote binding, strict genesis-bound
+    /// equivocation & system transactions, and FIP-117 sponsorship/DoS hardening.
+    pub fn v16_089_hardened() -> Self {
+        let mut p = Self::v15_088_deferred();
+        p.protocol_version = PROTOCOL_VERSION_V16_089;
         p
     }
 }
@@ -898,7 +956,7 @@ impl ProtocolSchedule {
     /// Clean genesis schedule for Fortitude `v0.5.x` (Chain `4314` testnet / `4134` mainnet):
     /// - Activates Protocol V8 (`KoalaBear` + `Poseidon2`, V7 slots, `FIP-114` Level 1, `FIP-1967`,
     ///   64 KiB deploy cap) directly from height 1 with zero Chain `4080` baggage.
-    /// - Schedules Protocol V9 (`FIP-114` Level 2 programmable `shielded external` circuits &
+    /// - Schedules Protocol V9 (`FIP-114` Level 2 programmable `external shielded` circuits &
     ///   proof-weight verification metering) gated by 2/3 FIP-1 validator signaling (`activation_height = 10`)
     ///   so existing Chain `4314` blocks `1..=9` replay bit-for-bit under V8 and upgrade cleanly in place!
     pub fn v8_050_genesis() -> Self {
@@ -969,6 +1027,14 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.8.9-audit-hardening".into(),
+                    activation_height: 500,
+                    params: ProtocolParams::v16_089_hardened(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
@@ -1029,6 +1095,14 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.8.9-audit-hardening".into(),
+                    activation_height: 60,
+                    params: ProtocolParams::v16_089_hardened(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
@@ -1060,6 +1134,14 @@ impl ProtocolSchedule {
                     name: "fortitude-v0.8.8-deferred-execution".into(),
                     activation_height: 3,
                     params: ProtocolParams::v15_088_deferred(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
+                UpgradeActivation {
+                    name: "fortitude-v0.8.9-audit-hardening".into(),
+                    activation_height: 4,
+                    params: ProtocolParams::v16_089_hardened(),
                     quorum_num: 2,
                     quorum_den: 3,
                     require_signaling: true,
@@ -1100,18 +1182,54 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.8.9-audit-hardening".into(),
+                    activation_height: 1,
+                    params: ProtocolParams::v16_089_hardened(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
     }
 
-    /// Direct Protocol V15 (`v0.8.8`, `FIP-117` Native Deferred Execution) schedule active from height 1.
+    /// Direct Protocol V15 (`v0.8.8`, `FIP-117` Native Deferred Execution) schedule active from height 1,
+    /// with signaling-gated forward upgrade path to Protocol V16 (`v0.8.9`, `CONSENSUS-008`).
     pub fn v15_088_genesis() -> Self {
         let params = ProtocolParams::v15_088_deferred();
         Self {
             base: params.clone(),
+            upgrades: vec![
+                UpgradeActivation {
+                    name: "fortitude-v0.8.8-deferred-execution-genesis".into(),
+                    activation_height: 1,
+                    params,
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: false,
+                },
+                UpgradeActivation {
+                    name: "fortitude-v0.8.9-audit-hardening".into(),
+                    activation_height: 1,
+                    params: ProtocolParams::v16_089_hardened(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
+            ],
+            local_upgrade_signal: None,
+        }
+    }
+
+    /// Direct Protocol V16 (`v0.8.9`, Audit Hardening) schedule active from height 1.
+    pub fn v16_089_genesis() -> Self {
+        let params = ProtocolParams::v16_089_hardened();
+        Self {
+            base: params.clone(),
             upgrades: vec![UpgradeActivation {
-                name: "fortitude-v0.8.8-deferred-execution-genesis".into(),
+                name: "fortitude-v0.8.9-audit-hardening-genesis".into(),
                 activation_height: 1,
                 params,
                 quorum_num: 2,
@@ -1120,6 +1238,23 @@ impl ProtocolSchedule {
             }],
             local_upgrade_signal: None,
         }
+    }
+
+    /// Canonical SHA3-256 digest of this upgrade schedule (excluding `local_upgrade_signal`)
+    /// so peers can verify schedule agreement during handshake (`CONSENSUS-008`).
+    pub fn canonical_digest(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(64 + self.upgrades.len() * 48);
+        buf.extend_from_slice(b"fort:upgrade:schedule:v1:");
+        buf.extend_from_slice(&self.base.consensus_profile_digest());
+        buf.extend_from_slice(&(self.upgrades.len() as u32).to_le_bytes());
+        for u in &self.upgrades {
+            buf.extend_from_slice(&u.activation_height.to_le_bytes());
+            buf.extend_from_slice(&u.params.consensus_profile_digest());
+            buf.extend_from_slice(&u.quorum_num.to_le_bytes());
+            buf.extend_from_slice(&u.quorum_den.to_le_bytes());
+            buf.push(if u.require_signaling { 1 } else { 0 });
+        }
+        sha3_256(&buf)
     }
 
     /// Direct Protocol V9 schedule (`FIP-114` Level 2 active from height 1) for isolated tests/devnets.

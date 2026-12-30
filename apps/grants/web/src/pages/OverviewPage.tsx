@@ -113,6 +113,10 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
     (acc, id) => acc + snapshot.pools[id].available,
     0n
   );
+  const totalPoolUnclaimed = ([1, 2, 3, 4] as PoolId[]).reduce(
+    (acc, id) => acc + snapshot.pools[id].unclaimedVesting,
+    0n
+  );
   const totalPoolAlloc = ([1, 2, 3, 4] as PoolId[]).reduce(
     (acc, id) => acc + snapshot.pools[id].allocated,
     0n
@@ -121,7 +125,10 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
     (acc, id) => acc + snapshot.pools[id].claimed,
     0n
   );
-  const totalVestedDao = totalPoolAvail + totalPoolAlloc;
+  const totalVestedDao = ([1, 2, 3, 4] as PoolId[]).reduce(
+    (acc, id) => acc + snapshot.pools[id].totalVested,
+    0n
+  );
 
   const handleHeroSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -143,7 +150,7 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
   };
 
   const supply = snapshot.supplySnapshot;
-  // Vested circulating supply = actually vested treasury emissions minus burns (excludes unvested principal).
+  // Vested circulating supply = total actually vested treasury funds (released + claimable) minus burns.
   const vestedCirculating = supply
     ? (() => {
         const gross =
@@ -151,7 +158,9 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
           supply.communityEmitted +
           supply.securityEmitted +
           supply.sponsoredEmitted +
-          supply.grexieEmitted;
+          supply.grexieEmitted +
+          totalPoolUnclaimed +
+          (snapshot.grexieUnclaimedVesting ?? 0n);
         return gross > supply.totalBaseFeeBurned ? gross - supply.totalBaseFeeBurned : 0n;
       })()
     : null;
@@ -340,9 +349,9 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
           <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-[#ECECE7] dark:bg-[#22252E]">
             <div style={{ width: "60%" }} className="bg-[#111113] dark:bg-[#E4E4E7]" title="60% Permissionless Network Rewards (60M FORT)" />
             <div style={{ width: "15%" }} className="bg-[#4E2A9E]" title="15% Pool 1: Ecosystem Development (15M FORT, 20y)" />
-            <div style={{ width: "5%" }} className="bg-[#7C5AC2]" title="5% Pool 2: Community Adoption (5M FORT, 20y)" />
-            <div style={{ width: "5%" }} className="bg-[#B45309]" title="5% Pool 3: Security and Bug Bounties (5M FORT, 20y)" />
-            <div style={{ width: "5%" }} className="bg-[#157347]" title="5% Pool 4: Sponsored Transaction Pool (5M FORT, 20y)" />
+            <div style={{ width: "6%" }} className="bg-[#7C5AC2]" title="6% Pool 2: Community Adoption (6M FORT, 20y)" />
+            <div style={{ width: "7%" }} className="bg-[#B45309]" title="7% Pool 3: Security and Bug Bounties (7M FORT, 20y)" />
+            <div style={{ width: "2%" }} className="bg-[#157347]" title="2% Pool 4: Sponsored Transaction Pool (2M FORT, 20y)" />
             <div style={{ width: "10%" }} className="bg-[#A1A1AA] dark:bg-[#52525B]" title="10% Grexie Development Treasury (10M FORT, 10y)" />
           </div>
           <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[12px] text-[#52525B] dark:text-[#A1A1AA]">
@@ -356,15 +365,15 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full bg-[#7C5AC2]" />
-              <strong className="text-[#111113] dark:text-[#F4F4F5]">5%</strong> Community (5M, 20y)
+              <strong className="text-[#111113] dark:text-[#F4F4F5]">6%</strong> Community (6M, 20y)
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full bg-[#B45309]" />
-              <strong className="text-[#111113] dark:text-[#F4F4F5]">5%</strong> Security (5M, 20y)
+              <strong className="text-[#111113] dark:text-[#F4F4F5]">7%</strong> Security (7M, 20y)
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full bg-[#157347]" />
-              <strong className="text-[#111113] dark:text-[#F4F4F5]">5%</strong> Sponsored Tx (5M, 20y)
+              <strong className="text-[#111113] dark:text-[#F4F4F5]">2%</strong> Sponsored Tx (2M, 20y)
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full bg-[#A1A1AA] dark:bg-[#52525B]" />
@@ -426,7 +435,10 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
                     </div>
 
                     <div className="col-span-5 text-right">
-                      <div className="fs-badge-value tabular-nums">
+                      <div
+                        className="fs-badge-value tabular-nums"
+                        title={`In DAO custody: ${formatFort(acct.inContractAvailable, 2)} FORT · Auto-claimable on next proposal: ${formatFort(acct.unclaimedVesting, 2)} FORT`}
+                      >
                         {formatFort(acct.available, 2)} FORT
                       </div>
                       <div className="mt-1 text-[11.5px] text-[#71717A]">
@@ -477,7 +489,8 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
                     <strong className="font-mono text-[#111113] dark:text-[#F4F4F5]">
                       {formatFort(totalPoolAvail, 2)} FORT
                     </strong>{" "}
-                    is vested in on-chain FIP-115 custody ready for community grant applications.
+                    is vested and ready for community grant applications (unclaimed vesting is
+                    pulled automatically whenever a proposal is processed).
                     Connect Honeypot, register your <code className="font-mono">forts2:</code>{" "}
                     profile, and submit Proposal #1.
                   </p>
@@ -579,7 +592,19 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
                 <tbody>
                   {MARANAIA_GENESIS_CONTRACTS.map((c) => {
                     const liveVal =
-                      c.supplyKey && supply ? supply[c.supplyKey] : undefined;
+                      c.id === "pool1"
+                        ? snapshot.pools[1].totalVested
+                        : c.id === "pool2"
+                          ? snapshot.pools[2].totalVested
+                          : c.id === "pool3"
+                            ? snapshot.pools[3].totalVested
+                            : c.id === "pool4"
+                              ? snapshot.pools[4].totalVested
+                              : c.id === "grexie" && supply
+                                ? supply.grexieEmitted + (snapshot.grexieUnclaimedVesting ?? 0n)
+                                : c.supplyKey && supply
+                                  ? supply[c.supplyKey]
+                                  : undefined;
                     return (
                       <tr key={c.id}>
                         <td className="whitespace-nowrap">
@@ -651,53 +676,67 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
                 <tr>
                   <th>Milestone</th>
                   <th className="text-right">DAO Total (30M, 20y)</th>
-                  <th className="text-right">Pool 1 Ecosystem (15M)</th>
-                  <th className="text-right">Pools 2 / 3 / 4 Each (5M)</th>
-                  <th className="text-right">Grexie Treasury (10M, 10y)</th>
+                  <th className="text-right">Pool 1 (15M)</th>
+                  <th className="text-right">Pool 2 (6M)</th>
+                  <th className="text-right">Pool 3 (7M)</th>
+                  <th className="text-right">Pool 4 (2M)</th>
+                  <th className="text-right">Grexie (10M, 10y)</th>
                 </tr>
               </thead>
               <tbody className="font-mono tabular-nums">
                 <tr>
                   <td className="font-sans font-medium text-[#111113] dark:text-[#F4F4F5]">Genesis Unlock (10%)</td>
                   <td className="text-right font-semibold">3,000,000 FORT</td>
-                  <td className="text-right">1,500,000 FORT</td>
-                  <td className="text-right">500,000 FORT</td>
-                  <td className="text-right">1,000,000 FORT</td>
+                  <td className="text-right">1,500,000</td>
+                  <td className="text-right">600,000</td>
+                  <td className="text-right">700,000</td>
+                  <td className="text-right">200,000</td>
+                  <td className="text-right">1,000,000</td>
                 </tr>
                 <tr>
                   <td className="font-sans font-medium text-[#111113] dark:text-[#F4F4F5]">Annual Linear Accrual</td>
                   <td className="text-right font-semibold">1,350,000 / yr</td>
                   <td className="text-right">675,000 / yr</td>
-                  <td className="text-right">225,000 / yr</td>
+                  <td className="text-right">270,000 / yr</td>
+                  <td className="text-right">315,000 / yr</td>
+                  <td className="text-right">90,000 / yr</td>
                   <td className="text-right">900,000 / yr</td>
                 </tr>
                 <tr>
                   <td className="font-sans font-medium text-[#111113] dark:text-[#F4F4F5]">Monthly Equivalent</td>
                   <td className="text-right font-semibold">112,500 / mo</td>
                   <td className="text-right">56,250 / mo</td>
-                  <td className="text-right">18,750 / mo</td>
+                  <td className="text-right">22,500 / mo</td>
+                  <td className="text-right">26,250 / mo</td>
+                  <td className="text-right">7,500 / mo</td>
                   <td className="text-right">75,000 / mo</td>
                 </tr>
                 <tr>
                   <td className="font-sans font-medium text-[#111113] dark:text-[#F4F4F5]">Cumulative After 5 Years</td>
                   <td className="text-right font-semibold">9,750,000 FORT</td>
-                  <td className="text-right">4,875,000 FORT</td>
-                  <td className="text-right">1,625,000 FORT</td>
-                  <td className="text-right">5,500,000 FORT</td>
+                  <td className="text-right">4,875,000</td>
+                  <td className="text-right">1,950,000</td>
+                  <td className="text-right">2,275,000</td>
+                  <td className="text-right">650,000</td>
+                  <td className="text-right">5,500,000</td>
                 </tr>
                 <tr>
                   <td className="font-sans font-medium text-[#111113] dark:text-[#F4F4F5]">Cumulative After 10 Years</td>
                   <td className="text-right font-semibold">16,500,000 FORT</td>
-                  <td className="text-right">8,250,000 FORT</td>
-                  <td className="text-right">2,750,000 FORT</td>
-                  <td className="text-right text-[#157347] dark:text-[#6EE7B7]">10,000,000 FORT</td>
+                  <td className="text-right">8,250,000</td>
+                  <td className="text-right">3,300,000</td>
+                  <td className="text-right">3,850,000</td>
+                  <td className="text-right">1,100,000</td>
+                  <td className="text-right text-[#157347] dark:text-[#6EE7B7]">10,000,000</td>
                 </tr>
                 <tr>
                   <td className="font-sans font-medium text-[#111113] dark:text-[#F4F4F5]">Cumulative After 20 Years</td>
                   <td className="text-right font-semibold text-[#157347] dark:text-[#6EE7B7]">30,000,000 FORT</td>
-                  <td className="text-right">15,000,000 FORT</td>
-                  <td className="text-right">5,000,000 FORT</td>
-                  <td className="text-right">10,000,000 FORT</td>
+                  <td className="text-right">15,000,000</td>
+                  <td className="text-right">6,000,000</td>
+                  <td className="text-right">7,000,000</td>
+                  <td className="text-right">2,000,000</td>
+                  <td className="text-right">10,000,000</td>
                 </tr>
               </tbody>
             </table>

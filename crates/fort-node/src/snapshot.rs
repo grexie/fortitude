@@ -1584,9 +1584,11 @@ pub fn verify_streaming_snapshot_manifest_for_node(
 }
 
 /// Hydrates a `SqliteStateProvider` node atomically from a quorum-verified streaming `FORTSS02`
-/// snapshot (`STORAGE-005`, `STORAGE-010`): verifies weighted committee quorum on the manifest FIRST,
-/// verifies every chunk's SHA3-256 & byte-length cap into `VerifiedSnapshotChunkCache` BEFORE caching,
-/// and commits state + `last_bft_qc_statement_hash` in ONE atomic SQLite transaction!
+/// snapshot (`STORAGE-003`, `STORAGE-005`, `STORAGE-010`): verifies weighted committee quorum on
+/// the manifest FIRST, then streams each verified chunk directly to an ephemeral staging directory
+/// on disk (validating SHA3-256 & byte-length cap per chunk BEFORE writing so RAM usage stays O(1)
+/// chunk regardless of snapshot size!) and commits state + `last_bft_qc_statement_hash` in ONE
+/// atomic SQLite transaction!
 pub fn hydrate_node_from_verified_streaming_fortss02<F>(
     node: &FortNode,
     sqlite: &fort_state::SqliteStateProvider,
@@ -1601,31 +1603,77 @@ where
 {
     verify_streaming_snapshot_manifest_for_node(node, manifest, committee, attestations)?;
     let excluded = node.excluded_validators();
-    let mut cache = fort_state::VerifiedSnapshotChunkCache::from_verified_quorum(
-        manifest.clone(),
-        attestations,
-        committee,
-        &excluded,
-    )?;
+    fort_state::verify_manifest_quorum_weighted(manifest, attestations, committee, &excluded)?;
+
+    // STORAGE-003: Stream verified chunks to a unique temporary staging directory on disk instead
+    // of buffering every chunk into an unbounded in-memory `BTreeMap`!
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let uniq = format!(
+        "fort-fortss02-stream-{}-{}-{}",
+        manifest.height,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let stage_dir = std::env::temp_dir().join(uniq);
+    std::fs::create_dir_all(&stage_dir)?;
+    let _dir_guard = TempDirGuard(stage_dir.clone());
+
     for (idx, desc) in manifest.chunks.iter().enumerate() {
         let bytes = fetch_chunk(idx, desc)?;
-        cache.put_verified_chunk(idx, bytes)?;
+        ensure!(
+            bytes.len() as u64 == desc.byte_len
+                && bytes.len() <= fort_state::MAX_STREAM_CHUNK_BYTES,
+            "STORAGE-003: FORTSS02 chunk {idx} length {} violates descriptor ({}) or hard cap",
+            bytes.len(),
+            desc.byte_len
+        );
+        ensure!(
+            sha3_256(&bytes) == desc.sha3_256,
+            "STORAGE-003: FORTSS02 chunk {idx} SHA3-256 mismatch"
+        );
+        let chunk_path = stage_dir.join(format!("chunk-{idx:08}.bin"));
+        std::fs::write(&chunk_path, &bytes)?;
     }
-    let hydrated_qc_stmt_hash = checkpoint_for_qc.and_then(|ckpt| {
-        if ckpt.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V10_BFT && ckpt.height > 0 {
-            Some(crate::bft::QuorumCertificate::statement_hash_from_checkpoint(ckpt))
-        } else {
-            None
+    let hydrated_qc_stmt_hash = match checkpoint_for_qc {
+        Some(ckpt) => {
+            let ckpt_authorized = committee
+                .iter()
+                .any(|m| m.address == ckpt.validator && m.pubkey == ckpt.pubkey && m.weight > 0)
+                && !excluded.contains(&ckpt.validator);
+            ensure!(
+                ckpt_authorized
+                    && ckpt.chain_id == node.chain_id()
+                    && ckpt.genesis_hash == node.genesis_hash()
+                    && ckpt.height == manifest.height
+                    && ckpt.block_hash == manifest.block_hash
+                    && ckpt.manifest_hash == manifest.state_manifest_hash
+                    && ckpt.roots == manifest.roots
+                    && ckpt.verify(node.chain_id(), node.genesis_hash()),
+                "STORAGE-003: FORTSS02 checkpoint_for_qc failed authenticity, committee signer, or manifest binding check"
+            );
+            if ckpt.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V10_BFT && ckpt.height > 0 {
+                Some(crate::bft::QuorumCertificate::statement_hash_from_checkpoint(ckpt))
+            } else {
+                None
+            }
         }
-    });
+        None => None,
+    };
     sqlite.import_snapshot_streaming_verified_with_qc_hash(
         manifest,
         hydrated_qc_stmt_hash,
         |idx, _desc| {
-            cache
-                .get_chunk(idx)
-                .map(|b| b.to_vec())
-                .ok_or_else(|| anyhow!("missing verified chunk {idx} from cache"))
+            let chunk_path = stage_dir.join(format!("chunk-{idx:08}.bin"));
+            std::fs::read(&chunk_path)
+                .map_err(|e| anyhow!("missing staged FORTSS02 chunk {idx} on disk: {e}"))
         },
     )
 }

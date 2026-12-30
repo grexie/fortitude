@@ -68,7 +68,7 @@ pub fn check_upgrade_layout(old: &[Field], new: &[Field]) -> Vec<LayoutConflict>
     }
     if let Some(last_old) = old.last() {
         // `[FORC-L01]` / `[COMP-M08]` Account for full byte span of `last_old` (including
-        // multi-slot `shielded mapping` = 9 slots, or scalar byte width) so appended fields
+        // multi-slot `noteset` = 9 slots, or scalar byte width) so appended fields
         // cannot overlap previously occupied bytes.
         let mut prev_pos = field_end_pos(last_old);
         for extra in new.iter().skip(old.len()) {
@@ -89,7 +89,7 @@ pub fn check_upgrade_layout(old: &[Field], new: &[Field]) -> Vec<LayoutConflict>
 }
 
 fn field_end_pos(f: &Field) -> (u64, usize) {
-    if f.ty.starts_with("shielded mapping") {
+    if f.ty == "noteset" {
         return (f.slot.saturating_add(8), 31);
     }
     let byte_len: usize = match f.ty.as_str() {
@@ -133,8 +133,8 @@ pub fn words(contract: &ContractDecl) -> Result<Vec<Field>> {
             "duplicate state variable {}",
             sv.name
         );
-        if sv.is_shielded {
-            // `shielded mapping` reserves 9 full 32-byte slots (`v0.7.0` 64-root ring-buffer + epoch rollover):
+        if sv.is_noteset() {
+            // `noteset` reserves 9 full 32-byte slots (`v0.7.0` 64-root ring-buffer + epoch rollover):
             //   base + 0: root (bytes32)
             //   base + 1: nextIndex (uint64, 0..=2^20 within active epoch)
             //   base + 2: ringValidCount (mapping bytes32 => uint64, O(1) refcount for 64-root ring)
@@ -152,7 +152,7 @@ pub fn words(contract: &ContractDecl) -> Result<Vec<Field>> {
                 name: sv.name.clone(),
                 slot,
                 offset: 0,
-                ty: format!("shielded {}", sv.ty.canonical_fip4()),
+                ty: "noteset".into(),
             });
             slot += 9;
             continue;
@@ -200,7 +200,7 @@ pub(super) fn width(ty: &Type) -> Result<usize> {
         Type::FixedBytes(n) if (1..=8).contains(n) => *n as usize,
         Type::FixedBytes(n) if (9..=32).contains(n) => 32,
         Type::Bool => 1,
-        Type::Bytes32 | Type::Tag32 | Type::ContractRef(_) => 32,
+        Type::Bytes32 | Type::Tag32 | Type::Timer | Type::ContractRef(_) => 32,
         _ => bail!("unsupported slot field or mapping key: {:?}", ty),
     })
 }

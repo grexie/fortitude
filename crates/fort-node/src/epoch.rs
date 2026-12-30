@@ -193,9 +193,21 @@ impl EpochConsensusState {
 
     /// Returns verified active sector counts per `provider_id` (`Active` sectors only; faulty/terminated = 0).
     pub fn active_sector_counts_by_provider(&self) -> BTreeMap<[u8; 32], u64> {
+        self.warmed_active_sector_counts_by_provider(self.last_settled_epoch, 0)
+    }
+
+    /// Returns verified active sector counts per `provider_id` restricted to sectors that have
+    /// completed at least `min_warmup_epochs` settled epochs since activation (`CONSENSUS-003`, `FIP-109`).
+    pub fn warmed_active_sector_counts_by_provider(
+        &self,
+        current_epoch: u64,
+        min_warmup_epochs: u64,
+    ) -> BTreeMap<[u8; 32], u64> {
         let mut counts = BTreeMap::new();
         for sec in self.sectors.values() {
-            if sec.status == SectorPostStatus::Active {
+            if sec.status == SectorPostStatus::Active
+                && current_epoch.saturating_sub(sec.activated_epoch) >= min_warmup_epochs
+            {
                 if let Some(p) = self.providers.get(&hex::encode(sec.provider_id)) {
                     if !p.equivocated {
                         *counts.entry(sec.provider_id).or_insert(0) += 1;

@@ -11,8 +11,9 @@ use crate::{
 };
 use fort_state::{
     ScheduleDeferredError, TxOverlay, DEFAULT_DEFERRED_GAS_LIMIT, DEFERRED_SCHEDULE_OVERHEAD_FUEL,
-    FUEL_DEFERRED_ENTER_OPCODE, FUEL_DEFERRED_IN_CONTEXT, MAX_DEFERRED_GAS_LIMIT,
-    MAX_DEFERRED_INLINE_DEPTH, MAX_DEFERRED_PARAMS_BYTES, MIN_DEFERRED_GAS_LIMIT,
+    FUEL_DEFERRED_CANCEL, FUEL_DEFERRED_ENTER_OPCODE, FUEL_DEFERRED_IN_CONTEXT,
+    FUEL_DEFERRED_IS_PENDING, MAX_DEFERRED_GAS_LIMIT, MAX_DEFERRED_INLINE_DEPTH,
+    MAX_DEFERRED_PARAMS_BYTES, MIN_DEFERRED_GAS_LIMIT,
 };
 use solid_core::{consume_host_fuel, WorkerState};
 use wasmtime::component::Linker;
@@ -105,6 +106,88 @@ pub fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
         },
     )?;
 
+    // `cancel-deferred: func(defer-id: list<u8>) -> result<bool, string>`
+    inst.func_wrap(
+        "cancel-deferred",
+        |mut store, (defer_id_bytes,): (Vec<u8>,)| -> wasmtime::Result<(Result<bool, String>,)> {
+            consume_host_fuel(
+                &mut store,
+                FUEL_DEFERRED_CANCEL.saturating_add(host_copy_fuel(defer_id_bytes.len())),
+            )?;
+            let st = store
+                .data_mut()
+                .get_extension_mut::<ContractCallState>()
+                .ok_or_else(|| {
+                    wasmtime::Error::new(HostTrapError::new(
+                        HostTrapCode::HostError,
+                        "missing ContractCallState",
+                    ))
+                })?;
+            if !st.v15_features {
+                return Err(wasmtime::Error::new(HostTrapError::new(
+                    HostTrapCode::ProtocolVersionRequired,
+                    "FIP-117 deferred execution requires protocol version >= 15",
+                )));
+            }
+            if st.overlay.is_read_only() {
+                return Err(wasmtime::Error::new(HostTrapError::read_only_write()));
+            }
+            if defer_id_bytes.len() != 32 {
+                return Ok((Err(format!(
+                    "FIP-117: cancel-deferred expects 32-byte defer_id, got {} bytes",
+                    defer_id_bytes.len()
+                )),));
+            }
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&defer_id_bytes);
+            match st.overlay.cancel_deferred(id) {
+                Ok(cancelled) => Ok((Ok(cancelled),)),
+                Err(ScheduleDeferredError::Policy(msg)) => Ok((Err(msg),)),
+                Err(ScheduleDeferredError::StorageIo(msg)) => {
+                    Err(wasmtime::Error::new(StorageIoError(msg)))
+                }
+            }
+        },
+    )?;
+
+    // `is-deferred-pending: func(defer-id: list<u8>) -> bool`
+    inst.func_wrap(
+        "is-deferred-pending",
+        |mut store, (defer_id_bytes,): (Vec<u8>,)| -> wasmtime::Result<(bool,)> {
+            consume_host_fuel(
+                &mut store,
+                FUEL_DEFERRED_IS_PENDING.saturating_add(host_copy_fuel(defer_id_bytes.len())),
+            )?;
+            let st = store
+                .data_mut()
+                .get_extension_mut::<ContractCallState>()
+                .ok_or_else(|| {
+                    wasmtime::Error::new(HostTrapError::new(
+                        HostTrapCode::HostError,
+                        "missing ContractCallState",
+                    ))
+                })?;
+            if !st.v15_features {
+                return Err(wasmtime::Error::new(HostTrapError::new(
+                    HostTrapCode::ProtocolVersionRequired,
+                    "FIP-117 deferred execution requires protocol version >= 15",
+                )));
+            }
+            if defer_id_bytes.len() != 32 {
+                return Ok((false,));
+            }
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&defer_id_bytes);
+            match st.overlay.is_deferred_pending(id) {
+                Ok(pending) => Ok((pending,)),
+                Err(ScheduleDeferredError::Policy(_)) => Ok((false,)),
+                Err(ScheduleDeferredError::StorageIo(msg)) => {
+                    Err(wasmtime::Error::new(StorageIoError(msg)))
+                }
+            }
+        },
+    )?;
+
     Ok(())
 }
 
@@ -118,6 +201,7 @@ async fn exec_deferred_host(
 ) -> wasmtime::Result<(std::result::Result<Vec<u8>, String>,)> {
     let (
         v15,
+        v16,
         read_only,
         in_cloned_init,
         ctx,
@@ -137,6 +221,7 @@ async fn exec_deferred_host(
             })?;
         (
             st.v15_features,
+            st.v16_features,
             st.overlay.is_read_only(),
             st.overlay.is_in_cloned_init(),
             st.ctx.clone(),
@@ -192,6 +277,13 @@ async fn exec_deferred_host(
     // VM-enforced `view` guard followed immediately by `external` body.
     // -------------------------------------------------------------------------
     if timestamp <= ctx.block_timestamp {
+        // FORLICA-007 (Protocol V16+): When `gas_limit > 0`, validate it against canonical
+        // FIP-117 bounds and enforce it as a hard cap on the inline guard+body execution budget.
+        if v16 && gas_limit > 0 && !(MIN_DEFERRED_GAS_LIMIT..=MAX_DEFERRED_GAS_LIMIT).contains(&gas_limit) {
+            return Ok((Err(format!(
+                "FIP-117: inline deferred gas_limit ({gas_limit}) outside [{MIN_DEFERRED_GAS_LIMIT}, {MAX_DEFERRED_GAS_LIMIT}]"
+            )),));
+        }
         consume_host_fuel(&mut store, FUEL_DEFERRED_INLINE_DISPATCH)?;
         if deferred_inline_depth >= MAX_DEFERRED_INLINE_DEPTH {
             return Ok((Err(format!(
@@ -269,7 +361,14 @@ async fn exec_deferred_host(
             (ov, j)
         };
 
-        let mut remaining_fuel = store.get_fuel().unwrap_or(0);
+        let outer_remaining_fuel = store.get_fuel().unwrap_or(0);
+        let inline_budget = if v16 && gas_limit > 0 {
+            outer_remaining_fuel.min(gas_limit)
+        } else {
+            outer_remaining_fuel
+        };
+        let capped_by_gas_limit = v16 && gas_limit > 0 && gas_limit < outer_remaining_fuel;
+        let mut remaining_fuel = inline_budget;
         let mut total_child_fuel = 0u64;
 
         // NEW-05: Fail fast with OutOfFuel before launching any 0-fuel inline child frame.
@@ -329,6 +428,14 @@ async fn exec_deferred_host(
                     .get_extension_mut::<ContractCallState>()
                     .expect("ContractCallState present");
                 st.overlay = cur_overlay;
+                if capped_by_gas_limit {
+                    // FORLICA-007: Inline defer exceeded its explicit `gasLimit` while outer tx
+                    // still has fuel -> charge only up to `inline_budget` and return clean Err!
+                    consume_host_fuel(&mut store, total_child_fuel.min(inline_budget))?;
+                    return Ok((Err(
+                        "FIP-117: inline deferred execution exceeded gas_limit".to_string(),
+                    ),));
+                }
                 // FIP-117-02: Drain all remaining store fuel so WorkerState::out_of_fuel = true
                 // and raise typed `HostTrapCode::OutOfFuel` (never swallowed by nested guards!).
                 let rem = store.get_fuel().unwrap_or(0);
@@ -355,6 +462,12 @@ async fn exec_deferred_host(
                     .get_extension_mut::<ContractCallState>()
                     .expect("ContractCallState present");
                 st.overlay = cur_overlay;
+                if capped_by_gas_limit {
+                    consume_host_fuel(&mut store, total_child_fuel.min(inline_budget))?;
+                    return Ok((Err(
+                        "FIP-117: inline deferred execution exceeded gas_limit".to_string(),
+                    ),));
+                }
                 let rem = store.get_fuel().unwrap_or(0);
                 let _ = consume_host_fuel(&mut store, rem.saturating_add(1));
                 return Err(wasmtime::Error::new(HostTrapError::new(
@@ -427,6 +540,12 @@ async fn exec_deferred_host(
         }
 
         if b_oof || b_copy_oof {
+            if capped_by_gas_limit {
+                consume_host_fuel(&mut store, total_child_fuel.min(inline_budget))?;
+                return Ok((Err(
+                    "FIP-117: inline deferred execution exceeded gas_limit".to_string(),
+                ),));
+            }
             let rem = store.get_fuel().unwrap_or(0);
             let _ = consume_host_fuel(&mut store, rem.saturating_add(1));
             return Err(wasmtime::Error::new(HostTrapError::new(
@@ -471,7 +590,7 @@ async fn exec_deferred_host(
         consume_host_fuel(&mut store, eff_gas)?;
     }
 
-    let sched_res = {
+    let (sched_res, pre_cp) = {
         let st = store
             .data_mut()
             .get_extension_mut::<ContractCallState>()
@@ -481,7 +600,8 @@ async fn exec_deferred_host(
                     "missing ContractCallState",
                 ))
             })?;
-        st.overlay.schedule_deferred(
+        let cp = st.overlay.checkpoint();
+        let res = st.overlay.schedule_deferred_v2(
             timestamp,
             ctx.block_timestamp,
             guard_opcode,
@@ -489,12 +609,25 @@ async fn exec_deferred_host(
             parameters,
             eff_gas,
             deferred_phase_funding,
-        )
+        );
+        (res, cp)
     };
     match sched_res {
-        Ok(defer_id) => {
-            if !deferred_phase_funding {
-                consume_host_fuel(&mut store, eff_gas)?;
+        Ok((defer_id, surcharge_fuel)) => {
+            // `CONSENSUS-010`: Deduct non-refundable holding-horizon + occupancy surcharge fuel
+            // (plus `eff_gas` for wallet-funded defers) atomically; roll back on OutOfFuel!
+            let total_charge = if deferred_phase_funding {
+                surcharge_fuel
+            } else {
+                eff_gas.saturating_add(surcharge_fuel)
+            };
+            if total_charge > 0 {
+                if let Err(err) = consume_host_fuel(&mut store, total_charge) {
+                    if let Some(st) = store.data_mut().get_extension_mut::<ContractCallState>() {
+                        st.overlay.rollback(pre_cp);
+                    }
+                    return Err(err);
+                }
             }
             Ok((Ok(defer_id.to_vec()),))
         }

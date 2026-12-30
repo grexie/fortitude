@@ -84,9 +84,9 @@ export const VestingChart: React.FC<VestingChartProps> = ({
 
   const upfrontWei = (totalAmountWei * BigInt(upfrontBps)) / 10_000n;
   const milestoneUnlockedWei =
-    milestoneCount > 1
+    milestoneCount > 0
       ? (totalAmountWei * BigInt(approvedMilestones)) / BigInt(milestoneCount)
-      : totalAmountWei;
+      : 0n;
 
   return (
     <div className="w-full">

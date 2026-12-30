@@ -772,7 +772,21 @@ fn flatten_contract_inheritance(unit: &SourceUnit, target: &ContractDecl) -> Res
                         rename_idents_in_expr(a, &rename_map);
                     }
                 }
-                bbody = apply_modifiers(bbody, &bmods, &mods_hash, &mut bmod_counter, None)?;
+                let sv_names: HashSet<String> = state_vars.iter().map(|s| s.name.clone()).collect();
+                let shielded_sv: HashSet<String> = state_vars
+                    .iter()
+                    .filter(|s| s.is_noteset())
+                    .map(|s| s.name.clone())
+                    .collect();
+                bbody = apply_modifiers(
+                    bbody,
+                    &bmods,
+                    &mods_hash,
+                    &mut bmod_counter,
+                    None,
+                    &sv_names,
+                    &shielded_sv,
+                )?;
             }
             ctor_body.push(Stmt::Block(bbody));
         }
@@ -1029,13 +1043,16 @@ fn resolve_interface_types(iface: &mut InterfaceDecl, env: &TypeEnv) -> Result<(
 fn is_reference_type(ty: &Type, env: &TypeEnv) -> bool {
     match ty {
         Type::Named(s) => env.structs.contains_key(s),
-        Type::Array(_) | Type::FixedArray(_, _) | Type::Mapping(_, _) => true,
+        Type::Array(_) | Type::FixedArray(_, _) | Type::Mapping(_, _) | Type::Bytes | Type::String => {
+            true
+        }
         _ => false,
     }
 }
 
-/// Rejects `storage` reference parameters and local variables for structs, arrays, and mappings
-/// (`Grok FORLICA-001`) instead of silently compiling them as copies and losing state mutations.
+/// Rejects `storage` reference parameters, return types, local variables, and tuple declarations
+/// for structs, arrays, mappings, bytes, and strings (`Grok FORLICA-001`) instead of silently
+/// compiling them as copies and losing state mutations.
 fn validate_no_storage_refs(contract: &ContractDecl, env: &TypeEnv) -> Result<()> {
     fn check_params(where_desc: &str, params: &[Param], env: &TypeEnv) -> Result<()> {
         for p in params {
@@ -1044,6 +1061,30 @@ fn validate_no_storage_refs(contract: &ContractDecl, env: &TypeEnv) -> Result<()
                     "{where_desc}: `storage` reference parameter `{}` of type {:?} is not supported in Forlica (would silently copy instead of mutating storage); copy explicitly into `memory` or mutate state variables directly",
                     p.name,
                     p.ty
+                );
+            }
+        }
+        Ok(())
+    }
+    fn check_returns(
+        where_desc: &str,
+        returns: Option<&Type>,
+        return_storage_refs: &[bool],
+        env: &TypeEnv,
+    ) -> Result<()> {
+        let Some(ret_ty) = returns else {
+            return Ok(());
+        };
+        let tys: Vec<&Type> = match ret_ty {
+            Type::Tuple(ts) => ts.iter().collect(),
+            single => vec![single],
+        };
+        for (idx, ty) in tys.into_iter().enumerate() {
+            if return_storage_refs.get(idx).copied().unwrap_or(false) && is_reference_type(ty, env)
+            {
+                bail!(
+                    "{where_desc}: `storage` reference return value #{idx} of type {:?} is not supported in Forlica (would silently copy instead of returning a storage reference); return a `memory` copy instead",
+                    ty
                 );
             }
         }
@@ -1062,6 +1103,23 @@ fn validate_no_storage_refs(contract: &ContractDecl, env: &TypeEnv) -> Result<()
                         "{where_desc}: `storage` reference local `{name}` of type {:?} is not supported in Forlica (would silently copy instead of mutating storage); use `memory` or mutate state variables directly",
                         ty
                     );
+                }
+                Stmt::TupleAssign { targets, .. } => {
+                    for t in targets {
+                        if let TupleTarget::Decl {
+                            ty,
+                            name,
+                            is_storage_ref: true,
+                        } = t
+                        {
+                            if is_reference_type(ty, env) {
+                                bail!(
+                                    "{where_desc}: `storage` reference tuple variable `{name}` of type {:?} is not supported in Forlica (would silently copy instead of mutating storage); use `memory` or mutate state variables directly",
+                                    ty
+                                );
+                            }
+                        }
+                    }
                 }
                 Stmt::If {
                     then_body,
@@ -1125,6 +1183,12 @@ fn validate_no_storage_refs(contract: &ContractDecl, env: &TypeEnv) -> Result<()
         }
     }
     if let Some(fb) = &contract.fallback {
+        check_returns(
+            "fallback()",
+            fb.sig.returns.as_ref(),
+            &fb.sig.return_storage_refs,
+            env,
+        )?;
         if let Some(b) = &fb.body {
             check_stmts("fallback()", b, env)?;
         }
@@ -1132,6 +1196,12 @@ fn validate_no_storage_refs(contract: &ContractDecl, env: &TypeEnv) -> Result<()
     for f in &contract.functions {
         let loc = format!("function `{}`", f.sig.name);
         check_params(&loc, &f.sig.params, env)?;
+        check_returns(
+            &loc,
+            f.sig.returns.as_ref(),
+            &f.sig.return_storage_refs,
+            env,
+        )?;
         if let Some(b) = &f.body {
             check_stmts(&loc, b, env)?;
         }
@@ -1272,17 +1342,41 @@ fn expand_contract_modifiers(contract: &mut ContractDecl) -> Result<()> {
         .cloned()
         .map(|m| (m.name.clone(), m))
         .collect();
+    let state_var_names: HashSet<String> =
+        contract.state_vars.iter().map(|s| s.name.clone()).collect();
+    let shielded_state_vars: HashSet<String> = contract
+        .state_vars
+        .iter()
+        .filter(|s| s.is_noteset())
+        .map(|s| s.name.clone())
+        .collect();
     let mut counter = 0usize;
 
     if let Some(ctor) = &mut contract.constructor {
         let invs = std::mem::take(&mut ctor.modifiers);
-        ctor.body = apply_modifiers(ctor.body.clone(), &invs, &mods, &mut counter, None)?;
+        ctor.body = apply_modifiers(
+            ctor.body.clone(),
+            &invs,
+            &mods,
+            &mut counter,
+            None,
+            &state_var_names,
+            &shielded_state_vars,
+        )?;
     }
     if let Some(rc) = &mut contract.receive {
         let invs = std::mem::take(&mut rc.sig.modifiers);
         if !invs.is_empty() {
             if let Some(body) = rc.body.take() {
-                rc.body = Some(apply_modifiers(body, &invs, &mods, &mut counter, None)?);
+                rc.body = Some(apply_modifiers(
+                    body,
+                    &invs,
+                    &mods,
+                    &mut counter,
+                    None,
+                    &state_var_names,
+                    &shielded_state_vars,
+                )?);
             }
         }
     }
@@ -1291,7 +1385,15 @@ fn expand_contract_modifiers(contract: &mut ContractDecl) -> Result<()> {
         if !invs.is_empty() {
             if let Some(body) = fb.body.take() {
                 let rty = fb.sig.returns.clone();
-                fb.body = Some(apply_modifiers(body, &invs, &mods, &mut counter, rty.as_ref())?);
+                fb.body = Some(apply_modifiers(
+                    body,
+                    &invs,
+                    &mods,
+                    &mut counter,
+                    rty.as_ref(),
+                    &state_var_names,
+                    &shielded_state_vars,
+                )?);
             }
         }
     }
@@ -1302,7 +1404,15 @@ fn expand_contract_modifiers(contract: &mut ContractDecl) -> Result<()> {
         }
         if let Some(body) = f.body.take() {
             let rty = f.sig.returns.clone();
-            f.body = Some(apply_modifiers(body, &invs, &mods, &mut counter, rty.as_ref())?);
+            f.body = Some(apply_modifiers(
+                body,
+                &invs,
+                &mods,
+                &mut counter,
+                rty.as_ref(),
+                &state_var_names,
+                &shielded_state_vars,
+            )?);
         }
     }
     Ok(())
@@ -1577,7 +1687,11 @@ fn alpha_rename_modifier_stmts(
                 gas_limit,
                 guard,
                 body,
+                target,
             } => {
+                if let Some(lv) = target {
+                    rename_idents_in_lvalue(lv, rename);
+                }
                 rename_idents_in_expr(timestamp, rename);
                 if let Some(g) = gas_limit {
                     rename_idents_in_expr(g, rename);
@@ -1659,28 +1773,335 @@ fn alpha_rename_modifier_stmts(
     }
 }
 
-/// Extracts unconditional top-level `Stmt::CircuitBlock` nodes (recursing ONLY through
-/// unconditional `Stmt::Block` wrappers, NEVER through branches/loops/try/unchecked) so
-/// wrapping a function body in `do { ... } while (false)` for a modifier epilogue does NOT
-/// trap a valid top-level `circuit { ... }` inside a synthetic loop (`FORLICA-009`).
-fn extract_unconditional_circuit_blocks(
-    stmts: Vec<Stmt>,
-    out_circuits: &mut Vec<Stmt>,
-) -> Vec<Stmt> {
-    let mut kept = Vec::with_capacity(stmts.len());
-    for s in stmts {
-        match s {
-            Stmt::CircuitBlock(_) => out_circuits.push(s),
-            Stmt::Block(inner) => {
-                let inner_kept = extract_unconditional_circuit_blocks(inner, out_circuits);
-                if !inner_kept.is_empty() {
-                    kept.push(Stmt::Block(inner_kept));
+/// Splits a statement list at its unique unconditional top-level `Stmt::CircuitBlock`
+/// (descending ONLY through unconditional `Stmt::Block` wrappers, NEVER through branches/loops/
+/// try/unchecked) into `(pre_stmts, circuit_stmt, post_stmts)` WITHOUT reordering `pre_stmts`
+/// relative to `circuit_stmt`. Returns `None` if there are 0 or >1 top-level circuit blocks.
+fn split_at_single_top_level_circuit(stmts: Vec<Stmt>) -> Option<(Vec<Stmt>, Stmt, Vec<Stmt>)> {
+    fn flatten_blocks(stmts: Vec<Stmt>, out: &mut Vec<Stmt>) {
+        for s in stmts {
+            match s {
+                Stmt::Block(inner) if crate::circuit::contains_circuit_block(&inner) => {
+                    flatten_blocks(inner, out);
                 }
+                other => out.push(other),
             }
-            other => kept.push(other),
         }
     }
-    kept
+    let mut flat = Vec::with_capacity(stmts.len());
+    flatten_blocks(stmts, &mut flat);
+    let mut circuit_idx = None;
+    for (idx, s) in flat.iter().enumerate() {
+        if matches!(s, Stmt::CircuitBlock(_)) {
+            if circuit_idx.is_some() {
+                return None;
+            }
+            circuit_idx = Some(idx);
+        }
+    }
+    let idx = circuit_idx?;
+    let mut rest = flat.split_off(idx);
+    let circuit_stmt = rest.remove(0);
+    Some((flat, circuit_stmt, rest))
+}
+
+fn contains_return_stmt(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Return(_) => return true,
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if contains_return_stmt(then_body) || contains_return_stmt(else_body) {
+                    return true;
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::GeneralFor { body, .. }
+            | Stmt::Block(body)
+            | Stmt::Unchecked(body) => {
+                if contains_return_stmt(body) {
+                    return true;
+                }
+            }
+            Stmt::TryCatch {
+                then_body,
+                catch_clauses,
+                ..
+            } => {
+                if contains_return_stmt(then_body)
+                    || catch_clauses.iter().any(|cl| match cl {
+                        CatchClause::Error { body, .. }
+                        | CatchClause::Bytes { body, .. }
+                        | CatchClause::Any { body } => contains_return_stmt(body),
+                    })
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Rewrites every remaining bare identifier in an alpha-renamed modifier body that refers to a
+/// contract state variable into `this.<stateVar>` (`Grok FORLICA-002`) so target-function
+/// parameters/locals with the same name (e.g. `function setOwner(address owner) onlyOwner`)
+/// can NEVER hijack modifier state checks or writes!
+fn qualify_modifier_state_vars_stmts(
+    stmts: &mut [Stmt],
+    state_vars: &HashSet<String>,
+    shielded_vars: &HashSet<String>,
+) {
+    if state_vars.is_empty() {
+        return;
+    }
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { init, .. } => {
+                if let Some(e) = init {
+                    qualify_modifier_state_vars_expr(e, state_vars, shielded_vars);
+                }
+            }
+            Stmt::Assign { target, value, .. } => {
+                qualify_modifier_state_vars_lvalue(target, state_vars, shielded_vars);
+                qualify_modifier_state_vars_expr(value, state_vars, shielded_vars);
+            }
+            Stmt::TupleAssign { targets, value } => {
+                qualify_modifier_state_vars_expr(value, state_vars, shielded_vars);
+                for t in targets {
+                    if let TupleTarget::Existing(lv) = t {
+                        qualify_modifier_state_vars_lvalue(lv, state_vars, shielded_vars);
+                    }
+                }
+            }
+            Stmt::Require { cond, .. } | Stmt::Assert { cond } => {
+                qualify_modifier_state_vars_expr(cond, state_vars, shielded_vars);
+            }
+            Stmt::Emit { args, .. } | Stmt::RevertCustom { args, .. } => {
+                for a in args {
+                    qualify_modifier_state_vars_expr(a, state_vars, shielded_vars);
+                }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                qualify_modifier_state_vars_expr(cond, state_vars, shielded_vars);
+                qualify_modifier_state_vars_stmts(then_body, state_vars, shielded_vars);
+                qualify_modifier_state_vars_stmts(else_body, state_vars, shielded_vars);
+            }
+            Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+                qualify_modifier_state_vars_expr(cond, state_vars, shielded_vars);
+                qualify_modifier_state_vars_stmts(body, state_vars, shielded_vars);
+            }
+            Stmt::Defer {
+                timestamp,
+                gas_limit,
+                guard,
+                body,
+                target,
+            } => {
+                if let Some(lv) = target {
+                    qualify_modifier_state_vars_lvalue(lv, state_vars, shielded_vars);
+                }
+                qualify_modifier_state_vars_expr(timestamp, state_vars, shielded_vars);
+                if let Some(g) = gas_limit {
+                    qualify_modifier_state_vars_expr(g, state_vars, shielded_vars);
+                }
+                if let Some(g) = guard {
+                    qualify_modifier_state_vars_expr(g, state_vars, shielded_vars);
+                }
+                qualify_modifier_state_vars_stmts(body, state_vars, shielded_vars);
+            }
+            Stmt::For { body, .. } | Stmt::Unchecked(body) | Stmt::Block(body) => {
+                qualify_modifier_state_vars_stmts(body, state_vars, shielded_vars);
+            }
+            Stmt::GeneralFor {
+                init,
+                cond,
+                post,
+                body,
+            } => {
+                if let Some(i) = init {
+                    qualify_modifier_state_vars_stmts(
+                        std::slice::from_mut(i.as_mut()),
+                        state_vars,
+                        shielded_vars,
+                    );
+                }
+                if let Some(c) = cond {
+                    qualify_modifier_state_vars_expr(c, state_vars, shielded_vars);
+                }
+                if let Some(p) = post {
+                    qualify_modifier_state_vars_stmts(
+                        std::slice::from_mut(p.as_mut()),
+                        state_vars,
+                        shielded_vars,
+                    );
+                }
+                qualify_modifier_state_vars_stmts(body, state_vars, shielded_vars);
+            }
+            Stmt::Delete(lv) => {
+                qualify_modifier_state_vars_lvalue(lv, state_vars, shielded_vars);
+            }
+            Stmt::Return(Some(e)) | Stmt::ExprStmt(e) => {
+                qualify_modifier_state_vars_expr(e, state_vars, shielded_vars);
+            }
+            Stmt::TryCatch {
+                call,
+                then_body,
+                catch_clauses,
+                ..
+            } => {
+                qualify_modifier_state_vars_expr(call, state_vars, shielded_vars);
+                qualify_modifier_state_vars_stmts(then_body, state_vars, shielded_vars);
+                for cl in catch_clauses {
+                    match cl {
+                        CatchClause::Error { body, .. }
+                        | CatchClause::Bytes { body, .. }
+                        | CatchClause::Any { body } => {
+                            qualify_modifier_state_vars_stmts(body, state_vars, shielded_vars);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn qualify_modifier_state_vars_lvalue(
+    lv: &mut LValue,
+    state_vars: &HashSet<String>,
+    shielded_vars: &HashSet<String>,
+) {
+    match lv {
+        LValue::Var(n) => {
+            if state_vars.contains(n.as_str()) {
+                let sv_name = n.clone();
+                *lv = LValue::Member {
+                    base: Box::new(LValue::Var("this".into())),
+                    field: sv_name,
+                };
+            }
+        }
+        LValue::Index { base, index } => {
+            qualify_modifier_state_vars_lvalue(base, state_vars, shielded_vars);
+            qualify_modifier_state_vars_expr(index, state_vars, shielded_vars);
+        }
+        LValue::Member { base, .. } => {
+            qualify_modifier_state_vars_lvalue(base, state_vars, shielded_vars);
+        }
+    }
+}
+
+fn qualify_modifier_state_vars_expr(
+    e: &mut Expr,
+    state_vars: &HashSet<String>,
+    shielded_vars: &HashSet<String>,
+) {
+    match e {
+        Expr::Ident(n) => {
+            if state_vars.contains(n.as_str()) {
+                let sv_name = n.clone();
+                *e = Expr::Member {
+                    object: Box::new(Expr::Ident("this".into())),
+                    field: sv_name,
+                };
+            }
+        }
+        Expr::Member { object, .. } => {
+            qualify_modifier_state_vars_expr(object, state_vars, shielded_vars);
+        }
+        Expr::Index { target, index } => {
+            qualify_modifier_state_vars_expr(target, state_vars, shielded_vars);
+            qualify_modifier_state_vars_expr(index, state_vars, shielded_vars);
+        }
+        Expr::Call { callee, args } => {
+            for a in args.iter_mut() {
+                qualify_modifier_state_vars_expr(a, state_vars, shielded_vars);
+            }
+            if let Some((obj, method)) = callee.split_once('.') {
+                if state_vars.contains(obj) && !shielded_vars.contains(obj) {
+                    let obj_owned = obj.to_string();
+                    let method_owned = method.to_string();
+                    let moved_args = std::mem::take(args);
+                    *e = Expr::MethodCall {
+                        receiver: Box::new(Expr::Member {
+                            object: Box::new(Expr::Ident("this".into())),
+                            field: obj_owned,
+                        }),
+                        method: method_owned,
+                        value_opt: None,
+                        gas_opt: None,
+                        args: moved_args,
+                    };
+                }
+            }
+        }
+        Expr::MethodCall {
+            receiver,
+            value_opt,
+            gas_opt,
+            args,
+            ..
+        } => {
+            qualify_modifier_state_vars_expr(receiver, state_vars, shielded_vars);
+            if let Some(v) = value_opt {
+                qualify_modifier_state_vars_expr(v, state_vars, shielded_vars);
+            }
+            if let Some(g) = gas_opt {
+                qualify_modifier_state_vars_expr(g, state_vars, shielded_vars);
+            }
+            for a in args {
+                qualify_modifier_state_vars_expr(a, state_vars, shielded_vars);
+            }
+        }
+        Expr::NewArray { len, .. } => {
+            qualify_modifier_state_vars_expr(len, state_vars, shielded_vars);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                qualify_modifier_state_vars_expr(v, state_vars, shielded_vars);
+            }
+        }
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            qualify_modifier_state_vars_expr(cond, state_vars, shielded_vars);
+            qualify_modifier_state_vars_expr(then_expr, state_vars, shielded_vars);
+            qualify_modifier_state_vars_expr(else_expr, state_vars, shielded_vars);
+        }
+        Expr::Tuple(elems) => {
+            for el in elems {
+                qualify_modifier_state_vars_expr(el, state_vars, shielded_vars);
+            }
+        }
+        Expr::Update { target, .. } => {
+            qualify_modifier_state_vars_lvalue(target, state_vars, shielded_vars);
+        }
+        Expr::Unary { expr: inner, .. } => {
+            qualify_modifier_state_vars_expr(inner, state_vars, shielded_vars);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            qualify_modifier_state_vars_expr(lhs, state_vars, shielded_vars);
+            qualify_modifier_state_vars_expr(rhs, state_vars, shielded_vars);
+        }
+        Expr::IntLit(_)
+        | Expr::BoolLit(_)
+        | Expr::StrLit(_)
+        | Expr::HexLit(_)
+        | Expr::TypeMeta { .. } => {}
+    }
 }
 
 fn apply_modifiers(
@@ -1689,6 +2110,8 @@ fn apply_modifiers(
     mods: &HashMap<String, ModifierDecl>,
     counter: &mut usize,
     ret_ty: Option<&Type>,
+    state_vars: &HashSet<String>,
+    shielded_vars: &HashSet<String>,
 ) -> Result<Vec<Stmt>> {
     // Apply right-to-left so leftmost modifier wraps outermost!
     for inv in invs.iter().rev() {
@@ -1720,39 +2143,76 @@ fn apply_modifiers(
         let mut mbody = m.body.clone();
         let mut mod_local_seq = 0usize;
         alpha_rename_modifier_stmts(&mut mbody, &mut rename, id, &mut mod_local_seq);
+        // `Grok FORLICA-002`: qualify all remaining contract state-variable references inside the
+        // modifier body as `this.<stateVar>` BEFORE splicing into the target function, so target
+        // function parameters/locals (e.g. `setOwner(address owner) onlyOwner`) cannot shadow them!
+        qualify_modifier_state_vars_stmts(&mut mbody, state_vars, shielded_vars);
 
         // `[COMP-H05]` If the modifier has an epilogue after `_;` (e.g. `nonReentrant` clearing `_entered = false`),
         // capture `return` statements via a single-iteration `do { ... } while (false)` so the epilogue ALWAYS runs!
+        // Preserve exact ordering of any statements BEFORE a top-level `circuit { ... }` block so check-then-effect
+        // validation in `circuit.rs` sees every pre-circuit statement and modifier prologue verbatim.
         let has_epilogue = has_epilogue_after_placeholder(&mbody);
         if has_epilogue {
             let ret_var = ret_ty.map(|_| format!("__mod_ret_{id}"));
-            let (rewritten_inner, saw_ret) =
-                rewrite_returns_for_epilogue(inner_body.clone(), ret_var.as_deref(), false)?;
-            if saw_ret {
-                if let (Some(rt), Some(rv)) = (ret_ty, ret_var.as_ref()) {
-                    wrapper.push(Stmt::VarDecl {
-                        ty: rt.clone(),
-                        name: rv.clone(),
-                        init: None,
-                        is_storage_ref: false,
-                    });
+            if let Some((pre_circuit, circuit_stmt, post_circuit)) =
+                split_at_single_top_level_circuit(inner_body.clone())
+            {
+                if !contains_return_stmt(&pre_circuit) {
+                    let (rewritten_post, saw_ret) =
+                        rewrite_returns_for_epilogue(post_circuit, ret_var.as_deref(), false)?;
+                    if saw_ret {
+                        if let (Some(rt), Some(rv)) = (ret_ty, ret_var.as_ref()) {
+                            wrapper.push(Stmt::VarDecl {
+                                ty: rt.clone(),
+                                name: rv.clone(),
+                                init: None,
+                                is_storage_ref: false,
+                            });
+                        }
+                        let mut guarded_inner = pre_circuit;
+                        guarded_inner.push(circuit_stmt);
+                        guarded_inner.push(Stmt::DoWhile {
+                            body: rewritten_post,
+                            cond: Expr::BoolLit(false),
+                        });
+                        let expanded = splice_placeholder(mbody, &guarded_inner)?;
+                        wrapper.extend(expanded);
+                        if let Some(rv) = ret_var {
+                            wrapper.push(Stmt::Return(Some(Expr::Ident(rv))));
+                        } else {
+                            wrapper.push(Stmt::Return(None));
+                        }
+                        inner_body = vec![Stmt::Block(wrapper)];
+                        continue;
+                    }
                 }
-                let mut top_circuits = Vec::new();
-                let non_circuits = extract_unconditional_circuit_blocks(rewritten_inner, &mut top_circuits);
-                let mut guarded_inner = top_circuits;
-                guarded_inner.push(Stmt::DoWhile {
-                    body: non_circuits,
-                    cond: Expr::BoolLit(false),
-                });
-                let expanded = splice_placeholder(mbody, &guarded_inner)?;
-                wrapper.extend(expanded);
-                if let Some(rv) = ret_var {
-                    wrapper.push(Stmt::Return(Some(Expr::Ident(rv))));
-                } else {
-                    wrapper.push(Stmt::Return(None));
+            } else {
+                let (rewritten_inner, saw_ret) =
+                    rewrite_returns_for_epilogue(inner_body.clone(), ret_var.as_deref(), false)?;
+                if saw_ret {
+                    if let (Some(rt), Some(rv)) = (ret_ty, ret_var.as_ref()) {
+                        wrapper.push(Stmt::VarDecl {
+                            ty: rt.clone(),
+                            name: rv.clone(),
+                            init: None,
+                            is_storage_ref: false,
+                        });
+                    }
+                    let guarded_inner = vec![Stmt::DoWhile {
+                        body: rewritten_inner,
+                        cond: Expr::BoolLit(false),
+                    }];
+                    let expanded = splice_placeholder(mbody, &guarded_inner)?;
+                    wrapper.extend(expanded);
+                    if let Some(rv) = ret_var {
+                        wrapper.push(Stmt::Return(Some(Expr::Ident(rv))));
+                    } else {
+                        wrapper.push(Stmt::Return(None));
+                    }
+                    inner_body = vec![Stmt::Block(wrapper)];
+                    continue;
                 }
-                inner_body = vec![Stmt::Block(wrapper)];
-                continue;
             }
         }
 
@@ -1881,7 +2341,11 @@ fn scope_stmts(
                 gas_limit,
                 guard,
                 body,
+                target,
             } => {
+                if let Some(lv) = target {
+                    rename_idents_in_lvalue(lv, rename);
+                }
                 rename_idents_in_expr(timestamp, rename);
                 if let Some(g) = gas_limit {
                     rename_idents_in_expr(g, rename);
@@ -2063,6 +2527,7 @@ fn splice_placeholder(stmts: Vec<Stmt>, replacement: &[Stmt]) -> Result<Vec<Stmt
                 gas_limit,
                 guard,
                 body,
+                target,
             } => {
                 if contains_placeholder(&body) {
                     bail!("modifier placeholder `_;` cannot appear inside a `defer` block");
@@ -2072,6 +2537,7 @@ fn splice_placeholder(stmts: Vec<Stmt>, replacement: &[Stmt]) -> Result<Vec<Stmt
                     gas_limit,
                     guard,
                     body,
+                    target,
                 });
             }
             Stmt::While { cond, body } => out.push(Stmt::While {
@@ -2184,10 +2650,29 @@ fn desugar_libraries(
             }
             if let Some(r) = &mut cloned.sig.returns {
                 *r = env.resolve_type(r)?;
+                let ret_tys: Vec<&Type> = match r {
+                    Type::Tuple(ts) => ts.iter().collect(),
+                    single => vec![single],
+                };
+                for (idx, rty) in ret_tys.into_iter().enumerate() {
+                    if cloned
+                        .sig
+                        .return_storage_refs
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(false)
+                        && is_reference_type(rty, env)
+                    {
+                        bail!(
+                            "library `{lib_name}.{fn_name}`: `storage` reference return value #{idx} of type {:?} is not supported in Forlica (would silently copy)",
+                            rty
+                        );
+                    }
+                }
             }
             if let Some(b) = &mut cloned.body {
                 resolve_stmts_types(b, env)?;
-                // Recursively reject `storage` reference locals inside nested blocks/branches/loops/try-catch (`Grok FORLICA-001`)
+                // Recursively reject `storage` reference locals and tuple decls inside nested blocks/branches/loops/try-catch (`Grok FORLICA-001`)
                 fn check_lib_stmts(
                     lib_name: &str,
                     fn_name: &str,
@@ -2207,6 +2692,23 @@ fn desugar_libraries(
                                         "library `{lib_name}.{fn_name}`: `storage` reference local `{name}` of type {:?} is not supported in Forlica",
                                         ty
                                     );
+                                }
+                            }
+                            Stmt::TupleAssign { targets, .. } => {
+                                for t in targets {
+                                    if let TupleTarget::Decl {
+                                        ty,
+                                        name,
+                                        is_storage_ref: true,
+                                    } = t
+                                    {
+                                        if is_reference_type(ty, env) {
+                                            bail!(
+                                                "library `{lib_name}.{fn_name}`: `storage` reference tuple variable `{name}` of type {:?} is not supported in Forlica",
+                                                ty
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             Stmt::If {
@@ -2508,6 +3010,7 @@ fn synthesize_enum_cast_helpers(
                     mutability: Mutability::Pure,
                     returns: Some(Type::Uint(8)),
                     return_names: vec![],
+                    return_storage_refs: vec![],
                     is_shielded: false,
                     is_virtual: false,
                     is_override: false,
@@ -2609,7 +3112,7 @@ fn fold_constants_in_assembly_stmts(
 fn is_int_type_cast_name(s: &str) -> bool {
     if matches!(
         s,
-        "bytes4" | "bytes32" | "tag32" | "address" | "u8" | "u16" | "u32" | "u64" | "u128" | "u256"
+        "bytes4" | "bytes32" | "tag32" | "timer" | "address" | "u8" | "u16" | "u32" | "u64" | "u128" | "u256"
             | "i8" | "i16" | "i32" | "i64" | "i128" | "i256"
     ) {
         return true;
@@ -2974,6 +3477,7 @@ fn lower_enums_udvts_meta_and_constants(
                             mutability: Mutability::Pure,
                             returns: Some(sv.ty.clone()),
                             return_names: vec![],
+                    return_storage_refs: vec![],
                             is_shielded: false,
                             is_virtual: false,
                             is_override: false,
@@ -3038,6 +3542,7 @@ fn lower_custom_errors_in_stmts(
                 gas_limit,
                 guard,
                 mut body,
+                target,
             } => {
                 lower_custom_errors_in_stmts(&mut body, errors)?;
                 out.push(Stmt::Defer {
@@ -3045,6 +3550,7 @@ fn lower_custom_errors_in_stmts(
                     gas_limit,
                     guard,
                     body,
+                    target,
                 });
             }
             Stmt::DoWhile { mut body, cond } => {
@@ -3229,13 +3735,16 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
                         visibility: Visibility::Internal,
                         is_constant: false,
                         is_immutable: false,
-                        is_shielded: false,
                         name: format!("__sf_{}_{}", sv.name, f.name),
                         init: None,
                     });
                 }
                 if sv.visibility == Visibility::Public {
-                    let ret_tys: Vec<Type> = sdecl.fields.iter().map(|f| f.ty.clone()).collect();
+                    let ret_tys: Vec<Type> = sdecl
+                        .fields
+                        .iter()
+                        .map(|f| if f.ty == Type::Timer { Type::Bool } else { f.ty.clone() })
+                        .collect();
                     let ret_exprs: Vec<Expr> = sdecl
                         .fields
                         .iter()
@@ -3253,6 +3762,7 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
                                 Type::Tuple(ret_tys)
                             }),
                             return_names: vec![],
+                    return_storage_refs: vec![],
                             is_shielded: false,
                             is_virtual: false,
                             is_override: false,
@@ -3284,7 +3794,6 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
                                 visibility: Visibility::Internal,
                                 is_constant: false,
                                 is_immutable: false,
-                                is_shielded: false,
                                 name: format!("__sm_{}_{}", sv.name, f.name),
                                 init: None,
                             });
@@ -3300,8 +3809,11 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
                                     is_storage_ref: false,
                                 })
                                 .collect();
-                            let ret_tys: Vec<Type> =
-                                sdecl.fields.iter().map(|f| f.ty.clone()).collect();
+                            let ret_tys: Vec<Type> = sdecl
+                                .fields
+                                .iter()
+                                .map(|f| if f.ty == Type::Timer { Type::Bool } else { f.ty.clone() })
+                                .collect();
                             let ret_exprs: Vec<Expr> = sdecl
                                 .fields
                                 .iter()
@@ -3328,6 +3840,7 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
                                         Type::Tuple(ret_tys)
                                     }),
                                     return_names: vec![],
+                    return_storage_refs: vec![],
                                     is_shielded: false,
                                     is_virtual: false,
                                     is_override: false,
@@ -3352,7 +3865,6 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
                     visibility: Visibility::Internal,
                     is_constant: false,
                     is_immutable: false,
-                    is_shielded: false,
                     name: format!("__arrlen_{}", sv.name),
                     init: None,
                 });
@@ -3361,7 +3873,6 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
                     visibility: Visibility::Internal,
                     is_constant: false,
                     is_immutable: false,
-                    is_shielded: false,
                     name: format!("__arrdata_{}", sv.name),
                     init: None,
                 });
@@ -3380,6 +3891,7 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
                         mutability: Mutability::View,
                         returns: Some((**elem_ty).clone()),
                         return_names: vec![],
+                    return_storage_refs: vec![],
                         is_shielded: false,
                         is_virtual: false,
                         is_override: false,
@@ -3401,6 +3913,11 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
                     ]),
                 });
                 if sv.visibility == Visibility::Public {
+                    let pub_ret = if **elem_ty == Type::Timer {
+                        Type::Bool
+                    } else {
+                        (**elem_ty).clone()
+                    };
                     synth_getters.push(FunctionDecl {
                         sig: FunctionSig {
                             name: sv.name.clone(),
@@ -3412,8 +3929,9 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
                             }],
                             visibility: Visibility::Public,
                             mutability: Mutability::View,
-                            returns: Some((**elem_ty).clone()),
+                            returns: Some(pub_ret),
                             return_names: vec![],
+                    return_storage_refs: vec![],
                             is_shielded: false,
                             is_virtual: false,
                             is_override: false,
@@ -3444,7 +3962,6 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
                     visibility: Visibility::Internal,
                     is_constant: false,
                     is_immutable: false,
-                    is_shielded: false,
                     name: format!("__farr_{}", sv.name),
                     init: None,
                 });
@@ -3462,6 +3979,7 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
                         mutability: Mutability::View,
                         returns: Some((**elem_ty).clone()),
                         return_names: vec![],
+                    return_storage_refs: vec![],
                         is_shielded: false,
                         is_virtual: false,
                         is_override: false,
@@ -3483,6 +4001,11 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
                     ]),
                 });
                 if sv.visibility == Visibility::Public {
+                    let pub_ret = if **elem_ty == Type::Timer {
+                        Type::Bool
+                    } else {
+                        (**elem_ty).clone()
+                    };
                     synth_getters.push(FunctionDecl {
                         sig: FunctionSig {
                             name: sv.name.clone(),
@@ -3494,8 +4017,9 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
                             }],
                             visibility: Visibility::Public,
                             mutability: Mutability::View,
-                            returns: Some((**elem_ty).clone()),
+                            returns: Some(pub_ret),
                             return_names: vec![],
+                    return_storage_refs: vec![],
                             is_shielded: false,
                             is_virtual: false,
                             is_override: false,
@@ -3569,6 +4093,26 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
         }
     }
     for f in &mut contract.functions {
+        // `Grok FORLICA-001`: reject mutating `memory` struct parameters on internal/private/public/library
+        // functions because struct parameters are flattened by value, so caller mutations would be lost!
+        if matches!(
+            f.sig.visibility,
+            Visibility::Internal | Visibility::Private | Visibility::Public
+        ) {
+            let mut struct_params: HashMap<String, String> = HashMap::new();
+            for p in &f.sig.params {
+                if let Type::Named(sname) = &p.ty {
+                    if env.structs.contains_key(sname) {
+                        struct_params.insert(p.name.clone(), sname.clone());
+                    }
+                }
+            }
+            if !struct_params.is_empty() {
+                if let Some(b) = &f.body {
+                    validate_no_mutated_struct_params(&f.sig.name, b, &struct_params)?;
+                }
+            }
+        }
         // Also lower struct parameters / struct return types cleanly into tuples!
         let mut expanded_params = Vec::new();
         let mut local_structs = HashMap::new();
@@ -3613,10 +4157,66 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
     }
 
     // Synthesize on-demand bounds-checked `__arr_upd_<name>(uint256 idx, bool inc, bool prefix)` helpers
-    // for expression-level `arr[i]++` / `++arr[i]` / `arr[i]--` / `--arr[i]` (`FORLICA-008`, `Grok FORLICA-003`).
+    // for expression-level `arr[i]++` / `++arr[i]` / `arr[i]--` / `--arr[i]` (`FORLICA-008`, `Grok FORLICA-003`)
+    // and `__arr_cancel_<name>(uint256 idx)` helpers for expression-level `timerArr[i].cancel()` (`FIP-117`).
     let mut sorted_upds: Vec<String> = used_arr_upds.into_iter().collect();
     sorted_upds.sort();
-    for arr_name in sorted_upds {
+    for entry in sorted_upds {
+        if let Some(arr_name) = entry.strip_prefix("cancel:") {
+            let (data_id, bound_expr) = match specials.get(arr_name) {
+                Some(StorageSpecial::DynArray(_)) => (
+                    format!("__arrdata_{arr_name}"),
+                    Expr::Ident(format!("__arrlen_{arr_name}")),
+                ),
+                Some(StorageSpecial::FixedArray(_, n)) => (
+                    format!("__farr_{arr_name}"),
+                    Expr::IntLit(n.to_string()),
+                ),
+                _ => continue,
+            };
+            contract.functions.push(FunctionDecl {
+                sig: FunctionSig {
+                    name: format!("__arr_cancel_{arr_name}"),
+                    params: vec![Param {
+                        ty: Type::Uint(256),
+                        name: "idx".into(),
+                        is_private: false,
+                        is_storage_ref: false,
+                    }],
+                    visibility: Visibility::Internal,
+                    mutability: Mutability::Mutable,
+                    returns: Some(Type::Bool),
+                    return_names: vec![],
+                    return_storage_refs: vec![],
+                    is_shielded: false,
+                    is_virtual: false,
+                    is_override: false,
+                    modifiers: vec![],
+                },
+                body: Some(vec![
+                    Stmt::Require {
+                        cond: Expr::Binary {
+                            op: BinaryOp::Lt,
+                            lhs: Box::new(Expr::Ident("idx".into())),
+                            rhs: Box::new(bound_expr),
+                        },
+                        reason: "array index out of bounds".into(),
+                    },
+                    Stmt::Return(Some(Expr::MethodCall {
+                        receiver: Box::new(Expr::Index {
+                            target: Box::new(Expr::Ident(data_id)),
+                            index: Box::new(Expr::Ident("idx".into())),
+                        }),
+                        method: "cancel".into(),
+                        value_opt: None,
+                        gas_opt: None,
+                        args: vec![],
+                    })),
+                ]),
+            });
+            continue;
+        }
+        let arr_name = entry;
         let (elem_ty, data_id, bound_expr) = match specials.get(&arr_name) {
             Some(StorageSpecial::DynArray(et)) => (
                 et.clone(),
@@ -3657,6 +4257,7 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
                 mutability: Mutability::Mutable,
                 returns: Some(elem_ty.clone()),
                 return_names: vec![],
+                    return_storage_refs: vec![],
                 is_shielded: false,
                 is_virtual: false,
                 is_override: false,
@@ -4082,6 +4683,151 @@ fn lower_struct_and_array_stmts(
                     out.push(Stmt::Return(Some(expr)));
                 }
             }
+            // Storage array indexed `arr[idx] = defer(...) { ... }` -> desugar via temp timer + bounds check!
+            Stmt::Defer {
+                mut timestamp,
+                mut gas_limit,
+                mut guard,
+                mut body,
+                target: Some(LValue::Index { base, mut index }),
+            } if lvalue_state_var_name(&base)
+                .and_then(|n| specials.get(n))
+                .is_some_and(|sp| matches!(sp, StorageSpecial::DynArray(_) | StorageSpecial::FixedArray(_, _))) =>
+            {
+                let arr_name = lvalue_state_var_name(&base).unwrap().to_string();
+                rewrite_struct_array_expr(&mut index, specials, structs, local_structs, used_arr_upds)?;
+                rewrite_struct_array_expr(&mut timestamp, specials, structs, local_structs, used_arr_upds)?;
+                if let Some(ref mut g) = gas_limit {
+                    rewrite_struct_array_expr(g, specials, structs, local_structs, used_arr_upds)?;
+                }
+                if let Some(ref mut g) = guard {
+                    rewrite_struct_array_expr(g, specials, structs, local_structs, used_arr_upds)?;
+                }
+                let mut ls = local_structs.clone();
+                lower_struct_and_array_stmts(
+                    &mut body,
+                    specials,
+                    structs,
+                    &mut ls,
+                    tmp_counter,
+                    used_arr_upds,
+                )?;
+                *tmp_counter += 1;
+                let idx_tmp = format!("__arr_idx_{}", *tmp_counter);
+                let tid_tmp = format!("__arr_def_{}", *tmp_counter);
+                let (data_id, bound_expr) = match specials.get(&arr_name).unwrap() {
+                    StorageSpecial::DynArray(_) => (
+                        format!("__arrdata_{arr_name}"),
+                        Expr::Ident(format!("__arrlen_{arr_name}")),
+                    ),
+                    StorageSpecial::FixedArray(_, n) => (
+                        format!("__farr_{arr_name}"),
+                        Expr::IntLit(n.to_string()),
+                    ),
+                    _ => unreachable!(),
+                };
+                out.push(Stmt::VarDecl {
+                    ty: Type::Uint(256),
+                    name: idx_tmp.clone(),
+                    init: Some(Expr::Call {
+                        callee: "uint256".into(),
+                        args: vec![index],
+                    }),
+                    is_storage_ref: false,
+                });
+                out.push(Stmt::Require {
+                    cond: Expr::Binary {
+                        op: BinaryOp::Lt,
+                        lhs: Box::new(Expr::Ident(idx_tmp.clone())),
+                        rhs: Box::new(bound_expr),
+                    },
+                    reason: "array index out of bounds".into(),
+                });
+                out.push(Stmt::VarDecl {
+                    ty: Type::Timer,
+                    name: tid_tmp.clone(),
+                    init: None,
+                    is_storage_ref: false,
+                });
+                out.push(Stmt::Defer {
+                    timestamp,
+                    gas_limit,
+                    guard,
+                    body,
+                    target: Some(LValue::Var(tid_tmp.clone())),
+                });
+                out.push(Stmt::Assign {
+                    target: LValue::Index {
+                        base: Box::new(LValue::Var(data_id)),
+                        index: Expr::Ident(idx_tmp),
+                    },
+                    op: AssignOp::Assign,
+                    value: Expr::Ident(tid_tmp),
+                });
+            }
+            // Storage array indexed `arr[idx].cancel();` -> bounds check + cancel & zero `__arrdata_<arr>[idx]`!
+            Stmt::ExprStmt(Expr::MethodCall {
+                receiver,
+                method,
+                value_opt: None,
+                gas_opt: None,
+                args,
+            }) if method == "cancel"
+                && args.is_empty()
+                && matches!(
+                    receiver.as_ref(),
+                    Expr::Index { target, .. }
+                        if expr_state_var_name(target)
+                            .and_then(|n| specials.get(n))
+                            .is_some_and(|sp| matches!(sp, StorageSpecial::DynArray(_) | StorageSpecial::FixedArray(_, _)))
+                ) =>
+            {
+                let Expr::Index { target, mut index } = *receiver else {
+                    unreachable!();
+                };
+                let arr_name = expr_state_var_name(&target).unwrap().to_string();
+                rewrite_struct_array_expr(&mut index, specials, structs, local_structs, used_arr_upds)?;
+                *tmp_counter += 1;
+                let idx_tmp = format!("__arr_idx_{}", *tmp_counter);
+                let (data_id, bound_expr) = match specials.get(&arr_name).unwrap() {
+                    StorageSpecial::DynArray(_) => (
+                        format!("__arrdata_{arr_name}"),
+                        Expr::Ident(format!("__arrlen_{arr_name}")),
+                    ),
+                    StorageSpecial::FixedArray(_, n) => (
+                        format!("__farr_{arr_name}"),
+                        Expr::IntLit(n.to_string()),
+                    ),
+                    _ => unreachable!(),
+                };
+                out.push(Stmt::VarDecl {
+                    ty: Type::Uint(256),
+                    name: idx_tmp.clone(),
+                    init: Some(Expr::Call {
+                        callee: "uint256".into(),
+                        args: vec![*index],
+                    }),
+                    is_storage_ref: false,
+                });
+                out.push(Stmt::Require {
+                    cond: Expr::Binary {
+                        op: BinaryOp::Lt,
+                        lhs: Box::new(Expr::Ident(idx_tmp.clone())),
+                        rhs: Box::new(bound_expr),
+                    },
+                    reason: "array index out of bounds".into(),
+                });
+                out.push(Stmt::ExprStmt(Expr::MethodCall {
+                    receiver: Box::new(Expr::Index {
+                        target: Box::new(Expr::Ident(data_id)),
+                        index: Box::new(Expr::Ident(idx_tmp)),
+                    }),
+                    method: "cancel".into(),
+                    value_opt: None,
+                    gas_opt: None,
+                    args: Vec::new(),
+                }));
+            }
             // `[COMP-H03]` + `FORLICA-008` + `Grok FORLICA-003`: Storage array indexed assignment
             // `arr[idx] op= val` / `this.arr[idx] op= val` evaluates `idx` ONCE into a hygienic temporary!
             Stmt::Assign {
@@ -4173,6 +4919,7 @@ fn lower_struct_and_array_stmts(
                             new_targets.push(TupleTarget::Decl {
                                 ty: elem_ty,
                                 name: val_tmp.clone(),
+                                is_storage_ref: false,
                             });
                             post_writes.push(Stmt::VarDecl {
                                 ty: Type::Uint(256),
@@ -4273,7 +5020,11 @@ fn lower_struct_and_array_stmts(
                         gas_limit,
                         guard,
                         body,
+                        target,
                     } => {
+                        if let Some(lv) = target {
+                            rewrite_lvalue(lv, specials, structs, local_structs, used_arr_upds)?;
+                        }
                         rewrite_struct_array_expr(timestamp, specials, structs, local_structs, used_arr_upds)?;
                         if let Some(g) = gas_limit {
                             rewrite_struct_array_expr(g, specials, structs, local_structs, used_arr_upds)?;
@@ -4912,11 +5663,44 @@ fn rewrite_struct_array_expr(
         }
         Expr::MethodCall {
             receiver,
+            method,
             value_opt,
             gas_opt,
             args,
-            ..
         } => {
+            // Expression-level storage array `timerArr[i].cancel()` -> bounds-checked helper that cancels AND zeroes storage!
+            if method == "cancel"
+                && value_opt.is_none()
+                && gas_opt.is_none()
+                && args.is_empty()
+            {
+                if let Expr::Index { target, index } = receiver.as_ref() {
+                    if let Some(arr_name) = expr_state_var_name(target).map(str::to_string) {
+                        if matches!(
+                            specials.get(&arr_name),
+                            Some(StorageSpecial::DynArray(Type::Timer) | StorageSpecial::FixedArray(Type::Timer, _))
+                        ) {
+                            let mut idx_expr = (**index).clone();
+                            rewrite_struct_array_expr(
+                                &mut idx_expr,
+                                specials,
+                                structs,
+                                local_structs,
+                                used_arr_upds,
+                            )?;
+                            used_arr_upds.insert(format!("cancel:{arr_name}"));
+                            *e = Expr::Call {
+                                callee: format!("__arr_cancel_{arr_name}"),
+                                args: vec![Expr::Call {
+                                    callee: "uint256".into(),
+                                    args: vec![idx_expr],
+                                }],
+                            };
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             rewrite_struct_array_expr(receiver, specials, structs, local_structs, used_arr_upds)?;
             if let Some(v) = value_opt {
                 rewrite_struct_array_expr(v, specials, structs, local_structs, used_arr_upds)?;
@@ -5151,7 +5935,7 @@ fn collect_local_types_in_stmts(stmts: &[Stmt], locals: &mut HashMap<String, Typ
             }
             Stmt::TupleAssign { targets, .. } => {
                 for t in targets {
-                    if let TupleTarget::Decl { ty, name } = t {
+                    if let TupleTarget::Decl { ty, name, .. } = t {
                         locals.insert(name.clone(), ty.clone());
                     }
                 }
@@ -5274,7 +6058,11 @@ fn rename_idents_in_stmts(stmts: &mut [Stmt], map: &HashMap<String, String>) {
                 gas_limit,
                 guard,
                 body,
+                target,
             } => {
+                if let Some(lv) = target {
+                    rename_idents_in_lvalue(lv, map);
+                }
                 rename_idents_in_expr(timestamp, map);
                 if let Some(g) = gas_limit {
                     rename_idents_in_expr(g, map);
@@ -5404,7 +6192,11 @@ fn visit_stmts_exprs_mut(stmts: &mut [Stmt], f: &mut dyn FnMut(&mut Expr)) {
                 gas_limit,
                 guard,
                 body,
+                target,
             } => {
+                if let Some(lv) = target {
+                    visit_lvalue_exprs_mut(lv, f);
+                }
                 visit_expr_mut(timestamp, f);
                 if let Some(g) = gas_limit {
                     visit_expr_mut(g, f);
@@ -5750,4 +6542,214 @@ fn rename_idents_in_yul_stmts(
             _ => {}
         }
     }
+}
+
+/// Rejects mutating any `memory` struct parameter inside an `internal`/`private`/`public`/library
+/// function (`Grok FORLICA-001`), because Forlica lowers struct parameters by value into flat
+/// field arguments so caller-visible mutations would otherwise be silently dropped.
+fn validate_no_mutated_struct_params(
+    fn_name: &str,
+    stmts: &[Stmt],
+    struct_params: &HashMap<String, String>,
+) -> Result<()> {
+    fn lvalue_root_var(lv: &LValue) -> Option<&str> {
+        match lv {
+            LValue::Var(n) => Some(n.as_str()),
+            LValue::Index { base, .. } | LValue::Member { base, .. } => lvalue_root_var(base),
+        }
+    }
+    fn check_lvalue(
+        fn_name: &str,
+        lv: &LValue,
+        struct_params: &HashMap<String, String>,
+    ) -> Result<()> {
+        if let Some(root) = lvalue_root_var(lv) {
+            if let Some(sname) = struct_params.get(root) {
+                bail!(
+                    "FORLICA-001: mutating memory struct parameter `{root}` of struct `{sname}` in function `{fn_name}` is not supported by reference (struct arguments are passed by value, so caller writes would be lost); return the updated `{sname}` struct instead"
+                );
+            }
+        }
+        // Also check any index sub-expressions inside the lvalue for `t.a++`!
+        match lv {
+            LValue::Index { base, index } => {
+                check_lvalue(fn_name, base, struct_params)?;
+                check_expr(fn_name, index, struct_params)?;
+            }
+            LValue::Member { base, .. } => check_lvalue(fn_name, base, struct_params)?,
+            LValue::Var(_) => {}
+        }
+        Ok(())
+    }
+    fn check_expr(
+        fn_name: &str,
+        e: &Expr,
+        struct_params: &HashMap<String, String>,
+    ) -> Result<()> {
+        match e {
+            Expr::Update { target, .. } => check_lvalue(fn_name, target, struct_params)?,
+            Expr::Member { object, .. } | Expr::Unary { expr: object, .. } => {
+                check_expr(fn_name, object, struct_params)?;
+            }
+            Expr::Index { target, index } => {
+                check_expr(fn_name, target, struct_params)?;
+                check_expr(fn_name, index, struct_params)?;
+            }
+            Expr::Call { args, .. } | Expr::Tuple(args) => {
+                for a in args {
+                    check_expr(fn_name, a, struct_params)?;
+                }
+            }
+            Expr::MethodCall {
+                receiver,
+                value_opt,
+                gas_opt,
+                args,
+                ..
+            } => {
+                check_expr(fn_name, receiver, struct_params)?;
+                if let Some(v) = value_opt {
+                    check_expr(fn_name, v, struct_params)?;
+                }
+                if let Some(g) = gas_opt {
+                    check_expr(fn_name, g, struct_params)?;
+                }
+                for a in args {
+                    check_expr(fn_name, a, struct_params)?;
+                }
+            }
+            Expr::NewArray { len, .. } => check_expr(fn_name, len, struct_params)?,
+            Expr::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    check_expr(fn_name, v, struct_params)?;
+                }
+            }
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                check_expr(fn_name, cond, struct_params)?;
+                check_expr(fn_name, then_expr, struct_params)?;
+                check_expr(fn_name, else_expr, struct_params)?;
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                check_expr(fn_name, lhs, struct_params)?;
+                check_expr(fn_name, rhs, struct_params)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { init: Some(e), .. }
+            | Stmt::Require { cond: e, .. }
+            | Stmt::Assert { cond: e }
+            | Stmt::Return(Some(e))
+            | Stmt::ExprStmt(e) => check_expr(fn_name, e, struct_params)?,
+            Stmt::Assign { target, value, .. } => {
+                check_lvalue(fn_name, target, struct_params)?;
+                check_expr(fn_name, value, struct_params)?;
+            }
+            Stmt::TupleAssign { targets, value } => {
+                check_expr(fn_name, value, struct_params)?;
+                for t in targets {
+                    if let TupleTarget::Existing(lv) = t {
+                        check_lvalue(fn_name, lv, struct_params)?;
+                    }
+                }
+            }
+            Stmt::Delete(lv) => check_lvalue(fn_name, lv, struct_params)?,
+            Stmt::Emit { args, .. } | Stmt::RevertCustom { args, .. } => {
+                for a in args {
+                    check_expr(fn_name, a, struct_params)?;
+                }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                check_expr(fn_name, cond, struct_params)?;
+                validate_no_mutated_struct_params(fn_name, then_body, struct_params)?;
+                validate_no_mutated_struct_params(fn_name, else_body, struct_params)?;
+            }
+            Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+                check_expr(fn_name, cond, struct_params)?;
+                validate_no_mutated_struct_params(fn_name, body, struct_params)?;
+            }
+            Stmt::Defer {
+                timestamp,
+                gas_limit,
+                guard,
+                body,
+                target,
+            } => {
+                if let Some(lv) = target {
+                    check_lvalue(fn_name, lv, struct_params)?;
+                }
+                check_expr(fn_name, timestamp, struct_params)?;
+                if let Some(g) = gas_limit {
+                    check_expr(fn_name, g, struct_params)?;
+                }
+                if let Some(g) = guard {
+                    check_expr(fn_name, g, struct_params)?;
+                }
+                validate_no_mutated_struct_params(fn_name, body, struct_params)?;
+            }
+            Stmt::For { body, .. }
+            | Stmt::Unchecked(body)
+            | Stmt::Block(body)
+            | Stmt::CircuitBlock(body) => {
+                validate_no_mutated_struct_params(fn_name, body, struct_params)?;
+            }
+            Stmt::GeneralFor {
+                init,
+                cond,
+                post,
+                body,
+            } => {
+                if let Some(i) = init {
+                    validate_no_mutated_struct_params(
+                        fn_name,
+                        std::slice::from_ref(i.as_ref()),
+                        struct_params,
+                    )?;
+                }
+                if let Some(c) = cond {
+                    check_expr(fn_name, c, struct_params)?;
+                }
+                if let Some(p) = post {
+                    validate_no_mutated_struct_params(
+                        fn_name,
+                        std::slice::from_ref(p.as_ref()),
+                        struct_params,
+                    )?;
+                }
+                validate_no_mutated_struct_params(fn_name, body, struct_params)?;
+            }
+            Stmt::TryCatch {
+                call,
+                then_body,
+                catch_clauses,
+                ..
+            } => {
+                check_expr(fn_name, call, struct_params)?;
+                validate_no_mutated_struct_params(fn_name, then_body, struct_params)?;
+                for cl in catch_clauses {
+                    match cl {
+                        CatchClause::Error { body, .. }
+                        | CatchClause::Bytes { body, .. }
+                        | CatchClause::Any { body } => {
+                            validate_no_mutated_struct_params(fn_name, body, struct_params)?;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }

@@ -213,6 +213,8 @@ pub struct StagedBlockProposal {
     pub parallel_waves: usize,
     pub max_wave_width: usize,
     pub newly_excluded: Vec<Address>,
+    /// Phase 0 `FIP-117` deferred execution receipts persisted on block commit (`CONSENSUS-011`).
+    pub deferred_receipts: Vec<fort_state::DeferredExecutionReceipt>,
 }
 
 /// Counts per-seal verified weight strictly from covered shielded transactions that burned
@@ -832,7 +834,11 @@ impl FortNode {
             },
         );
         let epoch_st = epoch_eng.load_state().unwrap_or_default();
-        let counts = epoch_st.active_sector_counts_by_provider();
+        let policy = crate::committee::CommitteeHandoverPolicy::for_chain(chain_id);
+        let counts = epoch_st.warmed_active_sector_counts_by_provider(
+            epoch_st.last_settled_epoch,
+            policy.min_sector_warmup_epochs,
+        );
         let candidates: Vec<crate::committee::StorageCandidate> = epoch_st
             .providers
             .values()
@@ -843,18 +849,21 @@ impl FortNode {
                 equivocated: p.equivocated || excluded_set.contains(&p.address),
             })
             .collect();
-        crate::committee::select_weighted_committee(
+        crate::committee::select_weighted_committee_with_policy(
             epoch_st.last_settled_epoch,
             &candidates,
             prev_seats,
             bootstrap_active,
+            policy,
         )
     }
 
     /// Evaluates the deterministic V13 `FIP-109` 100-seat weighted BFT committee (`CONSENSUS-001`,
-    /// `CONSENSUS-009`). Once an epoch has settled, the persisted `ChainMetaExt.active_committee`
-    /// is the SINGLE frozen source of truth for the entire next epoch (never mutated mid-epoch!),
-    /// with only newly equivocated (`excluded`) validators filtered out.
+    /// `CONSENSUS-003`). Once an epoch has settled, the persisted `ChainMetaExt.active_committee`
+    /// is the SINGLE frozen source of truth for the entire next epoch — keeping `seats` and
+    /// `total_weight` immutable mid-epoch even when an equivocator is excluded (callers pass
+    /// `excluded` to `verify_weighted_with_excluded` so equivocators cannot vote WITHOUT shrinking
+    /// the epoch quorum denominator!).
     pub fn selected_weighted_committee(&self) -> crate::committee::SelectedCommittee {
         let excluded = self.excluded_validators();
         self.selected_weighted_committee_with_provider(self.provider.clone(), &excluded)
@@ -866,13 +875,12 @@ impl FortNode {
         excluded: &[Address],
     ) -> crate::committee::SelectedCommittee {
         let bootstrap = self.bootstrap_committee_with_excluded(excluded);
-        let excluded_set: HashSet<Address> = excluded.iter().copied().collect();
         let meta_ext = provider.get_chain_meta_ext().unwrap_or_default();
         if let Some(ref persisted) = meta_ext.active_committee {
             let mut seats: Vec<crate::committee::WeightedSeat> =
                 crate::committee::SelectedCommittee::seats_from_persisted(persisted)
                     .into_iter()
-                    .filter(|s| !excluded_set.contains(&s.validator) && s.weight > 0)
+                    .filter(|s| s.weight > 0)
                     .collect();
             seats.sort_by_key(|s| s.validator);
             if !seats.is_empty() {
@@ -891,6 +899,7 @@ impl FortNode {
         let prev_seats: Vec<crate::committee::WeightedSeat> = meta_ext
             .prev_committee
             .as_ref()
+            .filter(|c| !c.frozen_fallback)
             .map(crate::committee::SelectedCommittee::seats_from_persisted)
             .unwrap_or_default();
         Self::select_weighted_committee_for_settlement_static(
@@ -989,24 +998,25 @@ impl FortNode {
         provider: Arc<dyn StateProvider>,
         excluded: &[Address],
     ) -> Vec<Address> {
+        let excluded_set: HashSet<Address> = excluded.iter().copied().collect();
         let sel = self.selected_weighted_committee_with_provider(provider, excluded);
-        if !sel.frozen_fallback && !sel.seats.is_empty() {
-            let mut addrs: Vec<Address> = sel.seats.iter().map(|s| s.validator).collect();
+        if !sel.seats.is_empty() {
+            let mut addrs: Vec<Address> = sel
+                .seats
+                .iter()
+                .map(|s| s.validator)
+                .filter(|v| !excluded_set.contains(v))
+                .collect();
             addrs.sort();
             addrs.dedup();
-            return addrs;
+            if !addrs.is_empty() {
+                return addrs;
+            }
         }
         self.bootstrap_committee_with_excluded(excluded)
     }
 
     pub fn active_committee_with_ancestors(&self, ancestors: &[StagedBlockProposal]) -> Vec<Address> {
-        let sel = self.selected_weighted_committee_with_ancestors(ancestors);
-        if !sel.frozen_fallback && !sel.seats.is_empty() {
-            let mut addrs: Vec<Address> = sel.seats.iter().map(|s| s.validator).collect();
-            addrs.sort();
-            addrs.dedup();
-            return addrs;
-        }
         let mut excluded = self.excluded_validators();
         for anc in ancestors {
             for addr in &anc.newly_excluded {
@@ -1017,6 +1027,21 @@ impl FortNode {
         }
         excluded.sort();
         excluded.dedup();
+        let excluded_set: HashSet<Address> = excluded.iter().copied().collect();
+        let sel = self.selected_weighted_committee_with_ancestors(ancestors);
+        if !sel.seats.is_empty() {
+            let mut addrs: Vec<Address> = sel
+                .seats
+                .iter()
+                .map(|s| s.validator)
+                .filter(|v| !excluded_set.contains(v))
+                .collect();
+            addrs.sort();
+            addrs.dedup();
+            if !addrs.is_empty() {
+                return addrs;
+            }
+        }
         self.bootstrap_committee_with_excluded(&excluded)
     }
 
@@ -1030,7 +1055,10 @@ impl FortNode {
     ) -> [u8; 32] {
         if active_params.enable_weighted_bft_committee() {
             let sel = self.selected_weighted_committee_with_provider(provider.clone(), excluded);
-            if !sel.frozen_fallback && !sel.seats.is_empty() {
+            if (!sel.frozen_fallback
+                || active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V16_089)
+                && !sel.seats.is_empty()
+            {
                 return sel.committee_root;
             }
         }
@@ -1051,8 +1079,14 @@ impl FortNode {
     ) -> Option<Address> {
         if active_params.enable_weighted_bft_committee() {
             let sel = self.selected_weighted_committee_with_provider(provider.clone(), excluded);
-            if !sel.frozen_fallback && !sel.seats.is_empty() {
-                return crate::committee::weighted_deterministic_proposer(&sel.seats, height, round);
+            let ex_set: HashSet<Address> = excluded.iter().copied().collect();
+            let eligible: Vec<crate::committee::WeightedSeat> = sel
+                .seats
+                .into_iter()
+                .filter(|s| !ex_set.contains(&s.validator))
+                .collect();
+            if !sel.frozen_fallback && !eligible.is_empty() {
+                return crate::committee::weighted_deterministic_proposer(&eligible, height, round);
             }
         }
         let comm = self.active_committee_with_provider(provider, excluded);
@@ -1155,7 +1189,7 @@ impl FortNode {
                 .params_for_height_with_activations(next_height - 1, next_activated)
                 .enable_multi_batch_seal()
             {
-                crate::upgrade::UPGRADE_ACTIVATION_GRACE_BLOCKS
+                crate::upgrade::upgrade_activation_grace_blocks_for_chain(self.config.chain_id)
             } else {
                 0
             };
@@ -1220,9 +1254,12 @@ impl FortNode {
                 .or_insert(height);
         }
         if epoch_settled {
+            // CONSENSUS-003: When transitioning out of bootstrap `frozen_fallback`, pass empty
+            // `prev_seats` so the 25% churn cap never permanently blocks initial storage handover!
             let prev_seats: Vec<crate::committee::WeightedSeat> = ext
                 .active_committee
                 .as_ref()
+                .filter(|c| !c.frozen_fallback)
                 .map(crate::committee::SelectedCommittee::seats_from_persisted)
                 .unwrap_or_default();
             ext.prev_committee = ext.active_committee.take();
@@ -1344,8 +1381,56 @@ impl FortNode {
         )
     }
 
+    /// Cryptographically verifies that any replacement of an existing durable `locked_block_hash`
+    /// carries a genuinely valid higher-round `Prepare`/`PreCommit` `QuorumCertificate` for that
+    /// height (`CONSENSUS-009` + `CONSENSUS-001` defense-in-depth above `fort-state`).
+    fn verify_bft_lock_replacement(&self, lock: &BftLockState) -> Result<()> {
+        let val = self.validator_address();
+        let prev = self
+            .provider
+            .load_bft_lock_state_for_height(self.config.chain_id, &val, lock.height)?
+            .or_else(|| {
+                self.provider
+                    .load_bft_lock_state(self.config.chain_id, &val)
+                    .ok()
+                    .flatten()
+                    .filter(|l| l.height == lock.height)
+            });
+        if let Some(prev_lock) = prev {
+            if let (Some(prev_lr), Some(prev_bh)) =
+                (prev_lock.locked_round, prev_lock.locked_block_hash)
+            {
+                if lock.locked_block_hash != Some(prev_bh) {
+                    let hqc_json = lock.high_qc_json.as_deref().ok_or_else(|| {
+                        anyhow!("CONSENSUS-009: replacing durable BFT lock at height {} requires verified higher-round high_qc_json", lock.height)
+                    })?;
+                    let hqc: QuorumCertificate = serde_json::from_str(hqc_json).map_err(|e| {
+                        anyhow!("CONSENSUS-009: invalid high_qc_json while replacing lock: {e}")
+                    })?;
+                    ensure!(
+                        hqc.height == lock.height
+                            && matches!(hqc.vote_type, BftVoteType::Prepare | BftVoteType::PreCommit)
+                            && hqc.round > prev_lr,
+                        "CONSENSUS-009: justifying QC at height {} round {} does not exceed locked_round {prev_lr}",
+                        hqc.height,
+                        hqc.round
+                    );
+                    if let Some(new_bh) = lock.locked_block_hash {
+                        ensure!(
+                            hqc.block_hash == new_bh,
+                            "CONSENSUS-009: justifying QC block_hash does not match replacement locked_block_hash"
+                        );
+                    }
+                    let comm = self.active_committee();
+                    self.verify_qc_for_height(&hqc, &comm)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Atomically persists per-height `BftLockState` AND records the `(height, round, "commit")`
-    /// BFT vote BEFORE emitting a `Commit` vote (`CONSENSUS-002`, `CONSENSUS-003`).
+    /// BFT vote BEFORE emitting a `Commit` vote (`CONSENSUS-002`, `CONSENSUS-003`, `CONSENSUS-009`).
     pub fn record_bft_commit_vote_with_lock(
         &self,
         height: u64,
@@ -1358,6 +1443,7 @@ impl FortNode {
             "record_bft_commit_vote_with_lock height mismatch: lock.height={} != {height}",
             lock.height
         );
+        self.verify_bft_lock_replacement(lock)?;
         let val = self.validator_address();
         self.provider.record_bft_commit_vote_with_lock(
             self.config.chain_id,
@@ -1405,6 +1491,7 @@ impl FortNode {
     }
 
     pub fn save_bft_lock_state_for_height(&self, lock: &BftLockState) -> Result<()> {
+        self.verify_bft_lock_replacement(lock)?;
         let val = self.validator_address();
         self.provider
             .save_bft_lock_state_for_height(self.config.chain_id, &val, lock)
@@ -1780,14 +1867,23 @@ impl FortNode {
         excluded: &[Address],
         ancestors: &[StagedBlockProposal],
     ) -> Result<()> {
-        if self
-            .active_protocol_params_with_ancestors(qc.height, ancestors)
-            .enable_weighted_bft_committee()
-        {
+        let params = self.active_protocol_params_with_ancestors(qc.height, ancestors);
+        if params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V16_089 {
+            ensure!(
+                qc.profile == Some(params.consensus_profile_digest()),
+                "DOCS-001: Protocol V16+ QC profile digest mismatch"
+            );
+        }
+        if params.enable_weighted_bft_committee() {
             let seats = self
                 .selected_weighted_committee_with_provider(provider, excluded)
                 .seats;
-            qc.verify_weighted(self.config.chain_id, self.config.genesis_hash, &seats)
+            qc.verify_weighted_with_excluded(
+                self.config.chain_id,
+                self.config.genesis_hash,
+                &seats,
+                excluded,
+            )
         } else {
             qc.verify(self.config.chain_id, self.config.genesis_hash, committee)
         }
@@ -1829,7 +1925,12 @@ impl FortNode {
             let seats = self
                 .selected_weighted_committee_with_provider(provider, excluded)
                 .seats;
-            tc.verify_weighted(self.config.chain_id, self.config.genesis_hash, &seats)
+            tc.verify_weighted_with_excluded(
+                self.config.chain_id,
+                self.config.genesis_hash,
+                &seats,
+                excluded,
+            )
         } else {
             tc.verify(self.config.chain_id, self.config.genesis_hash, committee)
         }
@@ -2491,7 +2592,10 @@ impl FortNode {
         } else if v10_bft {
             let cur_active = self.active_committee();
             let weighted_root_match = selected_weighted.as_ref().and_then(|sel| {
-                let expected = if !sel.frozen_fallback && !sel.seats.is_empty() {
+                let expected = if (!sel.frozen_fallback
+                    || blk.header.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V16_089)
+                    && !sel.seats.is_empty()
+                {
                     crate::committee::compute_weighted_committee_root(&sel.seats)
                 } else {
                     compute_committee_root(&cur_active)
@@ -2529,9 +2633,31 @@ impl FortNode {
                     }
                 }
                 let hist_comm = active_bft_committee(&self.config.trusted_validators, &prior_excluded);
-                if complete_walk
-                    && blk.header.committee_root == Some(compute_committee_root(&hist_comm))
+                let hist_root_matches = if !complete_walk {
+                    false
+                } else if blk.header.committee_root == Some(compute_committee_root(&hist_comm)) {
+                    true
+                } else if blk.header.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V16_089
+                    && !hist_comm.is_empty()
                 {
+                    let mut fallback_seats: Vec<crate::committee::WeightedSeat> = hist_comm
+                        .iter()
+                        .map(|&v| crate::committee::WeightedSeat {
+                            validator: v,
+                            operator_id: fort_crypto::sha3_256(v.as_bytes()),
+                            weight: 1,
+                        })
+                        .collect();
+                    fallback_seats.sort_by_key(|s| s.validator);
+                    fallback_seats.dedup_by_key(|s| s.validator);
+                    blk.header.committee_root
+                        == Some(crate::committee::compute_weighted_committee_root(
+                            &fallback_seats,
+                        ))
+                } else {
+                    false
+                };
+                if hist_root_matches {
                     Some(hist_comm)
                 } else {
                     None
@@ -3090,6 +3216,20 @@ impl FortNode {
         snapshot: FullStateSnapshot,
         checkpoint: StateCheckpoint,
     ) -> Result<()> {
+        if crate::sync::is_canonical_network(self.config.chain_id) {
+            ensure!(
+                !self.config.trusted_validators.is_empty(),
+                "STORAGE-004: snapshot hydration on canonical chain {} requires pinned trusted_validators",
+                self.config.chain_id
+            );
+            let active = self.active_committee();
+            ensure!(
+                active.contains(&checkpoint.validator)
+                    || self.config.trusted_validators.contains(&checkpoint.validator),
+                "STORAGE-004: snapshot checkpoint signer {} is not in active/trusted validator roster",
+                checkpoint.validator.to_bech32m()
+            );
+        }
         if !checkpoint.verify(self.config.chain_id, self.config.genesis_hash) {
             bail!("checkpoint signature verification failed");
         }
@@ -3390,6 +3530,12 @@ impl FortNode {
             .protocol_schedule
             .params_for_height_with_activations(expected_height, &next_activated)
             .clone();
+        if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V16_089 {
+            ensure!(
+                block.header.genesis_hash == Some(self.config.genesis_hash),
+                "CONSENSUS-004: Protocol V16+ delta block {expected_height} requires genesis_hash bound to active network"
+            );
+        }
 
         // Validate V10+ BFT header commitments, committee membership, equivocation proofs & MANDATORY Commit QC (`[A-C01]`, `[D-CRIT-01]`).
         let mut newly_excluded: Vec<Address> = Vec::new();
@@ -3450,7 +3596,12 @@ impl FortNode {
                     "delta BFT block {expected_height} EquivocationEvidence height {} outside valid window",
                     ev.height()
                 );
-                ev.verify(self.config.chain_id, self.config.genesis_hash, &active_comm)?;
+                ev.verify_for_protocol(
+                    self.config.chain_id,
+                    self.config.genesis_hash,
+                    &active_comm,
+                    active_params.protocol_version,
+                )?;
                 let offender = ev.offender();
                 ensure!(
                     !already_excluded.contains(&offender),
@@ -3871,6 +4022,10 @@ impl FortNode {
             committed_roots.state_root == block.header.state_root,
             "STORAGE-002: post-commit state_root diverged from block header at height {expected_height}"
         );
+        if !exec_out.deferred_receipts.is_empty() {
+            self.provider
+                .store_deferred_receipts(expected_height, &exec_out.deferred_receipts)?;
+        }
         *self.fee_market.write().unwrap() = fm_snapshot;
 
         // Clear any included transactions (and conflicting spent nullifiers/sponsor nonces) from local mempool
@@ -4920,7 +5075,20 @@ impl FortNode {
                 if tx.body.gas_price != 0 {
                     return Err(anyhow!("TxKind::System must have gas_price == 0"));
                 }
-                match &tx.witness {
+                if let Some(gh) = sys.genesis_hash {
+                    if gh != self.config.genesis_hash {
+                        return Err(anyhow!(
+                            "CONSENSUS-006: TxKind::System genesis_hash mismatch"
+                        ));
+                    }
+                } else if active_params.protocol_version
+                    >= crate::upgrade::PROTOCOL_VERSION_V16_089
+                {
+                    return Err(anyhow!(
+                        "CONSENSUS-006: Protocol V16+ requires TxKind::System genesis_hash binding"
+                    ));
+                }
+                let sender_pk = match &tx.witness {
                     crate::types::TxWitness::PqSig {
                         sig_alg,
                         pubkey,
@@ -4942,8 +5110,137 @@ impl FortNode {
                         ) {
                             return Err(anyhow!("invalid ML-DSA-65 signature on TxKind::System"));
                         }
+                        pubkey.as_slice()
                     }
                     _ => return Err(anyhow!("TxKind::System requires PqSig witness")),
+                };
+                // NETWORK-001: Reject invalid, replayed, rate-limited, or unauthorized SystemTx
+                // BEFORE mempool admission so zero-fee spam can never fill mempool slots!
+                let next_h = self.latest_height().saturating_add(1);
+                let bpe = crate::epoch::EpochConfig {
+                    chain_id: self.config.chain_id,
+                    ..Default::default()
+                }
+                .blocks_per_epoch
+                .max(1);
+                let cur_epoch = crate::scheduler::current_consensus_epoch(
+                    self.provider.clone(),
+                    self.config.chain_id,
+                    next_h,
+                    bpe,
+                );
+                if sys.epoch != cur_epoch {
+                    return Err(anyhow!(
+                        "NETWORK-001: TxKind::System epoch {} != active epoch {cur_epoch}",
+                        sys.epoch
+                    ));
+                }
+                let reg = crate::scheduler::system_tx_registry_address();
+                let mut seq_key = Vec::with_capacity(36);
+                seq_key.extend_from_slice(b"seq:");
+                seq_key.extend_from_slice(sys.sender.as_bytes());
+                let prev_seq = self
+                    .provider
+                    .get_storage(&reg, &seq_key)?
+                    .and_then(|v| v.try_into().ok().map(u64::from_le_bytes))
+                    .unwrap_or(0);
+                if sys.seq <= prev_seq {
+                    return Err(anyhow!(
+                        "NETWORK-001: TxKind::System seq {} <= committed seq {prev_seq}",
+                        sys.seq
+                    ));
+                }
+                let mut epoch_cnt_key = Vec::with_capacity(44);
+                epoch_cnt_key.extend_from_slice(b"cnt:");
+                epoch_cnt_key.extend_from_slice(sys.sender.as_bytes());
+                epoch_cnt_key.extend_from_slice(&sys.epoch.to_le_bytes());
+                let epoch_cnt = self
+                    .provider
+                    .get_storage(&reg, &epoch_cnt_key)?
+                    .and_then(|v| v.try_into().ok().map(u64::from_le_bytes))
+                    .unwrap_or(0);
+                if epoch_cnt >= crate::scheduler::MAX_SYSTEM_TXS_PER_EPOCH_PER_SENDER {
+                    return Err(anyhow!(
+                        "NETWORK-001: TxKind::System per-epoch sender quota exceeded"
+                    ));
+                }
+                let epoch_eng = crate::epoch::EpochEngine::new(
+                    self.provider.clone(),
+                    crate::epoch::EpochConfig {
+                        chain_id: self.config.chain_id,
+                        ..Default::default()
+                    },
+                );
+                let epoch_st = epoch_eng.load_state().unwrap_or_default();
+                let sender_registered = epoch_st
+                    .providers
+                    .values()
+                    .any(|p| p.address == sys.sender && !p.equivocated);
+                let sender_in_committee = self.active_committee().contains(&sys.sender);
+                let is_self_auth = matches!(
+                    sys.action,
+                    crate::types::SystemTxAction::RegisterValidator { .. }
+                        | crate::types::SystemTxAction::RegisterProverPayoutAddress { .. }
+                        | crate::types::SystemTxAction::ClaimProverEscrow { .. }
+                );
+                if !is_self_auth && !sender_registered && !sender_in_committee {
+                    return Err(anyhow!(
+                        "NETWORK-001: TxKind::System sender is not a registered non-equivocated validator/provider"
+                    ));
+                }
+                if matches!(
+                    sys.action,
+                    crate::types::SystemTxAction::RegisterValidator { .. }
+                ) && !sender_registered
+                    && !sender_in_committee
+                {
+                    let mut reg_cnt_key = Vec::with_capacity(16);
+                    reg_cnt_key.extend_from_slice(b"reg_cnt:");
+                    reg_cnt_key.extend_from_slice(&cur_epoch.to_le_bytes());
+                    let prev_reg_cnt = self
+                        .provider
+                        .get_storage(&reg, &reg_cnt_key)?
+                        .and_then(|v| v.try_into().ok().map(u64::from_le_bytes))
+                        .unwrap_or(0);
+                    if prev_reg_cnt >= crate::scheduler::MAX_NEW_PROVIDERS_PER_EPOCH {
+                        return Err(anyhow!(
+                            "NETWORK-001: per-epoch RegisterValidator admission limit reached"
+                        ));
+                    }
+                }
+                if let crate::types::SystemTxAction::RegisterProverPayoutAddress {
+                    prover_payout,
+                    ..
+                } = &sys.action
+                {
+                    let derived_pid = crate::porep::derive_provider_id(sender_pk);
+                    if *prover_payout != derived_pid && *prover_payout != sys.sender.0 {
+                        return Err(anyhow!(
+                            "MONETARY-004: RegisterProverPayoutAddress must be signed by the prover owning prover_payout"
+                        ));
+                    }
+                    let prover_eng =
+                        crate::prover_network::ProverNetworkEngine::new(self.provider.clone());
+                    let already_reg = prover_eng
+                        .get_prover_payout_address(prover_payout)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    if !already_reg && !sender_registered && !sender_in_committee {
+                        let mut pkey = Vec::with_capacity(24);
+                        pkey.extend_from_slice(b"prover_reg_cnt:");
+                        pkey.extend_from_slice(&cur_epoch.to_le_bytes());
+                        let prev_cnt = self
+                            .provider
+                            .get_storage(&reg, &pkey)?
+                            .and_then(|v| v.try_into().ok().map(u64::from_le_bytes))
+                            .unwrap_or(0);
+                        if prev_cnt >= crate::scheduler::MAX_NEW_PROVIDERS_PER_EPOCH {
+                            return Err(anyhow!(
+                                "NETWORK-001: per-epoch RegisterProverPayoutAddress admission limit reached"
+                            ));
+                        }
+                    }
                 }
             }
             TxKind::Public(p) => {
@@ -5236,6 +5533,38 @@ impl FortNode {
         let mut mp = self.mempool.lock().unwrap();
         if mp.seen_hashes.contains(&hash) {
             return Err(anyhow!("duplicate transaction already in mempool"));
+        }
+        if let TxKind::System(ref sys) = tx.body.kind {
+            // `NETWORK-001`: Bound zero-fee `TxKind::System` mempool occupancy per sender and globally,
+            // and reject duplicate pending `(sender, seq)` before entering the queue!
+            const MAX_MEMPOOL_SYSTEM_TXS_PER_SENDER: usize = 16;
+            const MAX_MEMPOOL_SYSTEM_TXS_TOTAL: usize = 256;
+            let mut sender_sys_pending = 0usize;
+            let mut total_sys_pending = 0usize;
+            for (qtx, _) in &mp.queue {
+                if let TxKind::System(ref qsys) = qtx.body.kind {
+                    total_sys_pending += 1;
+                    if qsys.sender == sys.sender {
+                        if qsys.seq == sys.seq {
+                            return Err(anyhow!(
+                                "NETWORK-001: duplicate pending TxKind::System seq {} for sender",
+                                sys.seq
+                            ));
+                        }
+                        sender_sys_pending += 1;
+                    }
+                }
+            }
+            if sender_sys_pending >= MAX_MEMPOOL_SYSTEM_TXS_PER_SENDER {
+                return Err(anyhow!(
+                    "NETWORK-001: TxKind::System per-sender pending mempool cap ({MAX_MEMPOOL_SYSTEM_TXS_PER_SENDER}) reached"
+                ));
+            }
+            if total_sys_pending >= MAX_MEMPOOL_SYSTEM_TXS_TOTAL {
+                return Err(anyhow!(
+                    "NETWORK-001: TxKind::System global pending mempool cap ({MAX_MEMPOOL_SYSTEM_TXS_TOTAL}) reached"
+                ));
+            }
         }
         if let TxKind::Shielded(ref s) = tx.body.kind {
             for nf in &s.nullifiers {
@@ -6204,6 +6533,10 @@ impl FortNode {
             committed_roots.state_root == header.state_root,
             "STORAGE-002: post-commit state_root diverged from block header at height {height}"
         );
+        if !exec_out.deferred_receipts.is_empty() {
+            self.provider
+                .store_deferred_receipts(height, &exec_out.deferred_receipts)?;
+        }
         *self.fee_market.write().unwrap() = fm_snapshot;
         self.archiver.enqueue_block(block.clone());
 
@@ -6423,7 +6756,12 @@ impl FortNode {
                     continue;
                 }
                 if ev
-                    .verify(self.config.chain_id, self.config.genesis_hash, &active_comm)
+                    .verify_for_protocol(
+                        self.config.chain_id,
+                        self.config.genesis_hash,
+                        &active_comm,
+                        active_params.protocol_version,
+                    )
                     .is_ok()
                 {
                     newly_excluded.push(offender);
@@ -7218,6 +7556,7 @@ impl FortNode {
             parallel_waves: exec_out.parallel_waves,
             max_wave_width: exec_out.max_wave_width,
             newly_excluded,
+            deferred_receipts: exec_out.deferred_receipts,
         })
     }
 
@@ -7380,6 +7719,12 @@ impl FortNode {
             .protocol_schedule
             .params_for_height_with_activations(expected_height, &next_activated)
             .clone();
+        if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V16_089 {
+            ensure!(
+                block.header.genesis_hash == Some(self.config.genesis_hash),
+                "CONSENSUS-004: Protocol V16+ delta block {expected_height} requires genesis_hash bound to active network"
+            );
+        }
 
         let active_comm = self.active_committee_with_provider(active_provider.clone(), &excluded_now);
         let mut newly_excluded: Vec<Address> = Vec::new();
@@ -7437,7 +7782,12 @@ impl FortNode {
                     "proposal EquivocationEvidence height {} outside valid window",
                     ev.height()
                 );
-                ev.verify(self.config.chain_id, self.config.genesis_hash, &active_comm)?;
+                ev.verify_for_protocol(
+                    self.config.chain_id,
+                    self.config.genesis_hash,
+                    &active_comm,
+                    active_params.protocol_version,
+                )?;
                 let offender = ev.offender();
                 ensure!(
                     !already_excluded.contains(&offender),
@@ -7900,6 +8250,7 @@ impl FortNode {
             parallel_waves: exec_out.parallel_waves,
             max_wave_width: exec_out.max_wave_width,
             newly_excluded,
+            deferred_receipts: exec_out.deferred_receipts,
         })
     }
 
@@ -7988,6 +8339,7 @@ impl FortNode {
             .map(|e| e.evidence_id())
             .collect();
         let local_val = self.validator_address();
+        let deferred_receipts_for_commit = staged.deferred_receipts.clone();
         let signed_commit_qc = commit_qc.signatures.iter().any(|v| v.validator == local_val)
             || active_comm.contains(&local_val);
         let chain_id_commit = self.config.chain_id;
@@ -8020,6 +8372,11 @@ impl FortNode {
                 committed_roots.state_root == block_for_commit.header.state_root,
                 "STORAGE-002: committed state_root diverged from finalized block header at height {height}"
             );
+            // `CONSENSUS-011`: Persist Phase 0 deferred execution receipts & emitted events!
+            if !deferred_receipts_for_commit.is_empty() {
+                provider_for_commit
+                    .store_deferred_receipts(height, &deferred_receipts_for_commit)?;
+            }
             // `CONSENSUS-002`: Write height-only finalized checkpoint watermark STRICTLY on CommitQC
             // finalization (never during multi-round Commit voting!).
             if signed_commit_qc {
@@ -8284,33 +8641,42 @@ impl FortNode {
         if !block.header.verify_proposer_sig() {
             bail!("replay rejected block with invalid proposer signature");
         }
-        if let Some(hdr_gen) = block.header.genesis_hash {
+        schedule.validate_header_version(&block.header, activated_upgrades)?;
+        let active_params = schedule
+            .params_for_height_with_activations(block.header.height, activated_upgrades)
+            .clone();
+        if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V16_089 {
+            ensure!(
+                block.header.genesis_hash == Some(genesis_hash),
+                "replay rejected V16 block {} missing or mismatched mandatory genesis_hash (CONSENSUS-004)",
+                block.header.height
+            );
+        } else if let Some(hdr_gen) = block.header.genesis_hash {
             ensure!(
                 hdr_gen == genesis_hash,
                 "replay rejected block {} with mismatched genesis_hash (CONSENSUS-010)",
                 block.header.height
             );
         }
-        schedule.validate_header_version(&block.header, activated_upgrades)?;
-        let active_params = schedule
-            .params_for_height_with_activations(block.header.height, activated_upgrades)
-            .clone();
 
         let prev_meta = provider.get_chain_meta().unwrap_or_default();
         let excluded_now = prev_meta.excluded_validators.clone();
+        let excluded_set: HashSet<Address> = excluded_now.iter().copied().collect();
         let bootstrap_now = if trusted_validators.is_empty() {
             vec![block.header.proposer]
         } else {
             active_bft_committee(trusted_validators, &excluded_now)
         };
         let selected_now = {
-            let excluded_set: HashSet<Address> = excluded_now.iter().copied().collect();
             let meta_ext = provider.get_chain_meta_ext().unwrap_or_default();
             if let Some(ref persisted) = meta_ext.active_committee {
+                // CONSENSUS-003: Keep persisted epoch seats unfiltered so the epoch quorum
+                // denominator and `committee_root` stay immutable mid-epoch; `excluded_now` is
+                // applied at vote/proposer verification time.
                 let mut seats: Vec<crate::committee::WeightedSeat> =
                     crate::committee::SelectedCommittee::seats_from_persisted(persisted)
                         .into_iter()
-                        .filter(|s| !excluded_set.contains(&s.validator) && s.weight > 0)
+                        .filter(|s| s.weight > 0)
                         .collect();
                 seats.sort_by_key(|s| s.validator);
                 if !seats.is_empty() {
@@ -8337,6 +8703,7 @@ impl FortNode {
                 let prev_seats: Vec<crate::committee::WeightedSeat> = meta_ext
                     .prev_committee
                     .as_ref()
+                    .filter(|c| !c.frozen_fallback)
                     .map(crate::committee::SelectedCommittee::seats_from_persisted)
                     .unwrap_or_default();
                 Self::select_weighted_committee_for_settlement_static(
@@ -8348,9 +8715,15 @@ impl FortNode {
                 )
             }
         };
+        let eligible_seats: Vec<crate::committee::WeightedSeat> = selected_now
+            .seats
+            .iter()
+            .filter(|s| !excluded_set.contains(&s.validator))
+            .cloned()
+            .collect();
         let active_comm: Vec<Address> =
-            if !selected_now.frozen_fallback && !selected_now.seats.is_empty() {
-                let mut v: Vec<Address> = selected_now.seats.iter().map(|s| s.validator).collect();
+            if !selected_now.frozen_fallback && !eligible_seats.is_empty() {
+                let mut v: Vec<Address> = eligible_seats.iter().map(|s| s.validator).collect();
                 v.sort();
                 v.dedup();
                 v
@@ -8369,7 +8742,8 @@ impl FortNode {
         {
             if have_pinned_roster {
                 let expected_comm_root = if active_params.enable_weighted_bft_committee()
-                    && !selected_now.frozen_fallback
+                    && (!selected_now.frozen_fallback
+                        || active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V16_089)
                     && !selected_now.seats.is_empty()
                 {
                     selected_now.committee_root
@@ -8383,10 +8757,10 @@ impl FortNode {
                 );
                 let expected_proposer = if active_params.enable_weighted_bft_committee()
                     && !selected_now.frozen_fallback
-                    && !selected_now.seats.is_empty()
+                    && !eligible_seats.is_empty()
                 {
                     crate::committee::weighted_deterministic_proposer(
-                        &selected_now.seats,
+                        &eligible_seats,
                         block.header.height,
                         block.header.round,
                     )
@@ -8436,7 +8810,12 @@ impl FortNode {
                 } else {
                     &[]
                 };
-                ev.verify(block.header.chain_id, genesis_hash, ev_comm)?;
+                ev.verify_for_protocol(
+                    block.header.chain_id,
+                    genesis_hash,
+                    ev_comm,
+                    active_params.protocol_version,
+                )?;
                 let offender = ev.offender();
                 ensure!(
                     !already_excluded.contains(&offender),
@@ -8456,8 +8835,21 @@ impl FortNode {
                     block.header.height
                 )
             })?;
+            if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V16_089 {
+                let expected_profile = active_params.consensus_profile_digest();
+                ensure!(
+                    qc.profile == Some(expected_profile),
+                    "replay V16 BFT block {} Commit QC profile mismatch (CONSENSUS-004)",
+                    block.header.height
+                );
+            }
             if active_params.enable_weighted_bft_committee() && have_pinned_roster {
-                qc.verify_weighted(block.header.chain_id, genesis_hash, &selected_now.seats)?;
+                qc.verify_weighted_with_excluded(
+                    block.header.chain_id,
+                    genesis_hash,
+                    &selected_now.seats,
+                    &excluded_now,
+                )?;
             } else {
                 let qc_comm: &[Address] = if have_pinned_roster { &active_comm } else { &[] };
                 qc.verify(block.header.chain_id, genesis_hash, qc_comm)?;
@@ -8800,6 +9192,9 @@ impl FortNode {
             "STORAGE-002: replay post-commit state_root diverged from header at height {}",
             block.header.height
         );
+        if !out.deferred_receipts.is_empty() {
+            provider.store_deferred_receipts(block.header.height, &out.deferred_receipts)?;
+        }
 
         Ok(out)
     }

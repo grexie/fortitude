@@ -1,13 +1,13 @@
 # Fortitude Grants (`grants.fortitude.grexie.com`)
 
-Stateless, non-custodial web interface and Solid Hosted WASI Preview 2 server for the on-chain **Fortitude Grants DAO** (`FIP-116`, `v0.8.7`).
+Stateless, non-custodial web interface and Solid Hosted WASI Preview 2 server for the on-chain **Fortitude Grants DAO** (`FIP-116`, `v0.8.9` / Protocol V16).
 
 - **Zero Custody:** Never holds user private keys, viewing keys, or administrative authority over DAO funds. All registrations, grant proposals, reputation votes, milestone attestations, and shielded payouts are signed in **Honeypot** (`https://honeypot.grexie.com`) over end-to-end encrypted WalletConnect v2 (`X25519` + `HKDF-SHA256` + `AES-256-GCM`).
 - **Four Ring-Fenced 20-Year Vesting Pools (`30,000,000 FORT`):**
   - Pool 1 — Ecosystem Development (`15M FORT`, 1.5M genesis, 675k/yr; rolling 13-week quarterly cap `350k FORT`, rolling 52-week annual cap `1M FORT`)
-  - Pool 2 — Community Adoption (`5M FORT`, 500k genesis, 225k/yr; rolling 13-week quarterly cap `150k FORT`, rolling 52-week annual cap `450k FORT`)
-  - Pool 3 — Security Audits, Research & Bug Bounties (`5M FORT`, 500k genesis, 225k/yr; rolling 13-week quarterly cap `150k FORT`, rolling 52-week annual cap `450k FORT`)
-  - Pool 4 — Sponsored Transaction Pool (`5M FORT`, 500k genesis, 225k/yr) backing the DAO-Approved Smart Contract Sponsorship Registry (`FIP-103`) with on-chain `bridgePool4ToL1` (`FORT103F`) / `reclaimExpiredSponsorship` (`FORT103R`) settlement strictly from already-vested funds
+  - Pool 2 — Community Adoption (`6M FORT`, 600k genesis, 270k/yr; rolling 13-week quarterly cap `180k FORT`, rolling 52-week annual cap `540k FORT`)
+  - Pool 3 — Security Audits, Research & Bug Bounties (`7M FORT`, 700k genesis, 315k/yr; rolling 13-week quarterly cap `210k FORT`, rolling 52-week annual cap `630k FORT`)
+  - Pool 4 — Sponsored Transaction Pool (`2M FORT`, 200k genesis, 90k/yr) backing the DAO-Approved Smart Contract Sponsorship Registry (`FIP-103`) with on-chain `bridgePool4ToL1` (`FORT103F`) / `reclaimExpiredSponsorship` (`FORT103R`) settlement strictly from already-vested funds (transparently auto-claimed via `FORT101V`)
 - **Hardened Governance & Security (`v0.8.7`):**
   - **Bounded Bootstrap Authority Sunset:** `bootstrapSunsetMs` enforces an immutable 180-day ceiling; `enablePermissionlessDaoMode()` and `renounceGrantAuthority()` permanently zero `grantAuthority` and disable all bootstrap powers. Governance parameter changes (`setGovernanceParams`) are strictly bounded and staged behind `timelockMs` (`executeGovernanceParams()`).
   - **Snapshot Voting & Permissionless Decay Sync:** Proposal creation snapshots `totalActiveVotingPower` and tier thresholds; anyone can call `syncDecayedReputation(tag32)` to flush decayed inactive voters.

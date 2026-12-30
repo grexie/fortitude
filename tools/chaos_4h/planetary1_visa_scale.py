@@ -1335,13 +1335,17 @@ def main():
 
         print(f"=== PLANETARY I COMPLETE! Saved results to {args.out_json} ===", flush=True)
         print(f"  Peak tier TPS: {results['peak_tier_finalised_tps']:,.1f} | Sustained >=5s block-window TPS: {results['sustained_block_window_tps']:,.1f} | Max single block: {max_txs_single:,} txs!", flush=True)
-        print(f"  Total finalised: {total_fin_txs:,} txs | Contiguous verified: {common_checks['verified_ok']} | Forks: {len(forks)} | Spend: ${results['estimated_spend_usd']:.2f}", flush=True)
+        forks_label = bm.format_forks_summary(common_checks["verified_ok"], forks)
+        print(f"  Total finalised: {total_fin_txs:,} txs | Contiguous verified: {common_checks['verified_ok']} | Forks: {forks_label} | Spend: ${results['estimated_spend_usd']:.2f}", flush=True)
+        campaign_passed = bool(common_checks["verified_ok"]) and len(forks) == 0
     finally:
         print("=== Running mandatory Planetary I teardown ===", flush=True)
         td = teardown_planetary(run_id)
         vc = verify_clean_planetary(run_id)
         print("Teardown:", json.dumps(td), flush=True)
         print("Verify-clean:", json.dumps(vc), flush=True)
+    if not locals().get("campaign_passed", False):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

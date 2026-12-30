@@ -26,8 +26,10 @@ import {
   sha3Hex,
 } from "../codec/fip4";
 import {
+  DAO_POOLS,
   type DaoStateSnapshot,
   type GrantProposal,
+  GREXIE_VESTING_ADDRESS,
   NETWORKS,
   type NetworkId,
   type ParticipantRecord,
@@ -35,6 +37,9 @@ import {
   type PoolId,
   type SponsoredContractEntry,
 } from "./types";
+
+/** Exact FIP-101 TreasuryVesting.claimable() selector (`0x30792662`). */
+const VESTING_CLAIMABLE_SELECTOR = hexToBytes("0x30792662");
 
 const CONTRACT_STORAGE_PREFIX = "fortitude_grants:dao_contract:";
 
@@ -547,26 +552,60 @@ export async function fetchDaoSnapshot(
     const participantCount = Number(new Fip4Reader(partCntOut).readU64());
     const proposalCount = Number(new Fip4Reader(propCntOut).readU64());
 
-    // Fetch all 4 ring-fenced pool accounting records
+    // Fetch all 4 ring-fenced pool accounting records + live unclaimed FIP-101 vesting
+    // (auto-claimed transparently by FortitudeGrantsDAO whenever proposals are processed).
     const pools = {} as Record<PoolId, PoolAccounting>;
-    await Promise.all(
-      ([1, 2, 3, 4] as PoolId[]).map(async (pid) => {
-        const out = await callContractView(
-          chainId,
-          daoContract,
-          concatBytes(fip4Selector("getPoolAccounting(u8)"), encodeU8(pid))
-        );
+    let grexieUnclaimedVesting = 0n;
+    await Promise.all([
+      ...([1, 2, 3, 4] as PoolId[]).map(async (pid) => {
+        const poolMeta = DAO_POOLS.find((p) => p.id === pid);
+        const vestingAddr =
+          chainId === 4134 ? poolMeta?.vestingAddress4134 : poolMeta?.vestingAddress4314;
+        const [out, claimableOut] = await Promise.all([
+          callContractView(
+            chainId,
+            daoContract,
+            concatBytes(fip4Selector("getPoolAccounting(u8)"), encodeU8(pid))
+          ),
+          vestingAddr
+            ? callContractView(chainId, vestingAddr, VESTING_CLAIMABLE_SELECTOR).catch(
+                () => new Uint8Array(0)
+              )
+            : Promise.resolve(new Uint8Array(0)),
+        ]);
         const r = new Fip4Reader(out);
+        const inContractAvailable = r.readU128();
+        const allocated = r.readU128();
+        const claimed = r.readU128();
+        const quarterlyCap = r.readU128();
+        const quarterSpent = r.readU128();
+        const unclaimedVesting =
+          claimableOut.length >= 16 ? new Fip4Reader(claimableOut).readU128() : 0n;
+        const available = inContractAvailable + unclaimedVesting;
+        const totalVested = available + allocated + claimed;
         pools[pid] = {
           poolId: pid,
-          available: r.readU128(),
-          allocated: r.readU128(),
-          claimed: r.readU128(),
-          quarterlyCap: r.readU128(),
-          quarterSpent: r.readU128(),
+          available,
+          inContractAvailable,
+          unclaimedVesting,
+          totalVested,
+          allocated,
+          claimed,
+          quarterlyCap,
+          quarterSpent,
         };
-      })
-    );
+      }),
+      (async () => {
+        const grexieAddr = GREXIE_VESTING_ADDRESS[chainId];
+        if (!grexieAddr) return;
+        try {
+          const out = await callContractView(chainId, grexieAddr, VESTING_CLAIMABLE_SELECTOR);
+          if (out.length >= 16) grexieUnclaimedVesting = new Fip4Reader(out).readU128();
+        } catch {
+          // Leave 0n if Role 0 vesting contract is unavailable
+        }
+      })(),
+    ]);
 
     // `[DAO-004]` Fetch participants with per-item error isolation so one failing record never aborts sync
     const partLimit = Math.min(participantCount, 64);
@@ -641,6 +680,7 @@ export async function fetchDaoSnapshot(
       participants,
       proposals,
       sponsoredContracts,
+      grexieUnclaimedVesting,
       supplySnapshot,
     };
   } catch {
@@ -674,6 +714,9 @@ export function buildEmptySnapshot(
   const emptyPool = (poolId: PoolId): PoolAccounting => ({
     poolId,
     available: 0n,
+    inContractAvailable: 0n,
+    unclaimedVesting: 0n,
+    totalVested: 0n,
     allocated: 0n,
     claimed: 0n,
     quarterlyCap: 0n,

@@ -360,6 +360,13 @@ impl BftVote {
         if self.committee_root.is_some() != self.profile.is_some() {
             return false;
         }
+        // DOCS-001 / V16: Protocol V16+ requires mandatory `fort:bft:vote:v3:` binding
+        // (`committee_root` + `profile` MUST be present on all V16+ votes!).
+        if self.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V16_089
+            && (self.committee_root.is_none() || self.profile.is_none())
+        {
+            return false;
+        }
         // [A-C04] Only `Timeout` votes may carry `high_qc_round`; non-Timeout votes with
         // `Some(high_qc_round)` would sign a different digest than `QuorumCertificate::verify`.
         if self.vote_type != BftVoteType::Timeout && self.high_qc_round.is_some() {
@@ -661,6 +668,12 @@ impl QuorumCertificate {
             self.committee_root.is_some() == self.profile.is_some(),
             "QC has mismatched committee_root / profile presence"
         );
+        if self.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V16_089 {
+            ensure!(
+                self.committee_root.is_some() && self.profile.is_some(),
+                "DOCS-001: Protocol V16+ QC requires fort:bft:vote:v3: committee_root and profile"
+            );
+        }
         if let Some(croot) = self.committee_root {
             if !active_committee.is_empty() {
                 ensure!(
@@ -755,6 +768,19 @@ impl QuorumCertificate {
         expected_genesis: [u8; 32],
         seats: &[crate::committee::WeightedSeat],
     ) -> Result<()> {
+        self.verify_weighted_with_excluded(expected_chain_id, expected_genesis, seats, &[])
+    }
+
+    /// Protocol V13+ (`FIP-109`, `CONSENSUS-003`): verifies exact integer storage-weighted
+    /// supermajority `signed_weight * 3 > total_weight * 2` over the immutable epoch `seats`
+    /// denominator while rejecting any vote signed by a mid-epoch `excluded` equivocator!
+    pub fn verify_weighted_with_excluded(
+        &self,
+        expected_chain_id: u64,
+        expected_genesis: [u8; 32],
+        seats: &[crate::committee::WeightedSeat],
+        excluded: &[Address],
+    ) -> Result<()> {
         ensure!(self.chain_id == expected_chain_id, "QC chain_id mismatch");
         ensure!(
             self.genesis_hash == expected_genesis,
@@ -776,6 +802,7 @@ impl QuorumCertificate {
             self.signatures.len(),
             seats.len()
         );
+        let excluded_set: HashSet<Address> = excluded.iter().copied().collect();
         let mut weight_by_val: std::collections::HashMap<Address, u64> =
             std::collections::HashMap::with_capacity(seats.len());
         let mut total_weight: u128 = 0;
@@ -793,6 +820,12 @@ impl QuorumCertificate {
             self.committee_root.is_some() == self.profile.is_some(),
             "weighted QC has mismatched committee_root / profile presence"
         );
+        if self.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V16_089 {
+            ensure!(
+                self.committee_root.is_some() && self.profile.is_some(),
+                "DOCS-001: Protocol V16+ weighted QC requires fort:bft:vote:v3: committee_root and profile"
+            );
+        }
         if let Some(croot) = self.committee_root {
             let expected_croot = crate::committee::compute_weighted_committee_root(seats);
             ensure!(
@@ -819,6 +852,12 @@ impl QuorumCertificate {
         let mut seen_signers = HashSet::new();
         let mut signed_weight: u128 = 0;
         for s in &self.signatures {
+            if excluded_set.contains(&s.validator) {
+                bail!(
+                    "CONSENSUS-003: weighted QC signer {} is excluded for equivocation",
+                    s.validator.to_bech32m()
+                );
+            }
             let Some(&seat_weight) = weight_by_val.get(&s.validator) else {
                 bail!(
                     "weighted QC signer {} is not in active weighted committee",
@@ -1025,6 +1064,18 @@ impl TimeoutCertificate {
         expected_genesis: [u8; 32],
         seats: &[crate::committee::WeightedSeat],
     ) -> Result<()> {
+        self.verify_weighted_with_excluded(expected_chain_id, expected_genesis, seats, &[])
+    }
+
+    /// Protocol V13+ (`FIP-109`, `CONSENSUS-003`): verifies weighted TC over immutable epoch
+    /// `seats` denominator while rejecting votes from mid-epoch `excluded` validators!
+    pub fn verify_weighted_with_excluded(
+        &self,
+        expected_chain_id: u64,
+        expected_genesis: [u8; 32],
+        seats: &[crate::committee::WeightedSeat],
+        excluded: &[Address],
+    ) -> Result<()> {
         ensure!(self.chain_id == expected_chain_id, "TC chain_id mismatch");
         ensure!(
             self.genesis_hash == expected_genesis,
@@ -1042,6 +1093,7 @@ impl TimeoutCertificate {
             self.votes.len(),
             seats.len()
         );
+        let excluded_set: HashSet<Address> = excluded.iter().copied().collect();
         let mut weight_by_val: std::collections::HashMap<Address, u64> =
             std::collections::HashMap::with_capacity(seats.len());
         let mut total_weight: u128 = 0;
@@ -1066,6 +1118,12 @@ impl TimeoutCertificate {
                     && v.protocol_version == self.protocol_version,
                 "weighted TC contains mismatched vote entry"
             );
+            if excluded_set.contains(&v.sig.validator) {
+                bail!(
+                    "CONSENSUS-003: weighted TC voter {} is excluded for equivocation",
+                    v.sig.validator.to_bech32m()
+                );
+            }
             let Some(&seat_weight) = weight_by_val.get(&v.sig.validator) else {
                 bail!(
                     "weighted TC voter {} is not in active weighted committee",
@@ -1276,6 +1334,21 @@ impl EquivocationEvidence {
         expected_genesis: [u8; 32],
         active_committee: &[Address],
     ) -> Result<()> {
+        self.verify_for_protocol(expected_chain_id, expected_genesis, active_committee, 0)
+    }
+
+    /// Protocol-aware equivocation verification (`CONSENSUS-004`): rejects legacy genesis-less
+    /// (`genesis_hash == None`) `DoubleProposal` and `DoubleEnvelope` evidence once Protocol V16
+    /// (`v0.8.9`) is active (or whenever `header.protocol_version >= V15`).
+    pub fn verify_for_protocol(
+        &self,
+        expected_chain_id: u64,
+        expected_genesis: [u8; 32],
+        active_committee: &[Address],
+        protocol_version: u32,
+    ) -> Result<()> {
+        let require_genesis_binding =
+            protocol_version >= crate::upgrade::PROTOCOL_VERSION_V16_089;
         let offender = self.offender();
         if !active_committee.is_empty() && !active_committee.contains(&offender) {
             bail!(
@@ -1332,12 +1405,19 @@ impl EquivocationEvidence {
                         && header_b.chain_id == expected_chain_id,
                     "DoubleProposal chain_id mismatch"
                 );
-                // CONSENSUS-010: Reject mismatched or cross-genesis DoubleProposal replay evidence!
+                // CONSENSUS-004 / CONSENSUS-010: Reject mismatched, cross-genesis, or V15+/V16+ genesis-less DoubleProposal!
                 ensure!(
                     header_a.genesis_hash == header_b.genesis_hash,
                     "CONSENSUS-010: DoubleProposal genesis_hash mismatch between headers"
                 );
-                if let Some(gh) = header_a.genesis_hash {
+                if require_genesis_binding
+                    || header_a.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V15_088
+                {
+                    ensure!(
+                        header_a.genesis_hash == Some(expected_genesis),
+                        "CONSENSUS-004: DoubleProposal requires genesis_hash bound to active network"
+                    );
+                } else if let Some(gh) = header_a.genesis_hash {
                     ensure!(
                         gh == expected_genesis,
                         "CONSENSUS-010: DoubleProposal genesis_hash mismatch (cross-genesis replay rejected)"
@@ -1372,12 +1452,21 @@ impl EquivocationEvidence {
                     env_a.chain_id == expected_chain_id && env_b.chain_id == expected_chain_id,
                     "DoubleEnvelope chain_id mismatch"
                 );
-                // CONSENSUS-010: Reject mismatched or cross-genesis DoubleEnvelope replay evidence!
+                // CONSENSUS-004 / CONSENSUS-010: Reject mismatched, cross-genesis, or V16+ genesis-less DoubleEnvelope!
                 ensure!(
                     env_a.genesis_hash == env_b.genesis_hash,
                     "CONSENSUS-010: DoubleEnvelope genesis_hash mismatch between envelopes"
                 );
-                if let Some(gh) = env_a.genesis_hash {
+                if require_genesis_binding
+                    || env_a
+                        .protocol_version
+                        .is_some_and(|pv| pv >= crate::upgrade::PROTOCOL_VERSION_V15_088)
+                {
+                    ensure!(
+                        env_a.genesis_hash == Some(expected_genesis),
+                        "CONSENSUS-004: DoubleEnvelope requires genesis_hash bound to active network"
+                    );
+                } else if let Some(gh) = env_a.genesis_hash {
                     ensure!(
                         gh == expected_genesis,
                         "CONSENSUS-010: DoubleEnvelope genesis_hash mismatch (cross-genesis replay rejected)"

@@ -275,4 +275,77 @@ describe("HoneypotGrantsWallet reconnect & signMessage hot-swap", () => {
     wallet.disconnect();
     await expect(pending).rejects.toThrow(/disconnected/i);
   });
+
+  it("opens about:blank synchronously before publish, navigates after publish, and closes tab on publish error", async () => {
+    const store = new Map<string, string>();
+    (globalThis as Record<string, unknown>).sessionStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+      removeItem: (k: string) => store.delete(k),
+    };
+
+    const events: string[] = [];
+    const mockTab = {
+      location: { href: "about:blank" },
+      closed: false,
+      focus: vi.fn(),
+      close: vi.fn(() => {
+        mockTab.closed = true;
+      }),
+    };
+    const openSpy = vi.fn((url: string, target: string) => {
+      events.push(`open:${url}:${target}`);
+      return mockTab;
+    });
+    (globalThis as Record<string, unknown>).window = {
+      location: { origin: "https://grants.fortitude.grexie.com" },
+      open: openSpy,
+    };
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      events.push(`fetch:${String(input)}`);
+      return new Response("relay error", { status: 503 });
+    }) as typeof fetch;
+
+    const wallet = new HoneypotGrantsWallet();
+    await expect(wallet.connect(4314)).rejects.toThrow(/HTTP 503/);
+    // Synchronous open MUST happen BEFORE the async fetch("/api/wc/publish")
+    expect(events[0]).toBe("open:about:blank:honeypot-wallet-tab");
+    expect(events[1]).toContain("/api/wc/publish");
+    expect(mockTab.close).toHaveBeenCalledTimes(1);
+    expect(openSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels a pending signMessage cleanly without disconnecting the wallet session", async () => {
+    const store = new Map<string, string>();
+    (globalThis as Record<string, unknown>).sessionStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+      removeItem: (k: string) => store.delete(k),
+    };
+    const key = "33".repeat(32);
+    const topic = bytesToHex(sha256(hexToBytes(key)));
+    store.set(
+      "fortitude_grants:honeypot_session:v1",
+      JSON.stringify({
+        sessionTopic: topic,
+        sessionKeyHex: key,
+        safetyCode: "EEEE-FFFF",
+        chains: ["fortitude:4314"],
+        methods: ["fort_signMessage"],
+        accounts: ["fortitude:4314:fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3"],
+        fortAddress: "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3",
+        chainId: 4314,
+        connectedAt: Date.now(),
+      })
+    );
+    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ messages: [] }), { status: 200 })) as typeof fetch;
+
+    const wallet = new HoneypotGrantsWallet();
+    const pending = wallet.signMessage(4314, "hello");
+    await new Promise((r) => setTimeout(r, 40));
+    wallet.cancelPendingSignMessage();
+    await expect(pending).rejects.toThrow(/cancelled/i);
+    expect(wallet.session).not.toBeNull();
+  });
 });

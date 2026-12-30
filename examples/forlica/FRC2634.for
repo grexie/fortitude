@@ -76,7 +76,7 @@ contract FRC2634 is IFRC2634, IFRC2634Revocable, IFRC165 {
     uint64 public totalPermitsConsumed;
     uint64 public totalPermitsRevoked;
 
-    shielded mapping(bytes32 => bytes32) private permits;
+    noteset private permits;
     mapping(bytes32 => uint64) public permitDeadline;
 
     constructor(uint64 _chainId) {
@@ -108,7 +108,7 @@ contract FRC2634 is IFRC2634, IFRC2634Revocable, IFRC165 {
     /// @notice Registers a gasless off-chain owner permit submitted by ANY relayer.
     ///         Binds `domainSep`, `ownerCommit`, `spenderCommit`, hidden `valueCap`, and `deadlineHeight`
     ///         inside `permitCm`, nullifies unique `permitNf`, and rejects duplicate `permitCm`.
-    shielded external function shieldedPermit(
+    function shieldedPermit(
         private bytes32 ownerSk,
         private bytes32 permitSalt,
         private bytes32 spenderPk,
@@ -122,7 +122,7 @@ contract FRC2634 is IFRC2634, IFRC2634Revocable, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedPermit,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, ownerSk);
             require(poseidon2(DOM_FRC34_OWNER, ownerPk, permitSalt) == ownerCommit);
@@ -154,7 +154,7 @@ contract FRC2634 is IFRC2634, IFRC2634Revocable, IFRC165 {
     ///         - Nullifies shared private lifecycle nullifier `DOM_FRC2634_CONSUME_NF(domainSep, permitCm, permitSalt)`:
     ///           reverts unconditionally if the permit was already consumed OR revoked via `shieldedRevokePermit`,
     ///           while staying unlinkable to `permitCm` for third-party observers who do not know `permitSalt`.
-    shielded external function shieldedConsumePermit(
+    function shieldedConsumePermit(
         private bytes32 spenderSk,
         private bytes32 ownerCommit,
         private bytes32 permitSalt,
@@ -173,7 +173,7 @@ contract FRC2634 is IFRC2634, IFRC2634Revocable, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedReceipt,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             bytes32 spenderPk = poseidon2(DOM_SPEND_PK, spenderSk);
             bytes32 spenderCommit = poseidon2(DOM_FRC2634_SPENDER, spenderPk, permitSalt);
@@ -210,7 +210,7 @@ contract FRC2634 is IFRC2634, IFRC2634Revocable, IFRC165 {
     ///         Proves knowledge of `ownerSk` matching `ownerCommit` inside a registered `permitCm`
     ///         and nullifies the shared lifecycle nullifier `DOM_FRC2634_CONSUME_NF(domainSep, permitCm, permitSalt)`,
     ///         guaranteeing any subsequent `shieldedConsumePermit` reverts immediately.
-    shielded external function shieldedRevokePermit(
+    function shieldedRevokePermit(
         private bytes32 ownerSk,
         private bytes32 permitSalt,
         private bytes32 spenderCommit,
@@ -222,7 +222,7 @@ contract FRC2634 is IFRC2634, IFRC2634Revocable, IFRC165 {
         bytes32 revokeNf,
         bytes32 auxHash,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, ownerSk);
             bytes32 ownerCommit = poseidon2(DOM_FRC34_OWNER, ownerPk, permitSalt);

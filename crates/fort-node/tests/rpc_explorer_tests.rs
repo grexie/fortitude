@@ -560,7 +560,8 @@ async fn audit_v052_rpc_security_hardening_end_to_end() {
     let base = format!("http://{}", srv.local_addr());
     let partner_hdr = [("x-api-key", partner_secret)];
 
-    // [RPC-10]: `?api_key=` on regular HTTP MUST NOT elevate to partner tier!
+    // [RPC-10] + [STORAGE-002]: `?api_key=` on regular HTTP MUST NOT elevate to partner tier
+    // (rejected with HTTP 400 and remains on the public rate-limit tier).
     let (st, hdrs, _) = http_req(
         Method::GET,
         &format!("{base}/status?api_key={partner_secret}"),
@@ -568,7 +569,7 @@ async fn audit_v052_rpc_security_hardening_end_to_end() {
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(hdrs["x-ratelimit-tier"], "public");
 
     // [RPC-02]: GET /blocks defaults to include_witnesses = false

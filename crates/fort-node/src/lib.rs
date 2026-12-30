@@ -25,6 +25,7 @@ pub mod post_pipeline;
 pub mod post_window;
 pub mod prover_network;
 pub mod reference_data;
+pub mod remote_signer;
 pub mod rpc;
 pub mod scheduler;
 pub mod snapshot;
@@ -75,6 +76,7 @@ pub use porep::{
     porep_hash, AcAssignmentRecord, Fip106AdmissionEngine, Fip106SectorEntry, Fip106SectorRecord,
     Fip106SectorStatus,
 };
+pub use remote_signer::{RemoteHttpSigner, RemoteSignerConfig};
 pub use prover_network::{
     compute_batch_seal_root, compute_batch_seals_root, compute_block_batch_id,
     compute_block_seal_context, compute_mempool_seal_context, extract_shielded_koala_publics,

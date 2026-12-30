@@ -270,6 +270,9 @@ impl Parser {
             if ty.contains_merkle_path() {
                 bail!("`merkle20` cannot be used inside a struct");
             }
+            if ty.contains_noteset() {
+                bail!("`noteset` cannot be used inside a struct");
+            }
             let fname = self.expect_ident()?;
             self.expect(&TokenKind::Semi)?;
             fields.push(StructField { ty, name: fname });
@@ -285,6 +288,15 @@ impl Parser {
         let _ = self.expect_ident()?; // "error"
         let name = self.expect_ident()?;
         let params = self.parse_params()?;
+        if params.iter().any(|p| p.is_private) {
+            bail!("custom error `{name}` parameters cannot be `private`");
+        }
+        if params.iter().any(|p| p.ty.contains_merkle_path()) {
+            bail!("`merkle20` cannot be used in custom error parameters");
+        }
+        if params.iter().any(|p| p.ty.contains_noteset()) {
+            bail!("`noteset` cannot be used in custom error parameters");
+        }
         self.expect(&TokenKind::Semi)?;
         Ok(ErrorDecl { name, params })
     }
@@ -294,6 +306,9 @@ impl Parser {
         let name = self.expect_ident()?;
         self.expect(&TokenKind::Is)?;
         let underlying = self.parse_type()?;
+        if underlying.contains_noteset() {
+            bail!("`noteset` cannot be used as a user-defined value type");
+        }
         self.expect(&TokenKind::Semi)?;
         Ok(UserDefinedTypeDecl { name, underlying })
     }
@@ -331,7 +346,14 @@ impl Parser {
             self.bump();
             None
         } else {
-            Some(self.parse_type()?)
+            let ty = self.parse_type()?;
+            if ty.contains_noteset() {
+                bail!("`noteset` cannot be used as a `using ... for` target type");
+            }
+            if ty.contains_merkle_path() {
+                bail!("`merkle20` cannot be used as a `using ... for` target type");
+            }
+            Some(ty)
         };
         // Ignore optional `global`
         if self.is_ident_str("global") {
@@ -353,10 +375,22 @@ impl Parser {
         } else {
             Vec::new()
         };
+        if params.iter().any(|p| p.is_private) {
+            bail!("modifier `{name}` parameters cannot be `private`");
+        }
+        if params.iter().any(|p| p.ty.contains_merkle_path()) {
+            bail!("`merkle20` cannot be used as a modifier parameter");
+        }
+        if params.iter().any(|p| p.ty.contains_noteset()) {
+            bail!("`noteset` cannot be used as a modifier parameter");
+        }
         while self.is_ident_str("virtual") || self.is_ident_str("override") {
             self.bump();
         }
         let body = self.parse_block()?;
+        if crate::circuit::contains_circuit_block(&body) {
+            bail!("modifier `{name}` cannot contain a `circuit {{ ... }}` block");
+        }
         Ok(ModifierDecl { name, params, body })
     }
 
@@ -381,7 +415,20 @@ impl Parser {
                 TokenKind::Ident(s) if s == "type" && matches!(self.peek_n(1), TokenKind::Ident(_)) => {
                     udvts.push(self.parse_udvt()?);
                 }
-                TokenKind::Function => functions.push(self.parse_function()?),
+                TokenKind::Function => {
+                    let f = self.parse_function()?;
+                    if f.sig.is_shielded
+                        || f.body
+                            .as_deref()
+                            .is_some_and(crate::circuit::contains_circuit_block)
+                    {
+                        bail!(
+                            "library `{name}` function `{}` cannot be `shielded` or contain `circuit {{ ... }}`",
+                            f.sig.name
+                        );
+                    }
+                    functions.push(f);
+                }
                 _ => {
                     let sv = self.parse_state_var()?;
                     if !sv.is_constant {
@@ -436,7 +483,13 @@ impl Parser {
                     udvts.push(self.parse_udvt()?);
                 }
                 TokenKind::Function => {
-                    let sig = self.parse_function_sig(false)?;
+                    let sig = self.parse_function_sig()?;
+                    if sig.params.iter().any(|p| p.is_private) {
+                        bail!(
+                            "interface `{name}` function `{}` cannot declare `private` witness parameters (declare only the public on-chain ABI)",
+                            sig.name
+                        );
+                    }
                     self.expect(&TokenKind::Semi)?;
                     functions.push(sig);
                 }
@@ -447,9 +500,12 @@ impl Parser {
                             TokenKind::External | TokenKind::Public | TokenKind::Function
                         ) =>
                 {
-                    let sig = self.parse_shielded_function_sig()?;
-                    self.expect(&TokenKind::Semi)?;
-                    functions.push(sig);
+                    let t = self.peek();
+                    bail!(
+                        "line {}:{}: prefix `shielded external function ...` has been removed; write `function <name>(...) external shielded ...`",
+                        t.line,
+                        t.col
+                    );
                 }
                 TokenKind::Event => {
                     events.push(self.parse_event()?);
@@ -550,7 +606,12 @@ impl Parser {
                             TokenKind::External | TokenKind::Public | TokenKind::Function
                         ) =>
                 {
-                    functions.push(self.parse_shielded_function()?);
+                    let t = self.peek();
+                    bail!(
+                        "line {}:{}: prefix `shielded external function ...` has been removed; write `function <name>(...) external shielded ...`",
+                        t.line,
+                        t.col
+                    );
                 }
                 TokenKind::Function => {
                     functions.push(self.parse_function()?);
@@ -592,6 +653,9 @@ impl Parser {
                 if ty.contains_merkle_path() {
                     bail!("`merkle20` cannot be used in event parameters");
                 }
+                if ty.contains_noteset() {
+                    bail!("`noteset` cannot be used in event parameters");
+                }
                 let indexed = if *self.peek_kind() == TokenKind::Indexed {
                     self.bump();
                     true
@@ -623,16 +687,18 @@ impl Parser {
     }
 
     fn parse_state_var(&mut self) -> Result<StateVarDecl> {
-        let is_shielded = match self.peek_kind() {
-            TokenKind::Ident(s) if s == "shielded" => {
-                self.bump();
-                true
-            }
-            _ => false,
-        };
+        if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "shielded") {
+            let t = self.peek();
+            bail!(
+                "line {}:{}: `shielded mapping` has been removed; declare a commitment tree state variable with `noteset` (e.g. `noteset private notes;`)",
+                t.line,
+                t.col
+            );
+        }
         let ty = self.parse_type()?;
-        if is_shielded && !matches!(ty, Type::Mapping(_, _)) {
-            bail!("`shielded` state variable modifier currently applies strictly to `shielded mapping(K => V)`");
+        let is_noteset = matches!(ty, Type::NoteSet);
+        if ty.contains_noteset() && !is_noteset {
+            bail!("`noteset` cannot be nested inside mappings, arrays, or tuples; declare a top-level `noteset` state variable");
         }
         let mut visibility = Visibility::Internal;
         let mut is_constant = false;
@@ -666,8 +732,11 @@ impl Parser {
                 _ => break,
             }
         }
-        if is_shielded && visibility == Visibility::Public {
-            bail!("`shielded mapping` cannot be declared `public` (plaintext getter would break privacy)");
+        if is_noteset && visibility == Visibility::Public {
+            bail!("`noteset` cannot be declared `public` (plaintext getter would expose internal state; expose `.root()`, `.isValidRoot()`, or `.isNullified()` view functions instead)");
+        }
+        if is_noteset && (is_constant || is_immutable) {
+            bail!("`noteset` cannot be declared `constant` or `immutable`");
         }
         if ty.contains_merkle_path() {
             bail!("`merkle20` type is only allowed on `private` parameters of `shielded` functions");
@@ -679,8 +748,8 @@ impl Parser {
         } else {
             None
         };
-        if is_shielded && init.is_some() {
-            bail!("`shielded mapping` cannot have an inline initializer");
+        if is_noteset && init.is_some() {
+            bail!("`noteset` cannot have an inline initializer");
         }
         self.expect(&TokenKind::Semi)?;
         Ok(StateVarDecl {
@@ -688,7 +757,6 @@ impl Parser {
             visibility,
             is_constant,
             is_immutable,
-            is_shielded,
             name,
             init,
         })
@@ -719,6 +787,9 @@ impl Parser {
         }
         if params.iter().any(|p| p.ty.contains_merkle_path()) {
             bail!("`merkle20` is only permitted on `private` parameters of `shielded` functions");
+        }
+        if params.iter().any(|p| p.ty.contains_noteset()) {
+            bail!("`noteset` cannot be used as a constructor parameter");
         }
         let mut base_calls = Vec::new();
         let mut modifiers = Vec::new();
@@ -816,6 +887,7 @@ impl Parser {
                 mutability,
                 returns: None,
                 return_names: Vec::new(),
+                return_storage_refs: Vec::new(),
                 is_shielded: false,
                 is_virtual,
                 is_override,
@@ -828,6 +900,9 @@ impl Parser {
     fn parse_fallback(&mut self) -> Result<FunctionDecl> {
         let _ = self.expect_ident()?; // "fallback"
         let params = self.parse_params()?;
+        if params.iter().any(|p| p.is_private) {
+            bail!("fallback() parameters cannot be `private`");
+        }
         if params.len() > 1 || (params.len() == 1 && params[0].ty != Type::Bytes) {
             bail!("fallback() accepts either 0 parameters or `(bytes calldata input)`");
         }
@@ -875,7 +950,7 @@ impl Parser {
                 _ => break,
             }
         }
-        let (returns, return_names) = self.parse_optional_returns()?;
+        let (returns, return_names, return_storage_refs) = self.parse_optional_returns()?;
         let mut body = self.parse_block()?;
         if let Some(in_param) = params.first() {
             body.insert(
@@ -899,6 +974,7 @@ impl Parser {
                 mutability,
                 returns,
                 return_names,
+                return_storage_refs,
                 is_shielded: false,
                 is_virtual,
                 is_override,
@@ -924,18 +1000,19 @@ impl Parser {
         Ok(())
     }
 
-    fn parse_optional_returns(&mut self) -> Result<(Option<Type>, Vec<String>)> {
+    fn parse_optional_returns(&mut self) -> Result<(Option<Type>, Vec<String>, Vec<bool>)> {
         if *self.peek_kind() != TokenKind::Returns {
-            return Ok((None, Vec::new()));
+            return Ok((None, Vec::new(), Vec::new()));
         }
         self.bump();
         self.expect(&TokenKind::LParen)?;
         let mut tys = Vec::new();
         let mut names = Vec::new();
+        let mut storage_refs = Vec::new();
         if *self.peek_kind() != TokenKind::RParen {
             loop {
                 let ty = self.parse_type()?;
-                self.skip_data_location();
+                let is_storage_ref = self.take_data_location_is_storage();
                 let rname = if let TokenKind::Ident(_) = self.peek_kind() {
                     self.expect_ident()?
                 } else {
@@ -943,6 +1020,7 @@ impl Parser {
                 };
                 tys.push(ty);
                 names.push(rname);
+                storage_refs.push(is_storage_ref);
                 if *self.peek_kind() == TokenKind::Comma {
                     self.bump();
                 } else {
@@ -956,42 +1034,16 @@ impl Parser {
             1 => Some(tys.into_iter().next().unwrap()),
             _ => Some(Type::Tuple(tys)),
         };
-        Ok((ret, names))
+        Ok((ret, names, storage_refs))
     }
 
-    fn parse_shielded_function_sig(&mut self) -> Result<FunctionSig> {
-        let _ = self.expect_ident()?; // "shielded"
-        let mut leading_vis: Option<Visibility> = None;
-        while matches!(self.peek_kind(), TokenKind::External | TokenKind::Public) {
-            leading_vis = Some(match self.bump().kind {
-                TokenKind::External => Visibility::External,
-                TokenKind::Public => Visibility::Public,
-                _ => unreachable!(),
-            });
-        }
-        let mut sig = self.parse_function_sig(true)?;
-        if let Some(vis) = leading_vis {
-            sig.visibility = vis;
-        }
-        sig.is_shielded = true;
-        Ok(sig)
-    }
-
-    fn parse_shielded_function(&mut self) -> Result<FunctionDecl> {
-        let sig = self.parse_shielded_function_sig()?;
-        let body = self.parse_block()?;
-        Ok(FunctionDecl {
-            sig,
-            body: Some(body),
-        })
-    }
-
-    fn parse_function_sig(&mut self, mut is_shielded: bool) -> Result<FunctionSig> {
+    fn parse_function_sig(&mut self) -> Result<FunctionSig> {
         self.expect(&TokenKind::Function)?;
         let name = self.expect_ident()?;
         let params = self.parse_params()?;
         let mut visibility = Visibility::Public;
         let mut mutability = Mutability::Mutable;
+        let mut is_shielded = false;
         let mut is_virtual = false;
         let mut is_override = false;
         let mut modifiers = Vec::new();
@@ -1054,9 +1106,9 @@ impl Parser {
                 _ => break,
             }
         }
-        let (returns, return_names) = self.parse_optional_returns()?;
+        let (returns, return_names, return_storage_refs) = self.parse_optional_returns()?;
         if !is_shielded && params.iter().any(|p| p.is_private) {
-            bail!("`private` parameters are only permitted on `shielded external` functions");
+            bail!("`private` parameters are only permitted on `function ... external shielded` functions");
         }
         if params.iter().any(|p| {
             (!p.is_private && p.ty.contains_merkle_path())
@@ -1069,6 +1121,12 @@ impl Parser {
         if returns.as_ref().is_some_and(Type::contains_merkle_path) {
             bail!("`merkle20` cannot be used as a function return type");
         }
+        if params.iter().any(|p| p.ty.contains_noteset()) {
+            bail!("`noteset` cannot be used as a function parameter");
+        }
+        if returns.as_ref().is_some_and(Type::contains_noteset) {
+            bail!("`noteset` cannot be used as a function return type");
+        }
         if is_shielded && !matches!(visibility, Visibility::External | Visibility::Public) {
             bail!("`shielded` functions must be `external` or `public`");
         }
@@ -1079,6 +1137,7 @@ impl Parser {
             mutability,
             returns,
             return_names,
+            return_storage_refs,
             is_shielded,
             is_virtual,
             is_override,
@@ -1087,7 +1146,7 @@ impl Parser {
     }
 
     fn parse_function(&mut self) -> Result<FunctionDecl> {
-        let sig = self.parse_function_sig(false)?;
+        let sig = self.parse_function_sig()?;
         let body = if *self.peek_kind() == TokenKind::Semi {
             self.bump();
             None
@@ -1145,10 +1204,6 @@ impl Parser {
         is_storage
     }
 
-    fn skip_data_location(&mut self) {
-        let _ = self.take_data_location_is_storage();
-    }
-
     fn parse_builtin_type_name(s: &str) -> Option<Type> {
         match s {
             "bool" => Some(Type::Bool),
@@ -1167,6 +1222,8 @@ impl Parser {
             "bytes4" => Some(Type::Bytes4),
             "bytes32" => Some(Type::Bytes32),
             "tag32" | "address" => Some(Type::Tag32),
+            "timer" => Some(Type::Timer),
+            "noteset" => Some(Type::NoteSet),
             "string" => Some(Type::String),
             "bytes" => Some(Type::Bytes),
             "merkle20" | "MerklePath20" => Some(Type::MerklePath(20)),
@@ -1345,11 +1402,98 @@ impl Parser {
             p.expect(&TokenKind::LBrace)?;
             let mut stmts = Vec::new();
             while *p.peek_kind() != TokenKind::RBrace && *p.peek_kind() != TokenKind::Eof {
-                stmts.push(p.parse_stmt()?);
+                p.parse_stmt_into(&mut stmts)?;
             }
             p.expect(&TokenKind::RBrace)?;
             Ok(stmts)
         })
+    }
+
+    fn parse_defer_after_keyword(&mut self, target: Option<LValue>) -> Result<Stmt> {
+        self.expect(&TokenKind::Defer)?;
+        self.expect(&TokenKind::LParen)?;
+        let timestamp = self.parse_expr()?;
+        let gas_limit = if *self.peek_kind() == TokenKind::Comma {
+            self.bump();
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::RParen)?;
+        let guard = if *self.peek_kind() == TokenKind::If {
+            self.bump();
+            self.expect(&TokenKind::LParen)?;
+            let g = self.parse_expr()?;
+            self.expect(&TokenKind::RParen)?;
+            Some(g)
+        } else {
+            None
+        };
+        let body = self.parse_block()?;
+        if *self.peek_kind() == TokenKind::Semi {
+            self.bump();
+        }
+        Ok(Stmt::Defer {
+            timestamp,
+            gas_limit,
+            guard,
+            body,
+            target,
+        })
+    }
+
+    fn parse_stmt_into(&mut self, out: &mut Vec<Stmt>) -> Result<()> {
+        // Desugar `timer t = defer(...) [if (...)] { ... }[;]` directly in the enclosing block scope!
+        if self.looks_like_var_decl() {
+            let save_pos = self.pos;
+            let ty = self.parse_type()?;
+            let is_storage_ref = self.take_data_location_is_storage();
+            if let TokenKind::Ident(name) = self.peek_kind().clone() {
+                self.bump();
+                if *self.peek_kind() == TokenKind::Eq && *self.peek_n(1) == TokenKind::Defer {
+                    if ty.contains_merkle_path() {
+                        bail!("`merkle20` cannot be declared as a local variable");
+                    }
+                    if ty.contains_noteset() {
+                        bail!("`noteset` can only be declared as a contract state variable");
+                    }
+                    self.bump(); // '='
+                    let def = self.parse_defer_after_keyword(Some(LValue::Var(name.clone())))?;
+                    if *self.peek_kind() == TokenKind::Semi {
+                        self.bump();
+                    }
+                    out.push(Stmt::VarDecl {
+                        ty,
+                        name,
+                        init: None,
+                        is_storage_ref,
+                    });
+                    out.push(def);
+                    return Ok(());
+                }
+            }
+            self.pos = save_pos;
+        }
+        // Desugar `return defer(...) [if (...)] { ... }[;]` cleanly!
+        if *self.peek_kind() == TokenKind::Return && *self.peek_n(1) == TokenKind::Defer {
+            self.bump(); // 'return'
+            let tmp = format!("__ret_defer_{}", self.pos);
+            let def = self.parse_defer_after_keyword(Some(LValue::Var(tmp.clone())))?;
+            if *self.peek_kind() == TokenKind::Semi {
+                self.bump();
+            }
+            out.push(Stmt::VarDecl {
+                ty: Type::Timer,
+                name: tmp.clone(),
+                init: None,
+                is_storage_ref: false,
+            });
+            out.push(def);
+            out.push(Stmt::Return(Some(Expr::Ident(tmp))));
+            return Ok(());
+        }
+        out.push(self.parse_stmt()?);
+        Ok(())
     }
 
     fn parse_simple_stmt_no_semi(&mut self) -> Result<Stmt> {
@@ -1357,6 +1501,9 @@ impl Parser {
             let ty = self.parse_type()?;
             if ty.contains_merkle_path() {
                 bail!("`merkle20` cannot be declared as a local variable");
+            }
+            if ty.contains_noteset() {
+                bail!("`noteset` can only be declared as a contract state variable");
             }
             let is_storage_ref = self.take_data_location_is_storage();
             let name = self.expect_ident()?;
@@ -1392,6 +1539,9 @@ impl Parser {
         if let Some(op) = assign_op {
             self.bump();
             let target = expr_to_lvalue(expr)?;
+            if op == AssignOp::Assign && *self.peek_kind() == TokenKind::Defer {
+                return self.parse_defer_after_keyword(Some(target));
+            }
             let value = self.parse_expr()?;
             Ok(Stmt::Assign { target, op, value })
         } else {
@@ -1500,14 +1650,18 @@ impl Parser {
                 let then_body = if *self.peek_kind() == TokenKind::LBrace {
                     self.parse_block()?
                 } else {
-                    vec![self.parse_stmt()?]
+                    let mut stmts = Vec::new();
+                    self.parse_stmt_into(&mut stmts)?;
+                    stmts
                 };
                 let else_body = if *self.peek_kind() == TokenKind::Else {
                     self.bump();
                     if *self.peek_kind() == TokenKind::LBrace {
                         self.parse_block()?
                     } else {
-                        vec![self.parse_stmt()?]
+                        let mut stmts = Vec::new();
+                        self.parse_stmt_into(&mut stmts)?;
+                        stmts
                     }
                 } else {
                     Vec::new()
@@ -1518,34 +1672,7 @@ impl Parser {
                     else_body,
                 })
             }
-            TokenKind::Defer => {
-                self.bump();
-                self.expect(&TokenKind::LParen)?;
-                let timestamp = self.parse_expr()?;
-                let gas_limit = if *self.peek_kind() == TokenKind::Comma {
-                    self.bump();
-                    Some(self.parse_expr()?)
-                } else {
-                    None
-                };
-                self.expect(&TokenKind::RParen)?;
-                let guard = if *self.peek_kind() == TokenKind::If {
-                    self.bump();
-                    self.expect(&TokenKind::LParen)?;
-                    let g = self.parse_expr()?;
-                    self.expect(&TokenKind::RParen)?;
-                    Some(g)
-                } else {
-                    None
-                };
-                let body = self.parse_block()?;
-                Ok(Stmt::Defer {
-                    timestamp,
-                    gas_limit,
-                    guard,
-                    body,
-                })
-            }
+            TokenKind::Defer => self.parse_defer_after_keyword(None),
             TokenKind::While => {
                 self.bump();
                 self.expect(&TokenKind::LParen)?;
@@ -1632,7 +1759,14 @@ impl Parser {
                     return self.parse_tuple_assign();
                 }
                 let stmt = self.parse_simple_stmt_no_semi()?;
-                self.expect(&TokenKind::Semi)?;
+                if matches!(stmt, Stmt::Defer { .. }) {
+                    // Block-terminated `lvalue = defer(...) { ... }` allows optional trailing `;`
+                    if *self.peek_kind() == TokenKind::Semi {
+                        self.bump();
+                    }
+                } else {
+                    self.expect(&TokenKind::Semi)?;
+                }
                 Ok(stmt)
             }
         }
@@ -1643,7 +1777,17 @@ impl Parser {
         let call = self.parse_expr()?;
         let returns = if *self.peek_kind() == TokenKind::Returns {
             self.bump();
-            self.parse_params()?
+            let ret_params = self.parse_params()?;
+            if ret_params.iter().any(|p| p.is_private) {
+                bail!("`try ... returns (...)` parameters cannot be `private`");
+            }
+            if ret_params.iter().any(|p| p.ty.contains_noteset()) {
+                bail!("`noteset` cannot be used in `try ... returns (...)`");
+            }
+            if ret_params.iter().any(|p| p.ty.contains_merkle_path()) {
+                bail!("`merkle20` cannot be used in `try ... returns (...)`");
+            }
+            ret_params
         } else {
             Vec::new()
         };
@@ -1705,9 +1849,19 @@ impl Parser {
             }
             if self.looks_like_var_decl() {
                 let ty = self.parse_type()?;
-                self.skip_data_location();
+                if ty.contains_merkle_path() {
+                    bail!("`merkle20` cannot be declared as a local variable");
+                }
+                if ty.contains_noteset() {
+                    bail!("`noteset` can only be declared as a contract state variable");
+                }
+                let is_storage_ref = self.take_data_location_is_storage();
                 let name = self.expect_ident()?;
-                targets.push(TupleTarget::Decl { ty, name });
+                targets.push(TupleTarget::Decl {
+                    ty,
+                    name,
+                    is_storage_ref,
+                });
             } else {
                 let expr = self.parse_expr()?;
                 targets.push(TupleTarget::Existing(expr_to_lvalue(expr)?));

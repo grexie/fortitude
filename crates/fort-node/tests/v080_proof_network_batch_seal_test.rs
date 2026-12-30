@@ -220,6 +220,7 @@ async fn v13_proof_network_batch_seal_verify_replay_and_system_tx_gates() {
                 sender: validator_kp.address(),
                 epoch,
                 seq,
+                genesis_hash: None,
                 action: SystemTxAction::RegisterValidator {
                     operator_id: [0x55; 32],
                     reward_payment_address: val_reward_addr.clone(),

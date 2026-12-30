@@ -87,7 +87,7 @@ async fn maranaia_genesis_vesting_feeds_grants_dao_pools_and_preserves_fip104() 
         let val_kp = val_kp.clone();
         let caller_wallet = caller_wallet.clone();
         async move {
-            let fee = 2_000_000_000_000u128; // 0.002 FORT >= FIP-100 ContractCall floor for 2M gas
+            let fee = 3_000_000_000_000u128; // 0.002 FORT >= FIP-100 ContractCall floor for 2M gas
             let notes = node.list_notes(0, 1000).unwrap();
             let mut chosen = None;
             for rec in notes.iter().rev() {
@@ -208,11 +208,12 @@ async fn maranaia_genesis_vesting_feeds_grants_dao_pools_and_preserves_fip104() 
     }
 
     // 3. Verify all 4 DAO pools received their exact 10% initial genesis unlock (+1s linear)!
+    //    (15M / 6M / 7M / 2M -> 1.5M / 600K / 700K / 200K initial unlock)
     let expected_min = [
         1_500_000 * FORT,
-        500_000 * FORT,
-        500_000 * FORT,
-        500_000 * FORT,
+        600_000 * FORT,
+        700_000 * FORT,
+        200_000 * FORT,
     ];
     let mut sum_dao = 0u128;
     for pool_id in 1..=4u8 {
@@ -238,9 +239,9 @@ async fn maranaia_genesis_vesting_feeds_grants_dao_pools_and_preserves_fip104() 
     assert_eq!(snap.genesis_initial_minted, 0);
     assert!(snap.grexie_treasury_emitted >= 1_000_000 * FORT);
     assert!(snap.ecosystem_grants_emitted >= 1_500_000 * FORT);
-    assert!(snap.community_adoption_emitted >= 500_000 * FORT);
-    assert!(snap.security_research_emitted >= 500_000 * FORT);
-    assert!(snap.sponsored_transactions_emitted >= 500_000 * FORT);
+    assert!(snap.community_adoption_emitted >= 600_000 * FORT);
+    assert!(snap.security_research_emitted >= 700_000 * FORT);
+    assert!(snap.sponsored_transactions_emitted >= 200_000 * FORT);
     assert_eq!(snap.total_emitted, snap.treasury_vested_emitted().unwrap());
     assert!(snap.total_emitted < 5_000_000 * FORT, "unvested principal must not be counted in certified supply");
     assert_eq!(snap.total_contract_custody, sum_dao);
@@ -1399,4 +1400,275 @@ async fn mainnet_4134_atomic_dao_genesis_and_block1_sponsored_tx() {
     snap1
         .verify_invariants_for_chain_with_ext(MAINNET_CHAIN_ID, &ext1)
         .expect("Mainnet 4134 Block-1 SupplySnapshot + SupplyStateExt invariants must hold");
+}
+
+#[tokio::test]
+async fn fip116_grants_dao_auto_claims_vesting_transparently_without_manual_release() {
+    use fort_state::StateProvider;
+
+    let val_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let val_addr = val_kp.address();
+    let mut cfg = NodeConfig::devnet_default().unwrap();
+    cfg.chain_id = MARANAIA_CHAIN_ID;
+    cfg.genesis_hash = fort_node::types::default_genesis_hash(MARANAIA_CHAIN_ID);
+    cfg.validator_key = val_kp.clone();
+    cfg.trusted_validators = vec![val_addr];
+    cfg.protocol_schedule = ProtocolSchedule::v16_089_genesis();
+
+    let provider = Arc::new(MemoryStateProvider::new());
+    let vm = FortVm::with_v16_defaults().unwrap();
+    let node = FortNode::new(cfg, provider.clone(), vm);
+
+    let caller_wallet = ShieldedWallet::generate().unwrap();
+    let dao_expected = dao_treasury_address_for_chain(MARANAIA_CHAIN_ID);
+    let authority_tag = caller_wallet.derive_caller_tag(&dao_expected, None);
+
+    let (dao_addr, v_addrs, _roots) = node
+        .install_monetary_policy_genesis(
+            DEFAULT_MARANAIA_VESTING_GENESIS_MS,
+            VESTING_WASM,
+            GRANTS_DAO_WASM,
+            authority_tag,
+        )
+        .await
+        .unwrap();
+
+    // Mint a caller gas note (NEVER call TreasuryVesting.release() manually!)
+    let pay_addr = caller_wallet.payment_address();
+    node.mint_genesis_shielded_note_deterministic(
+        &pay_addr,
+        100 * FORT,
+        b"auto-vest-gas",
+        &[0x31; 32],
+        [0x42; 32],
+    )
+    .unwrap();
+
+    // Before any proposal action, poolAvailable(1) in DAO is 0, while TreasuryVesting(1) has >= 1.5M claimable!
+    let mut q_pool1 = fip4_sel("getPoolAccounting(u8)").to_vec();
+    q_pool1.push(1u8);
+    let pre_out = node
+        .call_contract_readonly(dao_addr, [0u8; 32], q_pool1.clone())
+        .await
+        .unwrap();
+    assert_eq!(u128::from_le_bytes(pre_out[0..16].try_into().unwrap()), 0);
+
+    let exec_dao = |target: Address, payload: Vec<u8>, height: u64, ts: u64| {
+        let node = node.clone();
+        let val_kp = val_kp.clone();
+        let caller_wallet = caller_wallet.clone();
+        async move {
+            let fee = 3_000_000_000_000u128;
+            let notes = node.list_notes(0, 1000).unwrap();
+            let mut chosen = None;
+            for rec in notes.iter().rev() {
+                if let Some(n) = caller_wallet.try_open_note(&rec.commitment, &rec.encrypted_note) {
+                    let nf = caller_wallet.nullifier_for(&n);
+                    if n.asset_id == NATIVE_FORT_ASSET_ID
+                        && n.value >= fee
+                        && !node.provider().has_nullifier(&nf).unwrap()
+                    {
+                        chosen = Some((rec.leaf_index, n, nf));
+                        break;
+                    }
+                }
+            }
+            let (leaf_idx, spend_note, nf0) = chosen.expect("unspent caller note");
+            let path0 = node
+                .provider()
+                .note_merkle_path(leaf_idx)
+                .unwrap()
+                .expect("merkle path");
+            let anchor_root = path0.compute_root(&spend_note.commitment());
+            let change_val = spend_note.value - fee;
+            let (change_note, enc_change) = EncryptedNote::seal(
+                &caller_wallet.payment_address(),
+                change_val,
+                NATIVE_FORT_ASSET_ID,
+                b"change",
+            )
+            .unwrap();
+            let (dummy_note, enc_dummy) = EncryptedNote::seal_decoy().unwrap();
+            let (dummy_w, dummy_nf) = caller_wallet.dummy_spend().unwrap();
+            let val_blinding = random_bytes::<32>().unwrap();
+            let val_cm = compute_value_commitment(0, &val_blinding);
+            let caller_tag = caller_wallet.derive_caller_tag(&target, None);
+            let body = TxBody {
+                chain_id: MARANAIA_CHAIN_ID,
+                gas_limit: 2_500_000,
+                gas_price: 1,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Shielded(ShieldedTxBody {
+                    anchor_root,
+                    nullifiers: vec![nf0, dummy_nf],
+                    output_commitments: vec![change_note.commitment(), dummy_note.commitment()],
+                    encrypted_notes: vec![enc_change, enc_dummy],
+                    fee,
+                    attached_value_commitment: val_cm,
+                    disclosed_value: None,
+                    has_mode_b_deposit: false,
+                    caller_tag,
+                    target_contract: Some(target),
+                    deploy_salt: None,
+                    payload,
+                    fee_sponsor: None,
+                }),
+            };
+            let pub_inputs = body
+                .shielded_public_inputs(node.genesis_hash())
+                .expect("public inputs");
+            let proof = StarkShieldedEngine::prove(
+                &caller_wallet,
+                &[SpendWitness::real(spend_note, path0), dummy_w],
+                &[change_note, dummy_note],
+                0,
+                &val_blinding,
+                None,
+                &pub_inputs,
+            )
+            .unwrap();
+            node.submit_tx(TxEnvelope {
+                body,
+                witness: TxWitness::Shielded(proof),
+            })
+            .unwrap();
+            let staged = node.build_block_proposal(0, ts, None, vec![]).await.unwrap();
+            assert_eq!(staged.block.receipts.len(), 1);
+            assert!(
+                staged.block.receipts[0].success,
+                "tx at height {height} failed: {:?}",
+                staged.block.receipts[0]
+            );
+            let comm_root = staged.block.header.committee_root;
+            let profile = node.active_protocol_params(height).consensus_profile_digest();
+            let signer = fort_crypto::LocalKeypairSigner::new(val_kp.clone());
+            let vote = BftVote::sign_with_signer(
+                MARANAIA_CHAIN_ID,
+                node.genesis_hash(),
+                staged.block.header.protocol_version,
+                comm_root,
+                Some(profile),
+                height,
+                0,
+                BftVoteType::Commit,
+                staged.block.header.block_hash(),
+                staged.block.header.timestamp_ms,
+                staged.roots,
+                staged.manifest_hash,
+                None,
+                &signer,
+            )
+            .unwrap();
+            node.commit_finalized_block(staged, QuorumCertificate::from_votes(&[vote]).unwrap())
+                .await
+                .unwrap();
+        }
+    };
+
+    // 1. Register participant (authority)
+    let ts1 = DEFAULT_MARANAIA_VESTING_GENESIS_MS + 10_000;
+    let mut reg_pl = fip4_sel("registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)").to_vec();
+    let handle = b"grexie";
+    reg_pl.extend_from_slice(&(handle.len() as u16).to_le_bytes());
+    reg_pl.extend_from_slice(handle);
+    let uri = b"https://fortitude.grexie.com";
+    reg_pl.extend_from_slice(&(uri.len() as u16).to_le_bytes());
+    reg_pl.extend_from_slice(uri);
+    reg_pl.extend_from_slice(&[0u8; 32]); // display = 0
+    reg_pl.extend_from_slice(&pay_addr.spend_pk);
+    reg_pl.extend_from_slice(&(pay_addr.viewing_ek.len() as u16).to_le_bytes());
+    reg_pl.extend_from_slice(&pay_addr.viewing_ek);
+    let mut cksum_pre = Vec::with_capacity(15 + 32 + pay_addr.viewing_ek.len());
+    cksum_pre.extend_from_slice(b"fort:forts2:v1:");
+    cksum_pre.extend_from_slice(&pay_addr.spend_pk);
+    cksum_pre.extend_from_slice(&pay_addr.viewing_ek);
+    let cksum = sha3_256(&cksum_pre);
+    reg_pl.extend_from_slice(&cksum[..4]);
+    exec_dao(dao_addr, reg_pl, 1, ts1).await;
+
+    // 2. Submit a Pool 1 proposal for 10,000 FORT — WITHOUT EVER calling TreasuryVesting.release()!
+    let ts2 = DEFAULT_MARANAIA_VESTING_GENESIS_MS + 20_000;
+    let mut sub_pl = fip4_sel("submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)").to_vec();
+    sub_pl.push(1u8); // pool 1
+    let title = b"Auto-Claim Vesting Test Grant";
+    sub_pl.extend_from_slice(&(title.len() as u16).to_le_bytes());
+    sub_pl.extend_from_slice(title);
+    let spec = b"https://github.com/grexie/fortitude";
+    sub_pl.extend_from_slice(&(spec.len() as u16).to_le_bytes());
+    sub_pl.extend_from_slice(spec);
+    sub_pl.extend_from_slice(&sha3_256(b"spec-hash"));
+    let req_amt = 10_000 * FORT;
+    sub_pl.extend_from_slice(&req_amt.to_le_bytes());
+    sub_pl.extend_from_slice(&2000u16.to_le_bytes()); // 20% upfront
+    sub_pl.extend_from_slice(&0u64.to_le_bytes()); // 0 cliff
+    sub_pl.extend_from_slice(&(30 * 86_400_000u64).to_le_bytes()); // 30d vest
+    sub_pl.push(2u8); // 2 milestones
+    sub_pl.extend_from_slice(&[0u8; 32]); // sponsored contract = 0
+    sub_pl.extend_from_slice(&0u128.to_le_bytes());
+    sub_pl.extend_from_slice(&0u128.to_le_bytes());
+    exec_dao(dao_addr, sub_pl, 2, ts2).await;
+
+    // Pool 1 should ALREADY have transparently pulled >= 1.5M FORT at submitProposal!
+    let post_sub_out = node
+        .call_contract_readonly(dao_addr, [0u8; 32], q_pool1.clone())
+        .await
+        .unwrap();
+    let avail_after_sub = u128::from_le_bytes(post_sub_out[0..16].try_into().unwrap());
+    let expected_vested_t2 =
+        fort_state::vesting::vested(1, DEFAULT_MARANAIA_VESTING_GENESIS_MS, ts2).unwrap();
+    assert_eq!(
+        avail_after_sub, expected_vested_t2,
+        "submitProposal must transparently pull exact accrued Pool 1 vesting"
+    );
+    let snap2 = node.supply_snapshot();
+    snap2
+        .verify_invariants_for_chain_with_ext(MARANAIA_CHAIN_ID, &provider.get_supply_ext().unwrap())
+        .unwrap();
+    assert_eq!(snap2.ecosystem_grants_emitted, expected_vested_t2);
+    assert_eq!(snap2.total_contract_custody, expected_vested_t2);
+
+    // 3. Advance 30 days so additional linear vesting accrues, then award Proposal #1 ->
+    //    _award() MUST pull the newly accrued 30-day vesting AND award 10,000 FORT in ONE tx!
+    let ts3 = DEFAULT_MARANAIA_VESTING_GENESIS_MS + 30 * 86_400_000;
+    let mut aw_pl = fip4_sel("authorityAwardGrant(u64)").to_vec();
+    aw_pl.extend_from_slice(&1u64.to_le_bytes());
+    exec_dao(dao_addr, aw_pl, 3, ts3).await;
+
+    let expected_vested_t3 =
+        fort_state::vesting::vested(1, DEFAULT_MARANAIA_VESTING_GENESIS_MS, ts3).unwrap();
+    assert!(expected_vested_t3 > expected_vested_t2 + 50_000 * FORT);
+    let post_aw_out = node
+        .call_contract_readonly(dao_addr, [0u8; 32], q_pool1.clone())
+        .await
+        .unwrap();
+    let avail_after_aw = u128::from_le_bytes(post_aw_out[0..16].try_into().unwrap());
+    let alloc_after_aw = u128::from_le_bytes(post_aw_out[16..32].try_into().unwrap());
+    assert_eq!(alloc_after_aw, req_amt);
+    assert_eq!(
+        avail_after_aw,
+        expected_vested_t3 - req_amt,
+        "authorityAwardGrant must pull newly accrued vesting and debit exact grant allocation"
+    );
+    let snap3 = node.supply_snapshot();
+    snap3
+        .verify_invariants_for_chain_with_ext(MARANAIA_CHAIN_ID, &provider.get_supply_ext().unwrap())
+        .unwrap();
+    assert_eq!(snap3.ecosystem_grants_emitted, expected_vested_t3);
+    assert_eq!(snap3.total_contract_custody, expected_vested_t3);
+
+    // 4. Subsequent manual TreasuryVesting(1).claimable() at the SAME timestamp MUST be 0 (no double-claim)!
+    let claimable_out = node
+        .call_contract_readonly(v_addrs[1], [0u8; 32], vec![0x30, 0x79, 0x26, 0x62])
+        .await
+        .unwrap();
+    assert_eq!(
+        u128::from_le_bytes(claimable_out[0..16].try_into().unwrap()),
+        0,
+        "TreasuryVesting(1).claimable() must be 0 after DAO auto-claim (no double release)"
+    );
+    assert_eq!(
+        provider.get_account(&v_addrs[1]).unwrap().unwrap().balance,
+        15_000_000 * FORT - expected_vested_t3
+    );
 }

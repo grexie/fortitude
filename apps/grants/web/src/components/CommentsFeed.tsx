@@ -16,11 +16,13 @@ import {
   X,
 } from "lucide-react";
 import {
+  cancelDiscussionSignIn,
   clearDiscussionToken,
   deleteProposalComment,
   ensureDiscussionSession,
   fetchDiscussionMe,
   getSavedDiscussionToken,
+  isSignInCancelledError,
   markDiscussionAuthenticated,
   modBlockUser,
   modGrantModerator,
@@ -139,6 +141,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
   const [replyBody, setReplyBody] = useState("");
   const [expandedThreads, setExpandedThreads] = useState<Record<string, boolean>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [posting, setPosting] = useState(false);
   const [waitingSignIn, setWaitingSignIn] = useState(false);
   const [busyLikeId, setBusyLikeId] = useState<string | null>(null);
@@ -268,7 +271,9 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
         setStance("comment");
       }
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : "Could not post comment.");
+      if (!isSignInCancelledError(e)) {
+        setError(e instanceof Error ? e.message : "Could not post comment.");
+      }
     } finally {
       setPosting(false);
     }
@@ -312,14 +317,18 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
       );
     } catch (e: unknown) {
       onCommentsChange(prevComments);
-      setError(e instanceof Error ? e.message : "Could not toggle like.");
+      if (!isSignInCancelledError(e)) {
+        setError(e instanceof Error ? e.message : "Could not toggle like.");
+      }
     } finally {
       setBusyLikeId(null);
     }
   };
 
   const handleDelete = async (commentId: string, asModerator = false) => {
+    if (deletingId === commentId) return;
     setError(null);
+    setDeletingId(commentId);
     try {
       const runner = asModerator ? runWithModSession : runWithSession;
       await runner((token) =>
@@ -333,7 +342,11 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
       onCommentsChange(comments.filter((c) => c.id !== commentId));
       setConfirmDeleteId(null);
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : "Could not delete comment.");
+      if (!isSignInCancelledError(e)) {
+        setError(e instanceof Error ? e.message : "Could not delete comment.");
+      }
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -693,18 +706,25 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                   <span className="inline-flex items-center gap-1.5">
                     <button
                       type="button"
+                      disabled={deletingId === c.id}
                       onClick={() => void handleDelete(c.id, !isMine && canModerate)}
-                      className="font-semibold text-[#DC2626] hover:underline dark:text-[#F87171]"
+                      className="font-semibold text-[#DC2626] hover:underline disabled:opacity-60 dark:text-[#F87171]"
                     >
-                      Confirm delete
+                      {deletingId === c.id
+                        ? waitingSignIn
+                          ? "Approve in Honeypot…"
+                          : "Deleting…"
+                        : "Confirm delete"}
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeleteId(null)}
-                      className="hover:underline"
-                    >
-                      Cancel
-                    </button>
+                    {deletingId !== c.id && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="hover:underline"
+                      >
+                        Cancel
+                      </button>
+                    )}
                   </span>
                 ) : (
                   <button
@@ -1227,16 +1247,28 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                     <span>
                       Switch to your connected <strong>Honeypot Wallet</strong> tab to approve the free sign-in message (0 gas) — or click <strong>Reconnect Honeypot</strong> if you reloaded/closed Honeypot (the sign-in prompt will appear automatically right after).
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setError(null);
-                        onConnectWallet();
-                      }}
-                      className="inline-flex items-center gap-1 rounded-full bg-[#4F46E5] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#4338CA]"
-                    >
-                      Reconnect Honeypot
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setError(null);
+                          onConnectWallet();
+                        }}
+                        className="inline-flex items-center gap-1 rounded-full bg-[#4F46E5] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#4338CA]"
+                      >
+                        Reconnect Honeypot
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          cancelDiscussionSignIn();
+                          setError(null);
+                        }}
+                        className="text-[11px] font-semibold text-[#4338CA] underline hover:text-[#312E81] dark:text-[#C7D2FE] dark:hover:text-white"
+                      >
+                        Cancel
+                      </button>
+                    </div>
                   </div>
                 )}
 

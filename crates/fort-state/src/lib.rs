@@ -26,18 +26,23 @@ pub use custody::{
 pub use deferred::{
     block_timestamp_to_due_slot, compute_deferred_commitment,
     compute_deferred_commitment_from_trie, deferred_leaf_key, deferred_prepaid_fort_for_gas,
-    derive_defer_id, fold_deferred_into_state_root, timestamp_to_target_slot,
-    validate_deferred_snapshot_invariants, validate_deferred_snapshot_invariants_arc,
-    DeferredEventLog, DeferredExecution, DeferredExecutionReceipt, ScheduleDeferredError,
-    DEFAULT_DEFERRED_GAS_LIMIT, DEFERRED_FEE_PER_FUEL, DEFERRED_SCHEDULE_OVERHEAD_FUEL,
-    DEFERRED_SLOT_INTERVAL_MS, FUEL_DEFERRED_ENTER_OPCODE, FUEL_DEFERRED_IN_CONTEXT,
-    MAX_DEFERRED_GAS_LIMIT, MAX_DEFERRED_GAS_PER_BLOCK, MAX_DEFERRED_GAS_PER_SLOT,
-    MAX_DEFERRED_HORIZON_SLOTS, MAX_DEFERRED_INLINE_DEPTH, MAX_DEFERRED_PARAMS_BYTES,
-    MAX_DEFERRED_PER_BLOCK, MAX_DEFERRED_PER_SLOT, MAX_PENDING_DEFERRED_PER_CONTRACT,
-    MAX_TOTAL_PENDING_DEFERRED, MIN_DEFERRED_GAS_LIMIT,
+    deferred_scheduling_surcharge_fuel, derive_defer_id, fold_deferred_into_state_root,
+    timestamp_to_target_slot, validate_deferred_snapshot_invariants,
+    validate_deferred_snapshot_invariants_arc, DeferredEventLog, DeferredExecution,
+    DeferredExecutionReceipt, ScheduleDeferredError, DEFAULT_DEFERRED_GAS_LIMIT,
+    DEFERRED_FEE_PER_FUEL, DEFERRED_HORIZON_FUEL_PER_HOUR,
+    DEFERRED_OCCUPANCY_CONGESTION_START_PCT, DEFERRED_OCCUPANCY_FUEL_QUAD_UNIT,
+    DEFERRED_SCHEDULE_OVERHEAD_FUEL, DEFERRED_SLOT_INTERVAL_MS, FUEL_DEFERRED_CANCEL,
+    FUEL_DEFERRED_ENTER_OPCODE, FUEL_DEFERRED_IN_CONTEXT, FUEL_DEFERRED_IS_PENDING,
+    MAX_DEFERRED_GAS_LIMIT, MAX_DEFERRED_GAS_PER_BLOCK,
+    MAX_DEFERRED_GAS_PER_SLOT, MAX_DEFERRED_HORIZON_SLOTS, MAX_DEFERRED_INLINE_DEPTH,
+    MAX_DEFERRED_OVERFLOW_SLOTS, MAX_DEFERRED_PARAMS_BYTES, MAX_DEFERRED_PER_BLOCK,
+    MAX_DEFERRED_PER_SLOT, MAX_PENDING_DEFERRED_PER_CONTRACT, MAX_TOTAL_PENDING_DEFERRED,
+    MIN_DEFERRED_GAS_LIMIT,
 };
 pub use overlay::{
-    AccessScope, BlockOverlay, FrameCustodySavepoint, StateSnapshot, TxOverlay, TxOverlayCommit,
+    find_fatal_storage_io_error, AccessScope, BlockOverlay, FatalStorageIoError,
+    FrameCustodySavepoint, StateSnapshot, TxOverlay, TxOverlayCommit,
 };
 pub use provider::{
     compute_sponsor_commitment, credit_custody_reclaim_in_batch,

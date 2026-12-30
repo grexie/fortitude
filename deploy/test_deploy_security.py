@@ -1,12 +1,12 @@
-"""Security & release-hygiene regression linter for Fortitude v0.8.8 deployment configs.
+"""Security & release-hygiene regression linter for Fortitude v0.8.9 deployment configs.
 
 Enforces:
 - NETWORK-008: Public RPC services never mount or load validator.env / validator seeds.
 - NETWORK-012: All ECS/Docker/systemd/reader-stack configs enforce BFT consensus with
   strict quorum >= 3 (never --min-quorum 1 or 2) and non-root execution.
-- NETWORK-014 / BUILD-001 / RELEASE-001: Dockerfiles pin base images by @sha256 digest,
-  pass --locked to cargo build, preserve fort + solid-wasm dual build context, and
-  Compose/ECS manifests do not ship stale v0.5.x/v0.6.x/v0.8.0 versions.
+- NETWORK-014 / BUILD-001 / RELEASE-001 / NETWORK-003: Dockerfiles pin base images by
+  @sha256 digest, pass --locked to cargo build, build standalone from public grexie/solid
+  pinned in Cargo.toml & release.json, and Compose/ECS manifests ship v0.8.9.
 - BENCH-007: Root solid.toml targets Chain 4314 (never deprecated 4077).
 """
 
@@ -94,7 +94,7 @@ class DeploySecurityLinterTests(unittest.TestCase):
             # Updated log prefix (no stale v051)
             prefix = container["logConfiguration"]["options"]["awslogs-stream-prefix"]
             self.assertNotIn("v051", prefix, name)
-            self.assertIn("v088", prefix, name)
+            self.assertIn("v089", prefix, name)
 
     def test_network014_dockerfiles_pin_digests_and_enforce_cargo_locked(self):
         digest_re = re.compile(r"^FROM\s+\S+@sha256:[0-9a-f]{64}\b")
@@ -128,10 +128,25 @@ class DeploySecurityLinterTests(unittest.TestCase):
             self.assertGreaterEqual(len(cargo_builds), 1, rel)
             for line in cargo_builds:
                 self.assertIn("--locked", line, f"{rel}: cargo build missing --locked: {line}")
-            self.assertIn("COPY fort ./fort", text, rel)
-            self.assertIn("COPY solid-wasm ./solid-wasm", text, rel)
+            self.assertIn("COPY . ./fort", text, rel)
+            self.assertNotIn("COPY solid-wasm ./solid-wasm", text, rel)
+            self.assertIn("https://github.com/grexie/solid.git", text, rel)
             self.assertIn("SOLID_WASM_GIT_SHA", text, rel)
             self.assertIn("USER 65532:65532", text, rel)
+
+        # NETWORK-003: Cargo.toml must pin solid-core & solid-pkg to public grexie/solid at release.json SHA
+        rel_meta = json.loads((REPO_ROOT / "release.json").read_text())
+        pinned_sha = rel_meta["solid_wasm_revision"]
+        self.assertRegex(pinned_sha, r"^[0-9a-f]{40}$")
+        cargo_toml = (REPO_ROOT / "Cargo.toml").read_text()
+        self.assertIn(
+            f'solid-core = {{ git = "https://github.com/grexie/solid.git", rev = "{pinned_sha}" }}',
+            cargo_toml,
+        )
+        self.assertIn(
+            f'solid-pkg = {{ git = "https://github.com/grexie/solid.git", rev = "{pinned_sha}" }}',
+            cargo_toml,
+        )
 
     def test_network012_systemd_units_hardened_and_strict_quorum(self):
         rpc_unit = (DEPLOY_DIR / "systemd" / "fort-rpc.service").read_text()
@@ -139,14 +154,14 @@ class DeploySecurityLinterTests(unittest.TestCase):
         self.assertIn("--require-quorum-readiness", rpc_unit)
         self.assertIn("NoNewPrivileges=true", rpc_unit)
         self.assertIn("ProtectSystem=strict", rpc_unit)
-        self.assertIn("v0.8.8", rpc_unit)
+        self.assertIn("v0.8.9", rpc_unit)
 
         val_unit = (DEPLOY_DIR / "systemd" / "fort-validator.service").read_text()
         self.assertIn("--min-quorum 3", val_unit)
         self.assertIn("--p2p-allow-public-followers false", val_unit)
         self.assertIn("--require-durable-signer", val_unit)
         self.assertIn("NoNewPrivileges=true", val_unit)
-        self.assertIn("v0.8.8", val_unit)
+        self.assertIn("v0.8.9", val_unit)
 
     def test_bench007_solid_toml_uses_chain_4314(self):
         solid_toml = (REPO_ROOT / "solid.toml").read_text()

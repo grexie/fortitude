@@ -3,8 +3,11 @@
 //! 2. `FIP-4337` `EntryPoint + AAAccount + Counter` (session-key scoping, `try`/`catch` inner revert handling, unauthorized rejection, replay protection)
 
 use forc::{compile_for, StorageTarget};
-use fort_crypto::{fip4_selector, Address};
-use fort_state::{AccessScope, Account, MemoryStateProvider, StateProvider, StateSnapshot, StateWriteBatch};
+use fort_crypto::{fip4_selector, sha3_256, Address, PqKeypair, SigAlg};
+use fort_state::{
+    AccessScope, Account, ContractCustodyState, MemoryStateProvider, StateProvider, StateSnapshot,
+    StateWriteBatch,
+};
 use fort_vm::{ChainCallContext, FortVm, VmStatus};
 use std::sync::Arc;
 
@@ -524,5 +527,270 @@ contract TargetApp {
             VmStatus::Reverted(_)
         ),
         "reverting UserOp nonce must stay consumed and reject replay"
+    );
+}
+
+/// `TEST-001`: End-to-end verification of `EntryPoint.handleSignedOp` + `AAAccount.validateSignedUserOp`
+/// + `ownerPkHash` with real post-quantum ML-DSA-65 signatures:
+/// 1. Valid ML-DSA-65 signed UserOp submitted by an unprivileged bundler succeeds and forwards the exact `callValue`.
+/// 2. Bundler tampering `callValue` (raising value above signed amount) REVERTS atomically.
+/// 3. Replaying an already-consumed nonce REVERTS.
+/// 4. Guardian recovery clears `ownerPkHash` (and `entryPoint`), so old owner ML-DSA-65 signatures REVERT.
+#[tokio::test]
+async fn test001_fip4337_handle_signed_op_mldsa65_callvalue_binding_replay_and_recovery() {
+    let target_src = r#"
+pragma forlica ^0.8.0;
+contract ValueTarget {
+    uint128 public totalReceived;
+    uint256 public totalAdded;
+    tag32 public lastCaller;
+
+    function depositAndAdd(uint256 x) external payable returns (uint256) {
+        uint128 v = custody.accept();
+        totalReceived += v;
+        totalAdded += x;
+        lastCaller = msg.sender;
+        return totalAdded;
+    }
+}
+"#;
+    let c_ep = compile_for(ENTRYPOINT_SRC, Some("EntryPoint"), StorageTarget::Slots)
+        .expect("compile EntryPoint");
+    let c_aa = compile_for(AA_ACCOUNT_SRC, Some("AAAccount"), StorageTarget::Slots)
+        .expect("compile AAAccount");
+    let c_tgt = compile_for(target_src, Some("ValueTarget"), StorageTarget::Slots)
+        .expect("compile ValueTarget");
+
+    let vm = FortVm::with_v13_defaults().unwrap();
+    let p_ep = vm.prepare_contract_onchain(&c_ep.component_wasm).unwrap();
+    let p_aa = vm.prepare_contract_onchain(&c_aa.component_wasm).unwrap();
+    let p_tgt = vm.prepare_contract_onchain(&c_tgt.component_wasm).unwrap();
+
+    let provider = Arc::new(MemoryStateProvider::new());
+    let ep_addr = Address([0xE2u8; 32]);
+    let aa_addr = Address([0xABu8; 32]);
+    let tgt_addr = Address([0x78u8; 32]);
+    let chain_id: u64 = 4314;
+    let genesis_hash: [u8; 32] = [0x42u8; 32];
+    let owner = [0x01u8; 32];
+    let new_owner = [0x05u8; 32];
+    let guardian = [0x02u8; 32];
+    let bundler = [0x0Bu8; 32];
+
+    let initial_aa_custody: u128 = 5_000;
+    let mut seed = StateWriteBatch::default();
+    seed.code.insert(p_ep.code_hash, p_ep.component_bytes.clone());
+    seed.code.insert(p_aa.code_hash, p_aa.component_bytes.clone());
+    seed.code.insert(p_tgt.code_hash, p_tgt.component_bytes.clone());
+    seed.accounts.insert(ep_addr, Account { code_hash: Some(p_ep.code_hash), ..Default::default() });
+    seed.accounts.insert(
+        aa_addr,
+        Account {
+            balance: initial_aa_custody,
+            code_hash: Some(p_aa.code_hash),
+            ..Default::default()
+        },
+    );
+    seed.custody_updates.insert(
+        aa_addr,
+        ContractCustodyState {
+            custody_balance: initial_aa_custody,
+            reserved_total: 0,
+            active_bucket_count: 0,
+        },
+    );
+    seed.accounts.insert(tgt_addr, Account { code_hash: Some(p_tgt.code_hash), ..Default::default() });
+    provider.commit_batch(seed).unwrap();
+
+    // Helper that signs the exact FIP-4337 v2 UserOp digest checked by AAAccount.validateSignedUserOp
+    let sign_user_op = |kp: &PqKeypair,
+                        target: Address,
+                        call_value: u128,
+                        call_data: &[u8],
+                        op_nonce: u64,
+                        deadline: u64|
+     -> Vec<u8> {
+        let call_digest = sha3_256(call_data);
+        let mut pre = Vec::with_capacity(256);
+        pre.extend_from_slice(b"fort:fip4337:userop:v2");
+        pre.extend_from_slice(&chain_id.to_le_bytes());
+        pre.extend_from_slice(&genesis_hash);
+        pre.extend_from_slice(ep_addr.as_bytes());
+        pre.extend_from_slice(aa_addr.as_bytes());
+        pre.extend_from_slice(target.as_bytes());
+        pre.extend_from_slice(&call_value.to_le_bytes());
+        pre.extend_from_slice(&call_digest);
+        pre.extend_from_slice(&op_nonce.to_le_bytes());
+        pre.extend_from_slice(&deadline.to_le_bytes());
+        let op_hash = sha3_256(&pre);
+        kp.sign(&op_hash).expect("ML-DSA-65 sign userop")
+    };
+
+    let build_handle_signed_op = |pk: &[u8],
+                                  sig: &[u8],
+                                  target: Address,
+                                  op_nonce: u64,
+                                  deadline: u64,
+                                  call_value: u128,
+                                  call_data: &[u8]|
+     -> Vec<u8> {
+        let mut pl = Vec::from(fip4_selector(
+            "handleSignedOp(tag32,bytes,bytes,tag32,u64,u64,uint128,bytes)",
+        ));
+        pl.extend_from_slice(aa_addr.as_bytes());
+        push_bytes(&mut pl, pk);
+        push_bytes(&mut pl, sig);
+        pl.extend_from_slice(target.as_bytes());
+        pl.extend_from_slice(&op_nonce.to_le_bytes());
+        pl.extend_from_slice(&deadline.to_le_bytes());
+        pl.extend_from_slice(&call_value.to_le_bytes());
+        push_bytes(&mut pl, call_data);
+        pl
+    };
+
+    // 1. Initialize AAAccount, set EntryPoint, and register ML-DSA-65 ownerPkHash
+    let owner_kp = PqKeypair::generate(SigAlg::MlDsa65).expect("generate owner ML-DSA-65 keypair");
+    let owner_pk_hash = sha3_256(&owner_kp.pubkey);
+
+    let mut init_aa = Vec::from(fort_crypto::INIT_SELECTOR);
+    init_aa.extend_from_slice(&owner);
+    init_aa.extend_from_slice(&guardian);
+    init_aa.extend_from_slice(&chain_id.to_le_bytes());
+    init_aa.extend_from_slice(&genesis_hash);
+    assert!(
+        vm_call(&vm, &provider, aa_addr, p_aa.code_hash, &p_aa.component_bytes, owner, 1, init_aa)
+            .await
+            .status
+            .is_success()
+    );
+
+    let mut set_ep = Vec::from(fip4_selector("setEntryPoint(tag32)"));
+    set_ep.extend_from_slice(ep_addr.as_bytes());
+    assert!(
+        vm_call(&vm, &provider, aa_addr, p_aa.code_hash, &p_aa.component_bytes, owner, 2, set_ep.clone())
+            .await
+            .status
+            .is_success()
+    );
+
+    let mut set_pk = Vec::from(fip4_selector("setOwnerPkHash(bytes32)"));
+    set_pk.extend_from_slice(&owner_pk_hash);
+    assert!(
+        vm_call(&vm, &provider, aa_addr, p_aa.code_hash, &p_aa.component_bytes, owner, 3, set_pk)
+            .await
+            .status
+            .is_success()
+    );
+
+    // 2. Valid signed op (nonce=0, callValue=250, deadline=100) submitted by unprivileged `bundler`!
+    let mut inner_call = Vec::from(fip4_selector("depositAndAdd(uint256)"));
+    inner_call.extend_from_slice(&u256_le(42));
+    let sig0 = sign_user_op(&owner_kp, tgt_addr, 250, &inner_call, 0, 100);
+    let op0 = build_handle_signed_op(&owner_kp.pubkey, &sig0, tgt_addr, 0, 100, 250, &inner_call);
+    let r_ok = vm_call(&vm, &provider, ep_addr, p_ep.code_hash, &p_ep.component_bytes, bundler, 10, op0.clone()).await;
+    assert_eq!(
+        r_ok.status,
+        VmStatus::Success(vec![1]),
+        "valid ML-DSA-65 handleSignedOp must succeed: {:?}",
+        r_ok.status
+    );
+
+    // Verify ValueTarget received exact callValue=250, totalAdded=42, and lastCaller=aa_addr!
+    assert_eq!(
+        vm_call(&vm, &provider, tgt_addr, p_tgt.code_hash, &p_tgt.component_bytes, bundler, 11, Vec::from(fip4_selector("totalReceived()")))
+            .await
+            .status,
+        VmStatus::Success(250u128.to_le_bytes().to_vec()),
+        "TargetApp must receive exact forwarded callValue"
+    );
+    assert_eq!(
+        vm_call(&vm, &provider, tgt_addr, p_tgt.code_hash, &p_tgt.component_bytes, bundler, 11, Vec::from(fip4_selector("totalAdded()")))
+            .await
+            .status,
+        VmStatus::Success(u256_le(42).to_vec())
+    );
+    assert_eq!(
+        vm_call(&vm, &provider, tgt_addr, p_tgt.code_hash, &p_tgt.component_bytes, bundler, 11, Vec::from(fip4_selector("lastCaller()")))
+            .await
+            .status,
+        VmStatus::Success(aa_addr.as_bytes().to_vec())
+    );
+
+    // 3. Bundler tampers `callValue`: owner signs callValue=100 for nonce=1, bundler submits callValue=500 -> MUST REVERT!
+    let sig1_100 = sign_user_op(&owner_kp, tgt_addr, 100, &inner_call, 1, 100);
+    let op1_tampered =
+        build_handle_signed_op(&owner_kp.pubkey, &sig1_100, tgt_addr, 1, 100, 500, &inner_call);
+    assert!(
+        matches!(
+            vm_call(&vm, &provider, ep_addr, p_ep.code_hash, &p_ep.component_bytes, bundler, 12, op1_tampered)
+                .await
+                .status,
+            VmStatus::Reverted(_)
+        ),
+        "TEST-001: bundler raising callValue above signed amount MUST revert"
+    );
+
+    // 4. Replaying nonce=0 with original valid signature MUST REVERT!
+    assert!(
+        matches!(
+            vm_call(&vm, &provider, ep_addr, p_ep.code_hash, &p_ep.component_bytes, bundler, 13, op0)
+                .await
+                .status,
+            VmStatus::Reverted(_)
+        ),
+        "TEST-001: replaying consumed nonce=0 MUST revert"
+    );
+
+    // 5. Guardian recovery clears `ownerPkHash` (and `entryPoint`), so old owner's freshly signed op REVERTS!
+    let mut prop_rec = Vec::from(fip4_selector("proposeRecovery(tag32,u64)"));
+    prop_rec.extend_from_slice(&new_owner);
+    prop_rec.extend_from_slice(&288_000u64.to_le_bytes());
+    assert!(
+        vm_call(&vm, &provider, aa_addr, p_aa.code_hash, &p_aa.component_bytes, guardian, 20, prop_rec)
+            .await
+            .status
+            .is_success()
+    );
+    let fin_rec = Vec::from(fip4_selector("finalizeRecovery()"));
+    assert!(
+        vm_call(&vm, &provider, aa_addr, p_aa.code_hash, &p_aa.component_bytes, guardian, 20 + 288_000, fin_rec)
+            .await
+            .status
+            .is_success()
+    );
+    // Verify ownerPkHash is cleared to bytes32(0) on-chain!
+    assert_eq!(
+        vm_call(&vm, &provider, aa_addr, p_aa.code_hash, &p_aa.component_bytes, bundler, 20 + 288_001, Vec::from(fip4_selector("ownerPkHash()")))
+            .await
+            .status,
+        VmStatus::Success([0u8; 32].to_vec()),
+        "guardian recovery MUST zero ownerPkHash"
+    );
+    // Even after new_owner re-attaches EntryPoint, old owner's valid ML-DSA-65 signature for nonce=1 MUST REVERT!
+    assert!(
+        vm_call(&vm, &provider, aa_addr, p_aa.code_hash, &p_aa.component_bytes, new_owner, 20 + 288_002, set_ep)
+            .await
+            .status
+            .is_success()
+    );
+    let h_post = 20 + 288_010;
+    let sig_old_post = sign_user_op(&owner_kp, tgt_addr, 100, &inner_call, 1, h_post + 100);
+    let op_old_post = build_handle_signed_op(
+        &owner_kp.pubkey,
+        &sig_old_post,
+        tgt_addr,
+        1,
+        h_post + 100,
+        100,
+        &inner_call,
+    );
+    assert!(
+        matches!(
+            vm_call(&vm, &provider, ep_addr, p_ep.code_hash, &p_ep.component_bytes, bundler, h_post, op_old_post)
+                .await
+                .status,
+            VmStatus::Reverted(_)
+        ),
+        "TEST-001: old owner ML-DSA-65 signature MUST revert after guardian recovery clears ownerPkHash"
     );
 }

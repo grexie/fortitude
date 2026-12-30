@@ -292,16 +292,20 @@ async fn r14_a02_historical_cert_index_import_sync_eviction_and_two_hop() {
     forged.block_hash[0] ^= 0xff;
     assert!(leader.import_verified_finality_certificate(forged).is_err());
 
-    // Start sync servers on leader & rep2 and bootstrap a brand-new SQLite RPC node!
+    // Start sync servers on leader, rep2 & rep3 (strict 3-of-3 BFT quorum for N=3) and bootstrap a brand-new SQLite RPC node!
     let srv1 = start_sync_server(leader.clone(), "127.0.0.1:0".parse().unwrap(), 32)
         .await
         .unwrap();
     let srv2 = start_sync_server(rep2.clone(), "127.0.0.1:0".parse().unwrap(), 32)
         .await
         .unwrap();
+    let srv3 = start_sync_server(rep3.clone(), "127.0.0.1:0".parse().unwrap(), 32)
+        .await
+        .unwrap();
     let peers = vec![
         format!("http://{}", srv1.local_addr()),
         format!("http://{}", srv2.local_addr()),
+        format!("http://{}", srv3.local_addr()),
     ];
 
     {
@@ -310,7 +314,7 @@ async fn r14_a02_historical_cert_index_import_sync_eviction_and_two_hop() {
             Arc::new(SqliteStateProvider::open(&rpc_db).unwrap()),
             FortVm::with_defaults().unwrap(),
         );
-        bootstrap_from_quorum(&rpc, &peers, Some(&roster), 2)
+        bootstrap_from_quorum(&rpc, &peers, Some(&roster), 3)
             .await
             .unwrap();
         // Verify full historical certificate index replicated automatically!
@@ -344,6 +348,7 @@ async fn r14_a02_historical_cert_index_import_sync_eviction_and_two_hop() {
 
     srv1.shutdown().await;
     srv2.shutdown().await;
+    srv3.shutdown().await;
     for p in [&leader_db, &rpc_db] {
         let _ = std::fs::remove_file(p);
         let _ = std::fs::remove_file(format!("{}.signer.json", p.display()));

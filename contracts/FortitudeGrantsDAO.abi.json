@@ -1,5 +1,5 @@
 {
-  "compiler": "forc 0.8.7",
+  "compiler": "forc 0.8.9",
   "contract": "FortitudeGrantsDAO",
   "interface_ids": [
     [
@@ -212,25 +212,6 @@
         {
           "name": "",
           "type": "u64"
-        }
-      ],
-      "mutability": "view"
-    },
-    {
-      "kind": "function",
-      "name": "isModerator",
-      "signature": "isModerator(tag32)",
-      "selector": "0x581e8391",
-      "inputs": [
-        {
-          "name": "key0",
-          "type": "tag32"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "bool"
         }
       ],
       "mutability": "view"
@@ -489,6 +470,83 @@
         }
       ],
       "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "refreshMyActivity",
+      "signature": "refreshMyActivity()",
+      "selector": "0x79bc382c",
+      "inputs": [],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "proposeGovAction",
+      "signature": "proposeGovAction(u8,tag32,u16,u64,u16)",
+      "selector": "0xac96b3b1",
+      "inputs": [
+        {
+          "name": "k",
+          "type": "u8"
+        },
+        {
+          "name": "t",
+          "type": "tag32"
+        },
+        {
+          "name": "vb",
+          "type": "u16"
+        },
+        {
+          "name": "su",
+          "type": "u64"
+        },
+        {
+          "name": "rb",
+          "type": "u16"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "govUpdateReputation",
+      "signature": "govUpdateReputation(u64)",
+      "selector": "0x56c01fdb",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "isModerator",
+      "signature": "isModerator(tag32)",
+      "selector": "0x581e8391",
+      "inputs": [
+        {
+          "name": "a",
+          "type": "tag32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
     },
     {
       "kind": "function",

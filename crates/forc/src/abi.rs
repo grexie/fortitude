@@ -64,6 +64,16 @@ pub struct ShieldedCircuitAbi {
     pub private_params: Vec<AbiParam>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeferredOpcodeAbi {
+    pub enclosing_function: String,
+    pub fn_local_index: u32,
+    pub capture_types: Vec<String>,
+    pub body_opcode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guard_opcode: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ContractAbi {
     pub compiler: String,
@@ -72,6 +82,8 @@ pub struct ContractAbi {
     pub entries: Vec<AbiEntry>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub circuits: Vec<ShieldedCircuitAbi>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub deferred_opcodes: Vec<DeferredOpcodeAbi>,
 }
 
 pub fn canonical_signature(name: &str, param_types: &[Type]) -> String {
@@ -132,6 +144,8 @@ pub fn collect_supported_interfaces<'a>(
 /// - `uint256 public totalSupply` -> `totalSupply() -> uint256`
 /// - `mapping(tag32 => uint256) public balanceOf` -> `balanceOf(tag32) -> uint256`
 /// - `mapping(tag32 => mapping(tag32 => uint256)) public allowance` -> `allowance(tag32,tag32) -> uint256`
+/// - `timer public _timer` -> `_timer() -> bool` (live pending status via `is-deferred-pending`)
+/// - `mapping(tag32 => timer) public timers` -> `timers(tag32) -> bool`
 pub fn public_getter_signature(sv: &StateVarDecl) -> (Vec<Type>, Type) {
     let mut keys = Vec::new();
     let mut cur = &sv.ty;
@@ -139,7 +153,12 @@ pub fn public_getter_signature(sv: &StateVarDecl) -> (Vec<Type>, Type) {
         keys.push((**k).clone());
         cur = v;
     }
-    (keys, cur.clone())
+    let ret = if *cur == Type::Timer {
+        Type::Bool
+    } else {
+        cur.clone()
+    };
+    (keys, ret)
 }
 
 /// Verifies that `contract` implements EVERY method declared in each base interface in `contract.bases`
@@ -377,5 +396,6 @@ pub fn build_contract_abi(unit: &SourceUnit, contract: &ContractDecl) -> Contrac
         interface_ids,
         entries,
         circuits: Vec::new(),
+        deferred_opcodes: Vec::new(),
     }
 }

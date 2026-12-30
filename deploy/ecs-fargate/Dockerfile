@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
-# Ultra-slim multi-stage build for Fortitude v0.8.8 ECS Fargate & standalone nodes (BFT validator & public RPC/faucet)
+# Ultra-slim multi-stage build for Fortitude v0.8.9 ECS Fargate & standalone nodes (BFT validator & public RPC/faucet)
 # Pure-Rust HTTPS SigV4 replaces `awscli` completely (zero Python/CLI subprocess bloat).
 # Base images are pinned by immutable multi-arch OCI manifest digest (`[NODE-M08]`, `NETWORK-014`).
-# Compatible with parent build context containing both `fort/` and `solid-wasm/`.
+# Builds standalone directly from the public `fort` repository (fetches pinned `grexie/solid` commit via Cargo).
 
 ARG RUST_BUILDER_IMAGE=rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
 ARG RUNTIME_BASE_IMAGE=debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
@@ -16,11 +16,19 @@ ENV SOLID_WASM_GIT_SHA=${SOLID_WASM_GIT_SHA}
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 WORKDIR /src
 
-# Copy Fortitude workspace and upstream Solid dependency
-COPY fort ./fort
-COPY solid-wasm ./solid-wasm
+# Copy standalone Fortitude workspace (public grexie/solid rev is pinned in Cargo.toml & Cargo.lock)
+COPY . ./fort
+
+# NETWORK-003: Enforce pinned public grexie/solid revision in Cargo.toml & optional build-arg
+RUN PINNED=$(sed -n 's/.*"solid_wasm_revision"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' /src/fort/release.json) && \
+    test -n "${PINNED}" && \
+    grep -q "https://github.com/grexie/solid.git.*${PINNED}" /src/fort/Cargo.toml && \
+    if [ "${SOLID_WASM_GIT_SHA}" != "unknown" ]; then \
+      test "${SOLID_WASM_GIT_SHA}" = "${PINNED}"; \
+    fi
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
     rustup target add wasm32-wasip2 && \
     (cd /src/fort/examples/fir1-token && cargo build --target wasm32-wasip2 --release --locked) && \
     cargo build --manifest-path /src/fort/Cargo.toml --release --locked -p fort-cli -p forc -j "${CARGO_BUILD_JOBS}"
@@ -29,7 +37,7 @@ FROM ${RUNTIME_BASE_IMAGE}
 ARG FORT_GIT_SHA=unknown
 ARG SOLID_WASM_GIT_SHA=unknown
 LABEL org.opencontainers.image.title="Fortitude ECS Fargate Node" \
-      org.opencontainers.image.version="0.8.8" \
+      org.opencontainers.image.version="0.8.9" \
       org.opencontainers.image.revision="${FORT_GIT_SHA}" \
       com.fortitude.solid-wasm.revision="${SOLID_WASM_GIT_SHA}"
 

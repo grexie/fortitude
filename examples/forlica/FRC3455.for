@@ -91,7 +91,7 @@ contract FRC3455 is IFRC3455, IFRC165 {
     bytes32 public domainSeparator;
     bytes32 public minterCommitment;
 
-    shielded mapping(bytes32 => uint128) private balances;
+    noteset private balances;
     mapping(bytes32 => uint128) public totalSupplyOf;
     mapping(bytes32 => string) private classUris;
     mapping(bytes32 => bool) private classUriSet;
@@ -138,7 +138,7 @@ contract FRC3455 is IFRC3455, IFRC165 {
 
     /// @notice Mints `amount` integer units of `tokenClassHash` into two distinct shielded balance
     ///         commitments. Replay-protected via `mintNf` and binds `classUri` + `encryptedNotes` in `auxHash`.
-    shielded external function shieldedMintClass(
+    function shieldedMintClass(
         private bytes32 minterSk,
         private bytes32 mintNonce,
         private bytes32 outStealth0,
@@ -158,7 +158,7 @@ contract FRC3455 is IFRC3455, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             require(poseidon2(DOM_SPEND_PK, minterSk) == minterComm);
             require(poseidon2(DOM_FRC3455_MINT_NF, domainSep, minterSk, mintNonce) == mintNf);
@@ -200,7 +200,7 @@ contract FRC3455 is IFRC3455, IFRC165 {
     /// @notice Private 2-in / 2-out transfer within a single HIDDEN token class `tokenClass`.
     ///         Enforces exact integer conservation within `tokenClass` (impossible to transmute
     ///         between token classes!) while hiding token class, amounts, and wallet addresses.
-    shielded external function shieldedTransferSingle(
+    function shieldedTransferSingle(
         private bytes32 spendSk,
         private bytes32 tokenClass,
         private bool active1,
@@ -227,7 +227,7 @@ contract FRC3455 is IFRC3455, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             require_zero_if_inactive(active1, valIn1);
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
@@ -275,7 +275,7 @@ contract FRC3455 is IFRC3455, IFRC165 {
     /// @notice Atomic 2-class multi-token batch transfer verified in ONE single FIP-114 L2 STARK!
     ///         Independently enforces exact 128-bit integer conservation on hidden `classA`
     ///         (`valInA == valOutA0 + valOutA1`) AND hidden `classB` (`valInB == valOutB0 + valOutB1`).
-    shielded external function shieldedTransferBatch2(
+    function shieldedTransferBatch2(
         private bytes32 spendSk,
         private bytes32 classA,
         private bytes32 classB,
@@ -310,7 +310,7 @@ contract FRC3455 is IFRC3455, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
 
@@ -376,7 +376,7 @@ contract FRC3455 is IFRC3455, IFRC165 {
     }
 
     /// @notice Burns `burnAmount` integer units of `tokenClassHash` privately, returning change.
-    shielded external function shieldedBurnClass(
+    function shieldedBurnClass(
         private bytes32 spendSk,
         private bool active1,
         private bytes32 tweak0,
@@ -400,7 +400,7 @@ contract FRC3455 is IFRC3455, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             require_zero_if_inactive(active1, valIn1);
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);

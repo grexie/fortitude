@@ -121,10 +121,20 @@ def compute_sustained_block_window_tps(
 
 
 def is_clean_adversarial_rejection(http_status: int) -> bool:
-    """Only explicit HTTP 4xx responses count as clean adversarial rejections (`Grokbot BENCH-002`).
-    HTTP 5xx crashes, 2xx accepts, and transport errors (0) are NOT clean rejections.
+    """Only genuine protocol/payload validation 4xx rejections count (`Grokbot BENCH-002`).
+    HTTP 404 (wrong path), 429 (rate-limit), 401/403 (auth), 5xx crashes, 2xx accepts,
+    and transport errors (0) are NEVER counted as clean adversarial rejections!
     """
-    return 400 <= int(http_status) < 500
+    return int(http_status) in (400, 409, 413, 415, 422)
+
+
+def format_forks_summary(verified_ok: bool, forks: Sequence[Any]) -> str:
+    """Never print `Forks: 0` when contiguous finality verification failed (`Grokbot BENCH-002`)."""
+    if forks:
+        return f"{len(forks)} (FORK DETECTED)"
+    if not verified_ok:
+        return "UNVERIFIED (verification failed)"
+    return "0 (verified)"
 
 
 def compute_offered_vs_accepted(

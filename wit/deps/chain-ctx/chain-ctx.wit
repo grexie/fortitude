@@ -225,4 +225,18 @@ interface deferred {
     /// atomically consuming the single-entry passthrough token so subsequent subcalls/delegatecalls
     /// cannot invoke continuation opcodes.
     enter-deferred-opcode: func(opcode: u32) -> bool;
+
+    /// Cancels a pending deferred execution identified by its 32-byte `defer-id` (`timer.cancel()`).
+    /// Never reverts on null, already-cancelled, already-fired, or foreign-contract `defer-id`s:
+    /// returns `Ok(true)` iff a pending entry owned by `this` (`effective_contract == this`) was
+    /// cancelled (100% burning its prepaid escrow and freeing its consensus slot), `Ok(false)` if
+    /// `defer-id` is all-zero, no longer pending (already executed/cancelled), or belongs to another
+    /// contract (avoiding cross-contract existence oracles), and `Err(...)` only in read-only frames.
+    cancel-deferred: func(defer-id: list<u8>) -> result<bool, string>;
+
+    /// Returns `true` iff `defer-id` (32 bytes) is currently pending in the consensus deferred
+    /// queue and owned by `this` (`effective_contract == this`). Evaluates `false` once fired
+    /// (whether succeeded, guard-false, reverted, or out-of-gas), cancelled, zero, or foreign.
+    /// Safe in `view` and `defer` guard contexts (`if (_timer)` / `if (!_timer)`).
+    is-deferred-pending: func(defer-id: list<u8>) -> bool;
 }

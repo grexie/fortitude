@@ -363,6 +363,8 @@ pub struct VmExecutionResult {
     pub custody_emitted_total: u128,
     /// Total prefunded principal forwarded atomically from an immutable `FIP-101` vesting contract (`FIP-116`).
     pub vesting_forwarded_total: u128,
+    /// Per-vesting-contract principal pulled directly by canonical `FIP-116` `FortitudeGrantsDAO` (`v0.8.9`).
+    pub vesting_claimed_by_contract: BTreeMap<fort_crypto::Address, u128>,
     /// Total shielded `attached_value` accepted into `FIP-115` custody during this call (`v0.7.0`).
     pub custody_accepted_amount: u128,
     /// Total native FORT permanently burned via `FIP-115` Mode A `burn-custody`/`burn-from-bucket` (`v0.7.0`).
@@ -377,6 +379,8 @@ pub struct VmExecutionResult {
     pub deferred_wallet_prepaid_fort: u128,
     /// Total atomic FORT debited from contract `FIP-115` free custody into `FIP-117` deferred escrow (`v0.8.8`).
     pub deferred_custody_prepaid_fort: u128,
+    /// Total previously-committed `FIP-117` prepaid escrow released & burned via `cancel-deferred` (`timer.cancel()`).
+    pub deferred_cancelled_fort: u128,
     /// Sticky flag indicating this tx attempted to schedule a future `FIP-117` deferred execution.
     pub touched_deferred_queue: bool,
     /// Count of committed future `FIP-117` deferred executions scheduled by this tx.
@@ -402,6 +406,7 @@ impl VmExecutionResult {
             legacy_root_emitted_total: 0,
             custody_emitted_total: 0,
             vesting_forwarded_total: 0,
+            vesting_claimed_by_contract: BTreeMap::new(),
             custody_accepted_amount: 0,
             custody_burned: 0,
             mode_b_custody_burned: 0,
@@ -409,6 +414,7 @@ impl VmExecutionResult {
             sponsor_custody_reclaimed: 0,
             deferred_wallet_prepaid_fort: 0,
             deferred_custody_prepaid_fort: 0,
+            deferred_cancelled_fort: 0,
             touched_deferred_queue,
             scheduled_deferred_count: 0,
             custody_final_balance: None,
@@ -432,11 +438,13 @@ pub struct DeferredVmResult {
     pub legacy_root_emitted_total: u128,
     pub custody_emitted_total: u128,
     pub vesting_forwarded_total: u128,
+    pub vesting_claimed_by_contract: BTreeMap<fort_crypto::Address, u128>,
     pub custody_burned: u128,
     pub mode_b_custody_burned: u128,
     pub sponsor_custody_funded: u128,
     pub sponsor_custody_reclaimed: u128,
     pub deferred_custody_prepaid_fort: u128,
+    pub deferred_cancelled_fort: u128,
     pub scheduled_deferred_count: usize,
     pub custody_final_balances: BTreeMap<fort_crypto::Address, u128>,
 }
@@ -455,6 +463,7 @@ pub struct FortVm {
     v12_clone_init: bool,
     v13_l3_composability: bool,
     v15_features: bool,
+    v16_features: bool,
     chain_id: u64,
     genesis_hash: [u8; 32],
     max_bytecode_bytes: usize,
@@ -537,6 +546,7 @@ impl FortVm {
             v12_clone_init: false,
             v13_l3_composability: false,
             v15_features: false,
+            v16_features: false,
             chain_id: 4314,
             genesis_hash: [0u8; 32],
             max_bytecode_bytes,
@@ -584,10 +594,15 @@ impl FortVm {
         Ok(Self::with_defaults()?.for_protocol(13))
     }
 
-    /// Convenience constructor with Protocol V15 (`v0.8.7`: FTL2ST02 domain binding, Mode B v2 ctx hash,
-    /// EIP-150 63/64 gas reserve, and L1 FORT103F/R precompile bridge) enabled.
+    /// Convenience constructor with Protocol V15 (`v0.8.8`: FIP-117 deferred execution, FTL2ST02,
+    /// Mode B v2 ctx hash, EIP-150 63/64 gas reserve, and L1 FORT103F/R precompile bridge) enabled.
     pub fn with_v15_defaults() -> Result<Self> {
         Ok(Self::with_defaults()?.for_protocol(15))
+    }
+
+    /// Convenience constructor with Protocol V16 (`v0.8.9`: audit hardening — MONETARY-008, CONSENSUS-010) enabled.
+    pub fn with_v16_defaults() -> Result<Self> {
+        Ok(Self::with_defaults()?.for_protocol(16))
     }
 
     /// Configures the consensus `chain_id` exposed to `verify-stark` (`ZK-010`), `chain-id()`,
@@ -622,12 +637,18 @@ impl FortVm {
         vm.v12_clone_init = version >= 12;
         vm.v13_l3_composability = version >= 13;
         vm.v15_features = version >= 15;
+        vm.v16_features = version >= 16;
         vm
     }
 
-    /// Returns `true` when Protocol V15 (`v0.8.7` security remediations) is active.
+    /// Returns `true` when Protocol V15 (`v0.8.8` FIP-117 & security remediations) is active.
     pub fn v15_features(&self) -> bool {
         self.v15_features
+    }
+
+    /// Returns `true` when Protocol V16 (`v0.8.9` audit hardening) is active.
+    pub fn v16_features(&self) -> bool {
+        self.v16_features
     }
 
     pub fn chain_id(&self) -> u64 {
@@ -918,6 +939,7 @@ impl FortVm {
             v12_clone_init: self.v12_clone_init,
             v13_l3_composability: self.v13_l3_composability,
             v15_features: self.v15_features,
+            v16_features: self.v16_features,
             chain_id: self.chain_id,
             genesis_hash: self.genesis_hash,
             is_init_frame,
@@ -1094,6 +1116,7 @@ impl FortVm {
             v12_clone_init: self.v12_clone_init,
             v13_l3_composability: self.v13_l3_composability,
             v15_features: self.v15_features,
+            v16_features: self.v16_features,
             chain_id: self.chain_id,
             genesis_hash: self.genesis_hash,
             is_init_frame: false,
@@ -1266,6 +1289,7 @@ impl FortVm {
                     v12_clone_init: self.v12_clone_init,
                     v13_l3_composability: self.v13_l3_composability,
                     v15_features: self.v15_features,
+            v16_features: self.v16_features,
                     chain_id: self.chain_id,
                     genesis_hash: self.genesis_hash,
                     is_init_frame: true,
@@ -1368,6 +1392,37 @@ impl FortVm {
         access_scope: AccessScope,
         payout_budget: u128,
     ) -> Result<VmExecutionResult> {
+        self.execute_contract_with_tx_context(
+            code_hash,
+            component_bytes,
+            ctx,
+            payload,
+            gas_limit,
+            snapshot,
+            access_scope,
+            payout_budget,
+            false,
+            &[],
+        )
+        .await
+    }
+
+    /// Extended contract executor passing outer tx sponsorship flag (`MONETARY-008`) and outer
+    /// tx output commitments (`MONETARY-007`) directly into `TxOverlay`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_contract_with_tx_context(
+        &self,
+        code_hash: [u8; 32],
+        component_bytes: &[u8],
+        ctx: ChainCallContext,
+        payload: Vec<u8>,
+        gas_limit: u64,
+        snapshot: StateSnapshot,
+        access_scope: AccessScope,
+        payout_budget: u128,
+        is_sponsored_tx: bool,
+        own_output_commitments: &[[u8; 32]],
+    ) -> Result<VmExecutionResult> {
         let cached = self.compile_and_cache(code_hash, component_bytes)?;
         let _slot_permit = self
             .slot_semaphore
@@ -1392,7 +1447,10 @@ impl FortVm {
             .with_fip115_context(attached_value, target_exclusive)
             .with_mode_b_attached_val_cm(mode_b_val_cm)
             .with_fip115_active(self.v11_fip115)
-            .with_deferred_context(self.chain_id, ctx.tx_hash, ctx.block_height);
+            .with_deferred_context(self.chain_id, ctx.tx_hash, ctx.block_height)
+            .with_v16_deferred_hardening(self.v16_features)
+            .with_sponsored_tx(is_sponsored_tx)
+            .with_seen_note_commitments(own_output_commitments);
 
         let vm_clone = self.clone();
         let storage_mode = cached.storage_mode;
@@ -1409,6 +1467,7 @@ impl FortVm {
                     v12_clone_init: self.v12_clone_init,
                     v13_l3_composability: self.v13_l3_composability,
                     v15_features: self.v15_features,
+            v16_features: self.v16_features,
                     chain_id: self.chain_id,
                     genesis_hash: self.genesis_hash,
                     is_init_frame: payload.len() >= 4 && payload[..4] == fort_crypto::INIT_SELECTOR,
@@ -1565,6 +1624,7 @@ impl FortVm {
                     legacy_root_emitted_total: commit.legacy_root_emitted_total,
                     custody_emitted_total: commit.custody_emitted_total,
                     vesting_forwarded_total: commit.vesting_forwarded_total,
+                    vesting_claimed_by_contract: commit.vesting_claimed_by_contract,
                     custody_accepted_amount: commit.custody_accepted_amount,
                     custody_burned: commit.custody_burned,
                     mode_b_custody_burned: commit.mode_b_custody_burned,
@@ -1572,6 +1632,7 @@ impl FortVm {
                     sponsor_custody_reclaimed: commit.sponsor_custody_reclaimed,
                     deferred_wallet_prepaid_fort: commit.deferred_wallet_prepaid_fort,
                     deferred_custody_prepaid_fort: commit.deferred_custody_prepaid_fort,
+                    deferred_cancelled_fort: commit.deferred_cancelled_fort,
                     touched_deferred_queue: commit.touched_deferred_queue,
                     scheduled_deferred_count: commit.scheduled_deferred_count,
                     custody_final_balance: commit.custody_final_balance,
@@ -1687,6 +1748,7 @@ impl FortVm {
             v12_clone_init: self.v12_clone_init,
             v13_l3_composability: self.v13_l3_composability,
             v15_features: self.v15_features,
+            v16_features: self.v16_features,
             chain_id: self.chain_id,
             genesis_hash: self.genesis_hash,
             is_init_frame: false,
@@ -1810,11 +1872,13 @@ impl FortVm {
                 legacy_root_emitted_total: 0,
                 custody_emitted_total: 0,
                 vesting_forwarded_total: 0,
+                vesting_claimed_by_contract: BTreeMap::new(),
                 custody_burned: 0,
                 mode_b_custody_burned: 0,
                 sponsor_custody_funded: 0,
                 sponsor_custody_reclaimed: 0,
                 deferred_custody_prepaid_fort: 0,
+                deferred_cancelled_fort: 0,
                 scheduled_deferred_count: 0,
                 custody_final_balances: BTreeMap::new(),
             }
@@ -1903,6 +1967,7 @@ impl FortVm {
                         v12_clone_init: self.v12_clone_init,
                         v13_l3_composability: self.v13_l3_composability,
                         v15_features: self.v15_features,
+            v16_features: self.v16_features,
                         chain_id: self.chain_id,
                         genesis_hash: self.genesis_hash,
                         is_init_frame: false,
@@ -2042,7 +2107,8 @@ impl FortVm {
         )
         .with_fip115_context(0, true)
         .with_fip115_active(self.v11_fip115)
-        .with_deferred_context(self.chain_id, entry.defer_id, block_height);
+        .with_deferred_context(self.chain_id, entry.defer_id, block_height)
+        .with_v16_deferred_hardening(self.v16_features);
 
         let vm_clone = self.clone();
         let storage_mode = cached.storage_mode;
@@ -2059,6 +2125,7 @@ impl FortVm {
                     v12_clone_init: self.v12_clone_init,
                     v13_l3_composability: self.v13_l3_composability,
                     v15_features: self.v15_features,
+            v16_features: self.v16_features,
                     chain_id: self.chain_id,
                     genesis_hash: self.genesis_hash,
                     is_init_frame: false,
@@ -2194,11 +2261,13 @@ impl FortVm {
                     legacy_root_emitted_total: commit.legacy_root_emitted_total,
                     custody_emitted_total: commit.custody_emitted_total,
                     vesting_forwarded_total: commit.vesting_forwarded_total,
+                    vesting_claimed_by_contract: commit.vesting_claimed_by_contract,
                     custody_burned: commit.custody_burned,
                     mode_b_custody_burned: commit.mode_b_custody_burned,
                     sponsor_custody_funded: commit.sponsor_custody_funded,
                     sponsor_custody_reclaimed: commit.sponsor_custody_reclaimed,
                     deferred_custody_prepaid_fort: commit.deferred_custody_prepaid_fort,
+                    deferred_cancelled_fort: commit.deferred_cancelled_fort,
                     scheduled_deferred_count: commit.scheduled_deferred_count,
                     custody_final_balances: commit.custody_final_balances,
                 })

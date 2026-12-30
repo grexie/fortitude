@@ -59,9 +59,9 @@ description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, view comm
 | Pool ID | Pool Name | Allocation | Typical Terms |
 |---|---|---|---|
 | **1** | Ecosystem & Core Tooling | 15M FORT (15%) | 0–40% upfront, 0–90d cliff, 90–365d linear vesting, 1–6 milestones |
-| **2** | Community & Adoption | 5M FORT (5%) | 0–40% upfront, 0–30d cliff, 30–180d linear vesting, 1–4 milestones |
-| **3** | Security & Research | 5M FORT (5%) | 0–40% upfront, 0–30d cliff, 60–180d linear vesting, 1–4 milestones |
-| **4** | **Sponsored Transaction Registry** | 5M FORT (5%) | **0% upfront, 0d cliff (active immediately!)**, non-extractable L1 FIP-103 gas sponsorship cap targeting a `fort1...` contract with `max_fee_per_tx_fort` & `max_spend_per_epoch_fort` |
+| **2** | Community & Adoption | 6M FORT (6%) | 0–40% upfront, 0–30d cliff, 30–180d linear vesting, 1–4 milestones |
+| **3** | Security & Research | 7M FORT (7%) | 0–40% upfront, 0–30d cliff, 60–180d linear vesting, 1–4 milestones |
+| **4** | **Sponsored Transaction Registry** | 2M FORT (2%) | **0% upfront, 0d cliff (active immediately!)**, non-extractable L1 FIP-103 gas sponsorship cap targeting a `fort1...` contract with `max_fee_per_tx_fort` & `max_spend_per_epoch_fort` |
 
 ---
 
@@ -1086,17 +1086,35 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &s
                 let mut call = Vec::with_capacity(5);
                 call.extend_from_slice(&fip4_selector("getPoolAccounting(u8)"));
                 call.push(pid);
+                let vesting_addr = {
+                    let mut h = Sha3_256::new();
+                    h.update(format!("fort:{chain_id}:fip101:vesting:v1:").as_bytes());
+                    h.update([pid]);
+                    let digest: [u8; 32] = h.finalize().into();
+                    bech32::encode::<Bech32m>(Hrp::parse("fort").unwrap(), &digest).ok()
+                };
+                let unclaimed = vesting_addr
+                    .as_deref()
+                    .and_then(|va| call_view(chain_id, va, &[0x30, 0x79, 0x26, 0x62]).ok())
+                    .filter(|b| b.len() >= 16)
+                    .map(|b| Fip4Reader::new(&b).read_u128())
+                    .unwrap_or(0);
                 if let Ok(out) = call_view(chain_id, &dao, &call) {
                     let mut r = Fip4Reader::new(&out);
-                    let avail = r.read_u128();
+                    let in_contract_avail = r.read_u128();
                     let alloc = r.read_u128();
                     let claimed = r.read_u128();
                     let qcap = r.read_u128();
                     let qspent = r.read_u128();
+                    let avail = in_contract_avail.saturating_add(unclaimed);
+                    let total_vested = avail.saturating_add(alloc).saturating_add(claimed);
                     pools.push(json!({
                         "pool_id": pid,
                         "name": pool_name(pid),
                         "available_fort": format_fort(avail),
+                        "in_contract_available_fort": format_fort(in_contract_avail),
+                        "unclaimed_vesting_fort": format_fort(unclaimed),
+                        "total_vested_fort": format_fort(total_vested),
                         "allocated_fort": format_fort(alloc),
                         "claimed_fort": format_fort(claimed),
                         "quarterly_cap_fort": format_fort(qcap),

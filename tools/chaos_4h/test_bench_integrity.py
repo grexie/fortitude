@@ -199,11 +199,16 @@ class BenchIntegrityTests(unittest.TestCase):
     def test_grokbot_bench002_adversarial_probes_require_4xx_only(self):
         self.assertTrue(bm.is_clean_adversarial_rejection(400))
         self.assertTrue(bm.is_clean_adversarial_rejection(413))
-        self.assertTrue(bm.is_clean_adversarial_rejection(429))
+        self.assertTrue(bm.is_clean_adversarial_rejection(422))
+        self.assertFalse(bm.is_clean_adversarial_rejection(404))
+        self.assertFalse(bm.is_clean_adversarial_rejection(429))
         self.assertFalse(bm.is_clean_adversarial_rejection(500))
         self.assertFalse(bm.is_clean_adversarial_rejection(503))
         self.assertFalse(bm.is_clean_adversarial_rejection(200))
         self.assertFalse(bm.is_clean_adversarial_rejection(0))
+        self.assertIn("UNVERIFIED", bm.format_forks_summary(False, []))
+        self.assertNotIn("0", bm.format_forks_summary(False, []))
+        self.assertEqual(bm.format_forks_summary(True, []), "0 (verified)")
 
     def test_bench003_004_005_defaults_and_accounting(self):
         acct = bm.compute_offered_vs_accepted(offered_batches=16, accepted_batches=12, batch_size=1024)

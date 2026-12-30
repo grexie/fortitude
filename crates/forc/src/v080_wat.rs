@@ -753,16 +753,26 @@ pub fn emit_v13_gas_host_wrappers(
     }
 }
 
-/// Emits on-demand Protocol V15 (`FIP-117`) deferred execution host wrapper `$host_deferred`
-/// that invokes `solid:chain-ctx/deferred@0.1.0::deferred` and reverts cleanly on host `Err`.
-pub fn emit_v15_deferred_wrappers(out: &mut String, uses_deferred: bool) {
-    if !uses_deferred {
+/// Emits on-demand Protocol V15+ (`FIP-117`) deferred execution host wrappers:
+/// - `$host_deferred` invokes `solid:chain-ctx/deferred@0.1.0::deferred`, reverts cleanly on host
+///   `Err`, and returns a 32-byte `timer` handle (`defer_id`, or 32 zero bytes on inline execution).
+/// - `$host_cancel_deferred` (emitted when `uses_cancel` is true) invokes `cancel-deferred`,
+///   reverts cleanly on host `Err`, and returns `i64` (`1` if a pending timer was cancelled, `0` otherwise).
+pub fn emit_v15_deferred_wrappers(
+    out: &mut String,
+    uses_deferred: bool,
+    uses_cancel: bool,
+    uses_is_pending: bool,
+) {
+    if !uses_deferred && !uses_cancel && !uses_is_pending {
         return;
     }
-    out.push_str(
-        r#"  (func $host_deferred (param $ts i64) (param $has_guard i32) (param $guard_op i32) (param $body_op i32) (param $params_buf i32) (param $gas_limit i64)
-    (local $ret i32) (local $p i32) (local $l i32) (local $pp i32) (local $pl i32)
-    (if (global.get $reverted) (then (return)))
+    if uses_deferred {
+        out.push_str(
+            r#"  (func $host_deferred (param $ts i64) (param $has_guard i32) (param $guard_op i32) (param $body_op i32) (param $params_buf i32) (param $gas_limit i64) (result i32)
+    (local $ret i32) (local $p i32) (local $l i32) (local $pp i32) (local $pl i32) (local $out i32)
+    (local.set $out (call $b32_zero))
+    (if (global.get $reverted) (then (return (local.get $out))))
     (if (local.get $params_buf)
       (then
         (local.set $pp (i32.add (local.get $params_buf) (i32.const 4)))
@@ -781,7 +791,39 @@ pub fn emit_v15_deferred_wrappers(out: &mut String, uses_deferred: bool) {
       (then
         (local.set $p (i32.load offset=4 (local.get $ret)))
         (local.set $l (i32.load offset=8 (local.get $ret)))
-        (call $set_revert (local.get $p) (local.get $l)))))
+        (call $set_revert (local.get $p) (local.get $l))
+        (return (local.get $out))))
+    (local.set $p (i32.load offset=4 (local.get $ret)))
+    (local.set $l (i32.load offset=8 (local.get $ret)))
+    (if (i32.eq (local.get $l) (i32.const 32))
+      (then (call $memcpy (local.get $out) (local.get $p) (i32.const 32))))
+    (local.get $out))
 "#,
-    );
+        );
+    }
+    if uses_cancel {
+        out.push_str(
+            r#"  (func $host_cancel_deferred (param $id_ptr i32) (result i64)
+    (local $ret i32) (local $p i32) (local $l i32)
+    (if (global.get $reverted) (then (return (i64.const 0))))
+    (local.set $ret (call $alloc (i32.const 16)))
+    (call $ctx_cancel_deferred (local.get $id_ptr) (i32.const 32) (local.get $ret))
+    (if (i32.ne (i32.load8_u (local.get $ret)) (i32.const 0))
+      (then
+        (local.set $p (i32.load offset=4 (local.get $ret)))
+        (local.set $l (i32.load offset=8 (local.get $ret)))
+        (call $set_revert (local.get $p) (local.get $l))
+        (return (i64.const 0))))
+    (i64.extend_i32_u (i32.load8_u offset=4 (local.get $ret))))
+"#,
+        );
+    }
+    if uses_is_pending {
+        out.push_str(
+            r#"  (func $host_is_deferred_pending (param $id_ptr i32) (result i64)
+    (if (global.get $reverted) (then (return (i64.const 0))))
+    (i64.extend_i32_u (call $ctx_is_deferred_pending (local.get $id_ptr) (i32.const 32))))
+"#,
+        );
+    }
 }

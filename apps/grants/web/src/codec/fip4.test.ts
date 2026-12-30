@@ -196,6 +196,17 @@ describe("FIP-4 FortitudeGrantsDAO selectors & forts2 validation", () => {
         1_000_000 + 215 * DAY
       )
     ).toBe(5_000n * ONE_FORT);
+    // DAO-003: 1-milestone grant with 0 vesting MUST still require milestone approval beyond upfront!
+    const oneMs = {
+      ...base,
+      cliffDurationMs: 0,
+      vestingDurationMs: 0,
+      milestoneCount: 1,
+      approvedMilestones: 0,
+      claimedAmount: 0n,
+    };
+    expect(computeVestedAt(oneMs, 1_000_000)).toBe(2_000n * ONE_FORT);
+    expect(computeVestedAt({ ...oneMs, approvedMilestones: 1 }, 1_000_000)).toBe(10_000n * ONE_FORT);
   });
 
   it("formats and parses FORT units cleanly", () => {

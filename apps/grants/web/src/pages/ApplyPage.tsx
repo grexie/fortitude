@@ -219,7 +219,19 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
                   <button
                     key={p.id}
                     type="button"
-                    onClick={() => setPoolId(p.id)}
+                    onClick={() => {
+                      setPoolId(p.id);
+                      if (p.id === 4) {
+                        if (amountFort === "10000" || amountFort === "") {
+                          setAmountFort("100");
+                        }
+                        if (vestingDays > 365) {
+                          setVestingDays(365);
+                        }
+                      } else if (poolId === 4 && amountFort === "100") {
+                        setAmountFort("10000");
+                      }
+                    }}
                     className={`rounded-lg border p-3 text-left transition-colors ${
                       poolId === p.id
                         ? "border-[#4E2A9E] bg-[#F0F7FC] dark:border-[#C4B5FD] dark:bg-[#102030]"
@@ -262,7 +274,7 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
                 <input
                   value={amountFort}
                   onChange={(e) => setAmountFort(e.target.value)}
-                  placeholder="10000"
+                  placeholder={poolId === 4 ? "100" : "10000"}
                   className="fs-input font-mono"
                   required
                 />
@@ -387,9 +399,9 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
                       <input
                         type="number"
                         min={7}
-                        max={730}
-                        value={vestingDays}
-                        onChange={(e) => setVestingDays(Math.max(7, Number(e.target.value)))}
+                        max={365}
+                        value={Math.min(365, vestingDays)}
+                        onChange={(e) => setVestingDays(Math.min(365, Math.max(7, Number(e.target.value))))}
                         className="fs-input font-mono"
                       />
                     </div>
@@ -488,14 +500,15 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
                   Already-Vested Pool Safety Check
                 </div>
                 <div className="mt-1">
-                  {poolMeta.name} currently holds{" "}
+                  {poolMeta.name} currently has{" "}
                   <strong className="font-mono text-[#111113] dark:text-white">
                     {formatFort(poolAcct.available, 2)} FORT
                   </strong>{" "}
-                  already vested.
+                  vested and available (any remaining unclaimed vesting is claimed automatically
+                  from L1 when proposals are processed).
                   {amountWei > poolAcct.available && (
                     <span className="ml-1 font-medium text-[#D97706] dark:text-[#FBBF24]">
-                      (Exceeds current vested liquidity; additional vesting releases must arrive
+                      (Exceeds current vested liquidity; additional linear vesting must accrue
                       before final award.)
                     </span>
                   )}

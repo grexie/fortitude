@@ -241,6 +241,12 @@ fn prove_forlica_circuit(
                     .ok_or_else(|| format!("missing public hashed bytes32 `{param_name}`"))?;
                 bytes32_to_koala_hashed(raw)
             }
+            PublicBinding::HashedDynamic { param_name } => {
+                let raw = pub_digests
+                    .get(param_name.as_str())
+                    .ok_or_else(|| format!("missing public hashed dynamic `{param_name}`"))?;
+                bytes32_to_koala_strict(raw)?
+            }
             PublicBinding::Uint128Limbs { param_name } => {
                 let v = *pub_u128s
                     .get(param_name.as_str())
@@ -347,7 +353,7 @@ fn forc_l2_rejects_unsafe_circuit_constructs_and_audit_soundness_hazards() {
     // 1. Unbounded `while` inside circuit MUST fail
     let bad_while = r#"
         contract Bad {
-            shielded external function f(private bytes32 sk, bytes32 pk, bytes memory zkProof) returns (bool) {
+            function f(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
                 circuit {
                     while (true) {}
                     require(poseidon2(DOM_SPEND_PK, sk) == pk);
@@ -362,7 +368,7 @@ fn forc_l2_rejects_unsafe_circuit_constructs_and_audit_soundness_hazards() {
     let bad_state = r#"
         contract Bad {
             bytes32 private secret;
-            shielded external function f(private bytes32 sk, bytes32 pk, bytes memory zkProof) returns (bool) {
+            function f(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
                 circuit {
                     require(poseidon2(DOM_SPEND_PK, secret) == pk);
                 }
@@ -375,7 +381,7 @@ fn forc_l2_rejects_unsafe_circuit_constructs_and_audit_soundness_hazards() {
     // 3. msg.callerTag inside circuit MUST fail
     let bad_caller = r#"
         contract Bad {
-            shielded external function f(private bytes32 sk, bytes32 pk, bytes memory zkProof) returns (bool) {
+            function f(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
                 circuit {
                     require(poseidon2(DOM_SPEND_PK, msg.callerTag) == pk);
                 }
@@ -385,10 +391,10 @@ fn forc_l2_rejects_unsafe_circuit_constructs_and_audit_soundness_hazards() {
     "#;
     assert!(compile_for(bad_caller, None, StorageTarget::Slots).is_err());
 
-    // 4. Plaintext indexing of `shielded mapping` MUST fail
+    // 4. Plaintext indexing of `noteset` MUST fail
     let bad_smap = r#"
         contract Bad {
-            shielded mapping(bytes32 => uint128) private balances;
+            noteset private balances;
             function leak(bytes32 k) external view returns (uint128) {
                 return balances[k];
             }
@@ -399,7 +405,7 @@ fn forc_l2_rejects_unsafe_circuit_constructs_and_audit_soundness_hazards() {
     // 5. `[AUDIT-CRIT-02]`: uint128 multiplication or literal >= 2 MUST NOT fall back to FieldAlu!
     let bad_mul = r#"
         contract Bad {
-            shielded external function f(private uint128 a, private uint128 b, uint128 c, bytes memory zkProof) returns (bool) {
+            function f(private uint128 a, private uint128 b, uint128 c, bytes memory zkProof) external shielded returns (bool) {
                 circuit {
                     require(a * b == c);
                 }
@@ -414,7 +420,7 @@ fn forc_l2_rejects_unsafe_circuit_constructs_and_audit_soundness_hazards() {
 
     let bad_lit = r#"
         contract Bad {
-            shielded external function f(private uint128 a, uint128 c, bytes memory zkProof) returns (bool) {
+            function f(private uint128 a, uint128 c, bytes memory zkProof) external shielded returns (bool) {
                 circuit {
                     require(a + 2 == c);
                 }
@@ -430,7 +436,7 @@ fn forc_l2_rejects_unsafe_circuit_constructs_and_audit_soundness_hazards() {
     // 6. `[AUDIT-CRIT-03]`: reusing same `private merkle20` across two merkleRoot() calls MUST fail!
     let bad_merkle_reuse = r#"
         contract Bad {
-            shielded external function f(private bytes32 a, private bytes32 b, private merkle20 path, bytes32 r0, bytes32 r1, bytes memory zkProof) returns (bool) {
+            function f(private bytes32 a, private bytes32 b, private merkle20 path, bytes32 r0, bytes32 r1, bytes memory zkProof) external shielded returns (bool) {
                 circuit {
                     require(merkleRoot(a, path) == r0);
                     require(merkleRoot(b, path) == r1);
@@ -447,7 +453,7 @@ fn forc_l2_rejects_unsafe_circuit_constructs_and_audit_soundness_hazards() {
     // 7. `[AUDIT-H01]`: duplicate parameter names across private/public params MUST fail!
     let bad_dup_param = r#"
         contract Bad {
-            shielded external function f(private bytes32 x, bytes32 x, bytes memory zkProof) returns (bool) {
+            function f(private bytes32 x, bytes32 x, bytes memory zkProof) external shielded returns (bool) {
                 circuit {
                     require(poseidon2(DOM_SPEND_PK, x) == x);
                 }
@@ -460,7 +466,7 @@ fn forc_l2_rejects_unsafe_circuit_constructs_and_audit_soundness_hazards() {
     // 8. `[AUDIT-H03]`: nested `circuit { ... }` inside `if` or `constructor` MUST fail!
     let bad_nested = r#"
         contract Bad {
-            shielded external function f(private bytes32 sk, bytes32 pk, bool flag, bytes memory zkProof) returns (bool) {
+            function f(private bytes32 sk, bytes32 pk, bool flag, bytes memory zkProof) external shielded returns (bool) {
                 if (flag) {
                     circuit {
                         require(poseidon2(DOM_SPEND_PK, sk) == pk);
@@ -491,7 +497,7 @@ fn forc_l2_rejects_unsafe_circuit_constructs_and_audit_soundness_hazards() {
     // 11. `[AUDIT-M05]`: internal call to `shielded` function MUST fail!
     let bad_internal = r#"
         contract Bad {
-            shielded external function s(private bytes32 sk, bytes32 pk, bytes memory zkProof) returns (bool) {
+            function s(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
                 circuit {
                     require(poseidon2(DOM_SPEND_PK, sk) == pk);
                 }
@@ -536,7 +542,7 @@ fn forc_l2_rejects_unsafe_circuit_constructs_and_audit_soundness_hazards() {
     // 13. `[MEDIUM-R2]`: nested circuit `for` loops declaring same temp name MUST bind inner temp, not outer!
     let nested_for_circuit = r#"
         contract NestedCircuitFor {
-            shielded external function f(private bytes32 a, private bytes32 b, bytes32 out, bytes memory zkProof) returns (bool) {
+            function f(private bytes32 a, private bytes32 b, bytes32 out, bytes memory zkProof) external shielded returns (bool) {
                 circuit {
                     for (uint32 i = 0; i < 1; i += 1) {
                         bytes32 t = poseidon2(DOM_SPEND_PK, a);
@@ -560,7 +566,7 @@ fn forc_l2_rejects_unsafe_circuit_constructs_and_audit_soundness_hazards() {
     // 14. `[LOW-R1]`: deeply nested empty circuit `for` loops MUST be rejected by step budget!
     let empty_spin = r#"
         contract Spin {
-            shielded external function f(private bytes32 a, bytes32 pk, bytes memory zkProof) returns (bool) {
+            function f(private bytes32 a, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
                 circuit {
                     for (uint32 a0 = 0; a0 < 20; a0 += 1) {
                         for (uint32 a1 = 0; a1 < 20; a1 += 1) {
@@ -2081,9 +2087,10 @@ async fn fort_node_v8_to_v9_in_place_signaling_upgrade_and_live_frc34_shielded_t
         assert_eq!(blk.header.protocol_version, 8);
     }
 
-    let vote1 = SignedReadinessVote::sign(FINAL_TESTNET_CHAIN_ID, 9, 9, &v1).unwrap();
-    let vote2 = SignedReadinessVote::sign(FINAL_TESTNET_CHAIN_ID, 9, 9, &v2).unwrap();
-    let vote3 = SignedReadinessVote::sign(FINAL_TESTNET_CHAIN_ID, 9, 9, &v3).unwrap();
+    let gh = Some(default_genesis_hash(FINAL_TESTNET_CHAIN_ID));
+    let vote1 = SignedReadinessVote::sign_with_genesis(FINAL_TESTNET_CHAIN_ID, gh, 9, 9, &v1).unwrap();
+    let vote2 = SignedReadinessVote::sign_with_genesis(FINAL_TESTNET_CHAIN_ID, gh, 9, 9, &v2).unwrap();
+    let vote3 = SignedReadinessVote::sign_with_genesis(FINAL_TESTNET_CHAIN_ID, gh, 9, 9, &v3).unwrap();
     assert!(node.record_readiness_vote(vote1).unwrap());
     assert!(node.record_readiness_vote(vote2).unwrap());
     assert!(node.record_readiness_vote(vote3).unwrap());
@@ -2250,7 +2257,7 @@ async fn fort_node_v8_to_v9_in_place_signaling_upgrade_and_live_frc34_shielded_t
 async fn v070_fip114_l2_shielded_mapping_64_root_ring_buffer_and_epoch_rollover() {
     let src = r#"
 contract RingRolloverTest {
-    shielded mapping(bytes32 => uint128) private notes;
+    noteset private notes;
 
     function pushLeaf(bytes32 leaf) external returns (bytes32) {
         return notes.insert(leaf);

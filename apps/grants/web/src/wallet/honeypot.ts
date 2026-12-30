@@ -193,6 +193,8 @@ export class HoneypotGrantsWallet {
   private activeConnect: Promise<HoneypotSession> | null = null;
   private disconnectGen = 0;
   private sessionSwitchGen = 0;
+  private signCancelGen = 0;
+  private signCancelWakeups = new Set<() => void>();
   public session: HoneypotSession | null = null;
 
   constructor() {
@@ -303,24 +305,57 @@ export class HoneypotGrantsWallet {
       .filter((t) => /^fort1[a-z0-9]{58}$/.test(t))
       .slice(0, 4);
 
-    await this.publish(pairingTopic, symKey, {
-      type: "wc_session_propose",
-      id: proposalId,
-      proposerPublicKey: pubHex,
-      proposer: {
-        name: "Fortitude Grants DAO",
-        description: "grants.fortitude.grexie.com: On-chain reputation voting, grant applications & shielded payouts",
-        url: typeof window !== "undefined" ? window.location.origin : "https://grants.fortitude.grexie.com",
-      },
-      requiredChains: [caipChain],
-      methods: [...GRANTS_WC_METHODS],
-      ...(validTargets.length > 0 ? { contractTagTargets: validTargets } : {}),
-      ts: Date.now(),
-    });
+    // Open the Honeypot tab SYNCHRONOUSLY inside the user-gesture call stack before awaiting
+    // `publish(...)` so Safari/Chrome popup blockers never block `Reconnect Honeypot`.
+    let pendingTab: Window | null = null;
+    if (typeof window !== "undefined" && typeof window.open === "function") {
+      try {
+        pendingTab = window.open("about:blank", "honeypot-wallet-tab");
+      } catch {
+        pendingTab = null;
+      }
+    }
+    this.walletWindow = pendingTab;
+
+    try {
+      await this.publish(pairingTopic, symKey, {
+        type: "wc_session_propose",
+        id: proposalId,
+        proposerPublicKey: pubHex,
+        proposer: {
+          name: "Fortitude Grants DAO",
+          description: "grants.fortitude.grexie.com: On-chain reputation voting, grant applications & shielded payouts",
+          url: typeof window !== "undefined" ? window.location.origin : "https://grants.fortitude.grexie.com",
+        },
+        requiredChains: [caipChain],
+        methods: [...GRANTS_WC_METHODS],
+        ...(validTargets.length > 0 ? { contractTagTargets: validTargets } : {}),
+        ts: Date.now(),
+      });
+    } catch (err) {
+      try {
+        pendingTab?.close?.();
+      } catch {}
+      if (this.walletWindow === pendingTab) {
+        this.walletWindow = null;
+      }
+      throw err;
+    }
 
     const walletUrl = `${HONEYPOT_ORIGIN}/#wc=${encodeURIComponent(uri)}`;
     onPendingLink?.(uri, walletUrl);
-    this.walletWindow = window.open(walletUrl, "honeypot-wallet-tab");
+    if (pendingTab && !pendingTab.closed && pendingTab.location) {
+      try {
+        pendingTab.location.href = walletUrl;
+        pendingTab.focus?.();
+      } catch {
+        if (typeof window !== "undefined" && typeof window.open === "function") {
+          this.walletWindow = window.open(walletUrl, "honeypot-wallet-tab");
+        }
+      }
+    } else if (typeof window !== "undefined" && typeof window.open === "function") {
+      this.walletWindow = window.open(walletUrl, "honeypot-wallet-tab");
+    }
 
     const deadline = Date.now() + 120_000;
     while (Date.now() < deadline) {
@@ -553,12 +588,29 @@ export class HoneypotGrantsWallet {
     };
 
     const startDisconnectGen = this.disconnectGen;
+    const startCancelGen = this.signCancelGen;
     let activeSwitchGen = this.sessionSwitchGen;
     let activeSession = this.session;
     let reqId = await sendOnSession(activeSession);
 
+    const sleepOrCancel = (ms: number): Promise<void> =>
+      new Promise((resolve) => {
+        const wake = () => {
+          clearTimeout(timer);
+          this.signCancelWakeups.delete(wake);
+          resolve();
+        };
+        const timer = setTimeout(wake, ms);
+        this.signCancelWakeups.add(wake);
+      });
+
     let deadline = Date.now() + 180_000;
     while (Date.now() < deadline) {
+      if (this.signCancelGen !== startCancelGen) {
+        const err = new Error("Sign-in cancelled.");
+        err.name = "SignInCancelledError";
+        throw err;
+      }
       if (this.disconnectGen !== startDisconnectGen || !this.session) {
         throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
       }
@@ -569,6 +621,11 @@ export class HoneypotGrantsWallet {
         deadline = Date.now() + 180_000;
       }
       const msgs = await this.poll(activeSession.sessionTopic, activeSession.sessionKeyHex);
+      if (this.signCancelGen !== startCancelGen) {
+        const err = new Error("Sign-in cancelled.");
+        err.name = "SignInCancelledError";
+        throw err;
+      }
       if (this.disconnectGen !== startDisconnectGen || !this.session) {
         throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
       }
@@ -599,9 +656,19 @@ export class HoneypotGrantsWallet {
           if (err instanceof Error && !err.message.includes("envelope")) throw err;
         }
       }
-      await new Promise((r) => setTimeout(r, 500));
+      await sleepOrCancel(500);
     }
     throw new Error("Timed out waiting for message signature in Honeypot.");
+  }
+
+  /**
+   * Cancels any in-flight `signMessage` wait cleanly without disconnecting the wallet session.
+   */
+  cancelPendingSignMessage(): void {
+    this.signCancelGen += 1;
+    for (const wake of [...this.signCancelWakeups]) {
+      wake();
+    }
   }
 
   disconnect(): void {

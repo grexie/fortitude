@@ -1756,14 +1756,22 @@ def main():
 
         print(f"=== CHAOS III COMPLETE! Saved full results to {args.out_json} ===", flush=True)
         print(f"  Peak tier finalised TPS: {results['peak_tier_finalised_tps']:.1f} TPS | Peak >=5s block-window TPS: {results['peak_sustained_block_window_tps']:.1f} TPS", flush=True)
-        print(f"  Total finalised txs: {rewards['total_finalised_txs_in_blocks']:,} | Forks: {len(forks)} | Adv rejected: {adv_rejected}/{len(adv_probes)} | Cold-joiner match: {cj_res.get('state_root_matches')}", flush=True)
+        forks_label = bm.format_forks_summary(common_height_checks["verified_ok"], forks)
+        print(f"  Total finalised txs: {rewards['total_finalised_txs_in_blocks']:,} | Forks: {forks_label} | Adv rejected: {adv_rejected}/{len(adv_probes)} | Cold-joiner match: {cj_res.get('state_root_matches')}", flush=True)
         print(f"  Aggregate distributed rewards: {rewards['aggregate_distributed_rewards_fort']:.9f} FORT (Validators: {rewards['validator_rewards']['total_priority_tips_fort']:.9f} FORT | Provers: {rewards['prover_rewards']['total_escrow_paid_fort']:.9f} FORT)", flush=True)
+        campaign_passed = (
+            bool(common_height_checks["verified_ok"])
+            and len(forks) == 0
+            and adv_rejected == len(adv_probes)
+        )
     finally:
         print("=== Running mandatory Chaos III 11-region teardown ===", flush=True)
         td = teardown_chaos3(run_id)
         vc = verify_clean_chaos3(run_id)
         print("Teardown:", json.dumps(td), flush=True)
         print("Verify-clean:", json.dumps(vc), flush=True)
+    if not locals().get("campaign_passed", False):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

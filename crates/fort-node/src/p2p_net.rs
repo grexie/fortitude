@@ -120,11 +120,13 @@ fn subnet_bucket_key(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Typed P2P decode error distinguishing local resource shedding from peer protocol violations (`Grok NETWORK-002`).
+/// Typed P2P decode error distinguishing local resource shedding and forward-compatible
+/// unknown future frame versions from peer protocol violations (`Grok NETWORK-002`).
 #[derive(Debug)]
 enum P2pDecodeError {
     ResourceLimit(String),
     PlaneViolation(String),
+    UnsupportedVersion(u8),
     Malformed(anyhow::Error),
 }
 
@@ -133,8 +135,37 @@ impl std::fmt::Display for P2pDecodeError {
         match self {
             Self::ResourceLimit(s) => write!(f, "P2P resource limit: {s}"),
             Self::PlaneViolation(s) => write!(f, "P2P plane violation: {s}"),
+            Self::UnsupportedVersion(tag) => {
+                write!(f, "unsupported future P2P plaintext envelope tag 0x{tag:02x}")
+            }
             Self::Malformed(e) => write!(f, "{e:#}"),
         }
+    }
+}
+
+/// Typed classification of mempool/tx-admission rejections for P2P peer scoring (`Grok NETWORK-002`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxAdmissionFault {
+    BenignRace,
+    ProtocolReject,
+}
+
+fn classify_tx_admission_error(err: &anyhow::Error) -> TxAdmissionFault {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    if msg.contains("mempool")
+        || msg.contains("already")
+        || msg.contains("duplicate")
+        || msg.contains("nullifier")
+        || msg.contains("anchor")
+        || msg.contains("nonce")
+        || msg.contains("expired")
+        || msg.contains("rate limit")
+        || msg.contains("epoch")
+        || msg.contains("seq")
+    {
+        TxAdmissionFault::BenignRace
+    } else {
+        TxAdmissionFault::ProtocolReject
     }
 }
 
@@ -1597,9 +1628,11 @@ async fn handle_inbound_conn(
                             bail!("P2P inbound PublicFollower cap ({inbound_cap}/{cap}) reached (outbound slots reserved)");
                         }
                     }
-                    // Enforce `/24` (IPv4) / `/48` (IPv6) subnet diversity on untrusted public inbound followers.
+                    // Grok NETWORK-002: Tight `/24` (IPv4) / `/48` (IPv6) inbound subnet diversity cap (= 4)
+                    // on untrusted public inbound followers to resist single-subnet eclipse attacks!
                     let sub_key = subnet_bucket_key(remote_addr.ip());
-                    let max_per_subnet = (inner.config.max_per_ip * 2).max(4);
+                    const MAX_INBOUND_PER_SUBNET: usize = 4;
+                    let max_per_subnet = inner.config.max_per_ip.min(MAX_INBOUND_PER_SUBNET).max(1);
                     let subnet_count = peers
                         .values()
                         .filter(|p| {
@@ -1712,6 +1745,20 @@ async fn dial_outbound_peer(
     }
     if inner.is_ip_banned(ip_key) {
         bail!("outbound target IP {} is temporarily banned", remote_addr.ip());
+    }
+    // Grok NETWORK-002: Enforce `/24` (IPv4) / `/48` (IPv6) outbound subnet diversity for
+    // non-loopback non-static discovered peers so PEX eclipse cannot concentrate outbound slots!
+    if !ip_key.is_loopback() && !inner.is_static_peer_ip(ip_key) {
+        const MAX_OUTBOUND_PER_SUBNET: usize = 4;
+        let sub_key = subnet_bucket_key(remote_addr.ip());
+        let peers = inner.peers.read().unwrap();
+        let out_sub = peers
+            .values()
+            .filter(|p| p.is_initiator && subnet_bucket_key(p.remote_addr.ip()) == sub_key)
+            .count();
+        if out_sub >= MAX_OUTBOUND_PER_SUBNET {
+            bail!("P2P outbound subnet diversity cap ({MAX_OUTBOUND_PER_SUBNET}) reached for {sub_key}");
+        }
     }
     // [B-H05] Enforce `ip_counts` on outbound connections as well as inbound!
     {
@@ -2017,6 +2064,16 @@ async fn run_peer_session(
                     // `[P2P-01]` / `Grok NETWORK-002`: Typed local resource shedding never bans honest peers.
                     frame_err = Some(anyhow!("P2P resource limit: {msg}"));
                     break;
+                }
+                Err(P2pDecodeError::UnsupportedVersion(tag)) => {
+                    // `Grok NETWORK-002`: Tolerate unknown future envelope tags cleanly without
+                    // imposing a 100-pt ban during rolling protocol upgrades!
+                    tracing::debug!(
+                        peer = %peer_id.to_bech32m(),
+                        tag = format_args!("0x{tag:02x}"),
+                        "ignoring unknown future P2P plaintext envelope tag"
+                    );
+                    continue;
                 }
                 Err(P2pDecodeError::PlaneViolation(msg)) => {
                     inner.penalize_peer(peer_id, remote_addr.ip(), 50);
@@ -2804,11 +2861,16 @@ fn decode_plaintext_inner_for_plane(
             raw[0]
         )));
     }
-    decode_plaintext_inner_body(raw).map_err(P2pDecodeError::Malformed)
+    decode_plaintext_inner_body(raw)
 }
 
-fn decode_plaintext_inner_body(raw: &[u8]) -> Result<P2pMessage> {
-    ensure!(!raw.is_empty(), "empty P2P plaintext envelope");
+fn decode_plaintext_inner_body(raw: &[u8]) -> std::result::Result<P2pMessage, P2pDecodeError> {
+    if raw.is_empty() {
+        return Err(P2pDecodeError::Malformed(anyhow!(
+            "empty P2P plaintext envelope"
+        )));
+    }
+    let inner = || -> Result<P2pMessage> {
     match raw[0] {
         PT_TAG_JSON => Ok(serde_json::from_slice(&raw[1..])?),
         PT_TAG_BLOCK_RESP => {
@@ -3010,6 +3072,11 @@ fn decode_plaintext_inner_body(raw: &[u8]) -> Result<P2pMessage> {
         }
         other => bail!("unknown P2P plaintext envelope tag 0x{other:02x}"),
     }
+    };
+    if matches!(raw[0], 0x20..=0x7f) {
+        return Err(P2pDecodeError::UnsupportedVersion(raw[0]));
+    }
+    inner().map_err(P2pDecodeError::Malformed)
 }
 
 /// Decodes a plaintext P2P frame or reassembled stream with pre-decompression `PeerPlane` gating
@@ -3506,16 +3573,8 @@ async fn dispatch_inbound_message(
                 }
                 Ok(Err(e)) => {
                     inner.tx_reject_dedup.lock().unwrap().insert_if_new(h);
-                    // Do not ban honest followers for benign mempool-full / block-boundary races.
-                    let msg = format!("{e:#}").to_ascii_lowercase();
-                    let benign_race = msg.contains("mempool")
-                        || msg.contains("already")
-                        || msg.contains("duplicate")
-                        || msg.contains("nullifier")
-                        || msg.contains("anchor")
-                        || msg.contains("nonce")
-                        || msg.contains("expired");
-                    if !benign_race {
+                    // `Grok NETWORK-002`: Classify admission faults cleanly so benign races never ban honest peers.
+                    if classify_tx_admission_error(&e) == TxAdmissionFault::ProtocolReject {
                         return inner.penalize_peer(peer_id, remote_addr.ip(), 10);
                     }
                 }
@@ -4028,8 +4087,14 @@ async fn dispatch_inbound_message(
             if inner.bft_dedup.lock().unwrap().contains(&dedup_key) {
                 return false;
             }
+            let active_proto = inner.node.active_protocol_params(ev.height()).protocol_version;
             if ev
-                .verify(inner.node.chain_id(), inner.node.genesis_hash(), &active_committee)
+                .verify_for_protocol(
+                    inner.node.chain_id(),
+                    inner.node.genesis_hash(),
+                    &active_committee,
+                    active_proto,
+                )
                 .is_err()
             {
                 return inner.penalize_peer(peer_id, remote_addr.ip(), 50);

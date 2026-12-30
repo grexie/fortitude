@@ -102,7 +102,7 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
               DAO-Approved Smart Contract Sponsorship Registry
             </h1>
             <span className="fs-pill-shielded shrink-0 whitespace-nowrap">
-              <Fuel className="h-3 w-3 shrink-0" /> Pool 4, 5% (5M FORT, 20y)
+              <Fuel className="h-3 w-3 shrink-0" /> Pool 4, 2% (2M FORT, 20y)
             </span>
           </div>
           <p className="text-[12.5px] leading-relaxed text-[#71717A] dark:text-[#8B949E]">
@@ -129,7 +129,7 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
               {formatFort(pool4.available, 2)} FORT
             </div>
             <div className="mt-0.5 text-[11.5px] text-[#71717A] dark:text-[#8B949E]">
-              500K genesis, 225K/yr (18,750/mo)
+              200K genesis, 90K/yr (7,500/mo) · auto-claimed on proposal processing
             </div>
           </div>
           <div className="p-4">

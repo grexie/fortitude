@@ -25,12 +25,16 @@ contract FortitudeGrantsDAO {
     uint64 private constant MAX_VEST_MS = 630720000000; // 20y
     uint64 private constant MAX_P4_MS = 31536000000; // 365d
     uint128 private constant F10K  = 10000000000000000000000;
+    uint128 private constant F40K  = 40000000000000000000000;
     uint128 private constant F50K  = 50000000000000000000000;
+    uint128 private constant F60K  = 60000000000000000000000;
     uint128 private constant F75K  = 75000000000000000000000;
-    uint128 private constant F100K = 100000000000000000000000;
     uint128 private constant F150K = 150000000000000000000000;
+    uint128 private constant F180K = 180000000000000000000000;
+    uint128 private constant F210K = 210000000000000000000000;
     uint128 private constant F350K = 350000000000000000000000;
-    uint128 private constant F450K = 450000000000000000000000;
+    uint128 private constant F540K = 540000000000000000000000;
+    uint128 private constant F630K = 630000000000000000000000;
     uint128 private constant F1M   = 1000000000000000000000000;
 
     // --- Governance configuration ---
@@ -103,6 +107,7 @@ contract FortitudeGrantsDAO {
     mapping(uint64 => uint64) private _prA;
     mapping(uint64 => uint64) private _prV;
     mapping(uint64 => uint64) private _prRevW;
+    mapping(uint64 => uint64) private _govP; // kind(4) | vb(14<<4) | rb(14<<18) | su(20<<32)
 
     // --- Pool 4 sponsorship & L1 FORT103F bridge ---
     mapping(uint64 => bytes32) private _prSc;
@@ -111,8 +116,8 @@ contract FortitudeGrantsDAO {
     mapping(bytes32 => uint64) private _scM; // fl(8) | pid(56<<8)
     mapping(bytes32 => bytes32) private _scSid;
 
-    // --- Moderators & blacklist ---
-    mapping(tag32 => bool) public isModerator;
+    // --- Moderators & blacklist (1=bootstrap mod auto-expiring at sunset, 2=DAO-elected mod) ---
+    mapping(tag32 => uint8) private _mod;
 
     constructor(
         uint64 _chainId,
@@ -172,7 +177,7 @@ contract FortitudeGrantsDAO {
 
     function executeGovernanceParams() external {
         uint64 e = _pEta;
-        _r(e > 0 && block.timestamp >= e);
+        _r(_ib() && e > 0 && block.timestamp >= e);
         _pEta = 0;
         uint64 vt = _pVT;
         uint64 qa = _pQAE;
@@ -241,27 +246,26 @@ contract FortitudeGrantsDAO {
     }
 
     // =========================================================================
-    // 3. Reputation, Decay Sync & Moderation
+    // 3. Reputation, Decay Sync, Activity Renewal & DAO Governance Actions
     // =========================================================================
 
     function setReputation(tag32 a, uint16 vb, uint64 su, uint16 rb) public {
         _rba();
+        _setRep(a, vb, su, rb, true);
+    }
+
+    function _setRep(tag32 a, uint16 vb, uint64 su, uint16 rb, bool boot) internal {
         _r(a != bytes32(0) && vb <= BPS && rb <= BPS && su <= 1000000);
         uint64 r = _pR[a];
         bool sl = (r & 2) != 0;
         uint64 np = (!sl && vb > 0 && su > 0) ? (su * uint64(vb)) : 0;
-        uint64 pe = _effR(r, a);
-        uint64 nt = block.timestamp;
-        uint64 pb = _pPrevBase[a];
-        uint64 nb = pb;
-        if (np > pe) {
-            uint64 ca = _pChgAt[a];
-            if (ca == 0 || nt >= ca + votingPeriodMs + timelockMs || pe < pb) nb = pe;
-            _pChgAt[a] = nt;
-        } else if (np < pb) {
-            nb = np;
+        if (boot) {
+            uint64 op = _pTrkPow[a];
+            _r((a != grantAuthority || np <= op) && su <= 10);
+            if (_qualVoters >= 5 && np > 0) _r(np * 5 <= _totPow - op + np);
         }
-        if (nb != pb) _pPrevBase[a] = nb;
+        uint64 nt = block.timestamp;
+        _snapUpd(a, np, _effR(r, a), nt);
         _pR[a] = (r & 0x3FFF0003) | (uint64(vb) << 2) | (sl ? 0 : (uint64(rb) << 30)) | (su << 44);
         _pUpdAt[a] = nt;
         _setTP(a, np);
@@ -270,15 +274,35 @@ contract FortitudeGrantsDAO {
     function slashValidatorStanding(tag32 a) external { setReputation(a, 0, 0, 0); }
 
     function syncDecayedReputation(tag32 a) public returns (uint128) {
-        uint64 e = _effR(_pR[a], a);
-        if (e != _pTrkPow[a]) _setTP(a, e);
-        return uint128(e);
+        return uint128(_sy(a));
+    }
+
+    function refreshMyActivity() external {
+        _r(_touch(msg.sender));
+    }
+
+    function proposeGovAction(uint8 k, tag32 t, uint16 vb, uint64 su, uint16 rb) external returns (uint64) {
+        _r(_effR(_pR[msg.sender], msg.sender) > 0 && t != bytes32(0));
+        _r((k == 1 && vb <= BPS && rb <= BPS && su <= 1000000) || (k == 2 && vb <= 1 && t != grantAuthority));
+        _touch(msg.sender);
+        return _newGov(k, t, vb, su, rb);
+    }
+
+    function govUpdateReputation(uint64 id) external {
+        _execGov(id);
+    }
+
+    function isModerator(tag32 a) public view returns (bool) {
+        uint8 m = _mod[a];
+        return m == 2 || (m == 1 && _ib());
     }
 
     function setModerator(tag32 a, bool en) external {
         _rba();
         _r(a != bytes32(0) && a != grantAuthority);
-        isModerator[a] = en;
+        uint8 m = _mod[a];
+        if (en && m == 0) _mod[a] = 1;
+        else if (!en && m == 1) _mod[a] = 0;
     }
 
     function setProposalBlacklist(tag32 a, bool bl) external {
@@ -324,7 +348,7 @@ contract FortitudeGrantsDAO {
         tag32 a = msg.sender;
         bytes32 s = _pSpk[a];
         uint8 fl = _spkFl[s];
-        _r((_pR[a] & 3) == 1 && s != bytes32(0) && (fl & 3) == 0 && !isProposalBlacklisted(a) && (fl >> 2) < 2 && p >= 1 && p <= 4 && bytes(t).length > 0 && bytes(t).length <= 160 && bytes(u).length <= 512 && amt > 0 && amt <= (p == 2 ? F75K : (p == 4 ? F100K : F150K)) && ms >= 1 && ms <= 12);
+        _r((_pR[a] & 3) == 1 && s != bytes32(0) && (fl & 3) == 0 && !isProposalBlacklisted(a) && (fl >> 2) < 2 && p >= 1 && p <= 4 && bytes(t).length > 0 && bytes(t).length <= 160 && bytes(u).length <= 512 && amt > 0 && amt <= (p == 2 ? F75K : (p == 4 ? F40K : F150K)) && ms >= 1 && ms <= 12);
 
         uint8 tr = amt > F50K ? 2 : (amt > F10K ? 1 : 0);
         uint16 tu = 4000 - uint16(tr) * 1000;
@@ -347,6 +371,9 @@ contract FortitudeGrantsDAO {
             _r(ms >= tm && cl <= MAX_CLIFF_MS && vs <= MAX_VEST_MS);
         }
 
+        _sy(a);
+        if (grantAuthority != bytes32(0)) _sy(grantAuthority);
+        _pullV(p);
         uint64 id = proposalCount + 1;
         proposalCount = id;
         _spkFl[s] = fl + 4;
@@ -363,8 +390,7 @@ contract FortitudeGrantsDAO {
         _prCrt[id] = nowTs;
         _prEnd[id] = nowTs + votingPeriodMs;
         _prSnapP[id] = _totPow;
-        uint64 cb = _qualVoters >= 20 ? (uint64(1) << 60) : 0;
-        _prSnapC[id] = uint64(sq) | (uint64(sa) << 14) | ((stl / 1000) << 28) | cb;
+        _prSnapC[id] = _mkSnap(sq, sa, stl);
 
         if (p == POOL_SPONSORED) {
             _prSc[id] = sc;
@@ -393,11 +419,14 @@ contract FortitudeGrantsDAO {
         if (ch == 1) _prY[id] = _prY[id] + pw;
         else if (ch == 2) _prN[id] = _prN[id] + pw;
         else _prA[id] = _prA[id] + pw;
+        _touch(v);
     }
 
     function queueProposal(uint64 id) external {
         uint64 c = _prC[id];
         _r(((c >> 3) & 7) == ST_VOTE && block.timestamp >= _prEnd[id]);
+        _sy(msg.sender);
+        _sy(_prApp[id]);
         uint64 y = _prY[id];
         uint64 n = _prN[id];
         uint64 pt = y + n + _prA[id];
@@ -424,6 +453,7 @@ contract FortitudeGrantsDAO {
         uint64 pw = _capPow(id, msg.sender);
         _r(pw > 0);
         _bk[k] = true;
+        _touch(msg.sender);
         uint64 nv = _prV[id] + pw;
         _prV[id] = nv;
         if (nv * 3 > _prSnapP[id]) {
@@ -434,7 +464,9 @@ contract FortitudeGrantsDAO {
 
     function finalizeAndAward(uint64 id) external {
         uint64 c = _prC[id];
+        if ((c & 7) == 0) { _execGov(id); return; }
         _r(((c >> 3) & 7) == ST_QUEUE && block.timestamp >= _prEta[id]);
+        _sy(msg.sender);
         _award(id, c);
     }
 
@@ -442,12 +474,13 @@ contract FortitudeGrantsDAO {
         _rba();
         uint64 c = _prC[id];
         uint64 st = (c >> 3) & 7;
-        _r(st == ST_VOTE || st == ST_QUEUE);
+        _r((c & 7) != 0 && (st == ST_VOTE || st == ST_QUEUE));
         _award(id, c);
     }
 
     function _award(uint64 id, uint64 c) internal {
         uint8 p = uint8(c & 7);
+        _pullV(p);
         uint128 amt = _prReq[id];
         uint128 pa = poolAvailable[p];
         uint64 w = block.timestamp / WEEK_MS;
@@ -477,7 +510,8 @@ contract FortitudeGrantsDAO {
 
     function approveMilestone(uint64 id) external {
         uint64 c = _prC[id];
-        _r(((c >> 3) & 7) == ST_AWARD && (c & 7) != POOL_SPONSORED);
+        uint8 p = uint8(c & 7);
+        _r(((c >> 3) & 7) == ST_AWARD && p >= 1 && p != POOL_SPONSORED);
         uint64 st = _msS[id];
         if ((st >> 16) > 0 && block.timestamp >= (st >> 16)) { c = _finMs(id, c); st = 0; }
         tag32 m = msg.sender;
@@ -487,26 +521,39 @@ contract FortitudeGrantsDAO {
         _noSelf(m, id);
 
         uint8 cur = uint8((c >> 24) & 0xF);
-        _r(cur < uint8((c >> 20) & 0xF) && (st >> 16) == 0);
         uint8 ep = uint8((st >> 8) & 0xFF);
+        _r(cur < uint8((c >> 20) & 0xF) && (st >> 16) == 0 && ep < 2);
         bytes32 ak = _fk(65536 | (uint64(cur) << 8) | uint64(ep), id, m);
         _r(!_bk[ak]);
 
         uint8 cnt = uint8(st & 0xFF);
 
         _bk[ak] = true;
+        _touch(m);
         cnt = cnt + 1;
         uint64 rd = cnt >= 2 ? (block.timestamp + WEEK_MS) : 0;
         _msS[id] = uint64(cnt) | (uint64(ep) << 8) | (rd << 16);
     }
 
     function challengeMilestone(uint64 id) external {
+        uint64 c = _prC[id];
         uint64 st = _msS[id];
         uint64 rd = st >> 16;
-        _r(rd > 0 && block.timestamp < rd);
+        uint8 ep = uint8((st >> 8) & 0xFF);
+        _r(rd > 0 && block.timestamp < rd && ep < 2);
+        uint8 cur = uint8((c >> 24) & 0xF);
+        bytes32 ck = _fk(131072 | uint64(cur), id, msg.sender);
+        _r(!_bk[ck]);
         uint64 pw = _capPow(id, msg.sender);
         _r(pw > 0 && pw * 25 >= _prSnapP[id]);
-        _msS[id] = uint64(((st >> 8) + 1) & 0xFF) << 8;
+        _bk[ck] = true;
+        _touch(msg.sender);
+        if (ep == 0) {
+            _msS[id] = uint64(1) << 8;
+        } else {
+            _msS[id] = uint64(2) << 8;
+            _newGov(3, _prApp[id], 0, id, 0);
+        }
     }
 
     function _finMs(uint64 id, uint64 c) internal returns (uint64) {
@@ -523,7 +570,8 @@ contract FortitudeGrantsDAO {
 
     function claimableGrant(uint64 id) public view returns (uint128) {
         uint64 c = _prC[id];
-        if (((c >> 3) & 7) != ST_AWARD || (c & 7) == POOL_SPONSORED) return 0;
+        uint8 p = uint8(c & 7);
+        if (((c >> 3) & 7) != ST_AWARD || p == 0 || p == POOL_SPONSORED) return 0;
         uint128 tot = _prReq[id];
         uint128 clm = _prClm[id];
         uint64 st = _prVst[id];
@@ -540,14 +588,11 @@ contract FortitudeGrantsDAO {
         }
 
         uint8 mt = uint8((c >> 20) & 0xF);
-        uint128 mc = tot;
-        if (mt > 1) {
-            uint8 md = uint8((c >> 24) & 0xF);
-            uint64 rd = _msS[id] >> 16;
-            if (rd > 0 && nowTs >= rd && md < mt) md = md + 1;
-            uint128 mu = uint128((uint256(tot) * uint256(md)) / uint256(mt));
-            mc = mu > upf ? mu : upf;
-        }
+        uint8 md = uint8((c >> 24) & 0xF);
+        uint64 rd = _msS[id] >> 16;
+        if (rd > 0 && nowTs >= rd && md < mt) md = md + 1;
+        uint128 mu = mt > 0 ? uint128((uint256(tot) * uint256(md)) / uint256(mt)) : 0;
+        uint128 mc = mu > upf ? mu : upf;
         uint128 vs = tv < mc ? tv : mc;
         return vs <= clm ? 0 : (vs - clm);
     }
@@ -556,7 +601,7 @@ contract FortitudeGrantsDAO {
         uint64 c = _prC[id];
         uint8 p = uint8(c & 7);
         tag32 rec = _prApp[id];
-        _r(((c >> 3) & 7) == ST_AWARD && p != POOL_SPONSORED && msg.sender == rec);
+        _r(((c >> 3) & 7) == ST_AWARD && p >= 1 && p != POOL_SPONSORED && msg.sender == rec);
         uint64 rd = _msS[id] >> 16;
         if (rd > 0 && block.timestamp >= rd) c = _finMs(id, c);
         uint128 d = claimableGrant(id);
@@ -577,15 +622,14 @@ contract FortitudeGrantsDAO {
     function revokeGrant(uint64 id, bool fs) external { _rba(); _rev(id, fs); }
 
     function voteRevokeGrant(uint64 id, bool fs) external {
-        _r(((_prC[id] >> 3) & 7) == ST_AWARD);
+        uint64 c = _prC[id];
+        _r((c & 7) != 0 && ((c >> 3) & 7) == ST_AWARD);
         bytes32 k = _fk(fs ? 201 : 200, id, msg.sender);
         uint64 pw = _effR(_pR[msg.sender], msg.sender);
         _r(!_bk[k] && pw > 0 && _totPow > 0);
-        if (_qualVoters >= 20) {
-            uint64 cp = _totPow / 20;
-            if (pw > cp) pw = cp;
-        }
+        pw = _apCap(pw, _totPow, _cm());
         _bk[k] = true;
+        _touch(msg.sender);
         uint64 rk = id * 2 + (fs ? 1 : 0);
         uint64 nw = _prRevW[rk] + pw;
         _prRevW[rk] = nw;
@@ -768,14 +812,18 @@ contract FortitudeGrantsDAO {
 
     function _r(bool ok) internal pure { require(ok, "G"); }
     function _l1() internal pure returns (tag32) { return tag32(bytes32(0x06e1b3bcad723b6dc1ac0fdd62184577f3996f9c8144bb19e163c2ea8317b627)); }
+    function _pullV(uint8 p) internal {
+        bytes memory rt = callContract(_l1(), abi.encodePacked("FORT101V", p), 0);
+        if (rt.length == 16) poolAvailable[p] = poolAvailable[p] + abi.decode(rt, (uint128));
+    }
     function _pClm(uint8 p, uint128 d) internal { _pAlloc[p] = _pAlloc[p] - d; _pClaim[p] = _pClaim[p] + d; }
     function _setSt(uint64 c, uint8 st) internal pure returns (uint64) { return (c ^ (c & 56)) | (uint64(st) << 3); }
     function _ib() internal view returns (bool) { return bootstrapMode && grantAuthority != bytes32(0) && block.timestamp < bootstrapSunsetMs; }
     function _ia() internal view returns (bool) { return _ib() && msg.sender == grantAuthority; }
     function _rba() internal view { _r(_ia()); }
     function _fk(uint64 k, uint64 id, tag32 w) internal pure returns (bytes32) { return sha3(abi.encodePacked(k, id, w)); }
-    function _aCap(uint8 p) internal pure returns (uint128) { return p == 1 ? F1M : F450K; }
-    function _qCap(uint8 p) internal view returns (uint128) { uint128 q = _pQCap[p]; return q > 0 ? q : (p == 1 ? F350K : F150K); }
+    function _aCap(uint8 p) internal pure returns (uint128) { return p == 1 ? F1M : (p == 2 ? F540K : (p == 3 ? F630K : F180K)); }
+    function _qCap(uint8 p) internal view returns (uint128) { uint128 q = _pQCap[p]; return q > 0 ? q : (p == 1 ? F350K : (p == 2 ? F180K : (p == 3 ? F210K : F60K))); }
     function _scExp(uint64 id) internal view returns (uint64) { uint64 s = _prVst[id]; if (s == 0) return 0; uint64 d = _prVest[id]; return s + (d > 0 ? d : QTR_MS); }
 
     function _ret() internal {
@@ -784,6 +832,9 @@ contract FortitudeGrantsDAO {
         bootstrapSunsetMs = block.timestamp;
         grantAuthority = bytes32(0);
         _pendAuth = bytes32(0);
+        _pEta = 0;
+        _pVT = 0;
+        _pQAE = 0;
     }
 
     function _chkGov(uint64 v, uint64 t, uint16 q, uint16 a) internal view {
@@ -793,11 +844,11 @@ contract FortitudeGrantsDAO {
 
     function _bl(tag32 a, bytes32 d, bool b) internal {
         tag32 c = msg.sender;
-        _r(c != bytes32(0) && (_ia() || isModerator[c]));
+        _r(c != bytes32(0) && (_ia() || isModerator(c)));
         if (a != bytes32(0)) {
-            bool im = isModerator[a];
-            _r(a != grantAuthority && (!im || c == grantAuthority));
-            if (b && im) isModerator[a] = false;
+            bool im = isModerator(a);
+            _r(a != grantAuthority && (!im || _ia()));
+            if (b && im && _mod[a] == 1) _mod[a] = 0;
             _bk[_fk(241, 0, a)] = b;
             bytes32 s = _pSpk[a];
             if (s != bytes32(0)) {
@@ -856,18 +907,95 @@ contract FortitudeGrantsDAO {
         return _dec((r >> 44) * ((r >> 2) & 0x3FFF), _pUpdAt[a], block.timestamp);
     }
 
+    function _sy(tag32 a) internal returns (uint64) {
+        uint64 e = _effR(_pR[a], a);
+        if (e != _pTrkPow[a]) _setTP(a, e);
+        return e;
+    }
+
+    function _cm() internal view returns (uint64) {
+        return _qualVoters >= 20 ? 2 : (_qualVoters >= 5 ? 1 : 0);
+    }
+
+    function _apCap(uint64 pw, uint64 tot, uint64 cm) internal pure returns (uint64) {
+        if (cm > 0) {
+            uint64 cp = tot / (cm >= 2 ? 20 : 5);
+            if (pw > cp) pw = cp;
+        }
+        return pw;
+    }
+
+    function _snapUpd(tag32 a, uint64 np, uint64 pe, uint64 nt) internal {
+        uint64 pb = _pPrevBase[a];
+        uint64 nb = pb;
+        if (np > pe) {
+            uint64 ca = _pChgAt[a];
+            if (ca == 0 || nt >= ca + votingPeriodMs + timelockMs || pe < pb) nb = pe;
+            _pChgAt[a] = nt;
+        } else if (np < pb) {
+            nb = np;
+        }
+        if (nb != pb) _pPrevBase[a] = nb;
+    }
+
+    function _mkSnap(uint16 sq, uint16 sa, uint64 stl) internal view returns (uint64) {
+        return uint64(sq) | (uint64(sa) << 14) | ((stl / 1000) << 28) | (_cm() << 60);
+    }
+
+    function _newGov(uint8 k, tag32 t, uint16 vb, uint64 su, uint16 rb) internal returns (uint64) {
+        uint64 id = proposalCount + 1;
+        proposalCount = id;
+        uint64 nt = block.timestamp;
+        _prC[id] = uint64(ST_VOTE) << 3;
+        _prApp[id] = t;
+        _prCrt[id] = nt;
+        _prEnd[id] = nt + votingPeriodMs;
+        _prSnapP[id] = _totPow;
+        _prSnapC[id] = _mkSnap(quorumBps, approvalBps, timelockMs);
+        _govP[id] = uint64(k) | (uint64(vb) << 4) | (uint64(rb) << 18) | (su << 32);
+        return id;
+    }
+
+    function _execGov(uint64 id) internal {
+        uint64 c = _prC[id];
+        _r((c & 7) == 0 && ((c >> 3) & 7) == ST_QUEUE && block.timestamp >= _prEta[id]);
+        _sy(msg.sender);
+        _prC[id] = _setSt(c, ST_DONE);
+        uint64 gp = _govP[id];
+        uint8 k = uint8(gp & 15);
+        uint16 vb = uint16((gp >> 4) & 0x3FFF);
+        uint16 rb = uint16((gp >> 18) & 0x3FFF);
+        uint64 su = gp >> 32;
+        if (k == 1) _setRep(_prApp[id], vb, su, rb, false);
+        else if (k == 2) _mod[_prApp[id]] = vb != 0 ? 2 : 0;
+        else if (k == 3) {
+            uint64 gc = _prC[su];
+            if (((gc >> 3) & 7) == ST_AWARD && ((_msS[su] >> 8) & 0xFF) == 2) _finMs(su, gc);
+        }
+    }
+
+    function _touch(tag32 a) internal returns (bool) {
+        uint64 r = _pR[a];
+        if ((r & 2) != 0) return false;
+        uint64 nt = block.timestamp;
+        uint64 ua = _pUpdAt[a];
+        uint64 bp = (r >> 44) * ((r >> 2) & 0x3FFF);
+        uint64 pe = _dec(bp, ua, nt);
+        bool rv = ((r >> 30) & 0x3FFF) >= 5000 && nt < ua + QTR_MS * 2;
+        if (pe == 0 && !rv) return false;
+        if (bp > pe) _snapUpd(a, bp, pe, nt);
+        _pUpdAt[a] = nt;
+        if (bp > 0) _setTP(a, bp);
+        return true;
+    }
+
     function _capPow(uint64 id, tag32 v) internal view returns (uint64) {
         uint64 r = _pR[v];
         if ((r & 2) != 0) return 0;
         uint64 st = _prCrt[id];
         uint64 pw = _dec((r >> 44) * ((r >> 2) & 0x3FFF), _pUpdAt[v], st);
         if (_pChgAt[v] > st && _pPrevBase[v] < pw) pw = _pPrevBase[v];
-        if (pw == 0) return 0;
-        if ((_prSnapC[id] >> 60) != 0) {
-            uint64 cp = _prSnapP[id] / 20;
-            if (pw > cp) pw = cp;
-        }
-        return pw;
+        return pw == 0 ? 0 : _apCap(pw, _prSnapP[id], _prSnapC[id] >> 60);
     }
 
     function _rSum(uint8 p, uint64 eb, uint64 n) internal view returns (uint128) {
@@ -889,6 +1017,11 @@ contract FortitudeGrantsDAO {
     }
 
     function _relSlot(uint64 id) internal {
+        if ((_prC[id] & 7) == 0) {
+            uint64 gp = _govP[id];
+            if ((gp & 15) == 3) _msS[gp >> 32] = 0;
+            return;
+        }
         bytes32 s = _pSpk[_prApp[id]];
         uint8 fl = _spkFl[s];
         if (s != bytes32(0) && fl >= 4) _spkFl[s] = fl - 4;

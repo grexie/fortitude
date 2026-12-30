@@ -1,7 +1,7 @@
 //! `FIP-114` Level 2 Universal Programmable KoalaBear + Poseidon2-16 ZK-STARK Engine.
 //!
 //! Compiles bounded deterministic circuit programs (`Fip114Program`, emitted by `forc` for
-//! `shielded external` contract functions) into:
+//! `external shielded` contract functions) into:
 //! - A preprocessed `Fip114L2Air` commitment (`FTL2DS01`, exact fixed 556-byte descriptor `<= 4,096 B`)
 //! - A deterministic 32-byte `verifier_id = SHA3-256("fort:fip114:l2:verifier:v1:" || desc)`
 //! - Deterministic `proof_weight = 1 << (log_rows - 8)` (`8 -> 1, 9 -> 2, 10 -> 4, 11 -> 8`)

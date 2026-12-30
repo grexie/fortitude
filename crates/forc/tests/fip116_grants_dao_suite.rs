@@ -439,7 +439,7 @@ async fn fip116_grants_dao_full_lifecycle_vesting_honeypot_payouts_and_sponsorsh
     let VmStatus::Success(out) = r.status else { panic!("final claim failed: {:?}", r.status) };
     assert_eq!(decode_u128(&out), 5_000 * FORT);
 
-    // 10. Test Pool 4 (5% Sponsored Transaction Pool) + Smart Contract Sponsorship Registry + Clawback!
+    // 10. Test Pool 4 (2% Sponsored Transaction Pool) + Smart Contract Sponsorship Registry + Clawback!
     let dapp_contract = sha3_256(b"honeypot-onboarding-dapp");
     let mut sp_pl = fip4_selector(
         "submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)",
@@ -675,4 +675,459 @@ async fn fip116_grants_dao_adversarial_veto_quarterly_cap_revocation_and_decay()
     assert_eq!(decode_u128(&out), 25_000, "reputation must decay linearly to 50% at 135 days");
     let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 20, t0 + 180 * DAY_MS, 0, ep).await.status else { panic!() };
     assert_eq!(decode_u128(&out), 0, "stale reputation must decay cleanly to 0 at 180 days");
+}
+
+/// `DAO-006` + `DAO-003`: 400-day post-genesis continuity regression test.
+/// Verifies that after bootstrap sunset (180d) and well past day 360 (at day 400+):
+/// - Active voters/reviewers preserve standing via `refreshMyActivity()` / participation renewal.
+/// - DAO governance can onboard new voters & reviewers post-bootstrap via `proposeGovAction` + `govUpdateReputation`
+///   while the retired bootstrap authority cannot unilaterally call `setReputation`.
+/// - At day 400 past genesis, eligible voters STILL vote and reviewers STILL approve a 1-milestone grant
+///   (which CANNOT skip milestone review even with 0% upfront and 0 vesting).
+#[tokio::test]
+async fn fip116_dao006_400_day_post_genesis_governance_and_milestone_continuity() {
+    let compiled = compile_for(DAO_SRC, Some("FortitudeGrantsDAO"), StorageTarget::Slots)
+        .expect("compile FortitudeGrantsDAO.for");
+    assert!(
+        compiled.component_wasm.len() <= 65_536 && compiled.solid_bytes.len() <= 65_536,
+        "FortitudeGrantsDAO must fit <= 64 KiB (wasm={}B, solid={}B)",
+        compiled.component_wasm.len(),
+        compiled.solid_bytes.len()
+    );
+    let vm = FortVm::with_v13_defaults().unwrap();
+    let prepared = vm.prepare_contract_onchain(&compiled.component_wasm).unwrap();
+    let provider = Arc::new(MemoryStateProvider::new());
+    let dao_addr = fort_state::dao_treasury_address_for_chain(4314);
+
+    let mut deploy_batch = StateWriteBatch::default();
+    deploy_batch
+        .code
+        .insert(prepared.code_hash, prepared.component_bytes.clone());
+    deploy_batch.accounts.insert(
+        dao_addr,
+        Account {
+            balance: 0,
+            code_hash: Some(prepared.code_hash),
+            ..Default::default()
+        },
+    );
+    provider.commit_batch(deploy_batch).unwrap();
+
+    let grexie = [0xAAu8; 32];
+    let alice = [0x11u8; 32];
+    let bob = [0x22u8; 32];
+    let carol = [0x33u8; 32];
+    let dave = [0x44u8; 32];
+    let newcomer = [0x55u8; 32];
+    let t0: u64 = 1_900_000_000_000;
+
+    let mut init_pl = vec![0u8, 0, 0, 0];
+    init_pl.extend_from_slice(&4314u64.to_le_bytes());
+    init_pl.extend_from_slice(&(2 * DAY_MS).to_le_bytes());
+    init_pl.extend_from_slice(&(3 * DAY_MS).to_le_bytes());
+    init_pl.extend_from_slice(&1500u16.to_le_bytes());
+    init_pl.extend_from_slice(&5500u16.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 1, t0, 0, init_pl).await.status.is_success());
+
+    let mut fp = fip4_selector("fundPool(u8)").to_vec();
+    fp.push(1u8);
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 2, t0, 50_000 * FORT, fp).await.status.is_success());
+
+    // Register Alice (grantee)
+    let alice_wallet = ShieldedWallet::generate().unwrap();
+    let alice_pay = alice_wallet.payment_address();
+    let alice_csum = forts2_checksum(&alice_pay.spend_pk, &alice_pay.viewing_ek);
+    let mut reg = fip4_selector("registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)").to_vec();
+    push_str(&mut reg, "alice.longterm");
+    push_str(&mut reg, "https://alice.example");
+    reg.extend_from_slice(&[0u8; 32]);
+    reg.extend_from_slice(&alice_pay.spend_pk);
+    push_bytes(&mut reg, &alice_pay.viewing_ek);
+    reg.extend_from_slice(&alice_csum);
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 3, t0, 0, reg).await.status.is_success());
+
+    // Seed Bob, Carol, Dave as active voters + reviewers during bootstrap
+    for (i, who) in [bob, carol, dave].iter().enumerate() {
+        let mut pl = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
+        pl.extend_from_slice(who);
+        pl.extend_from_slice(&10_000u16.to_le_bytes());
+        pl.extend_from_slice(&3u64.to_le_bytes());
+        pl.extend_from_slice(&8_000u16.to_le_bytes());
+        assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 4 + i as u64, t0, 0, pl).await.status.is_success());
+    }
+
+    // Retire bootstrap authority cleanly at day 10
+    assert!(
+        vm_call_with_value(
+            &vm,
+            &provider,
+            dao_addr,
+            prepared.code_hash,
+            &prepared.component_bytes,
+            grexie,
+            10,
+            t0 + 10 * DAY_MS,
+            0,
+            fip4_selector("enablePermissionlessDaoMode()").to_vec()
+        )
+        .await
+        .status
+        .is_success()
+    );
+
+    // Active participants renew standing at day 120, day 240, and day 350 (well past 180d sunset!)
+    let refresh_sel = fip4_selector("refreshMyActivity()").to_vec();
+    for (step, day) in [120u64, 240u64, 350u64].iter().enumerate() {
+        let ts = t0 + day * DAY_MS;
+        for (j, who) in [bob, carol, dave].iter().enumerate() {
+            let r = vm_call_with_value(
+                &vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, *who, 20 + (step * 10 + j) as u64, ts, 0, refresh_sel.clone(),
+            ).await;
+            assert!(r.status.is_success(), "active participant refresh at day {day} failed: {:?}", r.status);
+        }
+        // Unranked newcomer MUST NOT be able to fabricate standing via refreshMyActivity()
+        assert!(
+            !vm_call_with_value(
+                &vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, newcomer, 25 + step as u64, ts, 0, refresh_sel.clone(),
+            ).await.status.is_success()
+        );
+    }
+
+    // Retired authority STILL cannot call setReputation post-bootstrap!
+    let mut bad_rep = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
+    bad_rep.extend_from_slice(&newcomer);
+    bad_rep.extend_from_slice(&10_000u16.to_le_bytes());
+    bad_rep.extend_from_slice(&2u64.to_le_bytes());
+    bad_rep.extend_from_slice(&8_000u16.to_le_bytes());
+    assert!(
+        !vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 60, t0 + 365 * DAY_MS, 0, bad_rep)
+            .await
+            .status
+            .is_success(),
+        "retired authority must never update reputation post-bootstrap"
+    );
+
+    // At day 365, DAO onboards `newcomer` via passed & timelocked `proposeGovAction` + `govUpdateReputation`!
+    let t_365 = t0 + 365 * DAY_MS;
+    let mut gov_prop = fip4_selector("proposeGovAction(u8,tag32,u16,u64,u16)").to_vec();
+    gov_prop.push(1u8); // kind = 1 (updateReputation)
+    gov_prop.extend_from_slice(&newcomer);
+    gov_prop.extend_from_slice(&10_000u16.to_le_bytes());
+    gov_prop.extend_from_slice(&2u64.to_le_bytes());
+    gov_prop.extend_from_slice(&8_000u16.to_le_bytes());
+    let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, bob, 61, t_365, 0, gov_prop).await.status else {
+        panic!("proposeGovAction failed");
+    };
+    let gov_id = decode_u64(&out);
+    for (j, voter) in [bob, carol, dave].iter().enumerate() {
+        let mut vp = fip4_selector("castVote(u64,u8)").to_vec();
+        vp.extend_from_slice(&gov_id.to_le_bytes());
+        vp.push(1u8);
+        assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, *voter, 62 + j as u64, t_365 + 1_000, 0, vp).await.status.is_success());
+    }
+    let mut qp = fip4_selector("queueProposal(u64)").to_vec();
+    qp.extend_from_slice(&gov_id.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, bob, 66, t_365 + 3 * DAY_MS, 0, qp).await.status.is_success());
+    let mut exec_gov = fip4_selector("govUpdateReputation(u64)").to_vec();
+    exec_gov.extend_from_slice(&gov_id.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, bob, 67, t_365 + 7 * DAY_MS, 0, exec_gov).await.status.is_success());
+
+    let mut ep_new = fip4_selector("effectiveVotingPower(tag32)").to_vec();
+    ep_new.extend_from_slice(&newcomer);
+    let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, bob, 68, t_365 + 7 * DAY_MS, 0, ep_new).await.status else { panic!() };
+    assert_eq!(decode_u128(&out), 20_000, "DAO governance must onboard new voter post-bootstrap");
+
+    // === DAY 400 POST-GENESIS ===
+    // Alice submits a 1-milestone grant with 0% upfront and 0 vesting!
+    let t_400 = t0 + 400 * DAY_MS;
+    let mut sub = fip4_selector("submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)").to_vec();
+    sub.push(1u8);
+    push_str(&mut sub, "Day 400 Post-Genesis Grant");
+    push_str(&mut sub, "https://grants.fortitude.grexie.com/day400");
+    sub.extend_from_slice(&sha3_256(b"day400"));
+    sub.extend_from_slice(&(10_000 * FORT).to_le_bytes());
+    sub.extend_from_slice(&0u16.to_le_bytes()); // 0% upfront
+    sub.extend_from_slice(&0u64.to_le_bytes()); // 0 cliff
+    sub.extend_from_slice(&0u64.to_le_bytes()); // 0 vesting
+    sub.push(1u8); // 1 milestone — MUST STILL require milestone review (DAO-003)!
+    sub.extend_from_slice(&[0u8; 32]);
+    sub.extend_from_slice(&0u128.to_le_bytes());
+    sub.extend_from_slice(&0u128.to_le_bytes());
+    let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 70, t_400, 0, sub).await.status else {
+        panic!("submitProposal at day 400 failed");
+    };
+    let pid = decode_u64(&out);
+
+    // At day 400, eligible voters `bob` AND `newcomer` STILL vote!
+    for (j, voter) in [bob, newcomer].iter().enumerate() {
+        let mut vp = fip4_selector("castVote(u64,u8)").to_vec();
+        vp.extend_from_slice(&pid.to_le_bytes());
+        vp.push(1u8);
+        let r = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, *voter, 71 + j as u64, t_400 + 1_000, 0, vp).await;
+        assert!(r.status.is_success(), "DAO-006: eligible voter MUST still vote at day 400: {:?}", r.status);
+    }
+
+    // Queue + finalize award at day 406
+    let mut qp = fip4_selector("queueProposal(u64)").to_vec();
+    qp.extend_from_slice(&pid.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, bob, 74, t_400 + 3 * DAY_MS, 0, qp).await.status.is_success());
+    let mut fin = fip4_selector("finalizeAndAward(u64)").to_vec();
+    fin.extend_from_slice(&pid.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, bob, 75, t_400 + 7 * DAY_MS, 0, fin).await.status.is_success());
+
+    // DAO-003: Even with 1 milestone, 0% upfront, 0 cliff, 0 vesting -> claimable is 0 BEFORE milestone approval!
+    let mut clm = fip4_selector("claimGrantVested(u64)").to_vec();
+    clm.extend_from_slice(&pid.to_le_bytes());
+    assert!(
+        !vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 76, t_400 + 8 * DAY_MS, 0, clm.clone()).await.status.is_success(),
+        "DAO-003: 1-milestone grant MUST NOT skip milestone review!"
+    );
+
+    // At day 408+, active reviewers `carol` and `newcomer` STILL approve milestone 1!
+    let mut ms = fip4_selector("approveMilestone(u64)").to_vec();
+    ms.extend_from_slice(&pid.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, carol, 77, t_400 + 8 * DAY_MS, 0, ms.clone()).await.status.is_success());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, newcomer, 78, t_400 + 8 * DAY_MS + 1_000, 0, ms).await.status.is_success());
+
+    // After 7-day challenge window, Alice claims the full 10,000 FORT!
+    let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 79, t_400 + 16 * DAY_MS, 0, clm).await.status else {
+        panic!("claim after day-400 milestone approval failed");
+    };
+    assert_eq!(decode_u128(&out), 10_000 * FORT);
+}
+
+/// `DAO-001` & `DAO-003`: Verifies bootstrap moderator sunset expiry, queued gov-param clearing on `_ret()`,
+/// strict per-voter bootstrap weight cap, DAO-governed moderator appoint/revoke, and milestone challenge
+/// single-reset + governance escalation (preventing infinite challenge resets by a 4% holder).
+#[tokio::test]
+async fn fip116_dao001_and_dao003_moderator_expiry_queued_gov_clear_voter_cap_and_challenge_cap() {
+    let compiled = compile_for(DAO_SRC, Some("FortitudeGrantsDAO"), StorageTarget::Slots)
+        .expect("compile FortitudeGrantsDAO.for");
+    let vm = FortVm::with_v13_defaults().unwrap();
+    let prepared = vm.prepare_contract_onchain(&compiled.component_wasm).unwrap();
+    let provider = Arc::new(MemoryStateProvider::new());
+    let dao_addr = fort_state::dao_treasury_address_for_chain(4314);
+
+    let mut deploy_batch = StateWriteBatch::default();
+    deploy_batch
+        .code
+        .insert(prepared.code_hash, prepared.component_bytes.clone());
+    deploy_batch.accounts.insert(
+        dao_addr,
+        Account {
+            balance: 0,
+            code_hash: Some(prepared.code_hash),
+            ..Default::default()
+        },
+    );
+    provider.commit_batch(deploy_batch).unwrap();
+
+    let grexie = [0xAAu8; 32];
+    let alice = [0x11u8; 32];
+    let spammer = [0x99u8; 32];
+    let boot_mod = [0xB1u8; 32];
+    let dao_mod = [0xB2u8; 32];
+    let voters = [[0x21u8; 32], [0x22u8; 32], [0x23u8; 32], [0x24u8; 32], [0x25u8; 32]];
+    let t0: u64 = 1_900_000_000_000;
+
+    let mut init_pl = vec![0u8, 0, 0, 0];
+    init_pl.extend_from_slice(&4314u64.to_le_bytes());
+    init_pl.extend_from_slice(&(2 * DAY_MS).to_le_bytes());
+    init_pl.extend_from_slice(&(3 * DAY_MS).to_le_bytes());
+    init_pl.extend_from_slice(&1500u16.to_le_bytes());
+    init_pl.extend_from_slice(&5500u16.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 1, t0, 0, init_pl).await.status.is_success());
+
+    let mut fp = fip4_selector("fundPool(u8)").to_vec();
+    fp.push(1u8);
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 2, t0, 50_000 * FORT, fp).await.status.is_success());
+
+    // DAO-001: Bootstrap authority CANNOT self-boost its own weight OR mint >10 units for a sockpuppet!
+    let mut self_boost = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
+    self_boost.extend_from_slice(&grexie);
+    self_boost.extend_from_slice(&10_000u16.to_le_bytes());
+    self_boost.extend_from_slice(&5u64.to_le_bytes());
+    self_boost.extend_from_slice(&10_000u16.to_le_bytes());
+    assert!(!vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 3, t0, 0, self_boost).await.status.is_success());
+
+    let mut huge_sock = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
+    huge_sock.extend_from_slice(&voters[0]);
+    huge_sock.extend_from_slice(&10_000u16.to_le_bytes());
+    huge_sock.extend_from_slice(&100u64.to_le_bytes());
+    huge_sock.extend_from_slice(&0u16.to_le_bytes());
+    assert!(!vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 4, t0, 0, huge_sock).await.status.is_success());
+
+    // Seed 5 voters (2 units each -> 6 voters incl. grexie = 110k total); then trying to give voter[4] 10 units (>20%) MUST revert!
+    for (i, v) in voters.iter().enumerate() {
+        let mut pl = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
+        pl.extend_from_slice(v);
+        pl.extend_from_slice(&10_000u16.to_le_bytes());
+        pl.extend_from_slice(&2u64.to_le_bytes());
+        pl.extend_from_slice(&8_000u16.to_le_bytes());
+        assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 5 + i as u64, t0, 0, pl).await.status.is_success());
+    }
+    let mut over_cap = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
+    over_cap.extend_from_slice(&voters[4]);
+    over_cap.extend_from_slice(&10_000u16.to_le_bytes());
+    over_cap.extend_from_slice(&10u64.to_le_bytes());
+    over_cap.extend_from_slice(&8_000u16.to_le_bytes());
+    assert!(
+        !vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 11, t0, 0, over_cap).await.status.is_success(),
+        "DAO-001: bootstrap setReputation exceeding 20% single-voter cap when >=5 voters exist MUST revert"
+    );
+
+    // DAO-001: Appoint bootstrap moderator + queue a backdoor governance param right before retiring!
+    let mut sm = fip4_selector("setModerator(tag32,bool)").to_vec();
+    sm.extend_from_slice(&boot_mod);
+    sm.push(1u8);
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 12, t0, 0, sm).await.status.is_success());
+
+    let mut is_bm = fip4_selector("isModerator(tag32)").to_vec();
+    is_bm.extend_from_slice(&boot_mod);
+    assert_eq!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 12, t0, 0, is_bm.clone()).await.status, VmStatus::Success(vec![1]));
+
+    let mut qgov = fip4_selector("setGovernanceParams(u64,u64,u16,u16)").to_vec();
+    qgov.extend_from_slice(&(1 * DAY_MS).to_le_bytes());
+    qgov.extend_from_slice(&(3 * DAY_MS).to_le_bytes());
+    qgov.extend_from_slice(&8000u16.to_le_bytes()); // hostile 80% quorum
+    qgov.extend_from_slice(&9000u16.to_le_bytes()); // hostile 90% approval
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 13, t0, 0, qgov).await.status.is_success());
+
+    // Retire bootstrap authority -> MUST cancel queued gov params AND expire boot_mod!
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 14, t0 + 1_000, 0, fip4_selector("enablePermissionlessDaoMode()").to_vec()).await.status.is_success());
+    assert!(
+        !vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 15, t0 + 5 * DAY_MS, 0, fip4_selector("executeGovernanceParams()").to_vec()).await.status.is_success(),
+        "DAO-001: queued governance param change MUST be cleared on retirement"
+    );
+    assert_eq!(
+        vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 15, t0 + 5 * DAY_MS, 0, is_bm).await.status,
+        VmStatus::Success(vec![0]),
+        "DAO-001: bootstrap-appointed moderator MUST expire at bootstrap sunset"
+    );
+    let mut bl = fip4_selector("setProposalBlacklist(tag32,bool)").to_vec();
+    bl.extend_from_slice(&spammer);
+    bl.push(1u8);
+    assert!(
+        !vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, boot_mod, 16, t0 + 5 * DAY_MS, 0, bl.clone()).await.status.is_success(),
+        "DAO-001: expired bootstrap moderator MUST NOT retain blacklist power"
+    );
+
+    // DAO governance appoints `dao_mod` post-bootstrap -> can blacklist -> DAO revokes `dao_mod` -> can no longer blacklist!
+    let t_mod = t0 + 6 * DAY_MS;
+    let mut app_mod = fip4_selector("proposeGovAction(u8,tag32,u16,u64,u16)").to_vec();
+    app_mod.push(2u8);
+    app_mod.extend_from_slice(&dao_mod);
+    app_mod.extend_from_slice(&1u16.to_le_bytes());
+    app_mod.extend_from_slice(&0u64.to_le_bytes());
+    app_mod.extend_from_slice(&0u16.to_le_bytes());
+    let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 17, t_mod, 0, app_mod).await.status else { panic!() };
+    let mid1 = decode_u64(&out);
+    for (j, v) in voters[..3].iter().enumerate() {
+        let mut vp = fip4_selector("castVote(u64,u8)").to_vec();
+        vp.extend_from_slice(&mid1.to_le_bytes());
+        vp.push(1u8);
+        assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, *v, 18 + j as u64, t_mod + 1_000, 0, vp).await.status.is_success());
+    }
+    let mut qp = fip4_selector("queueProposal(u64)").to_vec();
+    qp.extend_from_slice(&mid1.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 21, t_mod + 3 * DAY_MS, 0, qp).await.status.is_success());
+    let mut eg = fip4_selector("govUpdateReputation(u64)").to_vec();
+    eg.extend_from_slice(&mid1.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 22, t_mod + 7 * DAY_MS, 0, eg).await.status.is_success());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, dao_mod, 23, t_mod + 7 * DAY_MS, 0, bl).await.status.is_success());
+
+    // DAO-003: Milestone challenge cap (at most 1 challenge per challenger AND 1 reset total -> 2nd challenge escalates to DAO vote!)
+    let w = ShieldedWallet::generate().unwrap();
+    let pay = w.payment_address();
+    let csum = forts2_checksum(&pay.spend_pk, &pay.viewing_ek);
+    let mut reg = fip4_selector("registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)").to_vec();
+    push_str(&mut reg, "alice.ms");
+    push_str(&mut reg, "https://alice.example");
+    reg.extend_from_slice(&[0u8; 32]);
+    reg.extend_from_slice(&pay.spend_pk);
+    push_bytes(&mut reg, &pay.viewing_ek);
+    reg.extend_from_slice(&csum);
+    let t_ms = t_mod + 8 * DAY_MS;
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 24, t_ms, 0, reg).await.status.is_success());
+
+    let mut sub = fip4_selector("submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)").to_vec();
+    sub.push(1u8);
+    push_str(&mut sub, "Disputed Milestone Grant");
+    push_str(&mut sub, "https://grants.fortitude.grexie.com/dispute");
+    sub.extend_from_slice(&sha3_256(b"disp"));
+    sub.extend_from_slice(&(10_000 * FORT).to_le_bytes());
+    sub.extend_from_slice(&0u16.to_le_bytes());
+    sub.extend_from_slice(&0u64.to_le_bytes());
+    sub.extend_from_slice(&0u64.to_le_bytes());
+    sub.push(1u8);
+    sub.extend_from_slice(&[0u8; 32]);
+    sub.extend_from_slice(&0u128.to_le_bytes());
+    sub.extend_from_slice(&0u128.to_le_bytes());
+    let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 25, t_ms, 0, sub).await.status else { panic!() };
+    let pid = decode_u64(&out);
+    for (j, v) in voters[..3].iter().enumerate() {
+        let mut vp = fip4_selector("castVote(u64,u8)").to_vec();
+        vp.extend_from_slice(&pid.to_le_bytes());
+        vp.push(1u8);
+        assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, *v, 26 + j as u64, t_ms + 1_000, 0, vp).await.status.is_success());
+    }
+    let mut qp = fip4_selector("queueProposal(u64)").to_vec();
+    qp.extend_from_slice(&pid.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 29, t_ms + 3 * DAY_MS, 0, qp).await.status.is_success());
+    let mut fin = fip4_selector("finalizeAndAward(u64)").to_vec();
+    fin.extend_from_slice(&pid.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 30, t_ms + 7 * DAY_MS, 0, fin).await.status.is_success());
+
+    let t_rev = t_ms + 8 * DAY_MS;
+    let mut app_ms = fip4_selector("approveMilestone(u64)").to_vec();
+    app_ms.extend_from_slice(&pid.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 31, t_rev, 0, app_ms.clone()).await.status.is_success());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[1], 32, t_rev, 0, app_ms.clone()).await.status.is_success());
+
+    // Challenge #1 by voters[2] succeeds (reset #1, ep = 1)
+    let mut ch_ms = fip4_selector("challengeMilestone(u64)").to_vec();
+    ch_ms.extend_from_slice(&pid.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[2], 33, t_rev + DAY_MS, 0, ch_ms.clone()).await.status.is_success());
+
+    // Reviewers re-approve once
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 34, t_rev + 2 * DAY_MS, 0, app_ms.clone()).await.status.is_success());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[1], 35, t_rev + 2 * DAY_MS, 0, app_ms.clone()).await.status.is_success());
+
+    // Same challenger voters[2] CANNOT infinitely reset -> REVERTS!
+    assert!(
+        !vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[2], 36, t_rev + 3 * DAY_MS, 0, ch_ms.clone()).await.status.is_success(),
+        "DAO-003: same challenger MUST NOT reset milestone window a second time"
+    );
+
+    // Distinct challenger voters[3] challenges -> escalates to binding DAO governance vote (disputeId = proposalCount)!
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[3], 37, t_rev + 3 * DAY_MS, 0, ch_ms.clone()).await.status.is_success());
+    let VmStatus::Success(pc_out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 37, t_rev + 3 * DAY_MS, 0, fip4_selector("proposalCount()").to_vec()).await.status else { panic!() };
+    let dispute_id = decode_u64(&pc_out);
+    assert_eq!(dispute_id, pid + 1, "second challenge must escalate to a DAO dispute proposal");
+
+    // While disputed (ep == 2), neither approveMilestone nor challengeMilestone can proceed!
+    assert!(!vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 38, t_rev + 4 * DAY_MS, 0, app_ms).await.status.is_success());
+    assert!(!vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[4], 38, t_rev + 4 * DAY_MS, 0, ch_ms).await.status.is_success());
+
+    // DAO votes YES on dispute_id -> queues -> finalizes -> milestone 1 approved & Alice claims 10,000 FORT!
+    let t_disp = t_rev + 3 * DAY_MS + 1_000;
+    for (j, v) in voters[..3].iter().enumerate() {
+        let mut vp = fip4_selector("castVote(u64,u8)").to_vec();
+        vp.extend_from_slice(&dispute_id.to_le_bytes());
+        vp.push(1u8);
+        assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, *v, 39 + j as u64, t_disp, 0, vp).await.status.is_success());
+    }
+    let mut qp = fip4_selector("queueProposal(u64)").to_vec();
+    qp.extend_from_slice(&dispute_id.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 42, t_disp + 3 * DAY_MS, 0, qp).await.status.is_success());
+    let mut fd = fip4_selector("finalizeAndAward(u64)").to_vec();
+    fd.extend_from_slice(&dispute_id.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 43, t_disp + 7 * DAY_MS, 0, fd).await.status.is_success());
+
+    let mut clm = fip4_selector("claimGrantVested(u64)").to_vec();
+    clm.extend_from_slice(&pid.to_le_bytes());
+    let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 44, t_disp + 7 * DAY_MS + 1_000, 0, clm).await.status else {
+        panic!("Alice claim after DAO dispute affirmation failed");
+    };
+    assert_eq!(decode_u128(&out), 10_000 * FORT);
 }

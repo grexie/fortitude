@@ -1,9 +1,22 @@
 #!/usr/bin/env bash
-# Reproducible local & CI security/protocol gate for Fortitude v0.8.7
-# (Copy scripts/ci-workflow.yml to .github/workflows/ci.yml with a workflow-scoped token to enable in GitHub Actions.)
+# Reproducible local & CI security/protocol gate for Fortitude v0.8.9
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
+
+echo "==> 0/5 Release metadata & pinned public grexie/solid revision gate (NETWORK-003)"
+python3 -c '
+import json, re
+rel = json.load(open("release.json"))
+cargo = open("Cargo.toml").read()
+m = re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", cargo)
+assert m and m.group(1) == rel["version"], f"Cargo.toml {m and m.group(1)} != release.json {rel[\"version\"]}"
+pin = rel.get("solid_wasm_revision", "")
+assert len(pin) == 40, f"invalid solid_wasm_revision: {pin!r}"
+assert f"solid-core = {{ git = \"https://github.com/grexie/solid.git\", rev = \"{pin}\" }}" in cargo
+assert f"solid-pkg = {{ git = \"https://github.com/grexie/solid.git\", rev = \"{pin}\" }}" in cargo
+print("release.json + public grexie/solid pin OK:", rel["version"], pin)
+'
 
 echo "==> 1/5 Python deploy & chaos benchmark integrity gates"
 python3 -m unittest deploy/test_deploy_security.py

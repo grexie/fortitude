@@ -391,11 +391,12 @@ export function computeVestedAt(s: GrantVestingSchedule, timestampMs: number): b
     }
   }
 
-  let msCap = s.totalAmount;
-  if (s.milestoneCount > 1) {
-    const msUnlocked = (s.totalAmount * BigInt(s.approvedMilestones)) / BigInt(s.milestoneCount);
-    msCap = msUnlocked > upfront ? msUnlocked : upfront;
-  }
+  // DAO-003: ALL grants including 1-milestone grants require milestone approval beyond upfront!
+  const msUnlocked =
+    s.milestoneCount > 0
+      ? (s.totalAmount * BigInt(s.approvedMilestones)) / BigInt(s.milestoneCount)
+      : 0n;
+  const msCap = msUnlocked > upfront ? msUnlocked : upfront;
 
   return timeVested < msCap ? timeVested : msCap;
 }

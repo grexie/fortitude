@@ -1104,6 +1104,47 @@ fn collect_block_logs(block: &Block, filter: &LogFilter) -> Vec<DecodedLog> {
     out
 }
 
+/// Collects both transaction receipt events AND Phase 0 `FIP-117` deferred execution events
+/// persisted for `block.header.height` (`CONSENSUS-011`).
+fn collect_block_and_deferred_logs(
+    node: &FortNode,
+    block: &Block,
+    filter: &LogFilter,
+) -> Vec<DecodedLog> {
+    let mut out = collect_block_logs(block, filter);
+    let deferred = node
+        .provider()
+        .get_deferred_receipts_for_height(block.header.height)
+        .unwrap_or_default();
+    if deferred.is_empty() {
+        return out;
+    }
+    let block_hash = hex::encode(block.header.block_hash());
+    let base_tx_idx = block.receipts.len() as u32;
+    let mut log_index: u32 = block.receipts.iter().map(|r| r.events.len() as u32).sum();
+    for (d_idx, dr) in deferred.iter().enumerate() {
+        let defer_tx_hash = hex::encode(dr.defer_id);
+        let tx_idx = base_tx_idx.saturating_add(d_idx as u32);
+        for ev in &dr.events {
+            let decoded = decode_receipt_event(
+                block.header.height,
+                &block_hash,
+                block.header.timestamp_ms,
+                &defer_tx_hash,
+                tx_idx,
+                log_index,
+                Some(ev.contract),
+                &ev.data,
+            );
+            log_index = log_index.saturating_add(1);
+            if filter.matches(Some(ev.contract), &decoded) {
+                out.push(decoded);
+            }
+        }
+    }
+    out
+}
+
 fn build_status_value(node: &FortNode) -> Result<Value, String> {
     let next_params = node.active_protocol_params(node.latest_height() + 1);
     let roots = node.state_roots().map_err(|e| e.to_string())?;
@@ -1147,7 +1188,7 @@ fn build_status_value(node: &FortNode) -> Result<Value, String> {
     .map(|a| a.to_bech32m());
     serde_json::to_value(StatusResponse {
         version: env!("CARGO_PKG_VERSION"),
-        min_sdk_version: "0.8.3",
+        min_sdk_version: "0.8.7",
         shielded_digest_version: if next_params.allow_fip115_mode_b { 3 } else { 2 },
         chain_id: node.chain_id(),
         genesis_hash: hex::encode(node.genesis_hash()),
@@ -2192,8 +2233,12 @@ fn serialize_block_capped_bytes(
     Ok(w.into_vec())
 }
 
-/// Rejects unsupported query parameters (such as `?height=...`) on tip-only endpoints with HTTP 400 (`Grok STORAGE-002`).
-fn reject_unsupported_tip_query(endpoint: &str, query: &str) -> Option<Response<Full<Bytes>>> {
+/// Rejects unknown/unsupported query parameters for ANY REST route with HTTP 400 (`Grok STORAGE-002`).
+fn validate_allowed_query_params(
+    endpoint: &str,
+    query: &str,
+    allowed: &[&str],
+) -> Option<Response<Full<Bytes>>> {
     if query.is_empty() {
         return None;
     }
@@ -2202,11 +2247,15 @@ fn reject_unsupported_tip_query(endpoint: &str, query: &str) -> Option<Response<
             continue;
         }
         let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
-        if key == "api_key" {
+        if allowed.contains(&key) {
             continue;
         }
-        let msg = if key == "height" || key == "block" || key == "block_height" {
-            format!("historical `{key}` queries are not supported on {endpoint}; omit ?{key} to query current tip")
+        let msg = if allowed.is_empty()
+            && (key == "height" || key == "block" || key == "block_height" || key == "block_number")
+        {
+            format!(
+                "historical `{key}` queries are not supported on {endpoint}; omit ?{key} to query current tip"
+            )
         } else {
             format!("unsupported query parameter `{key}` on {endpoint}")
         };
@@ -2216,6 +2265,72 @@ fn reject_unsupported_tip_query(endpoint: &str, query: &str) -> Option<Response<
         ));
     }
     None
+}
+
+/// Returns the exact allowlist of query parameters permitted for `(method, path)` (`Grok STORAGE-002`).
+fn allowed_query_params_for_route(method: &Method, path: &str) -> Option<&'static [&'static str]> {
+    if *method == Method::POST {
+        if path == "/call" {
+            return Some(&["height", "block", "block_number"]);
+        }
+        return Some(&[]);
+    }
+    if *method != Method::GET {
+        return None;
+    }
+    if path == "/deferred" {
+        Some(&["contract", "limit"])
+    } else if path == "/finality/list" {
+        Some(&["after", "after_height", "limit"])
+    } else if path == "/blocks" {
+        Some(&["from", "to", "limit", "witnesses"])
+    } else if path == "/storage/sectors"
+        || path == "/archive/segments"
+        || path == "/prover/status"
+    {
+        Some(&["offset", "limit"])
+    } else if path.starts_with("/block/hash/") || path.starts_with("/tx/") {
+        Some(&["witnesses"])
+    } else if path.starts_with("/block/") && path.ends_with("/receipts") {
+        Some(&[])
+    } else if path.starts_with("/block/") {
+        Some(&["witnesses", "header_only"])
+    } else if path == "/logs" {
+        Some(&[
+            "from_block",
+            "fromBlock",
+            "to_block",
+            "toBlock",
+            "block_hash",
+            "blockHash",
+            "address",
+            "event",
+            "event_name",
+            "topic0",
+            "limit",
+        ])
+    } else if path.starts_with("/account/")
+        || path.starts_with("/code/")
+        || path.starts_with("/custody/")
+        || (path.starts_with("/storage/")
+            && path != "/storage/status"
+            && path != "/storage/sectors")
+    {
+        Some(&["height", "block", "block_number"])
+    } else if path.starts_with("/notes/epoch/") {
+        Some(&["from", "limit"])
+    } else if path == "/notes" {
+        Some(&["from", "cursor", "limit", "compact", "envelope"])
+    } else if path == "/ws" {
+        Some(&["api_key", "mode"])
+    } else {
+        Some(&[])
+    }
+}
+
+/// Rejects unsupported query parameters (such as `?height=...`) on tip-only endpoints with HTTP 400 (`Grok STORAGE-002`).
+fn reject_unsupported_tip_query(endpoint: &str, query: &str) -> Option<Response<Full<Bytes>>> {
+    validate_allowed_query_params(endpoint, query, &[])
 }
 
 fn finality_cert_to_rpc_json(cert: crate::FinalityCertificate) -> Value {
@@ -2354,14 +2469,21 @@ fn parse_optional_block_height(v: Option<&Value>, latest: u64) -> Result<Option<
 }
 
 fn parse_query_height(query: &str, latest: u64) -> Result<Option<u64>, String> {
+    let mut found: Option<u64> = None;
     for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == "height" || k == "block" || k == "block_number" {
-                return parse_optional_block_height(Some(&Value::String(v.to_string())), latest);
-            }
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = pair.split_once('=') else {
+            return Err(format!("unsupported query parameter `{pair}`"));
+        };
+        if k == "height" || k == "block" || k == "block_number" {
+            found = parse_optional_block_height(Some(&Value::String(v.to_string())), latest)?;
+        } else {
+            return Err(format!("unsupported query parameter `{k}`"));
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 fn build_code_info_value_at(
@@ -2785,7 +2907,7 @@ fn query_logs_range(
         let Some(blk) = node.get_block(h) else {
             continue;
         };
-        for log in collect_block_logs(&blk, filter) {
+        for log in collect_block_and_deferred_logs(node, &blk, filter) {
             if results.len() >= max_logs {
                 truncated = true;
                 break;
@@ -3043,6 +3165,9 @@ async fn handle_request(
     }
 
     if method == Method::GET && path == "/readyz" {
+        if let Some(resp) = reject_unsupported_tip_query("/readyz", &query) {
+            return resp;
+        }
         return match node.ready_head() {
             Some(head) => json_response(
                 StatusCode::OK,
@@ -3104,6 +3229,21 @@ async fn handle_request(
             &tier,
             burst_limit,
         );
+    }
+
+    // Grok STORAGE-002: Enforce strict per-route query parameter allowlists across ALL routes
+    // (after tier/rate-limit accounting so bad-query floods stay metered and headers stay consistent).
+    if !query.is_empty() {
+        let allowed = if is_ws {
+            Some(&["api_key", "mode"][..])
+        } else {
+            allowed_query_params_for_route(&method, &path)
+        };
+        if let Some(allowed) = allowed {
+            if let Some(resp) = validate_allowed_query_params(&path, &query, allowed) {
+                return attach_tier_headers(resp, &tier, burst_limit);
+            }
+        }
     }
 
     if policy.require_quorum_readiness && !node.rpc_ready() {
@@ -3281,24 +3421,52 @@ async fn handle_http_route(
         };
         let node_c = node.clone();
         return match run_blocking_rpc(&policy, move || {
-            let Some(e) = node_c
+            if let Some(e) = node_c
                 .provider()
                 .get_deferred_by_id(&defer_id)
                 .map_err(|e| (-32000, e.to_string()))?
-            else {
-                return Ok(None);
-            };
-            Ok(Some(json!({
-                "defer_id": hex::encode(e.defer_id),
-                "target_slot": e.target_slot,
-                "seq": e.seq,
-                "scheduled_timestamp_ms": e.scheduled_timestamp_ms,
-                "effective_contract": e.effective_contract.to_bech32m(),
-                "has_guard": e.guard_opcode.is_some(),
-                "gas_limit": e.gas_limit,
-                "prepaid_fort": e.prepaid_fort.to_string(),
-                "scheduled_height": e.scheduled_height,
-            })))
+            {
+                return Ok(Some(json!({
+                    "status": "pending",
+                    "defer_id": hex::encode(e.defer_id),
+                    "target_slot": e.target_slot,
+                    "seq": e.seq,
+                    "scheduled_timestamp_ms": e.scheduled_timestamp_ms,
+                    "effective_contract": e.effective_contract.to_bech32m(),
+                    "has_guard": e.guard_opcode.is_some(),
+                    "gas_limit": e.gas_limit,
+                    "prepaid_fort": e.prepaid_fort.to_string(),
+                    "scheduled_height": e.scheduled_height,
+                })));
+            }
+            if let Some((exec_h, r)) = node_c
+                .provider()
+                .get_deferred_receipt_by_id(&defer_id)
+                .map_err(|e| (-32000, e.to_string()))?
+            {
+                return Ok(Some(json!({
+                    "status": "executed",
+                    "executed_height": exec_h,
+                    "defer_id": hex::encode(r.defer_id),
+                    "target_slot": r.target_slot,
+                    "seq": r.seq,
+                    "effective_contract": r.effective_contract.to_bech32m(),
+                    "guard_executed": r.guard_executed,
+                    "guard_passed": r.guard_passed,
+                    "body_executed": r.body_executed,
+                    "body_succeeded": r.body_succeeded,
+                    "revert_reason": r.revert_reason,
+                    "fuel_consumed": r.fuel_consumed,
+                    "fee_burned": r.fee_burned.to_string(),
+                    "unused_credited_custody": r.unused_credited_custody.to_string(),
+                    "events": r.events.iter().map(|ev| json!({
+                        "contract": ev.contract.to_bech32m(),
+                        "topic": ev.topic,
+                        "data": format!("0x{}", hex::encode(&ev.data)),
+                    })).collect::<Vec<_>>(),
+                })));
+            }
+            Ok(None)
         })
         .await
         {
@@ -3902,11 +4070,12 @@ async fn handle_http_route(
         };
     }
 
-    // Batch block range fetch: `GET /blocks?from=<h>&to=<h>&witnesses=false`
+    // Batch block range fetch: `GET /blocks?from=<h>&to=<h>&limit=<n>&witnesses=false`
     if method == Method::GET && path == "/blocks" {
         let mut from = 1u64;
         let mut from_unfinalized_empty = false;
         let mut to_opt: Option<u64> = None;
+        let mut limit_opt: Option<usize> = None;
         // Default to `include_witnesses = false` to avoid unbounded STARK witness amplification (`[RPC-02]`).
         let mut include_witnesses = false;
         let req_quorum = policy.require_quorum_readiness;
@@ -3930,6 +4099,16 @@ async fn handle_http_route(
                         Ok(h) => to_opt = Some(h),
                         Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": e })),
                     }
+                } else if k == "limit" {
+                    match v.parse::<usize>() {
+                        Ok(n) if n > 0 => limit_opt = Some(n),
+                        _ => {
+                            return json_response(
+                                StatusCode::BAD_REQUEST,
+                                json!({ "error": format!("invalid limit parameter: {v}") }),
+                            );
+                        }
+                    }
                 } else if k == "witnesses" {
                     include_witnesses = v == "true" || v == "1";
                 }
@@ -3942,8 +4121,9 @@ async fn handle_http_route(
             );
         }
         let tip = effective_tip_height(&node, req_quorum);
+        let default_span = limit_opt.unwrap_or(20).saturating_sub(1) as u64;
         let to = to_opt
-            .unwrap_or_else(|| from.saturating_add(19))
+            .unwrap_or_else(|| from.saturating_add(default_span))
             .min(tip);
         if to < from {
             return json_response(
@@ -4080,7 +4260,11 @@ async fn handle_http_route(
         return match run_blocking_rpc(&policy, move || {
             Ok(get_visible_block(&node_c, req_quorum, height).map(|blk| {
                 let block_hash = hex::encode(blk.header.block_hash());
-                let logs = collect_block_logs(&blk, &LogFilter::default());
+                let logs = collect_block_and_deferred_logs(&node_c, &blk, &LogFilter::default());
+                let deferred_receipts = node_c
+                    .provider()
+                    .get_deferred_receipts_for_height(blk.header.height)
+                    .unwrap_or_default();
                 json!({
                     "block_height": blk.header.height,
                     "block_hash": block_hash,
@@ -4088,6 +4272,7 @@ async fn handle_http_route(
                     "finalized": blk.header.height <= node_c.finalized_height(),
                     "count": blk.receipts.len(),
                     "receipts": blk.receipts,
+                    "deferred_receipts": deferred_receipts,
                     "decoded_logs": logs,
                 })
             }))
@@ -4283,7 +4468,7 @@ async fn handle_http_route(
                         json!({ "error": "block not found" }),
                     ));
                 };
-                let mut logs = collect_block_logs(&blk, &filter);
+                let mut logs = collect_block_and_deferred_logs(&node_c, &blk, &filter);
                 let truncated = logs.len() > limit;
                 logs.truncate(limit);
                 Ok((
@@ -6401,7 +6586,7 @@ async fn dispatch_json_rpc(
                     let Some(blk) = get_visible_block_by_hash(&node_c, req_quorum, &bh) else {
                         return Err((-32000, "block not found".to_string()));
                     };
-                    let mut logs = collect_block_logs(&blk, &filter);
+                    let mut logs = collect_block_and_deferred_logs(&node_c, &blk, &filter);
                     logs.truncate(limit);
                     serde_json::to_value(logs).map_err(|e| (-32000, e.to_string()))
                 })

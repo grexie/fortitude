@@ -1,12 +1,12 @@
 {
-  "version": "0.8.7",
+  "version": "0.8.9",
   "active_network": {
     "chain_id": 4314,
     "genesis_hash": "79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd",
     "network_name": "Maranaia",
     "network_slug": "testnet-maranaia",
-    "active_protocol_version": 14,
-    "protocol_version": 14,
+    "active_protocol_version": 16,
+    "protocol_version": 16,
     "consensus_mode": "bft",
     "validator_count": 4,
     "quorum_threshold": 3,
@@ -43,8 +43,8 @@
     "fip114_l2_max_proof_bytes": 262144,
     "fip114_l2_verify_per_weight_fuel": 15000,
     "fip114_l2_vk_cache_cap": 64,
-    "proof_network_target_protocol_version": 14,
-    "archive_prefix": "testnet-maranaia-v087-r2",
+    "proof_network_target_protocol_version": 16,
+    "archive_prefix": "testnet-maranaia",
     "live_tfrc20": {
       "address": "fort1t3quaxxvfrmlk9rtvftddn7wv7khzfsdntv76tq7wnvpz77vhdpq2cy7kj",
       "interface_id": "0xb03c3088",
@@ -119,7 +119,7 @@
       "clone_block_height": 84,
       "clone_tx": "b82d6e80d4d365efb152f0d006a51dcf1c825af0665f7ad0bffd63a03a963897"
     },
-    "note": "Live Maranaia Testnet (Chain 4314) v0.8.7 deployment (Protocol V14 Chained HotStuff BFT, handoff FORT-4314-v0.8.7-R1). Hardens FRI security parameters (83-98 bits proven Johnson LDR / 98-116 bits conjectured under p3-security: q=20, query_pow=20, commit_pow=12, standalone batch_pow=18/ood_pow=12, outer q=28/commit_pow=12/batch_pow=18/ood_pow=12/lookup_pow=12), raises fip114_l2_max_proof_bytes to 262144, introduces FTL2ST02/FTL2PF02 automatic (chain_id, this.address) domain binding, upgrades FIP-106 PoRep to 11-layer Stacked DRG + Feistel Expander KoalaSdrSealAir (FTSEAL03, >=176 samples), adds host-backed TxOverlay-checkpointed tload/tstore, hedged FIPS 204/205 signing, all 11 SystemTxAction epoch transitions, FORT103F PoP / FORT103R reclamation & Mode B0 creator init, and updated standard interface IDs (IFRC134Settlement_v2 0xb198c790, IFRC4634_v2 0xd01e70db, IFRC2634ScopedPermit 0x797eaa0c, IFRC2634Revocable 0x32342f83). v0.9.0 is reserved for independent external security audits, remediations, and Chain 4134 dress rehearsal ahead of v1.0.0 Mainnet Genesis.",
+    "note": "Live Maranaia Testnet (Chain 4314) v0.8.9 deployment (Protocol V16 Chained HotStuff BFT, handoff FORT-4314-v0.8.9-R1). Enforces hardened FRI security parameters (>=80 bits proven Johnson LDR / 96-98 bits conjectured single-leaf; >=72 bits proven / >=86 bits conjectured 1024-leaf batch floor under p3-security: q=20, query_pow=20, commit_pow=12, standalone batch_pow=18/ood_pow=12 >=95b proven / >=112b conjectured, outer q=28/commit_pow=12/batch_pow=18/ood_pow=12/lookup_pow=12), fip114_l2_max_proof_bytes=262144, FTL2ST02/FTL2PF02 automatic (chain_id, this.address) domain binding, 11-layer Stacked DRG + Feistel Expander KoalaSdrSealAir (FTSEAL03, >=176 samples), host-backed TxOverlay-checkpointed tload/tstore, hedged FIPS 204/205 signing, all 11 SystemTxAction epoch transitions, 5-pool 40M DAO v2 monetary policy (15M/6M/7M/2M DAO + 10M Grexie) with transparent FORT101V DAO vesting auto-claim, FORT103F PoP / FORT103R reclamation & Mode B0 creator init, FIP-117 Native Deferred Execution (V15 + V16 inline gasLimit cap, 60-slot overflow spill, non-refundable horizon/occupancy surcharges, sponsored/nested-defer restrictions & deferred receipts/logs), mandatory fort:bft:vote:v3: and genesis-bound DoubleProposal/SystemTx, and updated standard interface IDs (IFRC134Settlement_v2 0xb198c790, IFRC4634_v2 0xd01e70db, IFRC2634ScopedPermit 0x797eaa0c, IFRC2634Revocable 0x32342f83). v0.9.0 is reserved for independent external security audits, remediations, and Chain 4134 dress rehearsal ahead of v1.0.0 Mainnet Genesis.",
     "koala_storage_seal_verifier_id": "7740045cec27204712e4de9dabcf8c8e7c81aa9811d1faabe00aee9bfec30b9b",
     "koala_sdr_seal_verifier_id": "c7db61b1753c3855f345bde15ddd5865a14d8ebec64d4292629e704386d8c2ce",
     "live_grants_dao": {

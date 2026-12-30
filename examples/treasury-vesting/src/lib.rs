@@ -5,7 +5,7 @@
 //! - Role `0` (`grexie_treasury`, 10M FORT, 10-year linear): 1225 bytes
 //!   `role(1) || genesis_ms(8) || spend_pk(32) || viewing_ek(1184)`
 //!   -> releases via `context::emit_shielded_output(..., b"FIP-101")`.
-//! - Roles `1..=4` (Fortitude Grants DAO pools: 15M / 5M / 5M / 5M FORT, 20-year linear): 42 bytes
+//! - Roles `1..=4` (Fortitude Grants DAO pools: 15M / 6M / 7M / 2M FORT, 20-year linear): 42 bytes
 //!   `role(1) || genesis_ms(8) || dao_contract(32) || pool_id(1)`
 //!   -> releases atomically via `context::call_contract(dao_contract, fundPool(pool_id), due)`.
 #![no_std]

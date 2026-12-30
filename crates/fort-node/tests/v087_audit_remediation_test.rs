@@ -91,10 +91,10 @@ fn consensus_001_waterfill_10pct_cap_and_weighted_f_plus_1() {
 fn consensus_002_and_003_multi_round_unlock_and_per_height_locks() {
     let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
     let roster = vec![kp.address()];
-    let node = make_v14_node(431490, kp, roster);
+    let node = make_v14_node(431490, kp.clone(), roster);
 
     // CONSENSUS-002: Emitting a Commit vote in round 0 MUST NOT burn a height-only checkpoint watermark,
-    // so a legitimate higher-round unlock on a different block hash succeeds!
+    // so a legitimate higher-round unlock on a different block hash succeeds when backed by a verified QC!
     let h1_r0 = [0x11u8; 32];
     let h1_r1 = [0x22u8; 32];
     let lock_h1_r0 = BftLockState {
@@ -116,8 +116,8 @@ fn consensus_002_and_003_multi_round_unlock_and_per_height_locks() {
             .is_err(),
         "same (height, round) double-commit must fail closed"
     );
-    // Higher round (round 1) unlock with new lock MUST succeed (no false CONSENSUS-002 stall!)
-    let lock_h1_r1 = BftLockState {
+    // CONSENSUS-009: Replacing durable lock without verified higher-round Prepare/PreCommit QC MUST fail closed!
+    let lock_h1_r1_unproven = BftLockState {
         height: 1,
         highest_round: 1,
         locked_round: Some(1),
@@ -125,6 +125,39 @@ fn consensus_002_and_003_multi_round_unlock_and_per_height_locks() {
         valid_round: Some(1),
         valid_block_hash: Some(h1_r1),
         high_qc_json: None,
+        locked_block_json: None,
+        last_tc_json: None,
+    };
+    assert!(
+        node.record_bft_commit_vote_with_lock(1, 1, h1_r1, &lock_h1_r1_unproven)
+            .is_err(),
+        "CONSENSUS-009: replacing durable lock without verified higher-round high_qc_json must fail closed"
+    );
+    // Higher round (round 1) unlock WITH verified higher-round Prepare QC MUST succeed (no false CONSENSUS-002 stall!)
+    let unlock_vote = fort_node::bft::BftVote::sign(
+        431490,
+        default_genesis_hash(431490),
+        fort_node::upgrade::PROTOCOL_VERSION_V14_083,
+        1,
+        1,
+        BftVoteType::Prepare,
+        h1_r1,
+        0,
+        fort_state::StateRoots::default(),
+        [0x23u8; 32],
+        None,
+        &kp,
+    )
+    .unwrap();
+    let unlock_qc = fort_node::bft::QuorumCertificate::from_votes(&[unlock_vote]).unwrap();
+    let lock_h1_r1 = BftLockState {
+        height: 1,
+        highest_round: 1,
+        locked_round: Some(1),
+        locked_block_hash: Some(h1_r1),
+        valid_round: Some(1),
+        valid_block_hash: Some(h1_r1),
+        high_qc_json: Some(serde_json::to_string(&unlock_qc).unwrap()),
         locked_block_json: None,
         last_tc_json: None,
     };
@@ -589,6 +622,7 @@ async fn monetary_001_002_003_004_006_system_tx_pro_rata_post_escrow_and_mainnet
             sender: rogue_kp.address(),
             epoch: 1,
             seq: 1,
+            genesis_hash: None,
             action: SystemTxAction::BeaconCommit {
                 epoch: 1,
                 commitment: [0xAB; 32],

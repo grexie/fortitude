@@ -1726,11 +1726,23 @@ async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[S
     }
 }
 
+/// Returns `true` for canonical public Fortitude networks (`4134` Mainnet, `4314` Maranaia, `4080` legacy testnet)
+/// where unpinned single-signer sync/bootstrap is strictly forbidden (`Grok STORAGE-004`).
+pub const fn is_canonical_network(chain_id: u64) -> bool {
+    matches!(chain_id, 4134 | 4314 | 4080)
+}
+
 /// A follower may follow one configured producer for state transfer. That
 /// permission does not turn the producer's vote into a finality certificate.
 pub fn record_sync_certificate(node: &FortNode, cert: FinalityCertificate) -> Result<()> {
-    // [C-C1 / A-H04] Always verify quorum when a pinned roster exists (including N=1 where min_q == 1),
-    // using active non-excluded committee for V10+ BFT heights!
+    // [C-C1 / A-H04 / Grok STORAGE-004] On canonical networks, NEVER accept a sync certificate
+    // without a pinned validator roster and strict BFT quorum!
+    if is_canonical_network(node.chain_id()) && node.trusted_validators().is_empty() {
+        bail!(
+            "STORAGE-004: refusing sync certificate on canonical chain {} without pinned trusted_validators roster",
+            node.chain_id()
+        );
+    }
     if !node.trusted_validators().is_empty() {
         let min_q = node.quorum_threshold_for_height(cert.height).max(1);
         let roster: Vec<Address> = if node
@@ -1861,8 +1873,26 @@ pub async fn bootstrap_from_quorum_with_archive(
     if peer_urls.is_empty() || min_quorum == 0 {
         bail!("bootstrap_from_quorum requires at least 1 peer URL and min_quorum >= 1");
     }
-    let trusted_set: Option<HashSet<Address>> = trusted_validators
+    // Grok STORAGE-004: Close unpinned single-signer HTTP `--bootstrap-peers` bypass on canonical
+    // networks (`4134`, `4314`, `4080`) — require a non-empty pinned roster AND strict BFT quorum!
+    let effective_trusted: Option<&[Address]> = trusted_validators
         .filter(|vs| !vs.is_empty())
+        .or_else(|| {
+            let tv = node.trusted_validators();
+            if tv.is_empty() { None } else { Some(tv) }
+        });
+    let effective_min_quorum = if is_canonical_network(node.chain_id()) {
+        let roster = effective_trusted.ok_or_else(|| {
+            anyhow!(
+                "STORAGE-004: HTTP bootstrap on canonical chain {} requires a pinned --trusted-validators roster",
+                node.chain_id()
+            )
+        })?;
+        min_quorum.max(crate::strict_bft_quorum(roster.len()))
+    } else {
+        min_quorum
+    };
+    let trusted_set: Option<HashSet<Address>> = effective_trusted
         .map(|vs| vs.iter().copied().collect());
 
     // Fetch checkpoints concurrently with bounded timeouts (`[P1-13]`).
@@ -1917,11 +1947,11 @@ pub async fn bootstrap_from_quorum_with_archive(
 
     let winner = tallies
         .into_iter()
-        .filter(|(_, (validators, _))| validators.len() >= min_quorum)
+        .filter(|(_, (validators, _))| validators.len() >= effective_min_quorum)
         .max_by_key(|((height, _, _, _), _)| *height)
         .ok_or_else(|| {
             anyhow!(
-                "no consensus checkpoint reached quorum ({min_quorum} agreeing trusted validators) across {} peers",
+                "no consensus checkpoint reached quorum ({effective_min_quorum} agreeing trusted validators) across {} peers",
                 peer_urls.len()
             )
         })?;
@@ -1941,8 +1971,8 @@ pub async fn bootstrap_from_quorum_with_archive(
     if !cert.verify(
         node.chain_id(),
         node.genesis_hash(),
-        trusted_validators,
-        min_quorum,
+        effective_trusted,
+        effective_min_quorum,
     ) {
         bail!("constructed finality certificate failed independent verification");
     }

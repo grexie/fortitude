@@ -6,8 +6,8 @@ use crate::custody::{
 use crate::deferred::{
     compute_deferred_commitment, compute_deferred_commitment_from_trie, deferred_leaf_key,
     fold_deferred_into_state_root, validate_deferred_snapshot_invariants_arc, DeferredExecution,
-    MAX_DEFERRED_GAS_PER_SLOT, MAX_DEFERRED_PER_SLOT, MAX_PENDING_DEFERRED_PER_CONTRACT,
-    MAX_TOTAL_PENDING_DEFERRED,
+    DeferredExecutionReceipt, MAX_DEFERRED_GAS_PER_SLOT, MAX_DEFERRED_PER_SLOT,
+    MAX_PENDING_DEFERRED_PER_CONTRACT, MAX_TOTAL_PENDING_DEFERRED,
 };
 use crate::trie::{
     compute_unified_state_root, smt_key_hash, smt_value_hash, Account, NoteCommitmentTree,
@@ -23,8 +23,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock};
 
-/// Rolling retention window for historical `note_root` anchors (`[L-03]` bounded state memory).
-pub const MAX_RETAINED_NOTE_ROOTS: usize = 1024;
+/// Rolling retention window for historical `note_root` anchors (`[L-03]`, `Grok STORAGE-001` raised 1024 -> 8192).
+pub const MAX_RETAINED_NOTE_ROOTS: usize = 8192;
 /// Default depth-20 shielded note-tree leaf capacity before deterministic automatic epoch rollover (`[A07]`).
 pub const DEFAULT_NOTE_TREE_EPOCH_CAPACITY: u64 = 1u64 << 20;
 /// Protocol version at which `BlockHeader.state_root` commits `chain_meta_root` in addition to
@@ -531,7 +531,93 @@ pub struct BftLockState {
     pub last_tc_json: Option<String>,
 }
 
-/// Validates monotonic BFT lock-state transitions at the storage layer (`[A-C02]`).
+/// Verifies that `next.high_qc_json` carries structural justifying Prepare/PreCommit QC evidence
+/// for replacing a previously persisted lock `(prev_lr, prev_bh)` with `(next_lr, next_bh)` (`CONSENSUS-009`).
+/// Full cryptographic ML-DSA quorum verification is additionally enforced in `FortNode::save_bft_lock_state_for_height`
+/// and `FortNode::record_bft_commit_vote_with_lock`.
+fn validate_high_qc_justifies_lock_replacement(
+    prev_lr: u32,
+    next: &BftLockState,
+    next_lr: u32,
+    next_bh: [u8; 32],
+) -> Result<()> {
+    ensure!(
+        next_lr > prev_lr,
+        "CONSENSUS-009: cannot replace locked_block_hash at height {} without strictly higher round ({next_lr} <= {prev_lr})",
+        next.height
+    );
+    let qc_json = next.high_qc_json.as_deref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "CONSENSUS-009: replacing locked_block_hash at height {} (round {prev_lr} -> {next_lr}) requires justifying higher-round high_qc_json",
+            next.height
+        )
+    })?;
+    let val: serde_json::Value = serde_json::from_str(qc_json).map_err(|e| {
+        anyhow::anyhow!(
+            "CONSENSUS-009: invalid justifying high_qc_json at height {}: {e}",
+            next.height
+        )
+    })?;
+    let qc_height = val.get("height").and_then(|v| v.as_u64()).ok_or_else(|| {
+        anyhow::anyhow!("CONSENSUS-009: justifying QC missing height")
+    })?;
+    let qc_round = val
+        .get("round")
+        .and_then(|v| v.as_u64())
+        .and_then(|r| u32::try_from(r).ok())
+        .ok_or_else(|| anyhow::anyhow!("CONSENSUS-009: justifying QC missing round"))?;
+    let qc_vote_type = val.get("vote_type").and_then(|v| v.as_str()).unwrap_or("");
+    let qc_bh = match val.get("block_hash") {
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.strip_prefix("0x").unwrap_or(s);
+            let bytes = hex::decode(trimmed)
+                .map_err(|_| anyhow::anyhow!("CONSENSUS-009: invalid justifying QC block_hash hex"))?;
+            <[u8; 32]>::try_from(bytes.as_slice())
+                .map_err(|_| anyhow::anyhow!("CONSENSUS-009: justifying QC block_hash must be 32 bytes"))?
+        }
+        Some(serde_json::Value::Array(arr)) if arr.len() == 32 => {
+            let mut out = [0u8; 32];
+            for (i, elem) in arr.iter().enumerate() {
+                out[i] = u8::try_from(
+                    elem.as_u64()
+                        .ok_or_else(|| anyhow::anyhow!("CONSENSUS-009: invalid justifying QC block_hash byte"))?,
+                )
+                .map_err(|_| anyhow::anyhow!("CONSENSUS-009: justifying QC block_hash byte out of range"))?;
+            }
+            out
+        }
+        _ => bail!("CONSENSUS-009: justifying QC missing block_hash"),
+    };
+    let sig_count = val
+        .get("signatures")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    ensure!(
+        qc_height == next.height,
+        "CONSENSUS-009: justifying QC height {qc_height} != lock height {}",
+        next.height
+    );
+    ensure!(
+        qc_round > prev_lr && qc_round <= next_lr,
+        "CONSENSUS-009: justifying QC round {qc_round} must be in ({prev_lr}, {next_lr}]"
+    );
+    ensure!(
+        qc_bh == next_bh,
+        "CONSENSUS-009: justifying QC block_hash does not match replacement locked_block_hash"
+    );
+    ensure!(
+        matches!(qc_vote_type, "prepare" | "pre_commit"),
+        "CONSENSUS-009: justifying QC vote_type '{qc_vote_type}' must be prepare or pre_commit"
+    );
+    ensure!(
+        sig_count > 0,
+        "CONSENSUS-009: justifying QC must contain at least one validator signature"
+    );
+    Ok(())
+}
+
+/// Validates monotonic BFT lock-state transitions at the storage layer (`[A-C02]`, `CONSENSUS-009`).
 fn validate_bft_lock_transition(prev: Option<&BftLockState>, next: &BftLockState) -> Result<()> {
     let Some(p) = prev else {
         return Ok(());
@@ -571,6 +657,15 @@ fn validate_bft_lock_transition(prev: Option<&BftLockState>, next: &BftLockState
                         next.height,
                         next_lr
                     );
+                }
+                Some(next_lr) if next.locked_block_hash != p.locked_block_hash => {
+                    let next_bh = next.locked_block_hash.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "CONSENSUS-009: cannot clear locked_block_hash at height {}",
+                            next.height
+                        )
+                    })?;
+                    validate_high_qc_justifies_lock_replacement(prev_lr, next, next_lr, next_bh)?;
                 }
                 _ => {}
             }
@@ -2089,6 +2184,25 @@ pub trait StateProvider: Send + Sync {
     fn get_deferred_entry(&self, _key: &(u64, u64)) -> Result<Option<DeferredExecution>> {
         Ok(None)
     }
+    /// Persists Phase 0 `FIP-117` deferred execution receipts for finalized `height` (`CONSENSUS-011`).
+    fn store_deferred_receipts(
+        &self,
+        _height: u64,
+        _receipts: &[DeferredExecutionReceipt],
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// Lists persisted Phase 0 `FIP-117` deferred execution receipts for `height` (`CONSENSUS-011`).
+    fn get_deferred_receipts_for_height(&self, _height: u64) -> Result<Vec<DeferredExecutionReceipt>> {
+        Ok(Vec::new())
+    }
+    /// Looks up a persisted Phase 0 `FIP-117` deferred execution receipt by `defer_id` (`CONSENSUS-011`).
+    fn get_deferred_receipt_by_id(
+        &self,
+        _defer_id: &[u8; 32],
+    ) -> Result<Option<(u64, DeferredExecutionReceipt)>> {
+        Ok(None)
+    }
     /// Looks up a pending `FIP-117` deferred execution by its 32-byte `defer_id`.
     fn get_deferred_by_id(&self, _defer_id: &[u8; 32]) -> Result<Option<DeferredExecution>> {
         Ok(None)
@@ -3212,6 +3326,10 @@ pub(crate) struct MemoryStateInner {
     /// Extended `FIP-104` supply counters (`unspent_sponsor_budgets`, `testnet_genesis_liquid`).
     pub(crate) supply_ext: SupplyStateExt,
     pub(crate) finality_certs: BTreeMap<u64, String>,
+    /// Persisted Phase 0 `FIP-117` deferred execution receipts keyed by block height (`CONSENSUS-011`).
+    pub(crate) deferred_receipts_by_height: BTreeMap<u64, Vec<DeferredExecutionReceipt>>,
+    /// Persisted Phase 0 `FIP-117` deferred execution receipts keyed by `defer_id` -> `(height, receipt)` (`CONSENSUS-011`).
+    pub(crate) deferred_receipts_by_id: HashMap<[u8; 32], (u64, DeferredExecutionReceipt)>,
     /// Local validator signing watermarks keyed by `(chain_id, validator_addr)` -> `(height -> block_hash)`.
     /// Stored strictly independently of imported ledger snapshots so `import_snapshot_verified` NEVER erases
     /// a validator's local signing history (`[P0-02]`).
@@ -3286,6 +3404,8 @@ impl Default for MemoryStateInner {
             chain_meta_ext: ChainMetaExt::default(),
             supply_ext: SupplyStateExt::default(),
             finality_certs: BTreeMap::new(),
+            deferred_receipts_by_height: BTreeMap::new(),
+            deferred_receipts_by_id: HashMap::new(),
             local_signer_watermarks: BTreeMap::new(),
             signer_watermark_floors: BTreeMap::new(),
             initialized_signers: BTreeSet::new(),
@@ -5708,6 +5828,45 @@ impl StateProvider for MemoryStateProvider {
                 );
             }
         }
+        // `CONSENSUS-009`: Independent storage-layer lock backstop! Refuse signing `prepare` or
+        // `proposal` for a conflicting `block_hash` while a durable lock `(prev_lr, locked_bh)`
+        // exists at `height`, UNLESS a justifying higher-round QC (`valid_round > prev_lr`,
+        // `valid_block_hash == Some(block_hash)`) was already durably persisted in the lock record!
+        if matches!(vote_type, "prepare" | "proposal") {
+            let durable_lock = guard
+                .local_bft_locks_by_height
+                .get(&(chain_id, *validator))
+                .and_then(|m| m.get(&height))
+                .or_else(|| {
+                    guard
+                        .local_bft_locks
+                        .get(&(chain_id, *validator))
+                        .filter(|l| l.height == height)
+                });
+            if let Some(lk) = durable_lock {
+                if let (Some(prev_lr), Some(locked_bh)) = (lk.locked_round, lk.locked_block_hash) {
+                    if locked_bh != block_hash {
+                        let justified = lk.valid_round.is_some_and(|vr| {
+                            vr > prev_lr && lk.valid_block_hash == Some(block_hash)
+                        }) && lk.high_qc_json.as_deref().is_some_and(|_| {
+                            validate_high_qc_justifies_lock_replacement(
+                                prev_lr,
+                                lk,
+                                lk.valid_round.unwrap_or(0),
+                                block_hash,
+                            )
+                            .is_ok()
+                        });
+                        ensure!(
+                            justified,
+                            "CONSENSUS-009: refusing {vote_type} for {} at ({height}, r={round}) while durably locked on {} at round {prev_lr} without justifying higher-round QC",
+                            hex::encode(block_hash),
+                            hex::encode(locked_bh)
+                        );
+                    }
+                }
+            }
+        }
         guard
             .local_bft_votes
             .entry((chain_id, *validator))
@@ -6169,6 +6328,50 @@ impl StateProvider for MemoryStateProvider {
             .map(|e| e.as_ref().clone()))
     }
 
+    fn store_deferred_receipts(
+        &self,
+        height: u64,
+        receipts: &[DeferredExecutionReceipt],
+    ) -> Result<()> {
+        if receipts.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.inner.write().unwrap();
+        for r in receipts {
+            guard
+                .deferred_receipts_by_id
+                .insert(r.defer_id, (height, r.clone()));
+        }
+        guard
+            .deferred_receipts_by_height
+            .insert(height, receipts.to_vec());
+        Ok(())
+    }
+
+    fn get_deferred_receipts_for_height(&self, height: u64) -> Result<Vec<DeferredExecutionReceipt>> {
+        Ok(self
+            .inner
+            .read()
+            .unwrap()
+            .deferred_receipts_by_height
+            .get(&height)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn get_deferred_receipt_by_id(
+        &self,
+        defer_id: &[u8; 32],
+    ) -> Result<Option<(u64, DeferredExecutionReceipt)>> {
+        Ok(self
+            .inner
+            .read()
+            .unwrap()
+            .deferred_receipts_by_id
+            .get(defer_id)
+            .cloned())
+    }
+
     fn get_deferred_by_id(&self, defer_id: &[u8; 32]) -> Result<Option<DeferredExecution>> {
         let guard = self.inner.read().unwrap();
         Ok(guard
@@ -6442,6 +6645,8 @@ impl StateProvider for MemoryStateProvider {
             chain_meta_ext: guard.chain_meta_ext.clone(),
             supply_ext: guard.supply_ext.clone(),
             finality_certs: BTreeMap::new(),
+            deferred_receipts_by_height: BTreeMap::new(),
+            deferred_receipts_by_id: HashMap::new(),
             local_signer_watermarks: BTreeMap::new(),
             signer_watermark_floors: BTreeMap::new(),
             initialized_signers: BTreeSet::new(),
@@ -6545,6 +6750,8 @@ impl StateProvider for MemoryStateProvider {
             chain_meta_ext: guard.chain_meta_ext.clone(),
             supply_ext: guard.supply_ext.clone(),
             finality_certs: BTreeMap::new(),
+            deferred_receipts_by_height: BTreeMap::new(),
+            deferred_receipts_by_id: HashMap::new(),
             local_signer_watermarks: BTreeMap::new(),
             signer_watermark_floors: BTreeMap::new(),
             initialized_signers: BTreeSet::new(),
@@ -6680,6 +6887,8 @@ impl StateProvider for MemoryStateProvider {
             chain_meta_ext: guard.chain_meta_ext.clone(),
             supply_ext: guard.supply_ext.clone(),
             finality_certs: BTreeMap::new(),
+            deferred_receipts_by_height: BTreeMap::new(),
+            deferred_receipts_by_id: HashMap::new(),
             local_signer_watermarks: BTreeMap::new(),
             signer_watermark_floors: BTreeMap::new(),
             initialized_signers: BTreeSet::new(),
@@ -8857,6 +9066,15 @@ impl SqliteStateProvider {
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 next_seq INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS deferred_receipts (
+                height INTEGER NOT NULL,
+                idx INTEGER NOT NULL,
+                defer_id BLOB NOT NULL,
+                contract BLOB NOT NULL,
+                receipt_json TEXT NOT NULL,
+                PRIMARY KEY (height, idx)
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_deferred_receipts_id ON deferred_receipts(defer_id);
             "#,
         )
         .context("failed to initialize SQLite state tables")?;
@@ -11146,6 +11364,81 @@ impl StateProvider for SqliteStateProvider {
         self.cache.get_deferred_entry(key)
     }
 
+    fn store_deferred_receipts(
+        &self,
+        height: u64,
+        receipts: &[DeferredExecutionReceipt],
+    ) -> Result<()> {
+        if receipts.is_empty() {
+            return Ok(());
+        }
+        let h_i64 = i64::try_from(height)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO deferred_receipts (height, idx, defer_id, contract, receipt_json) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (idx, r) in receipts.iter().enumerate() {
+                let json = serde_json::to_string(r)?;
+                stmt.execute(params![
+                    h_i64,
+                    idx as i64,
+                    r.defer_id.as_slice(),
+                    r.effective_contract.as_bytes().as_slice(),
+                    json,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        self.cache.store_deferred_receipts(height, receipts)?;
+        Ok(())
+    }
+
+    fn get_deferred_receipts_for_height(&self, height: u64) -> Result<Vec<DeferredExecutionReceipt>> {
+        let cached = self.cache.get_deferred_receipts_for_height(height)?;
+        if !cached.is_empty() {
+            return Ok(cached);
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT receipt_json FROM deferred_receipts WHERE height = ?1 ORDER BY idx ASC",
+        )?;
+        let rows = stmt.query_map(params![i64::try_from(height)?], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
+    }
+
+    fn get_deferred_receipt_by_id(
+        &self,
+        defer_id: &[u8; 32],
+    ) -> Result<Option<(u64, DeferredExecutionReceipt)>> {
+        if let Some(hit) = self.cache.get_deferred_receipt_by_id(defer_id)? {
+            return Ok(Some(hit));
+        }
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT height, receipt_json FROM deferred_receipts WHERE defer_id = ?1",
+                params![defer_id.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((h_i64, json)) => Ok(Some((
+                u64::try_from(h_i64)?,
+                serde_json::from_str(&json)?,
+            ))),
+            None => Ok(None),
+        }
+    }
+
     fn get_deferred_by_id(&self, defer_id: &[u8; 32]) -> Result<Option<DeferredExecution>> {
         self.cache.get_deferred_by_id(defer_id)
     }
@@ -11496,6 +11789,45 @@ impl StateProvider for SqliteStateProvider {
                     "bft equivocation guard: height {height} is at or below compacted signer floor {floor} for validator {}",
                     validator.to_bech32m()
                 );
+            }
+        }
+        // `CONSENSUS-009`: Independent storage-layer lock backstop! Refuse signing `prepare` or
+        // `proposal` for a conflicting `block_hash` while a durable lock `(prev_lr, locked_bh)`
+        // exists at `height`, UNLESS a justifying higher-round QC (`valid_round > prev_lr`,
+        // `valid_block_hash == Some(block_hash)`) was already durably persisted in the lock record!
+        if matches!(vote_type, "prepare" | "proposal") {
+            let durable_lock = guard
+                .local_bft_locks_by_height
+                .get(&(chain_id, *validator))
+                .and_then(|m| m.get(&height))
+                .or_else(|| {
+                    guard
+                        .local_bft_locks
+                        .get(&(chain_id, *validator))
+                        .filter(|l| l.height == height)
+                });
+            if let Some(lk) = durable_lock {
+                if let (Some(prev_lr), Some(locked_bh)) = (lk.locked_round, lk.locked_block_hash) {
+                    if locked_bh != block_hash {
+                        let justified = lk.valid_round.is_some_and(|vr| {
+                            vr > prev_lr && lk.valid_block_hash == Some(block_hash)
+                        }) && lk.high_qc_json.as_deref().is_some_and(|_| {
+                            validate_high_qc_justifies_lock_replacement(
+                                prev_lr,
+                                lk,
+                                lk.valid_round.unwrap_or(0),
+                                block_hash,
+                            )
+                            .is_ok()
+                        });
+                        ensure!(
+                            justified,
+                            "CONSENSUS-009: refusing {vote_type} for {} at ({height}, r={round}) while durably locked on {} at round {prev_lr} without justifying higher-round QC",
+                            hex::encode(block_hash),
+                            hex::encode(locked_bh)
+                        );
+                    }
+                }
             }
         }
         {
@@ -12241,6 +12573,8 @@ impl StateProvider for SqliteStateProvider {
                 chain_meta_ext: guard.chain_meta_ext.clone(),
                 supply_ext: guard.supply_ext.clone(),
                 finality_certs: BTreeMap::new(),
+            deferred_receipts_by_height: BTreeMap::new(),
+            deferred_receipts_by_id: HashMap::new(),
                 local_signer_watermarks: BTreeMap::new(),
                 signer_watermark_floors: BTreeMap::new(),
                 initialized_signers: BTreeSet::new(),
@@ -15135,8 +15469,9 @@ mod storage_staging_tests {
             conn.execute("DELETE FROM note_roots WHERE seq = 50000", [])
                 .unwrap();
         }
-        // Commit 1,030 blocks each adding 1 unique note (triggers incremental note_roots append + trim!).
-        for i in 1..=1_030u64 {
+        // Commit `MAX_RETAINED_NOTE_ROOTS + 6` blocks each adding 1 unique note (triggers incremental note_roots append + trim!).
+        let total_commits = (MAX_RETAINED_NOTE_ROOTS as u64) + 6;
+        for i in 1..=total_commits {
             let mut b = StateWriteBatch::default();
             b.new_notes
                 .push((sha3_256(&i.to_le_bytes()), dummy_encrypted_note()));
@@ -15159,7 +15494,7 @@ mod storage_staging_tests {
         assert_eq!(
             db_roots.len(),
             MAX_RETAINED_NOTE_ROOTS,
-            "STORAGE-013: SQLite note_roots must retain exact 1024 rows even with AUTOINCREMENT seq gaps"
+            "STORAGE-013: SQLite note_roots must retain exact MAX_RETAINED_NOTE_ROOTS rows even with AUTOINCREMENT seq gaps"
         );
         assert_eq!(db_roots, ram_fifo, "SQLite note_roots must match RAM FIFO bit-for-bit");
     }

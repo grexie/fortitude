@@ -684,6 +684,10 @@ pub struct SystemTxBody {
     pub epoch: u64,
     pub seq: u64,
     pub action: SystemTxAction,
+    /// `CONSENSUS-006`: Optional canonical `genesis_hash` bound into `fort:tx:body:v6:system:`
+    /// signing digest (mandatory under Protocol V16+ so system transactions cannot replay across re-genesis!).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
+    pub genesis_hash: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -788,8 +792,11 @@ impl TxBody {
         }
         let mut buf = Vec::with_capacity(320);
         let is_v3_public = matches!(&self.kind, TxKind::Public(p) if p.sender.is_some());
+        let is_v6_system = matches!(&self.kind, TxKind::System(s) if s.genesis_hash.is_some());
         let is_v5_system = matches!(&self.kind, TxKind::System(_));
-        if is_v5_system {
+        if is_v6_system {
+            buf.extend_from_slice(b"fort:tx:body:v6:system:");
+        } else if is_v5_system {
             buf.extend_from_slice(b"fort:tx:body:v5:system:");
         } else if is_v3_public {
             buf.extend_from_slice(b"fort:tx:body:v3:");
@@ -797,6 +804,11 @@ impl TxBody {
             buf.extend_from_slice(b"fort:tx:body:v2:");
         }
         buf.extend_from_slice(&self.chain_id.to_le_bytes());
+        if let TxKind::System(sys) = &self.kind {
+            if let Some(gh) = sys.genesis_hash {
+                buf.extend_from_slice(&gh);
+            }
+        }
         buf.extend_from_slice(&self.gas_limit.to_le_bytes());
         buf.extend_from_slice(&self.gas_price.to_le_bytes());
         push_state_keys(&mut buf, &self.read_set);
@@ -1025,6 +1037,19 @@ impl TxEnvelope {
                 signature,
             },
         })
+    }
+
+    /// Signs a genesis-bound Protocol V16+ `SystemTxBody` binding `genesis_hash` into `fort:tx:body:v6:system:` (`CONSENSUS-006`).
+    pub fn sign_system_for_genesis(
+        mut body: TxBody,
+        genesis_hash: [u8; 32],
+        keypair: &PqKeypair,
+    ) -> anyhow::Result<Self> {
+        if let TxKind::System(ref mut s) = body.kind {
+            s.sender = keypair.address();
+            s.genesis_hash = Some(genesis_hash);
+        }
+        Self::sign_system(body, keypair)
     }
 }
 

@@ -818,17 +818,19 @@ fn compile_time_rejections_forlica_astra_grok_zk_network() {
         );
     }
 
-    // FORLICA-009: modifier on shielded external MUST compile cleanly!
-    let mod_shielded = r#"
+    // FORLICA-009 + check-then-effect:
+    // - Read-only prologue + epilogue modifier on `function ... external shielded` MUST compile cleanly!
+    // - State-mutating prologue modifier (`nonReentrant` writing `locked = true` before `_;`) MUST be rejected!
+    let mod_shielded_ok = r#"
         contract C {
-            bool private locked;
-            modifier nonReentrant() {
-                require(!locked, "reentrant");
-                locked = true;
+            bool private paused;
+            uint64 private calls;
+            modifier whenNotPausedAndCount() {
+                require(!paused, "paused");
                 _;
-                locked = false;
+                calls += 1;
             }
-            shielded external function prove(private bytes32 sk, bytes32 pk, bytes memory zkProof) nonReentrant returns (bool) {
+            function prove(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded whenNotPausedAndCount returns (bool) {
                 circuit {
                     require(poseidon2(DOM_SPEND_PK, sk) == pk);
                 }
@@ -837,8 +839,29 @@ fn compile_time_rejections_forlica_astra_grok_zk_network() {
         }
     "#;
     assert!(
-        compile_for(mod_shielded, None, StorageTarget::Slots).is_ok(),
-        "FORLICA-009: nonReentrant on shielded external must compile cleanly"
+        compile_for(mod_shielded_ok, None, StorageTarget::Slots).is_ok(),
+        "FORLICA-009: read-only prologue + epilogue modifier on external shielded must compile cleanly"
+    );
+    let mod_shielded_mut_before_circuit = r#"
+        contract C {
+            bool private locked;
+            modifier nonReentrant() {
+                require(!locked, "reentrant");
+                locked = true;
+                _;
+                locked = false;
+            }
+            function prove(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded nonReentrant returns (bool) {
+                circuit {
+                    require(poseidon2(DOM_SPEND_PK, sk) == pk);
+                }
+                return true;
+            }
+        }
+    "#;
+    assert!(
+        compile_for(mod_shielded_mut_before_circuit, None, StorageTarget::Slots).is_err(),
+        "check-then-effect: modifier mutating state before `circuit {{ ... }}` must be rejected"
     );
 
     // Grok FORLICA-001: `storage` struct refs and memory struct aliasing MUST be rejected!
@@ -867,10 +890,10 @@ fn compile_time_rejections_forlica_astra_grok_zk_network() {
     "#;
     assert!(compile_for(bad_sref2, None, StorageTarget::Slots).is_err());
 
-    // Grok FORLICA-005: Unbound public parameter in shielded external MUST be rejected!
+    // Grok FORLICA-005: Unbound public parameter in external shielded MUST be rejected!
     let bad_unbound = r#"
         contract C {
-            shielded external function f(private bytes32 sk, bytes32 pk, uint128 unboundAmt, bytes memory zkProof) returns (bool) {
+            function f(private bytes32 sk, bytes32 pk, uint128 unboundAmt, bytes memory zkProof) external shielded returns (bool) {
                 circuit {
                     require(poseidon2(DOM_SPEND_PK, sk) == pk);
                 }
@@ -883,7 +906,7 @@ fn compile_time_rejections_forlica_astra_grok_zk_network() {
     // ZK-009: `amount != 100000000` (>= 2^26) inside circuit MUST be rejected (never truncated!)
     let bad_ne = r#"
         contract C {
-            shielded external function f(private uint128 amt, bytes32 pk, bytes memory zkProof) returns (bool) {
+            function f(private uint128 amt, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
                 circuit {
                     require(amt != 100000000);
                     require(poseidon2(DOM_SPEND_PK, amt) == pk);
@@ -897,7 +920,7 @@ fn compile_time_rejections_forlica_astra_grok_zk_network() {
     // ZK-011: `require(a == x); bind(x);` post-require bind MUST compile!
     let ok_post_bind = r#"
         contract C {
-            shielded external function f(private uint128 a, uint128 x, bytes memory zkProof) returns (bool) {
+            function f(private uint128 a, uint128 x, bytes memory zkProof) external shielded returns (bool) {
                 circuit {
                     require(a == x);
                     bind(x);
@@ -971,7 +994,7 @@ interface IAuthProof {{
     function verifyAuth(bytes32 pk, bytes memory zkProof) external returns (bool);
 }}
 contract {contract_name} is IAuthProof {{
-    shielded external function verifyAuth(private bytes32 sk, bytes32 pk, bytes memory zkProof) returns (bool) {{
+    function verifyAuth(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {{
         circuit {{
             require(poseidon2(DOM_SPEND_PK, sk) == pk);
         }}
@@ -1255,4 +1278,579 @@ contract Pass1Check is IEmptyMarker {
         &[0u8; 4],
         "empty child marker interface IEmptyMarker is IBase must have interfaceId 0x00000000"
     );
+}
+
+// =========================================================================
+// Remediation Verification Report (30 Dec 2026) — FORLICA-001, FORLICA-002, FORLICA-005
+// =========================================================================
+
+#[tokio::test]
+async fn grok_remediation_forlica001_002_005_closing_all_partial_bypasses() {
+    // --- FORLICA-001a: `memcp2.sol` mutating `S memory` param in internal function MUST fail ---
+    let bad_mem_param_internal = r#"
+        contract C {
+            struct S { uint64 a; }
+            function g(S memory t) internal {
+                t.a = 3;
+            }
+            function f() external returns (uint64) {
+                S memory a = S({a: 1});
+                g(a);
+                return a.a;
+            }
+        }
+    "#;
+    assert!(
+        compile_for(bad_mem_param_internal, Some("C"), StorageTarget::Slots).is_err(),
+        "FORLICA-001: mutating S memory parameter in internal function MUST fail compilation"
+    );
+
+    // --- FORLICA-001b: `S memory` field mutation via `++` / `+=` in library function MUST fail ---
+    let bad_mem_param_lib = r#"
+        struct S { uint64 a; }
+        library Lib {
+            function bump(S memory t) internal {
+                t.a++;
+            }
+        }
+        contract C {
+            using Lib for S;
+            function f() external pure returns (uint64) {
+                S memory a = S({a: 1});
+                a.bump();
+                return a.a;
+            }
+        }
+    "#;
+    assert!(
+        compile_for(bad_mem_param_lib, Some("C"), StorageTarget::Slots).is_err(),
+        "FORLICA-001: mutating S memory parameter in library function MUST fail compilation"
+    );
+
+    // --- FORLICA-001c: `returns (S storage)` MUST fail compilation (never discard `storage`) ---
+    let bad_ret_storage = r#"
+        contract C {
+            struct S { uint64 a; }
+            S private item;
+            function getRef() internal view returns (S storage) {
+                return item;
+            }
+        }
+    "#;
+    assert!(
+        compile_for(bad_ret_storage, Some("C"), StorageTarget::Slots).is_err(),
+        "FORLICA-001: `returns (S storage)` MUST fail compilation"
+    );
+
+    // --- FORLICA-001d: tuple `(S storage x, uint64 y)` MUST fail compilation ---
+    let bad_tuple_storage = r#"
+        contract C {
+            struct S { uint64 a; }
+            S private item;
+            function pair() internal view returns (S memory, uint64) {
+                return (item, 7);
+            }
+            function f() external view returns (uint64) {
+                (S storage x, uint64 y) = pair();
+                return x.a + y;
+            }
+        }
+    "#;
+    assert!(
+        compile_for(bad_tuple_storage, Some("C"), StorageTarget::Slots).is_err(),
+        "FORLICA-001: tuple `(S storage x, uint64 y)` MUST fail compilation"
+    );
+
+    // --- FORLICA-005a: Unbound `bytes memory payload` in external shielded MUST fail ---
+    let bad_unbound_bytes = r#"
+        contract C {
+            function f(
+                private bytes32 sk,
+                bytes32 pk,
+                bytes memory payload,
+                bytes memory zkProof
+            ) external shielded returns (bool) {
+                circuit {
+                    require(poseidon2(DOM_SPEND_PK, sk) == pk);
+                }
+                return payload.length > 0;
+            }
+        }
+    "#;
+    assert!(
+        compile_for(bad_unbound_bytes, Some("C"), StorageTarget::Slots).is_err(),
+        "FORLICA-005: unbound `bytes memory payload` in external shielded MUST fail compilation"
+    );
+
+    // --- FORLICA-005b: Non-`bytes` `uint64 zkProof` MUST NOT bypass binding check ---
+    let bad_u64_zkproof = r#"
+        contract C {
+            function f(
+                private bytes32 sk,
+                bytes32 pk,
+                uint64 zkProof
+            ) external shielded returns (bool) {
+                circuit {
+                    require(poseidon2(DOM_SPEND_PK, sk) == pk);
+                }
+                return zkProof > 0;
+            }
+        }
+    "#;
+    assert!(
+        compile_for(bad_u64_zkproof, Some("C"), StorageTarget::Slots).is_err(),
+        "FORLICA-005: non-bytes `uint64 zkProof` in external shielded MUST fail compilation"
+    );
+
+    // --- FORLICA-005c: Direct `bind(payload)` on `bytes memory` in circuit MUST compile ---
+    let ok_bound_bytes = r#"
+        contract C {
+            function f(
+                private bytes32 sk,
+                bytes32 pk,
+                bytes memory payload,
+                bytes memory zkProof
+            ) external shielded returns (bool) {
+                circuit {
+                    require(poseidon2(DOM_SPEND_PK, sk) == pk);
+                    bind(payload);
+                }
+                return payload.length > 0;
+            }
+        }
+    "#;
+    assert!(
+        compile_for(ok_bound_bytes, Some("C"), StorageTarget::Slots).is_ok(),
+        "FORLICA-005: `bind(payload)` on `bytes memory` inside circuit MUST compile cleanly"
+    );
+
+    // --- FORLICA-002: Modifier state var MUST NOT be shadowed by target function parameter! ---
+    let mod_shadow_src = r#"
+pragma forlica ^0.8.0;
+
+contract OwnedModShadow {
+    address public owner;
+    uint64 public calls;
+
+    constructor() {
+        owner = msg.sender;
+    }
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "not owner");
+        _;
+        calls += 1;
+    }
+
+    function setOwner(address owner) external onlyOwner {
+        this.owner = owner;
+    }
+
+    function bump(uint64 calls) external onlyOwner returns (uint64) {
+        return calls + 10;
+    }
+}
+"#;
+    let compiled = compile_for(mod_shadow_src, Some("OwnedModShadow"), StorageTarget::Slots)
+        .expect("compile OwnedModShadow");
+    let vm = FortVm::with_v13_defaults().unwrap();
+    let provider = Arc::new(MemoryStateProvider::new());
+    let addr = Address([0x66; 32]);
+    let (ch, comp) = deploy(&vm, &provider, addr, &compiled.component_wasm);
+
+    let alice = [0x11u8; 32];
+    let bob = [0x22u8; 32];
+
+    let exec_as = |caller: [u8; 32], payload: Vec<u8>| {
+        let vm = &vm;
+        let provider = &provider;
+        let comp = &comp;
+        async move {
+            let ctx = ChainCallContext {
+                block_height: 100,
+                block_timestamp: 1_900_000_000_000,
+                tx_hash: sha3_256(&payload),
+                caller_tag: caller,
+                contract_address: addr,
+                attached_value_commitment: [0u8; 32],
+                disclosed_value: None,
+                has_mode_b_deposit: false,
+            };
+            let res = vm
+                .execute_contract(
+                    ch,
+                    comp,
+                    ctx,
+                    payload,
+                    10_000_000,
+                    StateSnapshot::from_provider(provider.clone()),
+                    AccessScope::Unrestricted,
+                    0,
+                )
+                .await
+                .expect("vm execute");
+            if res.status.is_success() {
+                if let Some(wb) = res.write_batch.clone() {
+                    provider.commit_batch(wb).unwrap();
+                }
+            }
+            res
+        }
+    };
+
+    // Init as alice -> owner == alice
+    assert!(exec_as(alice, fort_crypto::INIT_SELECTOR.to_vec()).await.status.is_success());
+
+    // Attack: unauthorized `bob` calls `setOwner(bob)` passing his OWN address as parameter `owner`!
+    // MUST REVERT ("not owner") because modifier `onlyOwner` reads state var `this.owner`, NOT param `owner`!
+    let mut attack_pl = fip4_selector("setOwner(tag32)").to_vec();
+    attack_pl.extend_from_slice(&bob);
+    let r_attack = exec_as(bob, attack_pl.clone()).await;
+    assert!(
+        matches!(r_attack.status, VmStatus::Reverted(ref s) if s.contains("not owner")),
+        "FORLICA-002: unauthorized caller passing own address as `owner` param MUST revert, got {:?}",
+        r_attack.status
+    );
+    // Confirm owner is still alice and calls is still 0
+    assert_eq!(
+        exec_as(bob, fip4_selector("owner()").to_vec()).await.status,
+        VmStatus::Success(alice.to_vec())
+    );
+    assert_eq!(
+        exec_as(bob, fip4_selector("calls()").to_vec()).await.status,
+        VmStatus::Success(0u64.to_le_bytes().to_vec())
+    );
+
+    // Legitimate: alice transfers ownership to bob -> succeeds & increments state `calls` to 1
+    assert!(exec_as(alice, attack_pl).await.status.is_success());
+    assert_eq!(
+        exec_as(bob, fip4_selector("owner()").to_vec()).await.status,
+        VmStatus::Success(bob.to_vec())
+    );
+    assert_eq!(
+        exec_as(bob, fip4_selector("calls()").to_vec()).await.status,
+        VmStatus::Success(1u64.to_le_bytes().to_vec())
+    );
+
+    // Also verify modifier epilogue `calls += 1` increments state `this.calls` (1 -> 2), NOT param `calls`!
+    let mut bump_pl = fip4_selector("bump(u64)").to_vec();
+    bump_pl.extend_from_slice(&99u64.to_le_bytes());
+    assert_eq!(
+        exec_as(bob, bump_pl).await.status,
+        VmStatus::Success(109u64.to_le_bytes().to_vec())
+    );
+    assert_eq!(
+        exec_as(bob, fip4_selector("calls()").to_vec()).await.status,
+        VmStatus::Success(2u64.to_le_bytes().to_vec())
+    );
+}
+
+#[test]
+fn v089_noteset_and_external_shielded_and_check_then_effect_circuit_rules() {
+    // 1. Removed legacy syntax MUST fail (NO backwards compatibility!)
+    let legacy_shielded_mapping = r#"
+        contract LegacyMap {
+            shielded mapping(bytes32 => uint128) private notes;
+        }
+    "#;
+    assert!(
+        compile_for(legacy_shielded_mapping, None, StorageTarget::Slots).is_err(),
+        "`shielded mapping(...)` MUST be rejected without backwards compatibility"
+    );
+
+    let legacy_prefix_fn = r#"
+        contract LegacyPrefix {
+            shielded external function prove(private bytes32 sk, bytes32 pk, bytes memory zkProof) returns (bool) {
+                circuit {
+                    require(poseidon2(DOM_SPEND_PK, sk) == pk);
+                }
+                return true;
+            }
+        }
+    "#;
+    assert!(
+        compile_for(legacy_prefix_fn, None, StorageTarget::Slots).is_err(),
+        "prefix `shielded external function` MUST be rejected without backwards compatibility"
+    );
+
+    // 2. `noteset` layout reserves 9 slots with canonical ty == "noteset" and supports `this.<ns>.<method>()`
+    let valid_noteset = r#"
+        contract ValidNoteSet {
+            bool public paused;
+            noteset private notes;
+            uint64 public counter;
+
+            event Spent(bytes32 nf);
+
+            function _checkReady(bytes32 r) internal view returns (bool) {
+                return !paused && this.notes.isValidRoot(r);
+            }
+
+            function spend(
+                private bytes32 sk,
+                bytes32 pk,
+                bytes32 root,
+                bytes32 nf,
+                bytes32 outCm,
+                bytes memory zkProof
+            ) external shielded returns (bool) {
+                require(!paused, "paused");
+                require(_checkReady(root), "bad root");
+                require(!notes.isNullified(nf), "spent");
+                circuit {
+                    require(poseidon2(DOM_SPEND_PK, sk) == pk);
+                    bind(root);
+                    bind(nf);
+                    bind(outCm);
+                }
+                notes.nullify(nf);
+                this.notes.insert(outCm);
+                counter += 1;
+                emit Spent(nf);
+                return true;
+            }
+        }
+    "#;
+    let out = compile_for(valid_noteset, None, StorageTarget::Slots)
+        .expect("noteset + read-only pre-circuit checks + external shielded must compile cleanly");
+    let ns_field = out
+        .layout
+        .iter()
+        .find(|f| f.name == "notes")
+        .expect("notes field in layout");
+    assert_eq!(ns_field.ty, "noteset");
+    assert_eq!(ns_field.slot, 1);
+    let counter_field = out
+        .layout
+        .iter()
+        .find(|f| f.name == "counter")
+        .expect("counter field in layout");
+    assert_eq!(counter_field.slot, 10, "noteset MUST occupy 9 full slots (1..=9)");
+    assert_eq!(out.circuits.len(), 1);
+    assert!(out
+        .abi
+        .entries
+        .iter()
+        .any(|e| e.name == "spend" && e.kind == "shielded_function"));
+
+    // 3. Invalid `noteset` placements MUST all be rejected
+    for (idx, bad) in [
+        "contract B { noteset public notes; }",
+        "contract B { noteset constant notes; }",
+        "contract B { noteset immutable notes; }",
+        "contract B { mapping(bytes32 => noteset) private m; }",
+        "contract B { noteset[] private a; }",
+        "contract B { struct S { noteset n; } }",
+        "contract B { function f(noteset n) external {} }",
+        "contract B { function f() external { noteset n; } }",
+        "contract B { event E(noteset n); }",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(
+            compile_for(bad, None, StorageTarget::Slots).is_err(),
+            "invalid noteset placement case {idx} MUST be rejected"
+        );
+    }
+
+    // 4. Non-optional `shielded` MUST error in BOTH directions + enforce exactly 1 circuit block
+    for (idx, bad) in [
+        // circuit block without `shielded`
+        r#"contract B {
+            function f(bytes32 pk, bytes memory zkProof) external returns (bool) {
+                circuit { bind(pk); }
+                return true;
+            }
+        }"#,
+        // `private` parameter without `shielded`
+        r#"contract B {
+            function f(private bytes32 sk, bytes32 pk, bytes memory zkProof) external returns (bool) {
+                circuit { require(poseidon2(DOM_SPEND_PK, sk) == pk); }
+                return true;
+            }
+        }"#,
+        // `shielded` with ZERO circuit blocks
+        r#"contract B {
+            function f(bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
+                return pk != bytes32(0);
+            }
+        }"#,
+        // `shielded` with TWO circuit blocks
+        r#"contract B {
+            function f(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
+                circuit { require(poseidon2(DOM_SPEND_PK, sk) == pk); }
+                circuit { require(poseidon2(DOM_SPEND_PK, sk) == pk); }
+                return true;
+            }
+        }"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(
+            compile_for(bad, None, StorageTarget::Slots).is_err(),
+            "bi-directional shielded enforcement case {idx} MUST be rejected"
+        );
+    }
+
+    // 5. Check-then-effect rule: ANY state change, emit, defer, assembly, mutable call,
+    //    param mutation, or early `return` before `circuit { ... }` MUST be rejected!
+    for (idx, bad) in [
+        // direct state write before circuit
+        r#"contract B {
+            uint64 private c;
+            function f(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
+                c += 1;
+                circuit { require(poseidon2(DOM_SPEND_PK, sk) == pk); }
+                return true;
+            }
+        }"#,
+        // noteset.insert before circuit
+        r#"contract B {
+            noteset private notes;
+            function f(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
+                notes.insert(pk);
+                circuit { require(poseidon2(DOM_SPEND_PK, sk) == pk); }
+                return true;
+            }
+        }"#,
+        // emit before circuit
+        r#"contract B {
+            event E(bytes32 x);
+            function f(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
+                emit E(pk);
+                circuit { require(poseidon2(DOM_SPEND_PK, sk) == pk); }
+                return true;
+            }
+        }"#,
+        // defer before circuit
+        r#"contract B {
+            uint64 public c;
+            function f(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
+                defer(block.timestamp + 60, 100000) { c += 1; }
+                circuit { require(poseidon2(DOM_SPEND_PK, sk) == pk); }
+                return true;
+            }
+        }"#,
+        // mutable internal helper call before circuit
+        r#"contract B {
+            uint64 private c;
+            function _bump() internal { c += 1; }
+            function f(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
+                _bump();
+                circuit { require(poseidon2(DOM_SPEND_PK, sk) == pk); }
+                return true;
+            }
+        }"#,
+        // early return before circuit (would bypass STARK proof!)
+        r#"contract B {
+            function f(private bytes32 sk, bytes32 pk, bool skip, bytes memory zkProof) external shielded returns (bool) {
+                if (skip) return true;
+                circuit { require(poseidon2(DOM_SPEND_PK, sk) == pk); }
+                return true;
+            }
+        }"#,
+        // parameter mutation before circuit
+        r#"contract B {
+            function f(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
+                pk = bytes32(0);
+                circuit { require(poseidon2(DOM_SPEND_PK, sk) == pk); }
+                return true;
+            }
+        }"#,
+        // timer.cancel() before circuit
+        r#"contract B {
+            timer private t;
+            function f(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
+                t.cancel();
+                circuit { require(poseidon2(DOM_SPEND_PK, sk) == pk); }
+                return true;
+            }
+        }"#,
+        // Yul stop()/return() inside `view` helper called before circuit (CRITICAL bypass regression!)
+        r#"contract B {
+            function _sneaky() internal pure returns (bool) {
+                assembly { stop() }
+                return true;
+            }
+            function f(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
+                require(_sneaky());
+                circuit { require(poseidon2(DOM_SPEND_PK, sk) == pk); }
+                return true;
+            }
+        }"#,
+        // Mutable external `.wrap()` call before circuit (CRITICAL bypass regression!)
+        r#"interface IEvil { function wrap(bytes32 x) external returns (bool); }
+        contract B {
+            IEvil private evil;
+            function f(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
+                evil.wrap(pk);
+                circuit { require(poseidon2(DOM_SPEND_PK, sk) == pk); }
+                return true;
+            }
+        }"#,
+        // Mutable `supportsInterface` external call before circuit (CRITICAL bypass regression!)
+        r#"interface IMut165 { function supportsInterface(bytes4 id) external returns (bool); }
+        contract B {
+            IMut165 private evil;
+            function f(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
+                evil.supportsInterface(bytes4(0x80ada41b));
+                circuit { require(poseidon2(DOM_SPEND_PK, sk) == pk); }
+                return true;
+            }
+        }"#,
+        // Mutable internal fn colliding with interface name before circuit (HIGH bypass regression!)
+        r#"interface ICol {}
+        contract B {
+            uint64 private c;
+            function ICol() internal { c += 1; }
+            function f(private bytes32 sk, bytes32 pk, bytes memory zkProof) external shielded returns (bool) {
+                ICol();
+                circuit { require(poseidon2(DOM_SPEND_PK, sk) == pk); }
+                return true;
+            }
+        }"#,
+        // Aliased memory array in-place mutation before circuit (HIGH bypass regression!)
+        r#"contract B {
+            function f(private bytes32 sk, bytes32 pk, uint256[] memory arr, bytes memory zkProof) external shielded returns (bool) {
+                uint256[] memory aliasArr = arr;
+                aliasArr[0] = 999;
+                circuit {
+                    require(poseidon2(DOM_SPEND_PK, sk) == pk);
+                    bind(arr);
+                }
+                return true;
+            }
+        }"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(
+            compile_for(bad, None, StorageTarget::Slots).is_err(),
+            "check-then-effect violation case {idx} MUST be rejected"
+        );
+    }
+
+    // 6. Bare `noteset` assign/read/delete and secondary parser positions MUST all be rejected!
+    for (idx, bad) in [
+        "contract B { noteset private n; function f() external { n = bytes32(0); } }",
+        "contract B { noteset private n; function f() external { this.n = bytes32(0); } }",
+        "contract B { noteset private n; function f() external view returns (bytes32) { return n; } }",
+        "contract B { noteset private n; function f() external view returns (bytes32) { return this.n; } }",
+        "contract B { noteset private n; function f() external { delete n; } }",
+        "contract B { error E(private bytes32 x); }",
+        "contract B { modifier M(private bytes32 x) { _; } }",
+        "library L { function f(bytes32 x) internal pure returns (bytes32) { return x; } } contract B { using L for noteset; }",
+        "interface I { function g() external returns (bytes32); } contract B { function f(I t) external { try t.g() returns (noteset n) {} catch {} } }",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(
+            compile_for(bad, None, StorageTarget::Slots).is_err(),
+            "noteset/parser secondary rejection case {idx} MUST be rejected"
+        );
+    }
 }

@@ -84,6 +84,14 @@ export function subscribeDiscussionSignIn(listener: SignInWaitListener): () => v
   };
 }
 
+export function cancelDiscussionSignIn(): void {
+  honeypotWallet.cancelPendingSignMessage();
+}
+
+export function isSignInCancelledError(err: unknown): boolean {
+  return err instanceof Error && err.name === "SignInCancelledError";
+}
+
 function setSignInWaiting(delta: 1 | -1): void {
   activeSignInWaitCount = Math.max(0, activeSignInWaitCount + delta);
   const waiting = activeSignInWaitCount > 0;

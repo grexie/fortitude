@@ -88,6 +88,20 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
             }
             if let Some(target) = s.target_contract {
                 reads.insert(ResourceKey::DeploymentBarrier);
+                // `FIP-101` / `FIP-116`: Canonical `FortitudeGrantsDAO` auto-claims outstanding
+                // vesting from Pools 1..=4, so serialize against direct `TreasuryVesting` calls.
+                if fort_state::treasury::is_monetary_policy_chain(tx.body.chain_id)
+                    && fort_state::is_fip116_grants_dao_address(tx.body.chain_id, &target)
+                {
+                    for role in 1u8..=4 {
+                        let v_addr = fort_state::treasury::vesting_contract_address_for_chain(
+                            tx.body.chain_id,
+                            role,
+                        );
+                        writes.insert(ResourceKey::Account(v_addr));
+                        writes.insert(ResourceKey::ContractWhole(v_addr));
+                    }
+                }
                 if fort_state::is_fip103_sponsor_registry(&target) {
                     if let Ok(parsed) = fort_state::parse_fip103_sponsor_fund_payload_v2(&s.payload)
                     {
@@ -151,6 +165,18 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
                 // `execute_public_tx` executes contract code whenever `to_acct.code_hash.is_some()`
                 // even with empty calldata, so all `to: Some(_)` public txs wait behind `DeploymentBarrier` (`[VM-01]`).
                 reads.insert(ResourceKey::DeploymentBarrier);
+                if fort_state::treasury::is_monetary_policy_chain(tx.body.chain_id)
+                    && fort_state::is_fip116_grants_dao_address(tx.body.chain_id, &to)
+                {
+                    for role in 1u8..=4 {
+                        let v_addr = fort_state::treasury::vesting_contract_address_for_chain(
+                            tx.body.chain_id,
+                            role,
+                        );
+                        writes.insert(ResourceKey::Account(v_addr));
+                        writes.insert(ResourceKey::ContractWhole(v_addr));
+                    }
+                }
                 for rk in &tx.body.read_set {
                     if rk.contract != to {
                         reads.insert(ResourceKey::Account(rk.contract));
@@ -1122,6 +1148,7 @@ struct ExecutedTx {
     sponsor_funded: u128,
     sponsor_debited: u128,
     deferred_escrowed: u128,
+    deferred_cancelled_fort: u128,
     touched_deferred_queue: bool,
 }
 
@@ -1135,6 +1162,7 @@ impl From<SingleTxOutcome> for ExecutedTx {
             sponsor_funded: 0,
             sponsor_debited: 0,
             deferred_escrowed: 0,
+            deferred_cancelled_fort: 0,
             touched_deferred_queue: false,
         }
     }
@@ -2027,8 +2055,39 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                                     .into(),
                             );
                         } else {
-                            for (c_addr, updated) in accts_to_update {
-                                body_batch.accounts.insert(c_addr, updated);
+                            let claimed_sum: Option<u128> = d_res
+                                .vesting_claimed_by_contract
+                                .values()
+                                .try_fold(0u128, |acc, &v| acc.checked_add(v));
+                            if claimed_sum != Some(d_res.vesting_forwarded_total) {
+                                conservation_ok = false;
+                                final_revert_reason = Some(
+                                    "FIP-117: deferred DAO vesting claim total mismatch".into(),
+                                );
+                            } else {
+                                let mut vesting_debits =
+                                    Vec::with_capacity(d_res.vesting_claimed_by_contract.len());
+                                for (&v_addr, &claimed) in &d_res.vesting_claimed_by_contract {
+                                    let mut v_acct = snap.get_account(&v_addr)?;
+                                    if v_acct.balance < claimed {
+                                        conservation_ok = false;
+                                        final_revert_reason = Some(
+                                            "FIP-117: insufficient vesting balance for deferred DAO pull"
+                                                .into(),
+                                        );
+                                        break;
+                                    }
+                                    v_acct.balance -= claimed;
+                                    vesting_debits.push((v_addr, v_acct));
+                                }
+                                if conservation_ok {
+                                    for (v_addr, v_acct) in vesting_debits {
+                                        body_batch.accounts.insert(v_addr, v_acct);
+                                    }
+                                    for (c_addr, updated) in accts_to_update {
+                                        body_batch.accounts.insert(c_addr, updated);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2036,6 +2095,7 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                     if d_res.sponsor_custody_funded > 0
                         || d_res.sponsor_custody_reclaimed > 0
                         || d_res.deferred_custody_prepaid_fort > 0
+                        || !d_res.vesting_claimed_by_contract.is_empty()
                     {
                         conservation_ok = false;
                         final_revert_reason =
@@ -2056,13 +2116,16 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                 if conservation_ok {
                     for (cm, _) in &body_batch.new_notes {
                         seen_block_commitments.insert(*cm);
+                        overlay.record_seen_note_commitment(*cm);
                     }
                     let is_vesting = fort_state::is_fip101_vesting_contract(&entry.effective_contract);
                     let contract_burned = d_res
                         .custody_burned
                         .saturating_add(d_res.mode_b_custody_burned);
                     let custody_credit = if !is_vesting {
-                        d_res.sponsor_custody_reclaimed
+                        d_res
+                            .vesting_forwarded_total
+                            .saturating_add(d_res.sponsor_custody_reclaimed)
                     } else {
                         d_res
                             .vesting_forwarded_total
@@ -2090,6 +2153,10 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                         total_sponsor_debited.saturating_add(d_res.sponsor_custody_reclaimed);
                     total_deferred_escrowed =
                         total_deferred_escrowed.saturating_add(d_res.deferred_custody_prepaid_fort);
+                    total_deferred_released =
+                        total_deferred_released.saturating_add(d_res.deferred_cancelled_fort);
+                    total_base_fee_burned =
+                        total_base_fee_burned.saturating_add(d_res.deferred_cancelled_fort);
                     receipt_events = d_res
                         .events
                         .into_iter()
@@ -2175,6 +2242,7 @@ pub async fn execute_block_staged_with_seals_and_hashes(
     let phase0_checkpoint = if allow_deferred_execution && waves.len() > 1 {
         Some((
             overlay.clone(),
+            seen_block_commitments.clone(),
             total_base_fee_burned,
             total_priority_tips,
             total_contract_burned,
@@ -2183,6 +2251,7 @@ pub async fn execute_block_staged_with_seals_and_hashes(
             total_sponsor_funded,
             total_sponsor_debited,
             total_deferred_escrowed,
+            total_deferred_released,
         ))
     } else {
         None
@@ -2392,17 +2461,42 @@ pub async fn execute_block_staged_with_seals_and_hashes(
         let mut wave_deferred_dirty = false;
 
         for mut executed in outcomes {
-            // FIP-117 Parallel Wave Race Elimination:
+            // FIP-117 Parallel Wave Race Elimination + MONETARY-007 Same-Wave Note Collision Guard:
             // If an earlier tx in this parallel wave scheduled a deferred entry AND this tx
-            // touched the deferred queue, deterministically re-execute ONLY this tx against
-            // the fresh post-earlier-tx `overlay.snapshot()` so `seq`, `defer_id`, and slot/
-            // global/per-contract caps are 100% identical to sequential execution!
-            if executed.touched_deferred_queue && wave_deferred_dirty {
+            // touched the deferred queue, OR if this tx emitted a shielded note commitment that
+            // collides with an earlier tx's note in this same wave, deterministically re-execute
+            // ONLY this tx against the fresh post-earlier-tx `overlay.snapshot()` (which already
+            // carries `record_seen_note_commitment` for all earlier notes in the block)!
+            let same_wave_note_collision = executed.outcome.write_batch.as_ref().is_some_and(|b| {
+                b.new_notes
+                    .iter()
+                    .any(|(cm, _)| seen_block_commitments.contains(cm))
+            });
+            if (executed.touched_deferred_queue && wave_deferred_dirty) || same_wave_note_collision {
                 let tx_idx = executed.outcome.tx_index;
-                let (stateful_err, target_exclusive) = wave_prep_map
+                let (mut stateful_err, target_exclusive) = wave_prep_map
                     .get(&tx_idx)
                     .cloned()
                     .unwrap_or((None, true));
+                // MONETARY-007: Re-check outer `output_commitments` against already-applied
+                // earlier txs in this wave/block (e.g. earlier tx VM-emitted a note matching
+                // this tx's `output_commitments`) so stale `wave_prep` `None` NEVER lets a
+                // duplicate commitment pass into `ordered_notes_batch` and abort block assembly!
+                if stateful_err.is_none() {
+                    if let TxKind::Shielded(ref s) = txs[tx_idx].body.kind {
+                        for cm in &s.output_commitments {
+                            if seen_block_commitments.contains(cm)
+                                || overlay.has_note_commitment(cm)?
+                            {
+                                stateful_err = Some(
+                                    "MONETARY-005: duplicate shielded output_commitment"
+                                        .to_string(),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
                 executed = execute_single_tx(
                     tx_idx,
                     chain_id,
@@ -2470,6 +2564,10 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                 total_sponsor_debited.saturating_add(executed.sponsor_debited);
             total_deferred_escrowed =
                 total_deferred_escrowed.saturating_add(executed.deferred_escrowed);
+            total_deferred_released =
+                total_deferred_released.saturating_add(executed.deferred_cancelled_fort);
+            total_base_fee_burned =
+                total_base_fee_burned.saturating_add(executed.deferred_cancelled_fort);
             let outcome = executed.outcome;
             if let Some(target) = outcome.hotspot_target {
                 *gas_by_target.entry(target).or_insert(0) = gas_by_target
@@ -2484,12 +2582,14 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                 total_priority_tips.saturating_add(outcome.receipt.priority_tip);
 
             if let Some(mut batch) = outcome.write_batch {
-                // STORAGE-003: Defer `new_notes` until after all waves finish so notes append
-                // in strict ascending canonical `tx_index` order (NOT wave-major order!).
+                // STORAGE-003 + MONETARY-007: Defer `new_notes` until after all waves finish so notes
+                // append in strict ascending canonical `tx_index` order, while recording every accepted
+                // commitment into `overlay` immediately so subsequent waves & re-executions see them!
                 let tx_notes = std::mem::take(&mut batch.new_notes);
                 if !tx_notes.is_empty() {
                     for (cm, _) in &tx_notes {
                         seen_block_commitments.insert(*cm);
+                        overlay.record_seen_note_commitment(*cm);
                     }
                     new_notes_by_tx.insert(outcome.tx_index, tx_notes);
                 }
@@ -2504,6 +2604,7 @@ pub async fn execute_block_staged_with_seals_and_hashes(
     if cross_wave_deferred_conflict {
         if let Some((
             saved_overlay,
+            saved_seen_block_commitments,
             saved_base_fee_burned,
             saved_priority_tips,
             saved_contract_burned,
@@ -2512,9 +2613,11 @@ pub async fn execute_block_staged_with_seals_and_hashes(
             saved_sponsor_funded,
             saved_sponsor_debited,
             saved_deferred_escrowed,
+            saved_deferred_released,
         )) = phase0_checkpoint
         {
             overlay = saved_overlay;
+            seen_block_commitments = saved_seen_block_commitments;
             total_base_fee_burned = saved_base_fee_burned;
             total_priority_tips = saved_priority_tips;
             total_contract_burned = saved_contract_burned;
@@ -2523,9 +2626,9 @@ pub async fn execute_block_staged_with_seals_and_hashes(
             total_sponsor_funded = saved_sponsor_funded;
             total_sponsor_debited = saved_sponsor_debited;
             total_deferred_escrowed = saved_deferred_escrowed;
+            total_deferred_released = saved_deferred_released;
             receipts_map.clear();
             new_notes_by_tx.clear();
-            seen_block_commitments.clear();
             gas_by_target.clear();
 
             for tx_idx in 0..txs.len() {
@@ -2659,6 +2762,10 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                     total_sponsor_debited.saturating_add(executed.sponsor_debited);
                 total_deferred_escrowed =
                     total_deferred_escrowed.saturating_add(executed.deferred_escrowed);
+                total_deferred_released =
+                    total_deferred_released.saturating_add(executed.deferred_cancelled_fort);
+                total_base_fee_burned =
+                    total_base_fee_burned.saturating_add(executed.deferred_cancelled_fort);
                 let outcome = executed.outcome;
                 if let Some(target) = outcome.hotspot_target {
                     *gas_by_target.entry(target).or_insert(0) = gas_by_target
@@ -2676,6 +2783,7 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                     if !tx_notes.is_empty() {
                         for (cm, _) in &tx_notes {
                             seen_block_commitments.insert(*cm);
+                            overlay.record_seen_note_commitment(*cm);
                         }
                         new_notes_by_tx.insert(outcome.tx_index, tx_notes);
                     }
@@ -2923,6 +3031,7 @@ async fn execute_single_tx(
                 chain_id,
                 genesis_hash,
                 block_height,
+                vm.v16_features(),
                 sys,
                 pubkey,
                 snapshot,
@@ -2985,6 +3094,7 @@ fn execute_system_tx(
     chain_id: u64,
     genesis_hash: [u8; 32],
     block_height: u64,
+    v16_hardening: bool,
     sys: &crate::types::SystemTxBody,
     sender_pubkey: &[u8],
     snapshot: StateSnapshot,
@@ -3008,6 +3118,19 @@ fn execute_system_tx(
         write_batch: None,
         hotspot_target: None,
     };
+
+    // CONSENSUS-006: Always reject cross-genesis SystemTx; require explicit genesis_hash at V16+!
+    if let Some(gh) = sys.genesis_hash {
+        if gh != genesis_hash {
+            return reject(
+                "CONSENSUS-006: TxKind::System genesis_hash does not match active network".into(),
+            );
+        }
+    } else if v16_hardening {
+        return reject(
+            "CONSENSUS-006: Protocol V16+ requires TxKind::System genesis_hash binding".into(),
+        );
+    }
 
     let reg = system_tx_registry_address();
     let mut seq_key = Vec::with_capacity(36);
@@ -3461,7 +3584,34 @@ fn execute_system_tx(
                     *prover_payout == derived_sender_pid || *prover_payout == sys.sender.0,
                     "MONETARY-004: RegisterProverPayoutAddress must be signed by the prover owning prover_payout"
                 );
-                prover_eng.stage_register_prover_payout_address(*prover_payout, forts2_address)
+                // NETWORK-001: Cap new prover payout registrations per epoch (matching RegisterValidator)
+                // so zero-fee SystemTx cannot bloat prover registry storage unboundedly!
+                let already_registered = prover_eng
+                    .get_prover_payout_address(prover_payout)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                let mut prover_reg_cnt_key = Vec::with_capacity(24);
+                prover_reg_cnt_key.extend_from_slice(b"prover_reg_cnt:");
+                prover_reg_cnt_key.extend_from_slice(&current_epoch.to_le_bytes());
+                let prev_prover_reg_cnt = snap_provider
+                    .get_storage(&reg, &prover_reg_cnt_key)?
+                    .and_then(|v| v.try_into().ok().map(u64::from_le_bytes))
+                    .unwrap_or(0);
+                if !already_registered && !sender_registered && !sender_in_committee {
+                    anyhow::ensure!(
+                        prev_prover_reg_cnt < MAX_NEW_PROVIDERS_PER_EPOCH,
+                        "NETWORK-001: per-epoch new RegisterProverPayoutAddress limit ({MAX_NEW_PROVIDERS_PER_EPOCH}) reached"
+                    );
+                }
+                let mut b = prover_eng.stage_register_prover_payout_address(*prover_payout, forts2_address)?;
+                if !already_registered && !sender_registered && !sender_in_committee {
+                    b.storage.insert(
+                        (reg, prover_reg_cnt_key),
+                        Some(prev_prover_reg_cnt.saturating_add(1).to_le_bytes().to_vec()),
+                    );
+                }
+                Ok(b)
             }
             SystemTxAction::ClaimProverEscrow { prover_payout } => {
                 anyhow::ensure!(
@@ -3557,6 +3707,37 @@ async fn execute_shielded_tx(
     let target = s.target_contract;
     let base_fee = fee_market.base_fee_for(target);
     let hotspot_bps = fee_market.hotspot_multiplier_bps(target);
+
+    // MONETARY-007: Defense-in-depth duplicate shielded output_commitment guard against live
+    // snapshot state (covers pure transfer, deploy, contract call, FORT103F/R, and fee-only burn).
+    {
+        let mut seen_own = HashSet::with_capacity(s.output_commitments.len());
+        for cm in &s.output_commitments {
+            if !seen_own.insert(*cm) || snapshot.has_note_commitment(cm).unwrap_or(true) {
+                return Ok(SingleTxOutcome {
+                    tx_index,
+                    receipt: TxReceipt {
+                        tx_hash,
+                        block_height,
+                        tx_index: tx_index as u32,
+                        success: false,
+                        status: "Rejected: MONETARY-005: duplicate shielded output_commitment"
+                            .into(),
+                        fuel_consumed: 0,
+                        gas_paid: 0,
+                        base_fee_burned: 0,
+                        priority_tip: 0,
+                        deployed_contract: None,
+                        events: vec![],
+                        output: Vec::new(),
+                    },
+                    write_batch: None,
+                    hotspot_target: target,
+                }
+                .into());
+            }
+        }
+    }
 
     // Case 1: Pure shielded FORT transfer (no contract call, no deploy) — skips Wasm VM!
     if target.is_none() && s.deploy_salt.is_none() {
@@ -4046,6 +4227,7 @@ async fn execute_shielded_tx(
                 sponsor_funded: 0,
                 sponsor_debited: actual_fee,
                 deferred_escrowed: 0,
+                deferred_cancelled_fort: 0,
                 touched_deferred_queue: false,
             }
         } else if is_oof || s.disclosed_value.unwrap_or(0) > 0 || s.has_mode_b_deposit {
@@ -4222,6 +4404,7 @@ async fn execute_shielded_tx(
                 sponsor_funded: 0,
                 sponsor_debited: reclaimed,
                 deferred_escrowed: 0,
+                deferred_cancelled_fort: 0,
                 touched_deferred_queue: false,
             });
         }
@@ -4251,44 +4434,18 @@ async fn execute_shielded_tx(
         let mut batch = StateWriteBatch::default();
         let next_budget = match existing_budget {
             Some(prev) => {
-                // `MONETARY-008` / `DAO-001`: Unconditionally REJECT top-level EOA deposits into any
-                // contract-funded sponsor budget (`funder_contract.is_some()`), EXCEPT reclaiming an
-                // unverified (`!pop_verified`) **empty** (`remaining_budget == 0`) slot with valid ML-DSA-65 PoP!
-                // Never allow takeover while `remaining_budget > 0` (even if expired) so unspent DAO
-                // sponsorship grants can ONLY be reclaimed back into DAO custody via contract `FORT103R`.
-                let mut reclaiming_contract_slot = false;
+                // `DAO-002`: Unconditionally REJECT top-level EOA deposits into or takeover of any
+                // contract-funded sponsor budget while `funder_contract.is_some()` (the funding contract
+                // must reclaim/close the slot via `FORT103R`, which clears `funder_contract = None`).
                 if let Some(ref prev_meta) = existing_meta {
                     if prev_meta.funder_contract.is_some() {
-                        let reclaimable_unverified =
-                            !prev_meta.pop_verified && prev.remaining_budget == 0;
-                        if !reclaimable_unverified {
-                            return Ok(failed_sponsored_or_shielded(
-                                "DAO-001: top-level FORT103F cannot deposit into or take over a contract-funded sponsor budget with remaining balance".into(),
-                                total_fuel,
-                            ));
-                        }
-                        let Some((ref pk, ref sig)) = parsed.pop else {
-                            return Ok(failed_sponsored_or_shielded(
-                                "DAO-001: reclaiming unverified empty sponsor slot requires ML-DSA-65 PoP".into(),
-                                total_fuel,
-                            ));
-                        };
-                        if let Err(e) = fort_crypto::verify_fip103_sponsor_pop(
-                            chain_id,
-                            &genesis_hash,
-                            &parsed.sponsor_id,
-                            pk,
-                            &s.caller_tag,
-                            parsed.max_fee_per_tx,
-                            parsed.max_spend_per_epoch,
-                            parsed.target_contract,
-                            sig,
-                        ) {
-                            return Ok(failed_sponsored_or_shielded(format!("{e}"), total_fuel));
-                        }
-                        reclaiming_contract_slot = true;
+                        return Ok(failed_sponsored_or_shielded(
+                            "DAO-002: top-level FORT103F cannot deposit into or take over a contract-funded sponsor budget (reclaim via contract FORT103R first)".into(),
+                            total_fuel,
+                        ));
                     }
                 }
+                let reclaiming_contract_slot = false;
                 if reclaiming_contract_slot {
                     let Some(next_rem) = prev.remaining_budget.checked_add(deposit) else {
                         return Ok(failed_sponsored_or_shielded("SponsorBudgetOverflow".into(), total_fuel));
@@ -4471,6 +4628,7 @@ async fn execute_shielded_tx(
             sponsor_funded: deposit,
             sponsor_debited: 0,
             deferred_escrowed: 0,
+            deferred_cancelled_fort: 0,
             touched_deferred_queue: false,
         });
     }
@@ -4564,7 +4722,7 @@ async fn execute_shielded_tx(
     };
 
     match vm
-        .execute_contract(
+        .execute_contract_with_tx_context(
             code_hash,
             &code_bytes,
             ctx,
@@ -4573,6 +4731,8 @@ async fn execute_shielded_tx(
             snapshot.clone(),
             access_scope,
             payout_budget,
+            s.fee_sponsor.is_some(),
+            &s.output_commitments,
         )
         .await
     {
@@ -4587,6 +4747,21 @@ async fn execute_shielded_tx(
             match res.status {
                 VmStatus::Success(output) => {
                     let mut batch = res.write_batch.unwrap_or_default();
+                    // MONETARY-007: Belt-and-suspenders check ensuring VM-emitted notes never
+                    // collide with outer tx `output_commitments`, duplicates, or snapshot state!
+                    let mut tx_note_cms: HashSet<[u8; 32]> =
+                        s.output_commitments.iter().copied().collect();
+                    for (cm, _) in &batch.new_notes {
+                        if !tx_note_cms.insert(*cm)
+                            || snapshot.has_note_commitment(cm).unwrap_or(true)
+                        {
+                            return Ok(failed_post_vm(
+                                "MONETARY-005: duplicate shielded note commitment emitted by contract"
+                                    .into(),
+                                total_fuel,
+                            ));
+                        }
+                    }
                     if is_init_opcode && pending_creator_init.is_some() {
                         batch.storage.insert((sys_init_addr, sys_init_key), None);
                     }
@@ -4697,12 +4872,47 @@ async fn execute_shielded_tx(
                                     total_fuel,
                                 ));
                             }
+                            // Apply per-vesting-contract balance debits for transparent DAO auto-claims (`FIP-101`/`FIP-116`).
+                            let claimed_sum: Option<u128> = res
+                                .vesting_claimed_by_contract
+                                .values()
+                                .try_fold(0u128, |acc, &v| acc.checked_add(v));
+                            if claimed_sum != Some(res.vesting_forwarded_total) {
+                                return Ok(failed_post_vm(
+                                    "FIP-116: DAO vesting claim total diverges from vesting_forwarded_total"
+                                        .into(),
+                                    total_fuel,
+                                ));
+                            }
+                            for (&v_addr, &claimed) in &res.vesting_claimed_by_contract {
+                                let mut v_acct = match snapshot.get_account(&v_addr) {
+                                    Ok(a) => a,
+                                    Err(e) => {
+                                        return Ok(failed_post_vm(
+                                            format!("FIP-116 vesting account lookup failed: {e}"),
+                                            total_fuel,
+                                        ));
+                                    }
+                                };
+                                if v_acct.balance < claimed {
+                                    return Ok(failed_post_vm(
+                                        "FIP-116: insufficient FIP-101 vesting balance for DAO pull"
+                                            .into(),
+                                        total_fuel,
+                                    ));
+                                }
+                                v_acct.balance -= claimed;
+                                batch.accounts.insert(v_addr, v_acct);
+                            }
                         }
                         for (c_addr, updated) in accts_to_update {
                             batch.accounts.insert(c_addr, updated);
                         }
                     } else {
-                        if res.sponsor_custody_funded > 0 || res.sponsor_custody_reclaimed > 0 {
+                        if res.sponsor_custody_funded > 0
+                            || res.sponsor_custody_reclaimed > 0
+                            || !res.vesting_claimed_by_contract.is_empty()
+                        {
                             return Ok(failed_post_vm(
                                 "DAO-001: sponsor custody bridge mutated without custody_final_balances"
                                     .into(),
@@ -4728,6 +4938,7 @@ async fn execute_shielded_tx(
                     // - Disjoint `custody_emitted_total` always debits custody even on vesting-forwarded calls.
                     let custody_credit = if !is_vesting {
                         res.custody_accepted_amount
+                            .saturating_add(res.vesting_forwarded_total)
                             .saturating_add(res.sponsor_custody_reclaimed)
                     } else {
                         res.vesting_forwarded_total
@@ -4817,6 +5028,7 @@ async fn execute_shielded_tx(
                         sponsor_funded,
                         sponsor_debited,
                         deferred_escrowed: res.deferred_wallet_prepaid_fort,
+                        deferred_cancelled_fort: res.deferred_cancelled_fort,
                         touched_deferred_queue: res.touched_deferred_queue,
                     })
                 }
@@ -5231,6 +5443,39 @@ async fn execute_public_tx(
 
             match res.status {
                 VmStatus::Success(output) => {
+                    if !res.vesting_claimed_by_contract.is_empty() {
+                        let mut batch = StateWriteBatch::default();
+                        batch.accounts.insert(sender, sender_acct);
+                        return Ok(ExecutedTx {
+                            outcome: SingleTxOutcome {
+                                tx_index,
+                                receipt: TxReceipt {
+                                    tx_hash,
+                                    block_height,
+                                    tx_index: tx_index as u32,
+                                    success: false,
+                                    status: "FIP-116: DAO vesting auto-claim requires shielded transaction".into(),
+                                    fuel_consumed: total_fuel,
+                                    gas_paid,
+                                    base_fee_burned: burned,
+                                    priority_tip: tip,
+                                    deployed_contract: None,
+                                    events: vec![],
+                                    output: Vec::new(),
+                                },
+                                write_batch: Some(batch),
+                                hotspot_target: Some(to),
+                            },
+                            contract_burned: 0,
+                            custody_credit: 0,
+                            custody_debit: 0,
+                            sponsor_funded: 0,
+                            sponsor_debited: 0,
+                            deferred_escrowed: 0,
+                            deferred_cancelled_fort: 0,
+                            touched_deferred_queue: res.touched_deferred_queue,
+                        });
+                    }
                     let prepaid = res.deferred_wallet_prepaid_fort;
                     if gas_paid < prepaid {
                         let mut batch = StateWriteBatch::default();
@@ -5261,6 +5506,7 @@ async fn execute_public_tx(
                             sponsor_funded: 0,
                             sponsor_debited: 0,
                             deferred_escrowed: 0,
+                            deferred_cancelled_fort: 0,
                             touched_deferred_queue: res.touched_deferred_queue,
                         });
                     }
@@ -5312,6 +5558,7 @@ async fn execute_public_tx(
                         sponsor_funded: 0,
                         sponsor_debited: 0,
                         deferred_escrowed: prepaid,
+                        deferred_cancelled_fort: res.deferred_cancelled_fort,
                         touched_deferred_queue: res.touched_deferred_queue,
                     })
                 }
@@ -5346,6 +5593,7 @@ async fn execute_public_tx(
                         sponsor_funded: 0,
                         sponsor_debited: 0,
                         deferred_escrowed: 0,
+                        deferred_cancelled_fort: 0,
                         touched_deferred_queue: res.touched_deferred_queue,
                     })
                 }

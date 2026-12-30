@@ -1,6 +1,6 @@
 # solid-hosted deployment manifest for Fortitude (FORT) RPC & dApp services
 # Target: rpc.fort.solid.grexie.com (bastion TCPPROXY -> node-1 -> solid-daemon)
-# Active testnet: Chain 4314 (Maranaia Testnet, Protocol V14/V15); Mainnet target: Chain 4134.
+# Active testnet: Chain 4314 (Maranaia Testnet, Protocol V16); Mainnet target: Chain 4134.
 
 [app]
 name = "fort-rpc"
@@ -14,7 +14,7 @@ max_memory_bytes = 16_777_216
 
 [fortitude]
 chain_id = 4314
-protocol_version = 14
+protocol_version = 16
 slot_interval_ms = 300
 min_quorum = 3
 require_quorum_readiness = true

@@ -353,6 +353,12 @@ enum Commands {
         /// Optional mode-0600 file containing the 64-hex validator seed (`NETWORK-016`).
         #[arg(long)]
         validator_seed_file: Option<PathBuf>,
+        /// Optional external HTTPS (or loopback HTTP) Remote Validator Signer URL (`Grok NETWORK-004`, `docs/REMOTE-SIGNER.md`).
+        #[arg(long, env = "FORT_REMOTE_SIGNER_URL")]
+        remote_signer_url: Option<String>,
+        /// Optional mode-0600 file containing bearer auth token for `--remote-signer-url` (`Grok NETWORK-004`).
+        #[arg(long, env = "FORT_REMOTE_SIGNER_TOKEN_FILE")]
+        remote_signer_token_file: Option<PathBuf>,
         /// Gate public RPC on a recent pinned quorum poll and full history.
         #[arg(long, env = "FORT_REQUIRE_QUORUM_READINESS", default_value_t = false)]
         require_quorum_readiness: bool,
@@ -402,6 +408,14 @@ enum Commands {
         /// (64 hex chars, optional `0x` prefix). Shared publicly across genesis validators (zero secret material).
         #[arg(long, env = "FORT_GRANTS_DAO_AUTHORITY_TAG")]
         grants_dao_authority_tag: Option<String>,
+        /// Optional 32-byte hex `sponsor_id` for the Mainnet Block-0 protocol-carved bootstrap FIP-103
+        /// sponsor carved strictly out of Pool 4's initial 10% release (`Grok MONETARY-006`).
+        #[arg(long, env = "FORT_BOOTSTRAP_SPONSOR_ID")]
+        bootstrap_sponsor_id: Option<String>,
+        /// Atomic FORT amount carved into `--bootstrap-sponsor-id` at genesis (default 100 FORT;
+        /// capped at `ROLE4_INITIAL_RELEASE_FORT`; strictly non-extractable & reclaimable by Grants DAO).
+        #[arg(long, env = "FORT_BOOTSTRAP_SPONSOR_AMOUNT")]
+        bootstrap_sponsor_amount: Option<u128>,
         /// Comma-separated trusted validator `fort1...` addresses allowed to sign checkpoints & finality certs (`[P0-02]`).
         #[arg(long, env = "FORT_TRUSTED_VALIDATORS", default_value = "")]
         trusted_validators: String,
@@ -417,6 +431,10 @@ enum Commands {
         /// upfront gas escrow).
         #[arg(long, env = "FORT_PROTOCOL_V15", default_value_t = false)]
         protocol_v15: bool,
+        /// Start directly at Protocol V16 (`v0.8.9` Hardened Audit Release: mandatory `fort:bft:vote:v3:`
+        /// binding, genesis-bound `SystemTx`/evidence, FIP-117 overflow slots/surcharges/callee hardening).
+        #[arg(long, env = "FORT_PROTOCOL_V16", default_value_t = false)]
+        protocol_v16: bool,
         /// Optional post-quantum `ML-KEM-768` + `ML-DSA-65` TCP P2P bind address (e.g. `0.0.0.0:9665`).
         #[arg(long, env = "FORT_P2P_BIND")]
         p2p_bind: Option<SocketAddr>,
@@ -1232,6 +1250,7 @@ fn resolve_protocol_schedule(
     chain_id: u64,
     protocol_v14: bool,
     protocol_v15: bool,
+    protocol_v16: bool,
     is_bft: bool,
     dev: bool,
     env_seals_tier: Option<&str>,
@@ -1247,12 +1266,28 @@ fn resolve_protocol_schedule(
             );
         }
     }
-    if protocol_v14 && protocol_v15 && !dev {
+    let flags_set = u8::from(protocol_v14) + u8::from(protocol_v15) + u8::from(protocol_v16);
+    if flags_set > 1 && !dev {
         anyhow::bail!(
-            "cannot specify both --protocol-v14 and --protocol-v15 simultaneously; pick one target genesis protocol"
+            "cannot specify multiple of --protocol-v14, --protocol-v15, --protocol-v16 simultaneously; pick one target genesis protocol"
         );
     }
-    if protocol_v15 {
+    if protocol_v16 {
+        let mut sched = fort_node::ProtocolSchedule::v16_089_genesis();
+        if let Some(raw) = non_empty_tier {
+            let tier = raw
+                .parse::<usize>()
+                .with_context(|| format!("invalid FORT_PROTOCOL_V14_SEALS_TIER='{raw}'"))?;
+            let v14 = fort_node::ProtocolSchedule::v14_with_seals_tier(tier).base;
+            sched.base.max_txs_per_block = v14.max_txs_per_block;
+            sched.base.max_block_gas = v14.max_block_gas;
+            for up in &mut sched.upgrades {
+                up.params.max_txs_per_block = v14.max_txs_per_block;
+                up.params.max_block_gas = v14.max_block_gas;
+            }
+        }
+        Ok(sched)
+    } else if protocol_v15 {
         let mut sched = fort_node::ProtocolSchedule::v15_088_genesis();
         if let Some(raw) = non_empty_tier {
             let tier = raw
@@ -2044,6 +2079,8 @@ async fn async_main() -> Result<()> {
             signal_upgrade,
             validator_seed_hex,
             validator_seed_file,
+            remote_signer_url,
+            remote_signer_token_file,
             require_quorum_readiness,
             allow_fresh_faucet_journal,
             trusted_proxy_cidrs,
@@ -2058,10 +2095,13 @@ async fn async_main() -> Result<()> {
             fir1_wasm,
             vesting_genesis_ms,
             grants_dao_authority_tag,
+            bootstrap_sponsor_id,
+            bootstrap_sponsor_amount,
             trusted_validators,
             mut consensus,
             mut protocol_v14,
             mut protocol_v15,
+            mut protocol_v16,
             p2p_bind,
             p2p_advertise,
             p2p_peers,
@@ -2087,12 +2127,13 @@ async fn async_main() -> Result<()> {
                 role = "full".to_string();
                 consensus = "bft".to_string();
                 protocol_v14 = false;
-                protocol_v15 = true;
+                protocol_v15 = false;
+                protocol_v16 = true;
                 bft_produce_empty = false;
                 min_quorum = 1;
                 let eff_tier = fort_node::prover_network::MAX_BATCH_SEALS_PER_BLOCK;
                 tracing::info!(
-                    "Devnet preset (--dev) active: role=full, consensus=bft, protocol=V15 (FIP-117), bft_produce_empty=false, seals_tier={eff_tier}"
+                    "Devnet preset (--dev) active: role=full, consensus=bft, protocol=V16 (v0.8.9), bft_produce_empty=false, seals_tier={eff_tier}"
                 );
             }
             if std::env::args().any(|a| {
@@ -2253,10 +2294,20 @@ async fn async_main() -> Result<()> {
                 "--consensus must be 'poa' or 'bft' (got '{consensus}')"
             );
             let is_bft = consensus_norm == "bft";
+            let has_remote_signer = remote_signer_url
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if has_remote_signer {
+                anyhow::ensure!(
+                    validator_seed_bytes.is_none(),
+                    "NETWORK-004: --remote-signer-url and --validator-seed-file / FORT_VALIDATOR_SEED_HEX are mutually exclusive"
+                );
+            }
             if role_norm == "validator" && require_durable_signer {
                 anyhow::ensure!(
-                    validator_seed_bytes.is_some(),
-                    "--role validator with --require-durable-signer requires explicit FORT_VALIDATOR_SEED_HEX or --validator-seed-file (refusing ephemeral keypair)"
+                    validator_seed_bytes.is_some() || has_remote_signer,
+                    "--role validator with --require-durable-signer requires explicit FORT_VALIDATOR_SEED_HEX, --validator-seed-file, or --remote-signer-url (refusing ephemeral keypair)"
                 );
                 if is_bft {
                     anyhow::ensure!(
@@ -2274,11 +2325,49 @@ async fn async_main() -> Result<()> {
                 resolve_node_genesis_hash(chain_id, genesis_file.as_deref())?;
             cfg.chain_id = chain_id;
             cfg.genesis_hash = resolved_genesis_hash;
+            // CONSENSUS-006: Enforce GenesisDocument initial_protocol_version & vesting_genesis_ms
+            // (refusing conflicting CLI flags!).
+            if let Some(ref doc) = genesis_doc_opt {
+                if let Some(cli_v_ms) = vesting_genesis_ms {
+                    if doc.vesting_genesis_ms > 0 && cli_v_ms != doc.vesting_genesis_ms {
+                        anyhow::bail!(
+                            "CONSENSUS-006: --vesting-genesis-ms ({cli_v_ms}) conflicts with --genesis-file vesting_genesis_ms ({})",
+                            doc.vesting_genesis_ms
+                        );
+                    }
+                }
+                if doc.initial_protocol_version > 0 {
+                    let cli_explicit = if protocol_v16 {
+                        Some(16)
+                    } else if protocol_v15 {
+                        Some(15)
+                    } else if protocol_v14 {
+                        Some(14)
+                    } else {
+                        None
+                    };
+                    if let Some(cv) = cli_explicit {
+                        anyhow::ensure!(
+                            cv == doc.initial_protocol_version,
+                            "CONSENSUS-006: CLI --protocol-v{cv} conflicts with --genesis-file initial_protocol_version {}",
+                            doc.initial_protocol_version
+                        );
+                    } else {
+                        match doc.initial_protocol_version {
+                            16 => protocol_v16 = true,
+                            15 => protocol_v15 = true,
+                            14 => protocol_v14 = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
             let env_seals_tier = std::env::var("FORT_PROTOCOL_V14_SEALS_TIER").ok();
             cfg.protocol_schedule = resolve_protocol_schedule(
                 chain_id,
                 protocol_v14,
                 protocol_v15,
+                protocol_v16,
                 is_bft,
                 dev,
                 env_seals_tier.as_deref(),
@@ -2305,21 +2394,71 @@ async fn async_main() -> Result<()> {
                         cfg.trusted_validators.push(Address::parse(t)?);
                     }
                 }
+                if let Some(ref doc) = genesis_doc_opt {
+                    if !doc.initial_validators.is_empty() {
+                        let mut cli_sorted = cfg.trusted_validators.clone();
+                        cli_sorted.sort();
+                        cli_sorted.dedup();
+                        let mut doc_sorted = doc.initial_validators.clone();
+                        doc_sorted.sort();
+                        doc_sorted.dedup();
+                        anyhow::ensure!(
+                            cli_sorted == doc_sorted,
+                            "CONSENSUS-006: --trusted-validators conflicts with --genesis-file initial_validators"
+                        );
+                    }
+                }
             } else if let Some(ref doc) = genesis_doc_opt {
                 cfg.trusted_validators.extend(doc.initial_validators.iter().copied());
+            } else if chain_id == fort_state::treasury::MARANAIA_CHAIN_ID
+                && (role_norm == "rpc" || role_norm == "observer")
+            {
+                // STORAGE-004: Default Maranaia 4314 RPC/observer nodes onto the built-in pinned
+                // validator roster so `--bootstrap-peers` can never silently run unpinned!
+                for addr_str in PINNED_MARANAIA_4314_VALIDATORS {
+                    cfg.trusted_validators.push(Address::from_bech32m(addr_str)?);
+                }
             }
             if let Some(ref seed) = validator_seed_bytes {
                 cfg.validator_key = PqKeypair::from_seed(SigAlg::MlDsa65, seed)?;
             }
+            let remote_signer_arc: Option<Arc<dyn fort_crypto::ValidatorSigner>> =
+                if let Some(url) = remote_signer_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let token = match remote_signer_token_file.as_deref() {
+                        Some(p) => Some(fort_node::RemoteSignerConfig::load_token_file(p)?),
+                        None => std::env::var("FORT_REMOTE_SIGNER_TOKEN")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty()),
+                    };
+                    let rs = fort_node::RemoteHttpSigner::connect(
+                        fort_node::RemoteSignerConfig::new(url, token),
+                    )?;
+                    tracing::info!(
+                        validator = %fort_crypto::ValidatorSigner::address(&rs).to_bech32m(),
+                        url,
+                        "Connected to external RemoteHttpSigner (NETWORK-004)"
+                    );
+                    Some(Arc::new(rs))
+                } else {
+                    None
+                };
+            let effective_validator_addr = remote_signer_arc
+                .as_ref()
+                .map(|s| s.address())
+                .unwrap_or_else(|| cfg.validator_key.address());
             if is_bft && role_norm == "validator" && require_durable_signer {
                 anyhow::ensure!(
                     !cfg.trusted_validators.is_empty(),
                     "durable BFT validator requires explicit --trusted-validators / FORT_TRUSTED_VALIDATORS roster"
                 );
                 anyhow::ensure!(
-                    cfg.trusted_validators.contains(&cfg.validator_key.address()),
+                    cfg.trusted_validators.contains(&effective_validator_addr),
                     "durable BFT validator identity {} is not in FORT_TRUSTED_VALIDATORS",
-                    cfg.validator_key.address().to_bech32m()
+                    effective_validator_addr.to_bech32m()
                 );
             }
             if let Some(ref raw) = proposer_shielded_seed_bytes {
@@ -2349,7 +2488,10 @@ async fn async_main() -> Result<()> {
             };
 
             let vm = FortVm::with_defaults()?.with_chain_context(cfg.chain_id, cfg.genesis_hash);
-            let node = FortNode::with_archiver(cfg, provider, vm, archiver);
+            let mut node = FortNode::with_archiver(cfg, provider, vm, archiver);
+            if let Some(rs) = remote_signer_arc {
+                node = node.with_validator_signer(rs);
+            }
             let quorum_freshness_ms = if bft_produce_empty && bft_empty_block_interval_ms > 0 {
                 bft_empty_block_interval_ms
                     .saturating_mul(2)
@@ -2814,14 +2956,76 @@ async fn async_main() -> Result<()> {
                             )
                         })?,
                 };
-                let (dao_addr, v_addrs, roots) = node
-                    .install_monetary_policy_genesis(
+                // MONETARY-006: Wire `install_monetary_policy_genesis_with_bootstrap_sponsor`
+                // directly into `fort-cli` so Mainnet (4134) boots with a protocol-carved Pool 4
+                // gas-bootstrap sponsor (resolving the Mainnet Block-1 gas bootstrap deadlock)!
+                let bootstrap_sponsor_opt: Option<([u8; 32], u128)> = match bootstrap_sponsor_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => {
+                        let clean = raw.strip_prefix("0x").unwrap_or(raw);
+                        let bytes = hex::decode(clean)
+                            .context("invalid --bootstrap-sponsor-id hex")?;
+                        let sid: [u8; 32] = bytes.try_into().map_err(|_| {
+                            anyhow!("--bootstrap-sponsor-id must be 32 bytes (64 hex chars)")
+                        })?;
+                        let amt = bootstrap_sponsor_amount
+                            .unwrap_or(100 * fort_state::vesting::FORT);
+                        Some((sid, amt))
+                    }
+                    None => {
+                        if chain_id == fort_node::MAINNET_CHAIN_ID {
+                            // Deterministic canonical Mainnet Block-0 bootstrap sponsor carved
+                            // strictly out of Pool 4's initial release (100 FORT, non-extractable).
+                            let default_sid = fort_crypto::sha3_256(
+                                b"fort:mainnet:4134:genesis:bootstrap-sponsor:v1",
+                            );
+                            let amt = bootstrap_sponsor_amount
+                                .unwrap_or(100 * fort_state::vesting::FORT);
+                            Some((default_sid, amt))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                let (dao_addr, v_addrs, roots) = if let Some((sid, amt)) = bootstrap_sponsor_opt {
+                    let per_tx = fort_state::vesting::FORT / 10_000; // 0.0001 FORT/tx
+                    let per_epoch = 5 * fort_state::vesting::FORT; // 5 FORT/epoch
+                    let expiry_ms = effective_vesting_ms.saturating_add(180 * 86_400 * 1_000);
+                    node.install_monetary_policy_genesis_with_bootstrap_sponsor(
+                        effective_vesting_ms,
+                        EMBEDDED_TREASURY_VESTING_WASM,
+                        EMBEDDED_GRANTS_DAO_WASM,
+                        authority_tag,
+                        sid,
+                        amt,
+                        per_tx,
+                        per_epoch,
+                        None,
+                        expiry_ms,
+                    )
+                    .await?
+                } else {
+                    node.install_monetary_policy_genesis(
                         effective_vesting_ms,
                         EMBEDDED_TREASURY_VESTING_WASM,
                         EMBEDDED_GRANTS_DAO_WASM,
                         authority_tag,
                     )
-                    .await?;
+                    .await?
+                };
+                if let Some(ref doc) = genesis_doc_opt {
+                    if doc.allocations_root != [0u8; 32] {
+                        anyhow::ensure!(
+                            roots.state_root == doc.allocations_root,
+                            "CONSENSUS-006: genesis state_root {} != --genesis-file allocations_root {}",
+                            hex::encode(roots.state_root),
+                            hex::encode(doc.allocations_root)
+                        );
+                    }
+                }
                 tracing::info!(
                     chain_id,
                     vesting_genesis_ms = effective_vesting_ms,
@@ -5246,6 +5450,7 @@ async fn async_main() -> Result<()> {
                             sender: kp.address(),
                             epoch: 1,
                             seq: 1,
+                            genesis_hash: None,
                             action: fort_node::types::SystemTxAction::DeclareRecovery {
                                 pc_id: [0xAB; 32],
                                 epoch: 1,
@@ -6459,34 +6664,38 @@ mod tests {
     fn consensus008_rejects_seals_tier_override_on_canonical_4134_and_4314() {
         // Canonical Mainnet (4134) & Maranaia (4314) MUST reject FORT_PROTOCOL_V14_SEALS_TIER env override!
         assert!(
-            resolve_protocol_schedule(fort_node::MAINNET_CHAIN_ID, true, false, true, false, Some("64"))
+            resolve_protocol_schedule(fort_node::MAINNET_CHAIN_ID, true, false, false, true, false, Some("64"))
                 .unwrap_err()
                 .to_string()
                 .contains("CONSENSUS-008")
         );
         assert!(
-            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, true, false, true, false, Some("16"))
+            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, true, false, false, true, false, Some("16"))
                 .unwrap_err()
                 .to_string()
                 .contains("CONSENSUS-008")
         );
         // Without override, canonical chains resolve cleanly.
         assert!(
-            resolve_protocol_schedule(fort_node::MAINNET_CHAIN_ID, true, false, true, false, None).is_ok()
+            resolve_protocol_schedule(fort_node::MAINNET_CHAIN_ID, true, false, false, true, false, None).is_ok()
         );
         assert!(
-            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, true, false, true, false, None)
+            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, true, false, false, true, false, None)
                 .is_ok()
         );
         // Non-canonical dev/chaos chain 431404 MAY pass the flag cleanly (clamped by protocol params).
         let dev_sched =
-            resolve_protocol_schedule(431404, true, false, true, false, Some("64")).unwrap();
+            resolve_protocol_schedule(431404, true, false, false, true, false, Some("64")).unwrap();
         assert_eq!(dev_sched.base.protocol_version, 14);
         assert!(dev_sched.base.effective_max_batch_seals() >= 1);
         let v15_sched =
-            resolve_protocol_schedule(431404, false, true, true, true, None).unwrap();
+            resolve_protocol_schedule(431404, false, true, false, true, true, None).unwrap();
         assert_eq!(v15_sched.base.protocol_version, 15);
         assert!(v15_sched.base.allow_deferred_execution);
+        let v16_sched =
+            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, false, false, true, true, false, None).unwrap();
+        assert_eq!(v16_sched.base.protocol_version, 16);
+        assert!(v16_sched.base.allow_deferred_execution);
     }
 
     #[test]
