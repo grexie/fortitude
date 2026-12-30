@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Ultra-slim multi-stage build for Fortitude v0.8.9 ECS Fargate & standalone nodes (BFT validator & public RPC/faucet)
+# Ultra-slim multi-stage build for Fortitude v0.8.11 ECS Fargate & standalone nodes (BFT validator & public RPC/faucet)
 # Pure-Rust HTTPS SigV4 replaces `awscli` completely (zero Python/CLI subprocess bloat).
 # Base images are pinned by immutable multi-arch OCI manifest digest (`[NODE-M08]`, `NETWORK-014`).
 # Builds standalone directly from the public `fort` repository (fetches pinned `grexie/solid` commit via Cargo).
@@ -9,10 +9,10 @@ ARG RUNTIME_BASE_IMAGE=debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c02
 
 FROM ${RUST_BUILDER_IMAGE} AS builder
 ARG FORT_GIT_SHA=unknown
-ARG SOLID_WASM_GIT_SHA=unknown
+ARG SOLID_GIT_SHA=unknown
 ARG CARGO_BUILD_JOBS=2
 ENV FORT_GIT_SHA=${FORT_GIT_SHA}
-ENV SOLID_WASM_GIT_SHA=${SOLID_WASM_GIT_SHA}
+ENV SOLID_GIT_SHA=${SOLID_GIT_SHA}
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 WORKDIR /src
 
@@ -20,11 +20,11 @@ WORKDIR /src
 COPY . ./fort
 
 # NETWORK-003: Enforce pinned public grexie/solid revision in Cargo.toml & optional build-arg
-RUN PINNED=$(sed -n 's/.*"solid_wasm_revision"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' /src/fort/release.json) && \
+RUN PINNED=$(sed -n 's/.*"solid_revision"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' /src/fort/release.json) && \
     test -n "${PINNED}" && \
     grep -q "https://github.com/grexie/solid.git.*${PINNED}" /src/fort/Cargo.toml && \
-    if [ "${SOLID_WASM_GIT_SHA}" != "unknown" ]; then \
-      test "${SOLID_WASM_GIT_SHA}" = "${PINNED}"; \
+    if [ "${SOLID_GIT_SHA}" != "unknown" ]; then \
+      test "${SOLID_GIT_SHA}" = "${PINNED}"; \
     fi
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -35,11 +35,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM ${RUNTIME_BASE_IMAGE}
 ARG FORT_GIT_SHA=unknown
-ARG SOLID_WASM_GIT_SHA=unknown
+ARG SOLID_GIT_SHA=unknown
 LABEL org.opencontainers.image.title="Fortitude ECS Fargate Node" \
-      org.opencontainers.image.version="0.8.10" \
+      org.opencontainers.image.version="0.8.11" \
       org.opencontainers.image.revision="${FORT_GIT_SHA}" \
-      com.fortitude.solid-wasm.revision="${SOLID_WASM_GIT_SHA}"
+      com.fortitude.solid.revision="${SOLID_GIT_SHA}"
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl && \

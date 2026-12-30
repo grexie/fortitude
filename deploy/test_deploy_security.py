@@ -129,14 +129,16 @@ class DeploySecurityLinterTests(unittest.TestCase):
             for line in cargo_builds:
                 self.assertIn("--locked", line, f"{rel}: cargo build missing --locked: {line}")
             self.assertIn("COPY . ./fort", text, rel)
-            self.assertNotIn("COPY solid-wasm ./solid-wasm", text, rel)
+            self.assertNotIn("solid-wasm", text, rel)
+            self.assertNotIn("solid_wasm", text, rel)
             self.assertIn("https://github.com/grexie/solid.git", text, rel)
-            self.assertIn("SOLID_WASM_GIT_SHA", text, rel)
+            self.assertIn("SOLID_GIT_SHA", text, rel)
             self.assertIn("USER 65532:65532", text, rel)
 
         # NETWORK-003: Cargo.toml must pin solid-core & solid-pkg to public grexie/solid at release.json SHA
         rel_meta = json.loads((REPO_ROOT / "release.json").read_text())
-        pinned_sha = rel_meta["solid_wasm_revision"]
+        self.assertNotIn("solid_wasm_revision", rel_meta)
+        pinned_sha = rel_meta["solid_revision"]
         self.assertRegex(pinned_sha, r"^[0-9a-f]{40}$")
         cargo_toml = (REPO_ROOT / "Cargo.toml").read_text()
         self.assertIn(
@@ -147,6 +149,22 @@ class DeploySecurityLinterTests(unittest.TestCase):
             f'solid-pkg = {{ git = "https://github.com/grexie/solid.git", rev = "{pinned_sha}" }}',
             cargo_toml,
         )
+
+        # NETWORK-003: Pinned Ed25519 release signing public key & active GitHub Actions release provenance workflow
+        pub_key_path = REPO_ROOT / "deploy" / "release" / "RELEASE_SIGNING_KEY.pub"
+        self.assertTrue(pub_key_path.is_file(), "deploy/release/RELEASE_SIGNING_KEY.pub must be pinned in git")
+        pub_pem = pub_key_path.read_text().strip()
+        self.assertIn("-----BEGIN PUBLIC KEY-----", pub_pem)
+        self.assertIn("-----END PUBLIC KEY-----", pub_pem)
+        security_md = (REPO_ROOT / "SECURITY.md").read_text()
+        self.assertIn(pub_pem, security_md)
+        workflow_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
+        self.assertTrue(workflow_path.is_file(), ".github/workflows/release.yml must exist")
+        wf = workflow_path.read_text()
+        self.assertIn("actions/attest-build-provenance@v2", wf)
+        self.assertIn("cosign sign-blob", wf)
+        self.assertIn("RELEASE_SIGNING_KEY.pub", wf)
+        self.assertNotIn("solid_wasm", wf)
 
     def test_network012_systemd_units_hardened_and_strict_quorum(self):
         rpc_unit = (DEPLOY_DIR / "systemd" / "fort-rpc.service").read_text()

@@ -27,8 +27,8 @@ jobs:
           cargo = open("Cargo.toml").read()
           m = re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", cargo)
           assert m and m.group(1) == rel["version"], f"Cargo.toml {m and m.group(1)} != release.json {rel[\"version\"]}"
-          pin = rel.get("solid_wasm_revision", "")
-          assert len(pin) == 40, "release.json solid_wasm_revision must be a 40-char git SHA"
+          pin = rel.get("solid_revision", "")
+          assert len(pin) == 40, "release.json solid_revision must be a 40-char git SHA"
           assert f"solid-core = {{ git = \"https://github.com/grexie/solid.git\", rev = \"{pin}\" }}" in cargo
           assert f"solid-pkg = {{ git = \"https://github.com/grexie/solid.git\", rev = \"{pin}\" }}" in cargo
           print("release.json metadata & public grexie/solid pin OK:", rel["version"], pin)

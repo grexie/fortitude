@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build & sign (e.g. v0.8.10)"
+        description: "Release tag to build & sign (e.g. v0.8.11)"
         required: true
         type: string
 
@@ -38,9 +38,10 @@ jobs:
       - name: Verify pinned grexie/solid revision (NETWORK-003)
         shell: bash
         run: |
-          PINNED=$(sed -n 's/.*"solid_wasm_revision"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' release.json)
+          PINNED=$(sed -n 's/.*"solid_revision"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' release.json)
           test -n "$PINNED"
           grep -q "https://github.com/grexie/solid.git.*${PINNED}" Cargo.toml
+          test -f deploy/release/RELEASE_SIGNING_KEY.pub
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -59,6 +60,7 @@ jobs:
           mkdir -p "dist/${PKG}"
           cp target/release/fort target/release/forc "dist/${PKG}/"
           cp deploy/genesis/*.json "dist/${PKG}/" 2>/dev/null || true
+          cp deploy/release/RELEASE_SIGNING_KEY.pub "dist/${PKG}/"
           tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
 
       - name: Generate SLSA build provenance attestation (NETWORK-003)
@@ -86,6 +88,10 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Include git-pinned Ed25519 release signing public key
+        shell: bash
+        run: cp deploy/release/RELEASE_SIGNING_KEY.pub artifacts/RELEASE_SIGNING_KEY.pub
+
       - name: Install Cosign (Sigstore OIDC keyless signing)
         uses: sigstore/cosign-installer@v3
 
@@ -99,6 +105,20 @@ jobs:
             cosign sign-blob --yes --bundle "${f}.sigstore.json" "${f}"
           done
 
+      - name: Optional CI Ed25519 signature (if FORTITUDE_RELEASE_SIGNING_KEY secret is set)
+        if: ${{ secrets.FORTITUDE_RELEASE_SIGNING_KEY != '' }}
+        shell: bash
+        env:
+          SIGNING_KEY_PEM: ${{ secrets.FORTITUDE_RELEASE_SIGNING_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$SIGNING_KEY_PEM" > /tmp/release-signing-key.pem
+          openssl pkeyutl -sign -inkey /tmp/release-signing-key.pem -rawin \
+            -in artifacts/SHA256SUMS.txt -out artifacts/SHA256SUMS.txt.sig
+          rm -f /tmp/release-signing-key.pem
+          openssl pkeyutl -verify -pubin -inkey deploy/release/RELEASE_SIGNING_KEY.pub -rawin \
+            -in artifacts/SHA256SUMS.txt -sigfile artifacts/SHA256SUMS.txt.sig
+
       - name: Attest SHA256SUMS.txt provenance
         uses: actions/attest-build-provenance@v2
         with:
@@ -111,6 +131,6 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           gh release create "$TAG" artifacts/* \
-            --title "Fortitude $TAG" \
+            --title "Fortitude $TAG (Protocol V16)" \
             --generate-notes || \
           gh release upload "$TAG" artifacts/* --clobber

@@ -3,7 +3,7 @@ pragma forlica ^0.8.0;
 
 /// @title FRC-135: Fortitude Short Receiving Alias Registry (`forta1`)
 /// @notice Maps deterministic 32-byte checksummed aliases (`forta1...` Bech32m) to full
-///         shielded `forts2` receiving addresses with zero L1 consensus changes.
+///         shielded `forts3` receiving addresses (`FIP-118` ML-KEM-1024) with zero L1 consensus changes.
 ///
 /// Ownership model & security hardening (`Adv FRC-006` / `Adv DAO-015` / `FORLICA-001`):
 /// - Funded / FIP-103 Mode B self-registration (`register`, `msg.sender != bytes32(0)`):
@@ -12,7 +12,7 @@ pragma forlica ^0.8.0;
 /// - Delegated / cross-network / first-send registration (`registerFor`, `msg.sender != bytes32(0)`):
 ///   a funded caller pays L1 gas directly on behalf of a recipient. Ownership is bound strictly to
 ///   `ownerPkHash = SHA3-256("fort:frc135:pk:v1:" || ownerPk)` after verifying an ML-DSA-65
-///   proof-of-possession signature bound to `(chainId, genesisHash, this.address, pkHash, authNonce, deadline, sha3(fullForts2))`.
+///   proof-of-possession signature bound to `(chainId, genesisHash, this.address, pkHash, authNonce, deadline, sha3(fullForts3))`.
 /// - Zero-balance FIP-103 Mode A sponsored onboarding (`registerSponsored`, `msg.sender == bytes32(0)`):
 ///   enforces BOTH per-epoch global cap (`maxSponsoredPerEpoch`) AND per-`pkHash` per-epoch cap
 ///   (max 1 sponsored registration per `pkHash` per epoch) to mitigate single-key quota exhaustion.
@@ -83,12 +83,12 @@ contract FRC135AliasRegistry {
 
     /// @notice Registers a new deterministic `forta1` short alias authenticated by `msg.sender`
     ///         (standard shielded tx or FIP-103 Mode B sponsored tx with STARK-proven caller_tag).
-    /// @param forts2Public Exact 1,216-byte raw `spend_pk[32] || viewing_ek[1184]` payload.
-    /// @param forts2Checksum Exact 4-byte `SHA3-256("fort:forts2:v1:" || forts2Public)[0..4]` checksum.
-    function register(bytes memory forts2Public, bytes4 forts2Checksum) external returns (bytes32) {
+    /// @param forts3Public Exact 1,601-byte raw `kem_alg[1](0x02) || spend_pk[32] || viewing_ek[1568]` payload.
+    /// @param forts3Checksum Exact 4-byte `SHA3-256("fort:forts3:v1:" || forts3Public)[0..4]` checksum.
+    function register(bytes memory forts3Public, bytes4 forts3Checksum) external returns (bytes32) {
         bytes32 caller = msg.sender;
         require(caller != bytes32(0), "FRC135: zero caller_tag (use registerSponsored)");
-        _validateForts2(forts2Public, forts2Checksum);
+        _validateForts3(forts3Public, forts3Checksum);
 
         uint64 nonce = _callerNonce[caller];
         _callerNonce[caller] = nonce + 1;
@@ -96,7 +96,7 @@ contract FRC135AliasRegistry {
         bytes32 shortAddr = _deriveShortAddress(caller, block.timestamp, nonce);
         require(_status[shortAddr] == STATUS_NONE, "FRC135: alias collision");
 
-        _receivingAddress[shortAddr] = abi.encodePacked(forts2Public, forts2Checksum);
+        _receivingAddress[shortAddr] = abi.encodePacked(forts3Public, forts3Checksum);
         _owner[shortAddr] = caller;
         _ownerKind[shortAddr] = OWNER_CALLER_TAG;
         _registrationNonce[shortAddr] = nonce;
@@ -111,16 +111,16 @@ contract FRC135AliasRegistry {
     ///         by a funded caller (`msg.sender != 0`). Requires a positive `deadline` and binds
     ///         `genesisHash` in the ML-DSA-65 proof-of-possession signature.
     function registerFor(
-        bytes memory forts2Public,
-        bytes4 forts2Checksum,
+        bytes memory forts3Public,
+        bytes4 forts3Checksum,
         uint64 deadline,
         bytes memory ownerPk,
         bytes memory sig
     ) external returns (bytes32) {
         require(msg.sender != bytes32(0), "FRC135: funded caller required (use registerSponsored)");
         return _registerPkOwned(
-            forts2Public,
-            forts2Checksum,
+            forts3Public,
+            forts3Checksum,
             deadline,
             ownerPk,
             sig,
@@ -133,8 +133,8 @@ contract FRC135AliasRegistry {
     ///         Enforces BOTH the global per-epoch quota (`maxSponsoredPerEpoch`) AND a per-`pkHash`
     ///         cap of 1 sponsored registration per epoch (`DAO-015`).
     function registerSponsored(
-        bytes memory forts2Public,
-        bytes4 forts2Checksum,
+        bytes memory forts3Public,
+        bytes4 forts3Checksum,
         uint64 deadline,
         bytes memory ownerPk,
         bytes memory sig
@@ -142,8 +142,8 @@ contract FRC135AliasRegistry {
         // `[HIGH-5]` Strictly restrict Mode A free-quota endpoint to Mode A (`msg.sender == 0`).
         require(msg.sender == bytes32(0), "FRC135: Mode A only (use registerFor)");
         return _registerPkOwned(
-            forts2Public,
-            forts2Checksum,
+            forts3Public,
+            forts3Checksum,
             deadline,
             ownerPk,
             sig,
@@ -153,8 +153,8 @@ contract FRC135AliasRegistry {
     }
 
     function _registerPkOwned(
-        bytes memory forts2Public,
-        bytes4 forts2Checksum,
+        bytes memory forts3Public,
+        bytes4 forts3Checksum,
         uint64 deadline,
         bytes memory ownerPk,
         bytes memory sig,
@@ -163,11 +163,11 @@ contract FRC135AliasRegistry {
     ) internal returns (bytes32) {
         // `[DAO-015]` Strictly require positive, unexpired deadlines (no never-expiring signatures!).
         require(deadline > 0 && block.number <= deadline, "FRC135: invalid or expired deadline");
-        _validateForts2(forts2Public, forts2Checksum);
+        _validateForts3(forts3Public, forts3Checksum);
         require(ownerPk.length == MLDSA65_PK_LEN, "FRC135: invalid ML-DSA-65 pk");
         require(sig.length == MLDSA65_SIG_LEN, "FRC135: invalid ML-DSA-65 sig");
 
-        bytes memory fullForts2 = abi.encodePacked(forts2Public, forts2Checksum);
+        bytes memory fullForts3 = abi.encodePacked(forts3Public, forts3Checksum);
         bytes32 pkHash = sha3(abi.encodePacked("fort:frc135:pk:v1:", ownerPk));
 
         if (enforceSponsorQuota && sponsorEpochBlocks > 0 && maxSponsoredPerEpoch > 0) {
@@ -190,7 +190,7 @@ contract FRC135AliasRegistry {
                 pkHash,
                 authNonce,
                 deadline,
-                sha3(fullForts2)
+                sha3(fullForts3)
             )
         );
         require(
@@ -202,7 +202,7 @@ contract FRC135AliasRegistry {
         bytes32 shortAddr = _deriveShortAddress(pkHash, block.timestamp, authNonce);
         require(_status[shortAddr] == STATUS_NONE, "FRC135: alias collision");
 
-        _receivingAddress[shortAddr] = fullForts2;
+        _receivingAddress[shortAddr] = fullForts3;
         _owner[shortAddr] = pkHash;
         _ownerKind[shortAddr] = OWNER_MLDSA65_PKHASH;
         _registrationNonce[shortAddr] = authNonce;
@@ -213,26 +213,26 @@ contract FRC135AliasRegistry {
         return shortAddr;
     }
 
-    /// @notice Resolves an active short alias to its canonical 1,220-byte raw `forts2` payload
-    ///         (`spend_pk[32] || viewing_ek[1184] || checksum[4]`).
+    /// @notice Resolves an active short alias to its canonical 1,605-byte raw `forts3` payload
+    ///         (`kem_alg[1](0x02) || spend_pk[32] || viewing_ek[1568] || checksum[4]`).
     ///         Reverts if the alias does not exist or has been permanently revoked.
     function resolve(bytes32 shortAddress) external view returns (bytes memory) {
         require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
         return _receivingAddress[shortAddress];
     }
 
-    /// @notice Rotates the receiving `forts2` address for a caller-tag-owned alias.
+    /// @notice Rotates the receiving `forts3` address for a caller-tag-owned alias.
     function rotate(
         bytes32 shortAddress,
-        bytes memory newForts2Public,
-        bytes4 newForts2Checksum
+        bytes memory newForts3Public,
+        bytes4 newForts3Checksum
     ) external {
         require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
         require(_ownerKind[shortAddress] == OWNER_CALLER_TAG, "FRC135: use rotateSigned");
         require(msg.sender != bytes32(0) && msg.sender == _owner[shortAddress], "FRC135: not owner");
-        _validateForts2(newForts2Public, newForts2Checksum);
+        _validateForts3(newForts3Public, newForts3Checksum);
 
-        _receivingAddress[shortAddress] = abi.encodePacked(newForts2Public, newForts2Checksum);
+        _receivingAddress[shortAddress] = abi.encodePacked(newForts3Public, newForts3Checksum);
         emit AliasRotated(shortAddress, msg.sender);
     }
 
@@ -262,8 +262,8 @@ contract FRC135AliasRegistry {
     ///         and positive `deadline` bound to `genesisHash`.
     function rotateSigned(
         bytes32 shortAddress,
-        bytes memory newForts2Public,
-        bytes4 newForts2Checksum,
+        bytes memory newForts3Public,
+        bytes4 newForts3Checksum,
         uint64 expectedNonce,
         uint64 deadline,
         bytes memory ownerPk,
@@ -273,10 +273,10 @@ contract FRC135AliasRegistry {
         require(sig.length == MLDSA65_SIG_LEN, "FRC135: invalid ML-DSA-65 sig");
         require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
         require(_ownerKind[shortAddress] == OWNER_MLDSA65_PKHASH, "FRC135: not pk-owned");
-        _validateForts2(newForts2Public, newForts2Checksum);
+        _validateForts3(newForts3Public, newForts3Checksum);
         bytes32 pkHash = _verifyAliasPkAuth(shortAddress, ownerPk, expectedNonce);
 
-        bytes memory fullNewForts2 = abi.encodePacked(newForts2Public, newForts2Checksum);
+        bytes memory fullNewForts3 = abi.encodePacked(newForts3Public, newForts3Checksum);
         bytes32 signMsg = sha3(
             abi.encodePacked(
                 "fort:frc135:rotate:v2:",
@@ -286,7 +286,7 @@ contract FRC135AliasRegistry {
                 shortAddress,
                 expectedNonce,
                 deadline,
-                sha3(fullNewForts2)
+                sha3(fullNewForts3)
             )
         );
         require(
@@ -294,7 +294,7 @@ contract FRC135AliasRegistry {
             "FRC135: invalid rotate signature"
         );
         _aliasAuthNonce[shortAddress] = expectedNonce + 1;
-        _receivingAddress[shortAddress] = fullNewForts2;
+        _receivingAddress[shortAddress] = fullNewForts3;
         emit AliasRotated(shortAddress, pkHash);
     }
 
@@ -470,7 +470,7 @@ contract FRC135AliasRegistry {
     /// @dev Validates canonical 1,601-byte raw `forts3` public material + 4-byte SHA3 checksum (`FIP-118`):
     ///      `kem_alg[0] (0x02) || spend_pk[1..33] || viewing_ek[33..1601]` and `SHA3-256("fort:forts3:v1:" || forts3Public)[0..4]`.
     ///      Uses big-endian `bytes4(h)` truncation (100% invariant to `FORLICA-001` uint256 endianness).
-    function _validateForts2(bytes memory forts3Public, bytes4 forts3Checksum) internal pure {
+    function _validateForts3(bytes memory forts3Public, bytes4 forts3Checksum) internal pure {
         require(forts3Public.length == FORTS3_PUBLIC_LEN, "FRC135: forts3Public must be 1601 bytes");
         require(uint8(forts3Public[0]) == KEM_ALG_MLKEM1024, "FRC135: forts3 kem_alg must be 0x02 (ML-KEM-1024)");
 

@@ -764,7 +764,7 @@ impl HostExtension for FortHostExtension {
                     // deterministic replay, KEM & blinding randomness cannot use node-local CSPRNG here.
                     // Confidential contract payouts MUST use `custody.emitSealedOutput`
                     // (`solid:chain-ctx/custody@0.1.0::emit-sealed-output`) where the caller seals the
-                    // 1,332-byte ML-KEM-768 envelope off-chain with OS CSPRNG entropy (`[S-02]`).
+                    // 1,813-byte ML-KEM-1024 envelope off-chain with OS CSPRNG entropy (`[S-02]`, `FIP-118`).
                     let viewing_ek = if recipient_ek.len() == 1 + ML_KEM_1024_EK_LEN {
                         if recipient_ek[0] != KEM_ALG_ML_KEM_1024 {
                             return Ok((Err(format!(

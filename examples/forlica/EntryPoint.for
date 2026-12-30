@@ -78,8 +78,8 @@ contract EntryPoint {
     ///         via `custody.emitSealedOutput` (`Adv FRC-004` / `PRIVACY-001`), keeping recipient
     ///         keys and memo hidden from observers who know the recipient's public key.
     /// @param amount Exact native FORT base units to withdraw (MUST match `sealedEnvelope` note value).
-    /// @param sealedEnvelope Canonical 1,332-byte FIP-115 sealed note envelope
-    ///        (`spend_pk[32] || blinding[32] || kem_ct[1088] || aead_ct[180]`).
+    /// @param sealedEnvelope Canonical 1,813-byte FIP-115 / FIP-118 sealed note envelope
+    ///        (`kem_alg[1]=0x02 || spend_pk[32] || blinding[32] || kem_ct[1568] || aead_ct[180]`).
     function withdrawTo(uint128 amount, bytes memory sealedEnvelope) external returns (bytes32) {
         require(msg.sender != tag32(0), "EP: zero caller");
         require(amount > 0, "EP: zero withdraw");
