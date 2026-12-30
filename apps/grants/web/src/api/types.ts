@@ -9,6 +9,7 @@ export interface NetworkSpec {
   explorerUrl: string;
   defaultGenesisHash: string;
   defaultDaoContract: string;
+  vestingGenesisMs?: number;
   isTestnet: boolean;
   live: boolean;
 }
@@ -26,6 +27,7 @@ export const NETWORKS: Record<NetworkId, NetworkSpec> = {
     explorerUrl: "https://fortscan.grexie.com/testnet-maranaia",
     defaultGenesisHash: "79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd",
     defaultDaoContract: MARANAIA_DAO_CONTRACT,
+    vestingGenesisMs: 1_798_484_400_000,
     isTestnet: true,
     live: true,
   },
@@ -240,6 +242,8 @@ export interface PoolAccounting {
   unclaimedVesting: bigint;
   /** Cumulative vested total for this pool (`available + allocated + claimed`). */
   totalVested: bigint;
+  /** Cumulative already-released amount recorded on the pool's FIP-101 vesting contract at last REST sync. */
+  vestingReleased?: bigint;
   allocated: bigint;
   claimed: bigint;
   quarterlyCap: bigint;
@@ -368,6 +372,8 @@ export interface DaoStateSnapshot {
   participants: ParticipantRecord[];
   proposals: GrantProposal[];
   sponsoredContracts: SponsoredContractEntry[];
+  vestingGenesisMs?: number;
   grexieUnclaimedVesting?: bigint;
+  grexieVestingReleased?: bigint;
   supplySnapshot?: SupplySnapshotData;
 }

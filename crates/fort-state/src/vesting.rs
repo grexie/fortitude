@@ -8,8 +8,9 @@
 //! - Role `3` (`security_research`): `7,000,000 FORT` (`7%`), **20-year** linear vesting (`TERM_MS_20Y`).
 //! - Role `4` (`sponsored_transactions`): `2,000,000 FORT` (`2%`), **20-year** linear vesting (`TERM_MS_20Y`).
 //!
-//! Total genesis vesting principal: `40,000,000 FORT` (`4M` immediately claimable at genesis: `1M` Grexie
-//! + `3M` Fortitude Grants DAO; `36M` time-locked: `9M` Grexie over 10y + `27M` DAO over 20y).
+//! Total genesis vesting principal: `40,000,000 FORT` (`1M` Grexie initial 10% automatically released
+//! at Block 0 directly into the genesis shielded note tree + `3M` Fortitude Grants DAO immediately
+//! claimable at genesis; `36M` time-locked: `9M` Grexie over 10y + `27M` DAO over 20y).
 pub const CONFIG: &[u8] = b"fip101:v1:config";
 pub const RELEASED: &[u8] = b"fip101:v1:released";
 /// 10 nominal 365-day years in milliseconds (`grexie_treasury`, role `0`).
@@ -28,6 +29,10 @@ pub const CAPS: [u128; 5] = [
     7_000_000 * FORT,  // 3: security_research (7%, 20y)
     2_000_000 * FORT,  // 4: sponsored_transactions (2%, 20y)
 ];
+/// Initial 10% tranche of Role 0 Grexie Development Treasury (`1,000,000 FORT`), automatically
+/// released at Block 0 directly into the genesis shielded note tree for `fort-fip101-grexie-treasury`
+/// so Mainnet (`4134`) has zero Block-1 gas bootstrap deadlock without any premine.
+pub const ROLE0_INITIAL_RELEASE_FORT: u128 = CAPS[0] / 10;
 /// Initial 10% releasable slice of Role 4 Pool 4 (`200,000 FORT`), upper bound for Mainnet Block-0
 /// protocol-carved bootstrap sponsor allowance (`MONETARY-006`).
 pub const ROLE4_INITIAL_RELEASE_FORT: u128 = CAPS[4] / 10;

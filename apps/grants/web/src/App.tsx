@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BrowserRouter, Route, Routes } from "react-router-dom";
 import {
+  advanceSnapshotVestingOnBlock,
   buildEmptySnapshot,
+  fetchBlockHeaderTimestamp,
   fetchDaoSnapshot,
   fetchServerConfig,
   getSavedDaoContract,
@@ -191,7 +193,9 @@ export const App: React.FC = () => {
 
   // 2. Real-time updates via WebSocket (/ws) — no periodic REST polling loop.
   useEffect(() => {
+    let cancelled = false;
     let debounceTimer: number | null = null;
+    let latestIdleWsHeight = 0;
     const unsubscribe = subscribeFortitudeHead(chainId, {
       onStatus: setWsStatus,
       onHead: (ev) => {
@@ -207,15 +211,35 @@ export const App: React.FC = () => {
           return;
         }
 
-        // For empty idle heartbeat blocks with unchanged state_root, update tip height directly
-        // from the WebSocket frame without making unnecessary REST calls.
+        // For empty idle heartbeat blocks with unchanged state_root, advance BOTH tip height
+        // and live FIP-101 vested balances directly on every new WebSocket block:
+        // - Zero extra REST calls when the WS frame carries `timestamp_ms`
+        // - Single lightweight `GET /rpc/block-header/<height>` fallback when `timestamp_ms` is absent
         if (alreadyHydrated && ev.tx_count === 0 && !rootChanged) {
           hydratedHeightRef.current = nextHeight;
+          latestIdleWsHeight = Math.max(latestIdleWsHeight, nextHeight);
+          if (ev.timestamp_ms !== undefined) {
+            setSnapshot((prev) =>
+              prev && prev.isLive && prev.chainId === chainId
+                ? advanceSnapshotVestingOnBlock(prev, nextHeight, ev.timestamp_ms)
+                : prev
+            );
+            return;
+          }
           setSnapshot((prev) =>
             prev && prev.isLive && prev.chainId === chainId
-              ? { ...prev, blockHeight: nextHeight }
+              ? { ...prev, blockHeight: Math.max(prev.blockHeight, nextHeight) }
               : prev
           );
+          const reqHeight = nextHeight;
+          void fetchBlockHeaderTimestamp(chainId, reqHeight).then((hdrTs) => {
+            if (cancelled || hdrTs === null || reqHeight < latestIdleWsHeight) return;
+            setSnapshot((prev) =>
+              prev && prev.isLive && prev.chainId === chainId
+                ? advanceSnapshotVestingOnBlock(prev, reqHeight, hdrTs)
+                : prev
+            );
+          });
           return;
         }
 
@@ -229,6 +253,7 @@ export const App: React.FC = () => {
       },
     });
     return () => {
+      cancelled = true;
       if (debounceTimer !== null) window.clearTimeout(debounceTimer);
       unsubscribe();
     };

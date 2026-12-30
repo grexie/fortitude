@@ -806,12 +806,22 @@ fn consensus_per_height_locks_unlock_liveness_chain_meta_ext_and_evidence_pool()
         assert!(db
             .record_bft_commit_vote_with_lock(4314, &val, &lock20_r0, 0, bh20_r2)
             .is_err());
-        // Lawful unlock in round 2 on `bh20_r2` MUST succeed!
+        // Lawful unlock in round 2 on `bh20_r2` WITH justifying higher-round Prepare/PreCommit QC MUST succeed!
         let lock20_r2 = BftLockState {
             height: 20,
             highest_round: 2,
             locked_round: Some(2),
             locked_block_hash: Some(bh20_r2),
+            high_qc_json: Some(
+                serde_json::json!({
+                    "height": 20,
+                    "round": 2,
+                    "vote_type": "prepare",
+                    "block_hash": hex::encode(bh20_r2),
+                    "signatures": [{"validator": "val1", "sig": "aa"}]
+                })
+                .to_string(),
+            ),
             ..Default::default()
         };
         db.record_bft_commit_vote_with_lock(4314, &val, &lock20_r2, 2, bh20_r2)
@@ -987,20 +997,31 @@ fn monetary_006_012_vesting_genesis_40m_parity_and_mainnet_guards() {
         ("vesting_genesis_dao_v2", &v2),
     ] {
         assert_eq!(batch.accounts.len(), 5, "{name}: must fund 5 FIP-101/116 contracts");
-        let sum: u128 = batch.accounts.values().map(|a| a.balance).sum();
+        assert_eq!(
+            batch.new_notes.len(),
+            1,
+            "{name}: must automatically emit 1 Block-0 shielded note for Role 0 Grexie Treasury"
+        );
+        let sum: u128 = batch.accounts.values().map(|a| a.balance).sum::<u128>()
+            + fort_state::vesting::ROLE0_INITIAL_RELEASE_FORT;
         assert_eq!(
             sum, TOTAL_GENESIS_VESTING_FORT,
-            "{name}: total allocation must equal exact 40,000,000 FORT"
+            "{name}: total allocation (contracts + Block-0 Role 0 release) must equal exact 40,000,000 FORT"
         );
     }
     assert_eq!(legacy.accounts, v2.accounts);
+    assert_eq!(legacy.new_notes.len(), 1);
+    assert_eq!(v2.new_notes.len(), 1);
+    assert_eq!(legacy.new_notes[0].0, v2.new_notes[0].0);
 
     // Bootstrap sponsor batch preserves exact 40,000,000 FORT conservation!
     let boot_accts_sum: u128 = v2_boot.accounts.values().map(|a| a.balance).sum();
     let boot_sponsor = v2_boot.sponsor_updates.get(&boot_sponsor_id).unwrap();
     assert_eq!(boot_sponsor.remaining_budget, 10_000);
     assert_eq!(
-        boot_accts_sum + boot_sponsor.remaining_budget,
+        boot_accts_sum
+            + fort_state::vesting::ROLE0_INITIAL_RELEASE_FORT
+            + boot_sponsor.remaining_budget,
         TOTAL_GENESIS_VESTING_FORT
     );
     let r4_addr = vesting_contract_address_for_chain(MAINNET_CHAIN_ID, 4);
@@ -1658,6 +1679,16 @@ fn consensus_003_pass1_pipelined_lock_never_poisons_legacy_slot_on_restart() {
             highest_round: 1,
             locked_round: Some(1),
             locked_block_hash: Some(bh10_r1),
+            high_qc_json: Some(
+                serde_json::json!({
+                    "height": 10,
+                    "round": 1,
+                    "vote_type": "prepare",
+                    "block_hash": hex::encode(bh10_r1),
+                    "signatures": [{"validator": "val1", "sig": "aa"}]
+                })
+                .to_string(),
+            ),
             ..Default::default()
         };
         mem.save_bft_lock_state(4314, &val, &lock_10_r0).unwrap();
@@ -1717,6 +1748,16 @@ fn consensus_003_pass1_pipelined_lock_never_poisons_legacy_slot_on_restart() {
             highest_round: 1,
             locked_round: Some(1),
             locked_block_hash: Some(bh10_r1),
+            high_qc_json: Some(
+                serde_json::json!({
+                    "height": 10,
+                    "round": 1,
+                    "vote_type": "prepare",
+                    "block_hash": hex::encode(bh10_r1),
+                    "signatures": [{"validator": "val1", "sig": "aa"}]
+                })
+                .to_string(),
+            ),
             ..Default::default()
         };
         db.save_bft_lock_state(4314, &val, &lock_10_r0).unwrap();
@@ -1744,7 +1785,7 @@ fn monetary_006_pass1_mainnet_bootstrap_sponsor_supply_snapshot_and_block1_invar
     let grexie = MainnetTreasury::GrexieTreasury.recipient().unwrap();
     let dao_addr = dao_treasury_address_for_chain(MAINNET_CHAIN_ID);
     let sponsor_id = sha3_256(b"mainnet-bootstrap-sponsor");
-    let bootstrap_amount = 250_000 * FORT;
+    let bootstrap_amount = 100_000 * FORT;
 
     let batch = vesting_genesis_dao_v2_with_bootstrap_sponsor(
         MAINNET_CHAIN_ID,
@@ -1762,7 +1803,8 @@ fn monetary_006_pass1_mainnet_bootstrap_sponsor_supply_snapshot_and_block1_invar
     )
     .unwrap();
 
-    // Block-0 genesis supply_snapshot MUST reflect bootstrap_amount so Block 1 never halts!
+    // Block-0 genesis supply_snapshot MUST reflect BOTH Role 0's automatic 1M release AND bootstrap_amount!
+    let role0_init = fort_state::vesting::ROLE0_INITIAL_RELEASE_FORT;
     let meta = batch.meta.as_ref().expect("bootstrap batch must populate ChainMeta");
     let supply0 = meta
         .supply_snapshot
@@ -1772,9 +1814,10 @@ fn monetary_006_pass1_mainnet_bootstrap_sponsor_supply_snapshot_and_block1_invar
         .supply_ext
         .as_ref()
         .expect("bootstrap batch must initialize SupplyStateExt");
+    assert_eq!(supply0.grexie_treasury_emitted, role0_init);
     assert_eq!(supply0.sponsored_transactions_emitted, bootstrap_amount);
-    assert_eq!(supply0.total_emitted, bootstrap_amount);
-    assert_eq!(supply0.issued_net_of_burns, bootstrap_amount);
+    assert_eq!(supply0.total_emitted, role0_init + bootstrap_amount);
+    assert_eq!(supply0.issued_net_of_burns, role0_init + bootstrap_amount);
     assert_eq!(ext0.unspent_sponsor_budgets, bootstrap_amount);
     assert_eq!(ext0.testnet_genesis_liquid, 0);
     supply0

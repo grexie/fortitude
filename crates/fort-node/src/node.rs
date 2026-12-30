@@ -293,6 +293,7 @@ pub struct BlockEvent {
     pub chain_id: u64,
     pub height: u64,
     pub finalized_height: u64,
+    pub timestamp_ms: u64,
     pub state_root: String,
     pub accounts_root: String,
     pub note_root: String,
@@ -1694,8 +1695,10 @@ impl FortNode {
 
     pub(crate) fn ready_head(&self) -> Option<BlockEvent> {
         let (height, roots) = self.observed_tip()?;
+        let timestamp_ms = self.history.read().unwrap().last_timestamp_ms.unwrap_or(0);
         Some(BlockEvent {
             event: "head", chain_id: self.chain_id(), height, finalized_height: height,
+            timestamp_ms,
             state_root: hex::encode(roots.state_root), accounts_root: hex::encode(roots.accounts_root),
             note_root: hex::encode(roots.note_root), nullifier_root: hex::encode(roots.nullifier_root),
             tx_count: 0,
@@ -1817,15 +1820,16 @@ impl FortNode {
     /// Returns a snapshot `BlockEvent` describing the current chain tip.
     pub fn current_head_event(&self) -> Result<BlockEvent> {
         let roots = self.provider.state_roots()?;
-        let (height, finalized_height) = {
+        let (height, finalized_height, timestamp_ms) = {
             let h = self.history.read().unwrap();
-            (h.latest_height, h.finalized_height)
+            (h.latest_height, h.finalized_height, h.last_timestamp_ms.unwrap_or(0))
         };
         Ok(BlockEvent {
             event: "head",
             chain_id: self.config.chain_id,
             height,
             finalized_height,
+            timestamp_ms,
             state_root: hex::encode(roots.state_root),
             accounts_root: hex::encode(roots.accounts_root),
             note_root: hex::encode(roots.note_root),
@@ -3327,6 +3331,7 @@ impl FortNode {
                 chain_id: self.config.chain_id,
                 height: checkpoint.height,
                 finalized_height: self.finalized_height(),
+                timestamp_ms: checkpoint.timestamp_ms,
                 state_root: hex::encode(checkpoint.roots.state_root),
                 accounts_root: hex::encode(checkpoint.roots.accounts_root),
                 note_root: hex::encode(checkpoint.roots.note_root),
@@ -4132,6 +4137,7 @@ impl FortNode {
                 hist.recent_headers.pop_front();
             }
         }
+        let block_ts_ms = block.header.timestamp_ms;
         self.record_block_and_receipts_in_history(block, false);
         if let Some((_, cert)) = verified_bft_cert {
             self.observe_bft_quorum(expected_height, block_hash, roots, std::time::Instant::now());
@@ -4142,6 +4148,7 @@ impl FortNode {
             chain_id: self.config.chain_id,
             height: expected_height,
             finalized_height: self.finalized_height(),
+            timestamp_ms: block_ts_ms,
             state_root: hex::encode(roots.state_root),
             accounts_root: hex::encode(roots.accounts_root),
             note_root: hex::encode(roots.note_root),
@@ -6561,6 +6568,7 @@ impl FortNode {
             chain_id: self.config.chain_id,
             height,
             finalized_height,
+            timestamp_ms: block.header.timestamp_ms,
             state_root: hex::encode(block.header.state_root),
             accounts_root: hex::encode(block.header.accounts_root),
             note_root: hex::encode(block.header.note_root),
@@ -8527,6 +8535,7 @@ impl FortNode {
                 hist.recent_headers.pop_front();
             }
         }
+        let block_ts_ms = staged.block.header.timestamp_ms;
         self.record_block_and_receipts_in_history(staged.block, false);
         self.observe_bft_quorum(height, block_hash, staged.roots, std::time::Instant::now());
 
@@ -8535,6 +8544,7 @@ impl FortNode {
             chain_id: self.config.chain_id,
             height,
             finalized_height: height,
+            timestamp_ms: block_ts_ms,
             state_root: hex::encode(staged.roots.state_root),
             accounts_root: hex::encode(staged.roots.accounts_root),
             note_root: hex::encode(staged.roots.note_root),

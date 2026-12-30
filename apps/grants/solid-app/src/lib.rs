@@ -608,6 +608,7 @@ fn is_allowed_rpc_subpath(subpath: &str) -> bool {
         || subpath == "/committee"
         || subpath == "/protocol-params"
         || subpath == "/call"
+        || subpath.starts_with("/block-header/")
         || subpath.starts_with("/finality/")
         || subpath.starts_with("/custody/")
         || subpath.starts_with("/sponsor/")

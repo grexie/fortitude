@@ -40,6 +40,135 @@ import {
 
 /** Exact FIP-101 TreasuryVesting.claimable() selector (`0x30792662`). */
 const VESTING_CLAIMABLE_SELECTOR = hexToBytes("0x30792662");
+const FORT_UNIT_WEI = 10n ** 18n;
+const FIP101_TERM_MS_10Y = 315_360_000_000n;
+const FIP101_TERM_MS_20Y = 630_720_000_000n;
+const FIP101_CAPS_WEI: Record<0 | 1 | 2 | 3 | 4, bigint> = {
+  0: 10_000_000n * FORT_UNIT_WEI,
+  1: 15_000_000n * FORT_UNIT_WEI,
+  2: 6_000_000n * FORT_UNIT_WEI,
+  3: 7_000_000n * FORT_UNIT_WEI,
+  4: 2_000_000n * FORT_UNIT_WEI,
+};
+
+/**
+ * Exact FIP-101 / FIP-116 integer vesting formula matching `fort-state/src/vesting.rs` byte-for-byte.
+ */
+export function computeFip101Vested(
+  role: 0 | 1 | 2 | 3 | 4,
+  genesisMs: number,
+  blockMs: number
+): bigint {
+  if (!Number.isSafeInteger(genesisMs) || !Number.isSafeInteger(blockMs) || blockMs < genesisMs) {
+    return 0n;
+  }
+  const cap = FIP101_CAPS_WEI[role];
+  const term = role === 0 ? FIP101_TERM_MS_10Y : FIP101_TERM_MS_20Y;
+  const elapsedRaw = BigInt(blockMs - genesisMs);
+  const elapsed = elapsedRaw > term ? term : elapsedRaw;
+  const initial = cap / 10n;
+  return initial + ((cap - initial) * elapsed) / term;
+}
+
+/**
+ * Fetches the exact consensus `timestamp_ms` for `height` via `GET /rpc/block-header/<height>`.
+ */
+export async function fetchBlockHeaderTimestamp(
+  chainId: NetworkId,
+  height: number
+): Promise<number | null> {
+  if (!Number.isSafeInteger(height) || height <= 0) return null;
+  try {
+    const res = await fetch(rpcUrl(chainId, `/block-header/${height}`), { cache: "no-store" });
+    if (!res.ok) return null;
+    const hdr = (await res.json()) as { timestamp_ms?: unknown; height?: unknown };
+    if (
+      typeof hdr.timestamp_ms === "number" &&
+      Number.isSafeInteger(hdr.timestamp_ms) &&
+      hdr.timestamp_ms > 0
+    ) {
+      return hdr.timestamp_ms;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Deterministically advances live vested amounts on a new WebSocket block with unchanged
+ * `state_root` (`tx_count === 0`), keeping initial REST hydration as the verified baseline
+ * for `inContractAvailable`, `allocated`, `claimed`, and on-chain `vestingReleased` counters.
+ */
+export function advanceSnapshotVestingOnBlock(
+  prev: DaoStateSnapshot,
+  nextHeight: number,
+  nextTimestampMs?: number | null
+): DaoStateSnapshot {
+  const height = Math.max(prev.blockHeight, nextHeight);
+  if (
+    !prev.isLive ||
+    typeof nextTimestampMs !== "number" ||
+    !Number.isSafeInteger(nextTimestampMs) ||
+    nextTimestampMs <= 0
+  ) {
+    return { ...prev, blockHeight: height };
+  }
+  const ts = Math.max(prev.blockTimestampMs, nextTimestampMs);
+  const genesisMs = prev.vestingGenesisMs ?? NETWORKS[prev.chainId].vestingGenesisMs;
+  if (!genesisMs || ts < genesisMs) {
+    return { ...prev, blockHeight: height, blockTimestampMs: ts };
+  }
+
+  const nextPools = { ...prev.pools } as Record<PoolId, PoolAccounting>;
+  for (const pid of [1, 2, 3, 4] as PoolId[]) {
+    const cur = prev.pools[pid];
+    if (!cur) continue;
+    const cumulative = computeFip101Vested(pid, genesisMs, ts);
+    const released =
+      cur.vestingReleased !== undefined
+        ? cur.vestingReleased
+        : (() => {
+            const prevCum = computeFip101Vested(pid, genesisMs, prev.blockTimestampMs);
+            return prevCum > cur.unclaimedVesting ? prevCum - cur.unclaimedVesting : 0n;
+          })();
+    const unclaimedVesting = cumulative > released ? cumulative - released : 0n;
+    const available = cur.inContractAvailable + unclaimedVesting;
+    const totalVested = available + cur.allocated + cur.claimed;
+    nextPools[pid] = {
+      ...cur,
+      unclaimedVesting,
+      available,
+      totalVested,
+      vestingReleased: released,
+    };
+  }
+
+  let grexieUnclaimedVesting = prev.grexieUnclaimedVesting;
+  let grexieVestingReleased = prev.grexieVestingReleased;
+  if (grexieUnclaimedVesting !== undefined) {
+    const gCum = computeFip101Vested(0, genesisMs, ts);
+    const gRel =
+      grexieVestingReleased !== undefined
+        ? grexieVestingReleased
+        : (() => {
+            const prevGCum = computeFip101Vested(0, genesisMs, prev.blockTimestampMs);
+            return prevGCum > grexieUnclaimedVesting! ? prevGCum - grexieUnclaimedVesting! : 0n;
+          })();
+    grexieVestingReleased = gRel;
+    grexieUnclaimedVesting = gCum > gRel ? gCum - gRel : 0n;
+  }
+
+  return {
+    ...prev,
+    blockHeight: height,
+    blockTimestampMs: ts,
+    vestingGenesisMs: genesisMs,
+    pools: nextPools,
+    grexieUnclaimedVesting,
+    grexieVestingReleased,
+  };
+}
 
 const CONTRACT_STORAGE_PREFIX = "fortitude_grants:dao_contract:";
 
@@ -472,6 +601,10 @@ export async function fetchDaoSnapshot(
       if (typeof st.quorum_threshold === "number") {
         quorumThreshold = st.quorum_threshold;
       }
+      if (blockHeight > 0 && !(typeof st.timestamp_ms === "number" && st.timestamp_ms > 0)) {
+        const hdrTs = await fetchBlockHeaderTimestamp(chainId, blockHeight);
+        if (hdrTs !== null) blockTimestampMs = hdrTs;
+      }
     }
     if (supplyRes && supplyRes.ok) {
       const sup = (await supplyRes.json()) as {
@@ -554,8 +687,10 @@ export async function fetchDaoSnapshot(
 
     // Fetch all 4 ring-fenced pool accounting records + live unclaimed FIP-101 vesting
     // (auto-claimed transparently by FortitudeGrantsDAO whenever proposals are processed).
+    const vestingGenesisMs = net.vestingGenesisMs;
     const pools = {} as Record<PoolId, PoolAccounting>;
     let grexieUnclaimedVesting = 0n;
+    let grexieVestingReleased: bigint | undefined = undefined;
     await Promise.all([
       ...([1, 2, 3, 4] as PoolId[]).map(async (pid) => {
         const poolMeta = DAO_POOLS.find((p) => p.id === pid);
@@ -583,12 +718,20 @@ export async function fetchDaoSnapshot(
           claimableOut.length >= 16 ? new Fip4Reader(claimableOut).readU128() : 0n;
         const available = inContractAvailable + unclaimedVesting;
         const totalVested = available + allocated + claimed;
+        const vestingReleased =
+          vestingGenesisMs && blockTimestampMs >= vestingGenesisMs
+            ? (() => {
+                const cum = computeFip101Vested(pid, vestingGenesisMs, blockTimestampMs);
+                return cum > unclaimedVesting ? cum - unclaimedVesting : 0n;
+              })()
+            : undefined;
         pools[pid] = {
           poolId: pid,
           available,
           inContractAvailable,
           unclaimedVesting,
           totalVested,
+          vestingReleased,
           allocated,
           claimed,
           quarterlyCap,
@@ -600,7 +743,13 @@ export async function fetchDaoSnapshot(
         if (!grexieAddr) return;
         try {
           const out = await callContractView(chainId, grexieAddr, VESTING_CLAIMABLE_SELECTOR);
-          if (out.length >= 16) grexieUnclaimedVesting = new Fip4Reader(out).readU128();
+          if (out.length >= 16) {
+            grexieUnclaimedVesting = new Fip4Reader(out).readU128();
+            if (vestingGenesisMs && blockTimestampMs >= vestingGenesisMs) {
+              const cum = computeFip101Vested(0, vestingGenesisMs, blockTimestampMs);
+              grexieVestingReleased = cum > grexieUnclaimedVesting ? cum - grexieUnclaimedVesting : 0n;
+            }
+          }
         } catch {
           // Leave 0n if Role 0 vesting contract is unavailable
         }
@@ -680,7 +829,9 @@ export async function fetchDaoSnapshot(
       participants,
       proposals,
       sponsoredContracts,
+      vestingGenesisMs,
       grexieUnclaimedVesting,
+      grexieVestingReleased,
       supplySnapshot,
     };
   } catch {

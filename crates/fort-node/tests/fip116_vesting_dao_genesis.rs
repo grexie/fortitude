@@ -1277,14 +1277,19 @@ async fn mainnet_4134_atomic_dao_genesis_and_block1_sponsored_tx() {
     assert_eq!(provider.state_roots().unwrap(), genesis_roots);
 
     // Verify initialized SupplySnapshot + SupplyStateExt survive atomic commit!
+    // Block 0 automatically releases Role 0's 10% (1M FORT) into the shielded note tree AND carves
+    // `boot_amount` out of Role 4 Pool 4's initial 10% release into the bootstrap sponsor budget.
+    let role0_init = fort_state::vesting::ROLE0_INITIAL_RELEASE_FORT;
     let snap0 = node.supply_snapshot();
     let ext0 = provider.get_supply_ext().unwrap();
     assert_eq!(snap0.genesis_initial_minted, 0);
+    assert_eq!(snap0.grexie_treasury_emitted, role0_init);
     assert_eq!(snap0.sponsored_transactions_emitted, boot_amount);
-    assert_eq!(snap0.total_emitted, boot_amount);
-    assert_eq!(snap0.issued_net_of_burns, boot_amount);
+    assert_eq!(snap0.total_emitted, role0_init + boot_amount);
+    assert_eq!(snap0.issued_net_of_burns, role0_init + boot_amount);
     assert_eq!(ext0.unspent_sponsor_budgets, boot_amount);
     assert_eq!(ext0.testnet_genesis_liquid, 0);
+    assert_eq!(provider.list_notes(0, 10).unwrap().len(), 1);
     snap0
         .verify_invariants_for_chain_with_ext(MAINNET_CHAIN_ID, &ext0)
         .expect("Mainnet 4134 genesis SupplySnapshot + SupplyStateExt invariants must hold");
@@ -1671,4 +1676,131 @@ async fn fip116_grants_dao_auto_claims_vesting_transparently_without_manual_rele
         provider.get_account(&v_addrs[1]).unwrap().unwrap().balance,
         15_000_000 * FORT - expected_vested_t3
     );
+}
+
+#[tokio::test]
+async fn fip101_mainnet_block0_auto_releases_grexie_treasury_initial_tranche_with_zero_premine() {
+    use fort_state::{vesting::ROLE0_INITIAL_RELEASE_FORT, StateProvider};
+
+    let val_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let val_addr = val_kp.address();
+    let mut cfg = NodeConfig::devnet_default().unwrap();
+    cfg.chain_id = MAINNET_CHAIN_ID;
+    cfg.genesis_hash = fort_node::types::default_genesis_hash(MAINNET_CHAIN_ID);
+    cfg.validator_key = val_kp.clone();
+    cfg.trusted_validators = vec![val_addr];
+    cfg.protocol_schedule = ProtocolSchedule::v16_089_genesis();
+
+    let provider = Arc::new(MemoryStateProvider::new());
+    let vm = FortVm::with_v16_defaults().unwrap();
+    let node = FortNode::new(cfg, provider.clone(), vm);
+
+    let dao_expected = dao_treasury_address_for_chain(MAINNET_CHAIN_ID);
+    let authority_tag =
+        fort_state::treasury::default_grants_dao_authority_tag_for_chain(MAINNET_CHAIN_ID).unwrap();
+    let genesis_ms = DEFAULT_MARANAIA_VESTING_GENESIS_MS;
+
+    // 1. Standard Mainnet 4134 genesis install (ZERO testnet liquid premine, ZERO bootstrap sponsor):
+    //    Role 0's 10% (1,000,000 FORT) MUST be automatically released at Block 0 into the shielded note tree!
+    let (_dao_addr, v_addrs, _roots) = node
+        .install_monetary_policy_genesis(genesis_ms, VESTING_WASM, GRANTS_DAO_WASM, authority_tag)
+        .await
+        .expect("Mainnet 4134 genesis must succeed");
+
+    // Verify exact Role 0 contract state: 9M remaining balance, 1M RELEASED
+    let role0_acct = provider.get_account(&v_addrs[0]).unwrap().unwrap();
+    assert_eq!(role0_acct.balance, 9_000_000 * FORT);
+    let released_raw = provider
+        .get_storage(&v_addrs[0], fort_state::vesting::RELEASED)
+        .unwrap()
+        .expect("Role 0 RELEASED storage must be set");
+    assert_eq!(
+        u128::from_le_bytes(released_raw.try_into().unwrap()),
+        ROLE0_INITIAL_RELEASE_FORT
+    );
+
+    // Commit Block 1 at exact `genesis_ms` and verify BOTH:
+    // - `BlockEvent.timestamp_ms` carries the exact consensus timestamp
+    // - `Role 0 claimable()` at `T = genesis_ms` is 0 (cannot double-release the 1M genesis tranche!)
+    let mut rx = node.subscribe_blocks();
+    let staged1 = node
+        .build_block_proposal(0, genesis_ms, None, vec![])
+        .await
+        .expect("Mainnet 4134 Block-1 empty proposal at genesis_ms");
+    let comm_root = staged1.block.header.committee_root;
+    let profile = node.active_protocol_params(1).consensus_profile_digest();
+    let signer = fort_crypto::LocalKeypairSigner::new(val_kp.clone());
+    let vote1 = BftVote::sign_with_signer(
+        MAINNET_CHAIN_ID,
+        node.genesis_hash(),
+        staged1.block.header.protocol_version,
+        comm_root,
+        Some(profile),
+        1,
+        0,
+        BftVoteType::Commit,
+        staged1.block.header.block_hash(),
+        staged1.block.header.timestamp_ms,
+        staged1.roots,
+        staged1.manifest_hash,
+        None,
+        &signer,
+    )
+    .unwrap();
+    node.commit_finalized_block(staged1, QuorumCertificate::from_votes(&[vote1]).unwrap())
+        .await
+        .expect("Mainnet 4134 Block-1 commit must succeed");
+    let ev1 = rx.try_recv().expect("Block 1 BlockEvent must be broadcast");
+    assert_eq!(ev1.height, 1);
+    assert_eq!(ev1.timestamp_ms, genesis_ms);
+
+    let claimable_at_genesis = node
+        .call_contract_readonly(v_addrs[0], [0u8; 32], vec![0x30, 0x79, 0x26, 0x62])
+        .await
+        .unwrap();
+    assert_eq!(
+        u128::from_le_bytes(claimable_at_genesis[0..16].try_into().unwrap()),
+        0,
+        "Role 0 claimable() at genesis_ms must be 0 so the 1M tranche can never be double-released"
+    );
+
+    // Verify leaf 0 exists in the genesis note tree & supply snapshot reflects exact 1M Grexie emission
+    let notes0 = node.list_notes(0, 10).unwrap();
+    assert_eq!(notes0.len(), 1);
+    assert_eq!(notes0[0].leaf_index, 0);
+
+    let snap0 = node.supply_snapshot();
+    let ext0 = provider.get_supply_ext().unwrap();
+    assert_eq!(snap0.genesis_initial_minted, 0);
+    assert_eq!(snap0.grexie_treasury_emitted, ROLE0_INITIAL_RELEASE_FORT);
+    assert_eq!(snap0.total_emitted, ROLE0_INITIAL_RELEASE_FORT);
+    assert_eq!(snap0.issued_net_of_burns, ROLE0_INITIAL_RELEASE_FORT);
+    assert_eq!(ext0.testnet_genesis_liquid, 0);
+    snap0
+        .verify_invariants_for_chain_with_ext(MAINNET_CHAIN_ID, &ext0)
+        .expect("Mainnet 4134 Block-0 conservation invariants must hold");
+
+    // 2. Also prove with a controlled synthetic Grexie wallet that the Block-0 deterministic note
+    //    decrypts cleanly to 1,000,000 FORT with memo `fip101:genesis:grexie_treasury` and is
+    //    immediately spendable on Block 1 with zero faucet and zero bootstrap sponsor!
+    let synthetic_grexie = ShieldedWallet::generate().unwrap();
+    let active_vm = FortVm::with_v16_defaults().unwrap();
+    let prep_vest = active_vm.prepare_contract(VESTING_WASM).unwrap();
+    let synth_batch = fort_state::treasury::vesting_genesis_dao_v2(
+        MAINNET_CHAIN_ID,
+        genesis_ms,
+        &prep_vest.component_bytes,
+        prep_vest.code_hash,
+        &synthetic_grexie.payment_address(),
+        dao_expected,
+    )
+    .unwrap();
+    assert_eq!(synth_batch.new_notes.len(), 1);
+    let (cm, enc) = &synth_batch.new_notes[0];
+    let opened = synthetic_grexie
+        .try_open_note(cm, enc)
+        .expect("Grexie wallet must decrypt the Block-0 automatic genesis note");
+    assert_eq!(opened.value, ROLE0_INITIAL_RELEASE_FORT);
+    assert_eq!(opened.asset_id, NATIVE_FORT_ASSET_ID);
+    assert!(opened.memo.starts_with(b"fip101:genesis:grexie_treasury"));
 }

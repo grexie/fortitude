@@ -384,15 +384,18 @@ mod tests {
         assert_eq!(verified_legacy, verified);
 
         // 4. Chain 4134 legacy vesting_genesis builders now delegate to the canonical 5-contract
-        //    40,000,000 FORT layout (fixing MONETARY-012 5M shortfall!).
+        //    40,000,000 FORT layout (fixing MONETARY-012 5M shortfall!) with Role 0's 10% (1M FORT)
+        //    automatically released into the genesis shielded note tree at Block 0.
         let fake_wasm = b"\0asm\x01\x00\x00\x00";
         let hash = sha3_256(fake_wasm);
         #[allow(deprecated)]
         let batch = vesting_genesis(MAINNET_CHAIN_ID, 1_900_000_000_000, fake_wasm, hash)
             .expect("vesting_genesis must succeed with canonical 5-contract 40M layout");
         assert_eq!(batch.accounts.len(), 5);
+        assert_eq!(batch.new_notes.len(), 1);
         assert_eq!(
-            batch.accounts.values().map(|a| a.balance).sum::<u128>(),
+            batch.accounts.values().map(|a| a.balance).sum::<u128>()
+                + crate::vesting::ROLE0_INITIAL_RELEASE_FORT,
             crate::vesting::TOTAL_GENESIS_VESTING_FORT
         );
         #[allow(deprecated)]
@@ -405,8 +408,10 @@ mod tests {
         )
         .expect("vesting_genesis_from_koala_manifest must succeed with 5-contract 40M layout");
         assert_eq!(batch2.accounts.len(), 5);
+        assert_eq!(batch2.new_notes.len(), 1);
         assert_eq!(
-            batch2.accounts.values().map(|a| a.balance).sum::<u128>(),
+            batch2.accounts.values().map(|a| a.balance).sum::<u128>()
+                + crate::vesting::ROLE0_INITIAL_RELEASE_FORT,
             crate::vesting::TOTAL_GENESIS_VESTING_FORT
         );
 
@@ -449,7 +454,9 @@ mod tests {
             )
             .expect("5-pool DAO vesting genesis must succeed on 4134 & 4314");
             assert_eq!(dao_batch.accounts.len(), 5);
-            let total_genesis: u128 = dao_batch.accounts.values().map(|a| a.balance).sum();
+            assert_eq!(dao_batch.new_notes.len(), 1);
+            let total_genesis: u128 = dao_batch.accounts.values().map(|a| a.balance).sum::<u128>()
+                + crate::vesting::ROLE0_INITIAL_RELEASE_FORT;
             assert_eq!(total_genesis, 40_000_000 * crate::vesting::FORT);
         }
         assert!(vesting_genesis_dao_v2(
@@ -625,7 +632,10 @@ pub fn vesting_genesis_dao_v2(
     grexie_recipient: &ShieldedPaymentAddress,
     dao_contract: fort_crypto::Address,
 ) -> Result<crate::StateWriteBatch> {
-    use crate::vesting::{CAPS, CONFIG, RELEASED, TERM_MS_20Y, TOTAL_GENESIS_VESTING_FORT};
+    use crate::vesting::{
+        CAPS, CONFIG, RELEASED, ROLE0_INITIAL_RELEASE_FORT, TERM_MS_20Y,
+        TOTAL_GENESIS_VESTING_FORT,
+    };
     ensure!(
         is_monetary_policy_chain(chain_id),
         "FIP-101/116 multi-horizon vesting applies to Mainnet (4134) and Maranaia Testnet (4314)"
@@ -645,13 +655,45 @@ pub fn vesting_genesis_dao_v2(
     let mut total_funded: u128 = 0;
     for (i, &cap) in CAPS.iter().enumerate() {
         let address = vesting_contract_address_for_chain(chain_id, i as u8);
-        let config = if i == 0 {
+        let (config, initial_balance, initial_released) = if i == 0 {
             let mut c = vec![0u8];
             c.extend_from_slice(&genesis_ms.to_le_bytes());
             c.extend_from_slice(&grexie_recipient.spend_pk);
             c.extend_from_slice(&grexie_recipient.viewing_ek);
             ensure!(c.len() == 1225, "invalid grexie treasury config length");
-            c
+
+            // Automatically release Role 0's 10% (1,000,000 FORT) genesis tranche directly into
+            // the genesis shielded note tree for `grexie_recipient` so Mainnet (4134) has zero
+            // chicken-and-egg Block-1 gas bootstrap deadlock without any extra premine.
+            let mut kem_in = Vec::with_capacity(80);
+            kem_in.extend_from_slice(b"fort:fip101:genesis:role0:kem:v1:");
+            kem_in.extend_from_slice(&chain_id.to_le_bytes());
+            kem_in.extend_from_slice(&genesis_ms.to_le_bytes());
+            kem_in.extend_from_slice(address.as_bytes());
+            let kem_seed = sha3_256(&kem_in);
+
+            let mut blind_in = Vec::with_capacity(82);
+            blind_in.extend_from_slice(b"fort:fip101:genesis:role0:blind:v1:");
+            blind_in.extend_from_slice(&chain_id.to_le_bytes());
+            blind_in.extend_from_slice(&genesis_ms.to_le_bytes());
+            blind_in.extend_from_slice(address.as_bytes());
+            let blinding = sha3_256(&blind_in);
+
+            let (note, enc) = fort_crypto::EncryptedNote::seal_deterministic(
+                grexie_recipient,
+                ROLE0_INITIAL_RELEASE_FORT,
+                fort_crypto::NATIVE_FORT_ASSET_ID,
+                b"fip101:genesis:grexie_treasury",
+                &kem_seed,
+                blinding,
+            )
+            .context("seal deterministic Block-0 Grexie Development Treasury genesis note")?;
+            batch.new_notes.push((note.commitment(), enc));
+
+            let remaining = cap
+                .checked_sub(ROLE0_INITIAL_RELEASE_FORT)
+                .ok_or_else(|| anyhow::anyhow!("Role 0 balance underflow"))?;
+            (c, remaining, ROLE0_INITIAL_RELEASE_FORT)
         } else {
             // DAO vesting feed config: role(1) || genesis_ms(8) || dao_contract(32) || pool_id(1)
             let mut c = Vec::with_capacity(42);
@@ -659,27 +701,47 @@ pub fn vesting_genesis_dao_v2(
             c.extend_from_slice(&genesis_ms.to_le_bytes());
             c.extend_from_slice(dao_contract.as_bytes());
             c.push(i as u8);
-            c
+            (c, cap, 0u128)
         };
         batch.accounts.insert(
             address,
             crate::Account {
-                balance: cap,
+                balance: initial_balance,
                 code_hash: Some(expected_code_hash),
                 ..Default::default()
             },
         );
         total_funded = total_funded
-            .checked_add(cap)
+            .checked_add(initial_balance)
             .ok_or_else(|| anyhow::anyhow!("vesting genesis sum overflow"))?;
         batch.storage.insert((address, CONFIG.to_vec()), Some(config));
-        batch
-            .storage
-            .insert((address, RELEASED.to_vec()), Some(0u128.to_le_bytes().to_vec()));
+        batch.storage.insert(
+            (address, RELEASED.to_vec()),
+            Some(initial_released.to_le_bytes().to_vec()),
+        );
     }
+
+    // Initialize ChainMeta.supply_snapshot with the Block-0 Role 0 release so FIP-104 supply
+    // accounting matches the shielded note tree from Block 0 onward.
+    let mut meta = batch.meta.unwrap_or_default();
+    let supply = crate::SupplyState {
+        grexie_treasury_emitted: ROLE0_INITIAL_RELEASE_FORT,
+        total_emitted: ROLE0_INITIAL_RELEASE_FORT,
+        issued_net_of_burns: ROLE0_INITIAL_RELEASE_FORT,
+        ..Default::default()
+    };
+    let supply_ext = batch.supply_ext.clone().unwrap_or_default();
+    supply.verify_conservation_with_ext(chain_id, &supply_ext)?;
+    meta.supply_snapshot = Some(supply);
+    batch.meta = Some(meta);
+
     ensure!(
-        batch.accounts.len() == 5 && total_funded == TOTAL_GENESIS_VESTING_FORT,
-        "MONETARY-012: genesis vesting must fund exactly 40,000,000 FORT across 5 contracts, got {total_funded}"
+        batch.accounts.len() == 5
+            && batch.new_notes.len() == 1
+            && total_funded
+                .checked_add(ROLE0_INITIAL_RELEASE_FORT)
+                .is_some_and(|tot| tot == TOTAL_GENESIS_VESTING_FORT),
+        "MONETARY-012: genesis vesting must account for exactly 40,000,000 FORT across 5 contracts + Block-0 Role 0 release, got {total_funded} + {ROLE0_INITIAL_RELEASE_FORT}"
     );
     Ok(batch)
 }
@@ -707,7 +769,10 @@ pub fn vesting_genesis_dao_v2_with_bootstrap_sponsor(
     target_contract: Option<fort_crypto::Address>,
     expires_at_ms: u64,
 ) -> Result<crate::StateWriteBatch> {
-    use crate::vesting::{RELEASED, ROLE4_INITIAL_RELEASE_FORT, TOTAL_GENESIS_VESTING_FORT};
+    use crate::vesting::{
+        RELEASED, ROLE0_INITIAL_RELEASE_FORT, ROLE4_INITIAL_RELEASE_FORT,
+        TOTAL_GENESIS_VESTING_FORT,
+    };
     ensure!(bootstrap_sponsor_id != [0u8; 32], "bootstrap_sponsor_id cannot be all-zero");
     ensure!(
         bootstrap_amount > 0 && bootstrap_amount <= ROLE4_INITIAL_RELEASE_FORT,
@@ -771,16 +836,23 @@ pub fn vesting_genesis_dao_v2_with_bootstrap_sponsor(
     supply_ext.unspent_sponsor_budgets = bootstrap_amount;
     batch.supply_ext = Some(supply_ext.clone());
 
-    // `MONETARY-006`: Initialize `ChainMeta.supply_snapshot` with the Block-0 Role 4 bootstrap
-    // release so Mainnet `4134` Block 1 satisfies `verify_invariants_for_chain_with_ext`
-    // (`unspent_sponsor_budgets <= issued_net_of_burns` and `total_emitted == sponsored_transactions_emitted`)!
+    // `MONETARY-006`: Add the Block-0 Role 4 bootstrap release onto the existing `ChainMeta.supply_snapshot`
+    // (preserving `grexie_treasury_emitted = ROLE0_INITIAL_RELEASE_FORT` from Block-0 Role 0 release!)
+    // so Mainnet `4134` Block 1 satisfies `verify_invariants_for_chain_with_ext`.
     let mut meta = batch.meta.unwrap_or_default();
-    let supply = crate::SupplyState {
-        sponsored_transactions_emitted: bootstrap_amount,
-        total_emitted: bootstrap_amount,
-        issued_net_of_burns: bootstrap_amount,
-        ..Default::default()
-    };
+    let mut supply = meta.supply_snapshot.unwrap_or_default();
+    supply.sponsored_transactions_emitted = supply
+        .sponsored_transactions_emitted
+        .checked_add(bootstrap_amount)
+        .ok_or_else(|| anyhow::anyhow!("sponsored_transactions_emitted overflow"))?;
+    supply.total_emitted = supply
+        .total_emitted
+        .checked_add(bootstrap_amount)
+        .ok_or_else(|| anyhow::anyhow!("total_emitted overflow"))?;
+    supply.issued_net_of_burns = supply
+        .issued_net_of_burns
+        .checked_add(bootstrap_amount)
+        .ok_or_else(|| anyhow::anyhow!("issued_net_of_burns overflow"))?;
     supply.verify_conservation_with_ext(chain_id, &supply_ext)?;
     meta.supply_snapshot = Some(supply);
     batch.meta = Some(meta);
@@ -788,7 +860,8 @@ pub fn vesting_genesis_dao_v2_with_bootstrap_sponsor(
     let remaining_vesting: u128 = batch.accounts.values().map(|a| a.balance).sum();
     ensure!(
         remaining_vesting
-            .checked_add(bootstrap_amount)
+            .checked_add(ROLE0_INITIAL_RELEASE_FORT)
+            .and_then(|v| v.checked_add(bootstrap_amount))
             .is_some_and(|tot| tot == TOTAL_GENESIS_VESTING_FORT),
         "MONETARY-006: genesis conservation invariant violated"
     );

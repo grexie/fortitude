@@ -17,6 +17,7 @@ export interface FortBlockEvent {
   chain_id: number;
   height: number;
   finalized_height: number;
+  timestamp_ms?: number;
   state_root: string;
   accounts_root?: string;
   note_root?: string;
@@ -132,11 +133,18 @@ export function subscribeFortitudeHead(
       if (!changed) return;
       lastHeight = height;
       lastStateRoot = ev.state_root;
+      const tsMs =
+        typeof ev.timestamp_ms === "number" &&
+        Number.isSafeInteger(ev.timestamp_ms) &&
+        ev.timestamp_ms > 0
+          ? ev.timestamp_ms
+          : undefined;
       callbacks.onHead({
         event: typeof ev.event === "string" ? ev.event : "head",
         chain_id: ev.chain_id,
         height: ev.height,
         finalized_height: ev.finalized_height,
+        ...(tsMs !== undefined ? { timestamp_ms: tsMs } : {}),
         state_root: ev.state_root,
         accounts_root: ev.accounts_root,
         note_root: ev.note_root,
