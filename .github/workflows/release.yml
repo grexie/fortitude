@@ -106,18 +106,19 @@ jobs:
           done
 
       - name: Optional CI Ed25519 signature (if FORTITUDE_RELEASE_SIGNING_KEY secret is set)
-        if: ${{ secrets.FORTITUDE_RELEASE_SIGNING_KEY != '' }}
         shell: bash
         env:
           SIGNING_KEY_PEM: ${{ secrets.FORTITUDE_RELEASE_SIGNING_KEY }}
         run: |
-          umask 077
-          printf '%s\n' "$SIGNING_KEY_PEM" > /tmp/release-signing-key.pem
-          openssl pkeyutl -sign -inkey /tmp/release-signing-key.pem -rawin \
-            -in artifacts/SHA256SUMS.txt -out artifacts/SHA256SUMS.txt.sig
-          rm -f /tmp/release-signing-key.pem
-          openssl pkeyutl -verify -pubin -inkey deploy/release/RELEASE_SIGNING_KEY.pub -rawin \
-            -in artifacts/SHA256SUMS.txt -sigfile artifacts/SHA256SUMS.txt.sig
+          if [ -n "${SIGNING_KEY_PEM:-}" ]; then
+            umask 077
+            printf '%s\n' "$SIGNING_KEY_PEM" > /tmp/release-signing-key.pem
+            openssl pkeyutl -sign -inkey /tmp/release-signing-key.pem -rawin \
+              -in artifacts/SHA256SUMS.txt -out artifacts/SHA256SUMS.txt.sig
+            rm -f /tmp/release-signing-key.pem
+            openssl pkeyutl -verify -pubin -inkey deploy/release/RELEASE_SIGNING_KEY.pub -rawin \
+              -in artifacts/SHA256SUMS.txt -sigfile artifacts/SHA256SUMS.txt.sig
+          fi
 
       - name: Attest SHA256SUMS.txt provenance
         uses: actions/attest-build-provenance@v2
