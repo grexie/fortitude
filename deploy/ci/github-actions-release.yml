@@ -29,8 +29,6 @@ jobs:
             target_label: linux-amd64
           - runner: ubuntu-24.04-arm
             target_label: linux-arm64
-          - runner: macos-15
-            target_label: darwin-arm64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -135,3 +133,55 @@ jobs:
             --title "Fortitude $TAG (Protocol V16)" \
             --generate-notes || \
           gh release upload "$TAG" artifacts/* --clobber
+
+  build-darwin:
+    name: Build & Sign (darwin-arm64, best-effort runner)
+    needs: sign-and-publish
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build fort and forc (--locked --release)
+        shell: bash
+        run: cargo build --release --locked -p fort-cli -p forc
+
+      - name: Package & sign darwin-arm64 tarball
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          PKG="fortitude-${TAG}-darwin-arm64"
+          mkdir -p "dist/${PKG}"
+          cp target/release/fort target/release/forc "dist/${PKG}/"
+          cp deploy/genesis/*.json "dist/${PKG}/" 2>/dev/null || true
+          cp deploy/release/RELEASE_SIGNING_KEY.pub "dist/${PKG}/"
+          tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
+
+      - name: Install Cosign (Sigstore OIDC keyless signing)
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign darwin-arm64 tarball with Cosign keyless OIDC
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          cd dist
+          cosign sign-blob --yes --bundle "fortitude-${TAG}-darwin-arm64.tar.gz.sigstore.json" "fortitude-${TAG}-darwin-arm64.tar.gz"
+
+      - name: Generate SLSA build provenance attestation (darwin-arm64)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/fortitude-*-darwin-arm64.tar.gz"
+
+      - name: Upload darwin-arm64 assets to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release upload "$TAG" "dist/fortitude-${TAG}-darwin-arm64.tar.gz" "dist/fortitude-${TAG}-darwin-arm64.tar.gz.sigstore.json" --clobber
