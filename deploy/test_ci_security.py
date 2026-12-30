@@ -222,9 +222,9 @@ class CiSecurityTests(unittest.TestCase):
         self.assertEqual(rel["protocol_version"], 17)
         self.assertEqual(
             rel["fort_zk_wasm_sha256"],
-            "30f29a771f490966f083a6b1e26636b984deab4a3d94aa49d79dad4823fb6c4d",
+            "c3e8e5c0ae340cf99ea366555541f94696f9d63b49a30450edbe1288ef3e394b",
         )
-        self.assertEqual(rel["fort_zk_wasm_bytes"], 2010320)
+        self.assertEqual(rel["fort_zk_wasm_bytes"], 2013730)
 
         lib_dir = _repo_dir("libfortitude")
         if lib_dir is not None:

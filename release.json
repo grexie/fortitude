@@ -6,6 +6,6 @@
   "s3_archive_prefix": "testnet-maranaia",
   "plonky3_recursion_revision": "a16574e9df6f1e0e5aee8eaa322343016a50d8b7",
   "solid_revision": "bd66a9e81345536fa7db5b7be795bdf5c35ce6f4",
-  "fort_zk_wasm_sha256": "30f29a771f490966f083a6b1e26636b984deab4a3d94aa49d79dad4823fb6c4d",
-  "fort_zk_wasm_bytes": 2010320
+  "fort_zk_wasm_sha256": "c3e8e5c0ae340cf99ea366555541f94696f9d63b49a30450edbe1288ef3e394b",
+  "fort_zk_wasm_bytes": 2013730
 }

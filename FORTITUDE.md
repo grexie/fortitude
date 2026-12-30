@@ -149,7 +149,7 @@ Replace classical ECDSA (`secp256k1`) and Ed25519 with NIST post-quantum algorit
 #### Testnet Token & Prover Artifact Provenance (`v0.8.7`–`v0.8.9`, Chain `4314`)
 | Component | Source & Compiler | Size / Digest | Role |
 |---|---|---|---|
-| `fort_zk.wasm` (Browser Prover) | `crates/fort-zk` (`libfortitude/wasm/fort_zk.wasm`) | `2,010,320` bytes · SHA-256 `30f29a771f490966f083a6b1e26636b984deab4a3d94aa49d79dad4823fb6c4d` (`v0.9.0`, V17 `q=54` / `FTL2ST02`) | Client-side Plonky3 KoalaBear + Poseidon2-16 FRI STARK leaf, Mode B0 caller-tag, & `FIP-114` Level 2 browser prover |
+| `fort_zk.wasm` (Browser Prover) | `crates/fort-zk` (`libfortitude/wasm/fort_zk.wasm`) | `2,013,730` bytes · SHA-256 `c3e8e5c0ae340cf99ea366555541f94696f9d63b49a30450edbe1288ef3e394b` (`v0.9.0`, V17 `q=54` / `FTL2ST02`) | Client-side Plonky3 KoalaBear + Poseidon2-16 FRI STARK leaf, Mode B0 caller-tag, & `FIP-114` Level 2 browser prover |
 | `tFRC20` Testnet Faucet Contract | `examples/fir1-token` (`fort1t3quaxxvfrmlk9rtvftddn7wv7khzfsdntv76tq7wnvpz77vhdpq2cy7kj`, live Maranaia in `specs/FIXTURES.json`) | `23,243` bytes · `IFRC20` (`0xb03c3088`) | Chain `4314` `tFRC20` testnet faucet contract (ABI-identical to `FRC20.for`) |
 | `FRC20.for` (Forlica) | `examples/forlica/FRC20.for` (`forc >= 0.8.7`, `--storage slots`) | Reference non-custodial unfreezable `FRC-20` + `IFRC20Push` (`0xfd46568b`) | Canonical Forlica `FRC-20` reference contract (`--storage slots` emits `fort:rcpt:v3:` events; no admin `freeze()`) |
 
