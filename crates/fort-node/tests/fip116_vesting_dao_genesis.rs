@@ -438,6 +438,7 @@ async fn dao_001_grants_dao_fort103f_and_fort103r_block_execution_and_conservati
     seed.supply_ext = Some(SupplyStateExt {
         unspent_sponsor_budgets: 0,
         testnet_genesis_liquid: initial_custody,
+        deferred_escrow_total: 0,
     });
     provider.commit_batch(seed).unwrap();
 

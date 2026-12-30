@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Standalone multi-arch (linux/amd64, linux/arm64) Fortitude v0.8.7 Operator & Compiler Image (fort + forc)
+# Standalone multi-arch (linux/amd64, linux/arm64) Fortitude v0.8.8 Operator & Compiler Image (fort + forc)
 # Zero AWS/S3 dependency required (pure-Rust SigV4 built in for optional S3 archival; no awscli).
 # Base images are pinned by immutable multi-arch OCI manifest digest (`NETWORK-014`).
 
@@ -27,7 +27,7 @@ FROM ${RUNTIME_BASE_IMAGE}
 ARG FORT_GIT_SHA=unknown
 ARG SOLID_WASM_GIT_SHA=unknown
 LABEL org.opencontainers.image.title="Fortitude Node & Forlica Compiler" \
-      org.opencontainers.image.version="0.8.7" \
+      org.opencontainers.image.version="0.8.8" \
       org.opencontainers.image.revision="${FORT_GIT_SHA}" \
       com.fortitude.solid-wasm.revision="${SOLID_WASM_GIT_SHA}"
 

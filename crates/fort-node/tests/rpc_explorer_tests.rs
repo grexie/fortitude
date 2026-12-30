@@ -1200,6 +1200,7 @@ async fn v070_epic2_3_fixed_fees_sponsor_rpc_and_vesting_supply() {
     seed.supply_ext = Some(fort_state::SupplyStateExt {
         unspent_sponsor_budgets: 1_000_000_000_000,
         testnet_genesis_liquid: 1_000_000_000_000,
+        deferred_escrow_total: 0,
     });
     provider.commit_batch(seed).unwrap();
 

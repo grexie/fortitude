@@ -1518,6 +1518,34 @@ impl Parser {
                     else_body,
                 })
             }
+            TokenKind::Defer => {
+                self.bump();
+                self.expect(&TokenKind::LParen)?;
+                let timestamp = self.parse_expr()?;
+                let gas_limit = if *self.peek_kind() == TokenKind::Comma {
+                    self.bump();
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                self.expect(&TokenKind::RParen)?;
+                let guard = if *self.peek_kind() == TokenKind::If {
+                    self.bump();
+                    self.expect(&TokenKind::LParen)?;
+                    let g = self.parse_expr()?;
+                    self.expect(&TokenKind::RParen)?;
+                    Some(g)
+                } else {
+                    None
+                };
+                let body = self.parse_block()?;
+                Ok(Stmt::Defer {
+                    timestamp,
+                    gas_limit,
+                    guard,
+                    body,
+                })
+            }
             TokenKind::While => {
                 self.bump();
                 self.expect(&TokenKind::LParen)?;

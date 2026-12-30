@@ -1,5 +1,5 @@
 [Unit]
-Description=Fortitude v0.8.7 Public JSON-RPC & Peer History Node
+Description=Fortitude v0.8.8 Public JSON-RPC & Peer History Node
 After=network-online.target
 Wants=network-online.target
 

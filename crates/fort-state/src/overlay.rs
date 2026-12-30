@@ -3,6 +3,13 @@ use crate::custody::{
     CustodyNoteRecord, RebalanceOp, ReservedBucket, MAX_BUCKETS_PER_CONTRACT, MAX_EXTENSION_WINDOW,
     MAX_REBALANCE_OPS, MIN_BUCKET_AMOUNT,
 };
+use crate::deferred::{
+    block_timestamp_to_due_slot, deferred_prepaid_fort_for_gas, derive_defer_id,
+    timestamp_to_target_slot, DeferredExecution, DEFAULT_DEFERRED_GAS_LIMIT,
+    MAX_DEFERRED_GAS_LIMIT, MAX_DEFERRED_GAS_PER_SLOT, MAX_DEFERRED_HORIZON_SLOTS,
+    MAX_DEFERRED_PARAMS_BYTES, MAX_DEFERRED_PER_SLOT, MAX_PENDING_DEFERRED_PER_CONTRACT,
+    MAX_TOTAL_PENDING_DEFERRED, MIN_DEFERRED_GAS_LIMIT,
+};
 use crate::provider::{
     FeeSponsorBudget, SponsorBudget, SponsorBudgetMeta, StateProvider, StateWriteBatch,
 };
@@ -13,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Read-only view of committed state + in-progress block overlay used by parallel transaction waves.
+#[derive(Clone)]
 pub struct BlockOverlay {
     base: Arc<dyn StateProvider>,
     pending: StateWriteBatch,
@@ -161,6 +169,64 @@ impl BlockOverlay {
         self.base.has_spent_custody_note(note_cm)
     }
 
+    pub fn deferred_next_seq(&self) -> Result<u64> {
+        let base_seq = self.base.deferred_next_seq()?;
+        Ok(self
+            .pending
+            .deferred_next_seq
+            .map_or(base_seq, |seq| base_seq.max(seq)))
+    }
+
+    pub fn list_due_deferred(
+        &self,
+        due_slot: u64,
+        max_count: usize,
+        max_gas: u64,
+    ) -> Result<Vec<DeferredExecution>> {
+        if self.pending.deferred_updates.is_empty() {
+            return self.base.list_due_deferred(due_slot, max_count, max_gas);
+        }
+        // Only touch due keys `<= due_slot` (`O(max_count + touched_due)` instead of scanning 65,536 future entries!).
+        let due_updates: Vec<(&(u64, u64), &Option<DeferredExecution>)> = self
+            .pending
+            .deferred_updates
+            .range(..=(due_slot, u64::MAX))
+            .collect();
+        if due_updates.is_empty() {
+            return self.base.list_due_deferred(due_slot, max_count, max_gas);
+        }
+        let touched_due = due_updates.len();
+        let mut merged: BTreeMap<(u64, u64), DeferredExecution> = self
+            .base
+            .list_due_deferred(due_slot, max_count.saturating_add(touched_due), u64::MAX)?
+            .into_iter()
+            .map(|e| (e.key(), e))
+            .collect();
+        for (k, v) in due_updates {
+            match v {
+                Some(entry) => {
+                    merged.insert(*k, entry.clone());
+                }
+                None => {
+                    merged.remove(k);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut gas_used = 0u64;
+        for entry in merged.into_values() {
+            if entry.target_slot > due_slot {
+                break;
+            }
+            if out.len() >= max_count || gas_used.saturating_add(entry.gas_limit) > max_gas {
+                break;
+            }
+            gas_used = gas_used.saturating_add(entry.gas_limit);
+            out.push(entry);
+        }
+        Ok(out)
+    }
+
     /// Creates an immutable zero-copy `Arc`-backed snapshot for concurrent parallel wave execution (`[P-03]`).
     pub fn snapshot(&self) -> StateSnapshot {
         StateSnapshot {
@@ -177,6 +243,8 @@ impl BlockOverlay {
                 custody_notes: self.pending.custody_note_updates.clone(),
                 spent_custody_notes: self.pending.spent_custody_notes.iter().copied().collect(),
                 note_commitments: self.pending_note_commitments.clone(),
+                deferred_updates: self.pending.deferred_updates.clone(),
+                deferred_next_seq: self.pending.deferred_next_seq,
             }),
         }
     }
@@ -216,6 +284,8 @@ struct SnapshotOverlay {
     custody_notes: BTreeMap<(Address, [u8; 32]), Option<CustodyNoteRecord>>,
     spent_custody_notes: BTreeSet<[u8; 32]>,
     note_commitments: BTreeSet<[u8; 32]>,
+    deferred_updates: BTreeMap<(u64, u64), Option<DeferredExecution>>,
+    deferred_next_seq: Option<u64>,
 }
 
 /// Immutable read snapshot shared safely (`Send + Sync`) via `Arc` across concurrent pooled
@@ -307,6 +377,57 @@ impl StateSnapshot {
             return Ok(Some(cs.clone()));
         }
         self.base.get_custody_state(contract)
+    }
+
+    pub fn deferred_next_seq(&self) -> Result<u64> {
+        let base_seq = self.base.deferred_next_seq()?;
+        Ok(self
+            .overlay
+            .deferred_next_seq
+            .map_or(base_seq, |seq| base_seq.max(seq)))
+    }
+
+    pub fn deferred_overlay_stats(
+        &self,
+        target_slot: u64,
+        contract: &Address,
+    ) -> Result<crate::provider::DeferredOverlayStats> {
+        let mut stats = self.base.deferred_overlay_stats(
+            target_slot,
+            contract,
+            &self.overlay.deferred_updates,
+        )?;
+        if let Some(seq) = self.overlay.deferred_next_seq {
+            stats.next_seq = stats.next_seq.max(seq);
+        }
+        Ok(stats)
+    }
+
+    pub fn deferred_slot_stats(&self, target_slot: u64) -> Result<(usize, u64)> {
+        let stats = self.base.deferred_overlay_stats(
+            target_slot,
+            &Address::ZERO,
+            &self.overlay.deferred_updates,
+        )?;
+        Ok((stats.slot_count, stats.slot_gas))
+    }
+
+    pub fn deferred_total_pending(&self) -> Result<usize> {
+        let stats = self.base.deferred_overlay_stats(
+            0,
+            &Address::ZERO,
+            &self.overlay.deferred_updates,
+        )?;
+        Ok(stats.total_pending)
+    }
+
+    pub fn deferred_contract_pending(&self, contract: &Address) -> Result<usize> {
+        let stats = self.base.deferred_overlay_stats(
+            0,
+            contract,
+            &self.overlay.deferred_updates,
+        )?;
+        Ok(stats.contract_pending)
     }
 
     pub fn get_custody_bucket(
@@ -514,6 +635,17 @@ pub struct TxOverlay {
     spent_custody_notes: BTreeSet<[u8; 32]>,
     // Protocol V12: contract-to-contract code cloning & copier-only init state
     cloned_accounts: BTreeMap<Address, Account>,
+    // Protocol V15 (FIP-117): consensus deferred execution scheduling overlay
+    deferred_chain_id: u64,
+    deferred_origin_hash: [u8; 32],
+    deferred_block_height: u64,
+    deferred_next_seq_offset: u64,
+    pending_deferred_schedules: Vec<DeferredExecution>,
+    deferred_wallet_prepaid_fort: u128,
+    deferred_custody_prepaid_fort: u128,
+    /// Sticky flag set whenever `schedule_deferred` is attempted (never cleared on rollback) so
+    /// parallel wave merging detects cross-tx deferred queue races deterministically.
+    touched_deferred_queue: bool,
 }
 
 /// Rollback checkpoint for nested `FIP-1967` `delegate-call`, V12 `clone-contract`, and V13 `call-contract` frames.
@@ -542,6 +674,10 @@ pub struct TxOverlayCheckpoint {
     custody_note_updates: BTreeMap<(Address, [u8; 32]), Option<CustodyNoteRecord>>,
     spent_custody_notes: BTreeSet<[u8; 32]>,
     cloned_accounts: BTreeMap<Address, Account>,
+    deferred_next_seq_offset: u64,
+    pending_deferred_schedules_len: usize,
+    deferred_wallet_prepaid_fort: u128,
+    deferred_custody_prepaid_fort: u128,
 }
 
 /// Summary returned by `TxOverlay::into_write_batch_with_custody`.
@@ -566,6 +702,14 @@ pub struct TxOverlayCommit {
     pub sponsor_custody_funded: u128,
     /// Total unspent L1 `FORT103R` `SponsorBudget` balance reclaimed back into contract custody (`DAO-001`).
     pub sponsor_custody_reclaimed: u128,
+    /// Total atomic FORT carved from outer tx base fee into `FIP-117` deferred escrow (`v0.8.8`).
+    pub deferred_wallet_prepaid_fort: u128,
+    /// Total atomic FORT debited from contract `FIP-115` free custody into `FIP-117` deferred escrow (`v0.8.8`).
+    pub deferred_custody_prepaid_fort: u128,
+    /// True iff this tx attempted to schedule a future `FIP-117` deferred execution.
+    pub touched_deferred_queue: bool,
+    /// Count of committed future `FIP-117` deferred executions scheduled by this tx.
+    pub scheduled_deferred_count: usize,
     pub custody_final_balance: Option<u128>,
     /// All contracts whose Mode A `custody_balance` was modified in this transaction (`v0.8.0` V13 multi-contract).
     pub custody_final_balances: BTreeMap<Address, u128>,
@@ -620,7 +764,283 @@ impl TxOverlay {
             custody_note_updates: BTreeMap::new(),
             spent_custody_notes: BTreeSet::new(),
             cloned_accounts: BTreeMap::new(),
+            deferred_chain_id: 0,
+            deferred_origin_hash: [0u8; 32],
+            deferred_block_height: 0,
+            deferred_next_seq_offset: 0,
+            pending_deferred_schedules: Vec::new(),
+            deferred_wallet_prepaid_fort: 0,
+            deferred_custody_prepaid_fort: 0,
+            touched_deferred_queue: false,
         }
+    }
+
+    /// Configures `FIP-117` deferred-execution derivation context (`chain_id`, `origin_hash`, `block_height`).
+    pub fn with_deferred_context(
+        mut self,
+        chain_id: u64,
+        origin_hash: [u8; 32],
+        block_height: u64,
+    ) -> Self {
+        self.deferred_chain_id = chain_id;
+        self.deferred_origin_hash = origin_hash;
+        self.deferred_block_height = block_height;
+        self
+    }
+
+    pub fn touched_deferred_queue(&self) -> bool {
+        self.touched_deferred_queue
+    }
+
+    /// Schedules a future `FIP-117` deferred execution into this transaction overlay (`timestamp_ms > block_timestamp_ms`).
+    ///
+    /// - When `from_contract_custody == false` (wallet-originated tx): caller (`fort-vm`) has ALREADY
+    ///   deducted `DEFERRED_SCHEDULE_OVERHEAD_FUEL + gas_limit` from the outer tx's Wasm fuel meter;
+    ///   this records `prepaid_fort` in `deferred_wallet_prepaid_fort` for L1 fee-to-escrow carving.
+    /// - When `from_contract_custody == true` (nested `defer` inside deferred execution): atomically
+    ///   debits `prepaid_fort` from `self.contract`'s `FIP-115` free custody balance into
+    ///   `deferred_custody_prepaid_fort` (enabling self-funding autonomous recurrence).
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule_deferred(
+        &mut self,
+        timestamp_ms: u64,
+        block_timestamp_ms: u64,
+        guard_opcode: Option<u32>,
+        body_opcode: u32,
+        parameters: Vec<u8>,
+        gas_limit: u64,
+        from_contract_custody: bool,
+    ) -> std::result::Result<[u8; 32], crate::deferred::ScheduleDeferredError> {
+        use crate::deferred::ScheduleDeferredError as E;
+
+        if self.read_only {
+            return Err(E::Policy(
+                "FIP-117: deferred scheduling forbidden in read-only/guard context".into(),
+            ));
+        }
+        if self.in_cloned_init {
+            return Err(E::Policy(
+                "FIP-117: deferred scheduling forbidden inside cloned-init context".into(),
+            ));
+        }
+        if timestamp_ms <= block_timestamp_ms {
+            return Err(E::Policy(
+                "FIP-117: schedule_deferred requires timestamp_ms > block_timestamp_ms".into(),
+            ));
+        }
+        if body_opcode == 0 {
+            return Err(E::Policy("FIP-117: body_opcode must be non-zero".into()));
+        }
+        if guard_opcode == Some(0) {
+            return Err(E::Policy(
+                "FIP-117: guard_opcode must be non-zero when present".into(),
+            ));
+        }
+        if guard_opcode == Some(body_opcode) {
+            return Err(E::Policy(
+                "FIP-117: guard_opcode and body_opcode must be distinct".into(),
+            ));
+        }
+        if parameters.len() > MAX_DEFERRED_PARAMS_BYTES {
+            return Err(E::Policy(format!(
+                "FIP-117: deferred parameters exceed {MAX_DEFERRED_PARAMS_BYTES} bytes"
+            )));
+        }
+        let eff_gas = if gas_limit == 0 {
+            DEFAULT_DEFERRED_GAS_LIMIT
+        } else {
+            gas_limit
+        };
+        if !(MIN_DEFERRED_GAS_LIMIT..=MAX_DEFERRED_GAS_LIMIT).contains(&eff_gas) {
+            return Err(E::Policy(format!(
+                "FIP-117: deferred gas_limit ({eff_gas}) outside [{MIN_DEFERRED_GAS_LIMIT}, {MAX_DEFERRED_GAS_LIMIT}]"
+            )));
+        }
+
+        let target_slot = timestamp_to_target_slot(timestamp_ms);
+        let current_slot = block_timestamp_to_due_slot(block_timestamp_ms);
+        if target_slot <= current_slot {
+            return Err(E::Policy(format!(
+                "FIP-117: target_slot ({target_slot}) must exceed current_slot ({current_slot})"
+            )));
+        }
+        if target_slot.saturating_sub(current_slot) > MAX_DEFERRED_HORIZON_SLOTS {
+            return Err(E::Policy(format!(
+                "FIP-117: target_slot exceeds maximum horizon ({MAX_DEFERRED_HORIZON_SLOTS} slots)"
+            )));
+        }
+
+        // Mark sticky queue touch BEFORE capacity checks so parallel wave merging always
+        // re-executes sequentially if an earlier tx in the same wave modified the deferred queue!
+        self.touched_deferred_queue = true;
+
+        let effective_contract = self.contract;
+        let base_stats = self
+            .snapshot
+            .deferred_overlay_stats(target_slot, &effective_contract)
+            .map_err(|e| E::StorageIo(e.to_string()))?;
+
+        let (local_slot_count, local_slot_gas) = self
+            .pending_deferred_schedules
+            .iter()
+            .filter(|e| e.target_slot == target_slot)
+            .fold((0usize, 0u64), |(c, g), e| {
+                (c + 1, g.saturating_add(e.gas_limit))
+            });
+        let next_slot_count = base_stats
+            .slot_count
+            .saturating_add(local_slot_count)
+            .saturating_add(1);
+        let next_slot_gas = base_stats
+            .slot_gas
+            .saturating_add(local_slot_gas)
+            .saturating_add(eff_gas);
+        if next_slot_count > MAX_DEFERRED_PER_SLOT || next_slot_gas > MAX_DEFERRED_GAS_PER_SLOT {
+            return Err(E::Policy("FIP-117: deferred slot capacity full".into()));
+        }
+
+        let total_pending = base_stats
+            .total_pending
+            .saturating_add(self.pending_deferred_schedules.len())
+            .saturating_add(1);
+        if total_pending > MAX_TOTAL_PENDING_DEFERRED {
+            return Err(E::Policy(
+                "FIP-117: global pending deferred limit reached".into(),
+            ));
+        }
+
+        let local_contract_pending = self
+            .pending_deferred_schedules
+            .iter()
+            .filter(|e| e.effective_contract == effective_contract)
+            .count();
+        let contract_pending = base_stats
+            .contract_pending
+            .saturating_add(local_contract_pending)
+            .saturating_add(1);
+        if contract_pending > MAX_PENDING_DEFERRED_PER_CONTRACT {
+            return Err(E::Policy(
+                "FIP-117: per-contract pending deferred limit reached".into(),
+            ));
+        }
+
+        let prepaid_fort =
+            deferred_prepaid_fort_for_gas(eff_gas).map_err(|e| E::Policy(e.to_string()))?;
+
+        // Pre-validate ALL fallible computations BEFORE mutating custody or prepaid counters
+        // so recoverable guest errors can NEVER leave partial/inconsistent overlay mutations!
+        let seq = base_stats
+            .next_seq
+            .checked_add(self.deferred_next_seq_offset)
+            .ok_or_else(|| E::Policy("FIP-117: deferred seq overflow".into()))?;
+        let next_seq_after = seq
+            .checked_add(1)
+            .ok_or_else(|| E::Policy("FIP-117: deferred next_seq overflow".into()))?;
+        i64::try_from(next_seq_after)
+            .map_err(|_| E::Policy("FIP-117: deferred next_seq exceeds i64 range".into()))?;
+        let next_offset = self
+            .deferred_next_seq_offset
+            .checked_add(1)
+            .ok_or_else(|| E::Policy("FIP-117: deferred seq offset overflow".into()))?;
+
+        let (next_custody_state, next_custody_prepaid, next_wallet_prepaid) = if from_contract_custody
+        {
+            if is_fip101_vesting_contract(&effective_contract) {
+                return Err(E::Policy(
+                    "FIP-117: immutable FIP-101 vesting contracts cannot self-fund nested deferred execution".into(),
+                ));
+            }
+            self.ensure_custody_allowed(true)
+                .map_err(|e| E::Policy(e.to_string()))?;
+            // NEW-03: Inspect custody state strictly read-only BEFORE `prepaid_fort > free`
+            // so a Policy failure never inserts an un-dirty `ContractCustodyState` into `self.custody_states`!
+            let mut cs = match self
+                .peek_existing_custody_state()
+                .map_err(|e| E::StorageIo(e.to_string()))?
+            {
+                Some(existing) => existing,
+                None => {
+                    let acct = self
+                        .get_account_with_overlay(&effective_contract)
+                        .map_err(|e| E::StorageIo(e.to_string()))?;
+                    let prior_emitted = if effective_contract == self.root_contract {
+                        self.legacy_root_emitted_total
+                    } else {
+                        0
+                    };
+                    let net_bal = acct.balance.checked_sub(prior_emitted).ok_or_else(|| {
+                        E::Policy(format!(
+                            "FIP-115 custody conservation error: emitted {} exceeds initial balance {}",
+                            prior_emitted, acct.balance
+                        ))
+                    })?;
+                    ContractCustodyState {
+                        custody_balance: net_bal,
+                        reserved_total: 0,
+                        active_bucket_count: 0,
+                    }
+                }
+            };
+            cs.validate().map_err(|e| E::Policy(e.to_string()))?;
+            let free = cs.free_balance().map_err(|e| E::Policy(e.to_string()))?;
+            if prepaid_fort > free {
+                return Err(E::Policy(format!(
+                    "FIP-117: insufficient contract free custody balance to fund nested defer (need {prepaid_fort}, free {free})"
+                )));
+            }
+            cs.custody_balance = cs
+                .custody_balance
+                .checked_sub(prepaid_fort)
+                .ok_or_else(|| E::Policy("FIP-117: custody_balance underflow".into()))?;
+            let next_cp = self
+                .deferred_custody_prepaid_fort
+                .checked_add(prepaid_fort)
+                .ok_or_else(|| {
+                    E::Policy("FIP-117: deferred_custody_prepaid_fort overflow".into())
+                })?;
+            (Some(cs), next_cp, self.deferred_wallet_prepaid_fort)
+        } else {
+            let next_wp = self
+                .deferred_wallet_prepaid_fort
+                .checked_add(prepaid_fort)
+                .ok_or_else(|| {
+                    E::Policy("FIP-117: deferred_wallet_prepaid_fort overflow".into())
+                })?;
+            (None, self.deferred_custody_prepaid_fort, next_wp)
+        };
+
+        let defer_id = derive_defer_id(
+            self.deferred_chain_id,
+            &self.deferred_origin_hash,
+            &effective_contract,
+            seq,
+        );
+        let entry = DeferredExecution {
+            target_slot,
+            seq,
+            defer_id,
+            scheduled_timestamp_ms: timestamp_ms,
+            effective_contract,
+            guard_opcode,
+            body_opcode,
+            parameters,
+            gas_limit: eff_gas,
+            prepaid_fort,
+            scheduled_height: self.deferred_block_height,
+        };
+        entry.validate().map_err(|e| E::Policy(e.to_string()))?;
+
+        // All validations passed -> apply mutations atomically & infallibly!
+        if let Some(cs) = next_custody_state {
+            self.custody_states.insert(effective_contract, cs);
+            self.custody_dirty.insert(effective_contract);
+            self.deferred_custody_prepaid_fort = next_custody_prepaid;
+        } else {
+            self.deferred_wallet_prepaid_fort = next_wallet_prepaid;
+        }
+        self.deferred_next_seq_offset = next_offset;
+        self.pending_deferred_schedules.push(entry);
+        Ok(defer_id)
     }
 
     /// Configures `FIP-115` attached shielded value and exclusive-wave flag for this invocation.
@@ -779,6 +1199,10 @@ impl TxOverlay {
             custody_note_updates: self.custody_note_updates.clone(),
             spent_custody_notes: self.spent_custody_notes.clone(),
             cloned_accounts: self.cloned_accounts.clone(),
+            deferred_next_seq_offset: self.deferred_next_seq_offset,
+            pending_deferred_schedules_len: self.pending_deferred_schedules.len(),
+            deferred_wallet_prepaid_fort: self.deferred_wallet_prepaid_fort,
+            deferred_custody_prepaid_fort: self.deferred_custody_prepaid_fort,
         }
     }
 
@@ -811,6 +1235,11 @@ impl TxOverlay {
         self.custody_note_updates = cp.custody_note_updates;
         self.spent_custody_notes = cp.spent_custody_notes;
         self.cloned_accounts = cp.cloned_accounts;
+        self.deferred_next_seq_offset = cp.deferred_next_seq_offset;
+        self.pending_deferred_schedules
+            .truncate(cp.pending_deferred_schedules_len);
+        self.deferred_wallet_prepaid_fort = cp.deferred_wallet_prepaid_fort;
+        self.deferred_custody_prepaid_fort = cp.deferred_custody_prepaid_fort;
     }
 
     /// Reads an account, checking in-tx V12 cloned contracts before falling back to the base snapshot.
@@ -2225,6 +2654,16 @@ impl TxOverlay {
         batch
             .spent_custody_notes
             .extend(self.spent_custody_notes.into_iter());
+        let scheduled_deferred_count = self.pending_deferred_schedules.len();
+        if !self.pending_deferred_schedules.is_empty() {
+            let mut max_next_seq = 0u64;
+            for entry in self.pending_deferred_schedules {
+                let next_s = entry.seq.checked_add(1).expect("validated seq < u64::MAX");
+                max_next_seq = max_next_seq.max(next_s);
+                batch.deferred_updates.insert(entry.key(), Some(entry));
+            }
+            batch.deferred_next_seq = Some(max_next_seq);
+        }
         TxOverlayCommit {
             batch,
             emitted_value_total: self.emitted_value_total,
@@ -2236,6 +2675,10 @@ impl TxOverlay {
             mode_b_custody_burned: self.mode_b_custody_burned,
             sponsor_custody_funded: self.sponsor_custody_funded,
             sponsor_custody_reclaimed: self.sponsor_custody_reclaimed,
+            deferred_wallet_prepaid_fort: self.deferred_wallet_prepaid_fort,
+            deferred_custody_prepaid_fort: self.deferred_custody_prepaid_fort,
+            touched_deferred_queue: self.touched_deferred_queue,
+            scheduled_deferred_count,
             custody_final_balance,
             custody_final_balances,
         }

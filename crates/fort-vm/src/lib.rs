@@ -10,6 +10,7 @@
 //! - Atomic revert-on-trap & revert-on-OutOfFuel semantics while preserving exact `fuel_consumed`
 
 pub mod custody;
+pub mod deferred;
 pub mod host;
 pub mod proxy;
 pub mod slots;
@@ -372,6 +373,14 @@ pub struct VmExecutionResult {
     pub sponsor_custody_funded: u128,
     /// Total unspent L1 `FORT103R` sponsor budget reclaimed back into contract custody (`DAO-001`).
     pub sponsor_custody_reclaimed: u128,
+    /// Total atomic FORT carved from outer tx base fee into `FIP-117` deferred escrow (`v0.8.8`).
+    pub deferred_wallet_prepaid_fort: u128,
+    /// Total atomic FORT debited from contract `FIP-115` free custody into `FIP-117` deferred escrow (`v0.8.8`).
+    pub deferred_custody_prepaid_fort: u128,
+    /// Sticky flag indicating this tx attempted to schedule a future `FIP-117` deferred execution.
+    pub touched_deferred_queue: bool,
+    /// Count of committed future `FIP-117` deferred executions scheduled by this tx.
+    pub scheduled_deferred_count: usize,
     /// Updated `ContractCustodyState.custody_balance` when `FIP-115` custody state was mutated (`v0.7.0`).
     pub custody_final_balance: Option<u128>,
     /// All contracts whose Mode A `custody_balance` was modified in this transaction (`v0.8.0`, V13 multi-contract).
@@ -379,7 +388,11 @@ pub struct VmExecutionResult {
 }
 
 impl VmExecutionResult {
-    fn failed(status: VmStatus, fuel_consumed: u64) -> Self {
+    fn failed_with_deferred_touch(
+        status: VmStatus,
+        fuel_consumed: u64,
+        touched_deferred_queue: bool,
+    ) -> Self {
         Self {
             events: vec![],
             status,
@@ -394,10 +407,38 @@ impl VmExecutionResult {
             mode_b_custody_burned: 0,
             sponsor_custody_funded: 0,
             sponsor_custody_reclaimed: 0,
+            deferred_wallet_prepaid_fort: 0,
+            deferred_custody_prepaid_fort: 0,
+            touched_deferred_queue,
+            scheduled_deferred_count: 0,
             custody_final_balance: None,
             custody_final_balances: BTreeMap::new(),
         }
     }
+}
+
+/// Complete deterministic result returned by `FortVm::execute_deferred_entry` during Phase 0 consensus dispatch (`FIP-117`).
+#[derive(Debug, Clone)]
+pub struct DeferredVmResult {
+    pub guard_executed: bool,
+    pub guard_passed: bool,
+    pub body_executed: bool,
+    pub body_succeeded: bool,
+    pub revert_reason: Option<String>,
+    pub fuel_consumed: u64,
+    pub events: Vec<Vec<u8>>,
+    pub write_batch: Option<StateWriteBatch>,
+    pub emitted_value_total: u128,
+    pub legacy_root_emitted_total: u128,
+    pub custody_emitted_total: u128,
+    pub vesting_forwarded_total: u128,
+    pub custody_burned: u128,
+    pub mode_b_custody_burned: u128,
+    pub sponsor_custody_funded: u128,
+    pub sponsor_custody_reclaimed: u128,
+    pub deferred_custody_prepaid_fort: u128,
+    pub scheduled_deferred_count: usize,
+    pub custody_final_balances: BTreeMap<fort_crypto::Address, u128>,
 }
 
 /// Deterministic integer-only smart-contract VM wrapping `solid-core`'s Chain Mode.
@@ -734,6 +775,7 @@ impl FortVm {
         let uses_kv = imports().any(|name| name.split('@').next() == Some("solid:chain-state/kv"));
         let uses_custody = imports().any(|name| name == custody::INTERFACE);
         let uses_custody_notes = imports().any(|name| name == custody::NOTES_INTERFACE);
+        let uses_deferred = imports().any(|name| name == deferred::INTERFACE);
         if self.slot_storage && uses_slots {
             if uses_kv {
                 bail!("a slot contract cannot also import legacy key-value storage");
@@ -745,6 +787,9 @@ impl FortVm {
         }
         if self.v13_l3_composability && uses_custody_notes {
             custody::link_custody_notes(&mut linker)?;
+        }
+        if self.v15_features && uses_deferred {
+            deferred::link(&mut linker)?;
         }
         let storage_mode = if uses_slots {
             StorageMode::Slots
@@ -798,6 +843,10 @@ impl FortVm {
         delegate_depth: u8,
         caller_storage_mode: StorageMode,
         is_init_frame: bool,
+        in_deferred_context: bool,
+        deferred_phase_funding: bool,
+        deferred_authorized_opcode: Option<u32>,
+        deferred_inline_depth: u8,
     ) -> Result<(
         std::result::Result<Vec<u8>, String>,
         TxOverlay,
@@ -874,6 +923,11 @@ impl FortVm {
             is_init_frame,
             vm_handle: Some(vm_clone),
             storage_mode: child_storage_mode,
+            in_deferred_context,
+            deferred_phase_funding,
+            deferred_authorized_opcode,
+            deferred_opcode_entered: deferred_authorized_opcode.is_none(),
+            deferred_inline_depth,
         });
         if let Some(j) = journal {
             store.data_mut().insert_extension(j);
@@ -990,6 +1044,8 @@ impl FortVm {
         forwarded_value: u128,
         forwarded_val_cm: Option<[u8; 32]>,
         read_only: bool,
+        deferred_phase_funding: bool,
+        deferred_inline_depth: u8,
     ) -> Result<(
         std::result::Result<Vec<u8>, String>,
         TxOverlay,
@@ -1043,6 +1099,11 @@ impl FortVm {
             is_init_frame: false,
             vm_handle: Some(vm_clone),
             storage_mode: cached.storage_mode,
+            in_deferred_context: false,
+            deferred_phase_funding,
+            deferred_authorized_opcode: None,
+            deferred_opcode_entered: true,
+            deferred_inline_depth,
         });
         if let Some(j) = journal {
             store.data_mut().insert_extension(j);
@@ -1210,6 +1271,11 @@ impl FortVm {
                     is_init_frame: true,
                     vm_handle: Some(vm_clone),
                     storage_mode: cached.storage_mode,
+                    in_deferred_context: false,
+                    deferred_phase_funding: false,
+                    deferred_authorized_opcode: None,
+                    deferred_opcode_entered: true,
+                    deferred_inline_depth: 0,
                 });
                 if self.slot_storage {
                     state.insert_extension(slots::Journal::with_root(child_addr));
@@ -1274,17 +1340,9 @@ impl FortVm {
                 let commit = overlay.into_write_batch_with_custody();
                 Ok((Ok(out), Some(commit.batch), child_events, fuel_used, false))
             }
-            Ok(Ok(out)) => Ok((
-                Err(format!(
-                    "cloned init return data {} exceeds limit {}",
-                    out.len(),
-                    MAX_RETURN_DATA_BYTES
-                )),
-                None,
-                vec![],
-                fuel_used,
-                false,
-            )),
+            // NEW-01: Return raw `Ok(out)` (without pre-truncating) so `clone-contract`/`init-cloned`
+            // charge `host_copy_fuel(out.len())` BEFORE rejecting `out.len() > MAX_RETURN_DATA_BYTES`!
+            Ok(Ok(out)) => Ok((Ok(out), None, vec![], fuel_used, false)),
             Ok(Err(reason)) => Ok((Err(reason), None, vec![], fuel_used, false)),
             Err(err) => {
                 if let Some(fatal) = extract_fatal_vm_error(&err) {
@@ -1333,7 +1391,8 @@ impl FortVm {
         let overlay = TxOverlay::new_scoped(contract_addr, snapshot, access_scope, payout_budget)
             .with_fip115_context(attached_value, target_exclusive)
             .with_mode_b_attached_val_cm(mode_b_val_cm)
-            .with_fip115_active(self.v11_fip115);
+            .with_fip115_active(self.v11_fip115)
+            .with_deferred_context(self.chain_id, ctx.tx_hash, ctx.block_height);
 
         let vm_clone = self.clone();
         let storage_mode = cached.storage_mode;
@@ -1355,6 +1414,11 @@ impl FortVm {
                     is_init_frame: payload.len() >= 4 && payload[..4] == fort_crypto::INIT_SELECTOR,
                     vm_handle: Some(vm_clone),
                     storage_mode,
+                    in_deferred_context: false,
+                    deferred_phase_funding: false,
+                    deferred_authorized_opcode: None,
+                    deferred_opcode_entered: true,
+                    deferred_inline_depth: 0,
                 });
                 if self.slot_storage {
                     state.insert_extension(slots::Journal::with_root(contract_addr));
@@ -1381,7 +1445,17 @@ impl FortVm {
                 } else {
                     VmStatus::Trapped(code.to_string())
                 };
-                return Ok(VmExecutionResult::failed(status, fuel_consumed));
+                // NEW-02: Preserve `touched_deferred_queue` if a Wasm `(start ...)` section
+                // called `deferred(...)` before trapping during `instantiate_async`!
+                let touched_deferred = store
+                    .data()
+                    .get_extension::<ContractCallState>()
+                    .is_some_and(|st| st.overlay.touched_deferred_queue());
+                return Ok(VmExecutionResult::failed_with_deferred_touch(
+                    status,
+                    fuel_consumed,
+                    touched_deferred,
+                ));
             }
         };
 
@@ -1411,14 +1485,19 @@ impl FortVm {
 
         match exec_res {
             Ok(Ok(output)) => {
+                let touched_before_return_check = store
+                    .data()
+                    .get_extension::<ContractCallState>()
+                    .is_some_and(|st| st.overlay.touched_deferred_queue());
                 if output.len() > MAX_RETURN_DATA_BYTES {
-                    return Ok(VmExecutionResult::failed(
+                    return Ok(VmExecutionResult::failed_with_deferred_touch(
                         VmStatus::Trapped(format!(
                             "return data size {} exceeds limit {}",
                             output.len(),
                             MAX_RETURN_DATA_BYTES
                         )),
                         fuel_consumed,
+                        touched_before_return_check,
                     ));
                 }
 
@@ -1435,16 +1514,18 @@ impl FortVm {
                         )),
                     ),
                 );
+                let touched_deferred = overlay.touched_deferred_queue();
                 // FIP-115 §2.1 Mandatory Explicit Acceptance (No Trapped Funds):
                 // If Protocol V11 is active and attached_value > 0 was NOT accepted via `accept-custody()`,
                 // the entire top-level call MUST revert atomically!
                 if self.v11_fip115 && attached_value > 0 && !overlay.custody_accepted() {
-                    return Ok(VmExecutionResult::failed(
+                    return Ok(VmExecutionResult::failed_with_deferred_touch(
                         VmStatus::Reverted(
                             "FIP-115: positive attached shielded value was not accepted via accept-custody()"
                                 .to_string(),
                         ),
                         fuel_consumed,
+                        touched_deferred,
                     ));
                 }
                 // `[CRIT-2]` FIP-115 Mode B Mandatory Explicit Acceptance (No Trapped Hidden Deposits):
@@ -1454,22 +1535,31 @@ impl FortVm {
                     && ctx_has_mode_b_deposit
                     && !overlay.custody_note_consumed()
                 {
-                    return Ok(VmExecutionResult::failed(
+                    return Ok(VmExecutionResult::failed_with_deferred_touch(
                         VmStatus::Reverted(
                             "FIP-115 Mode B: attached hidden value was not accepted".to_string(),
                         ),
                         fuel_consumed,
+                        touched_deferred,
                     ));
                 }
                 let commit = overlay.into_write_batch_with_custody();
-                // Refund only successful calls. It never increases executable fuel.
-                let refund = store.data().get_extension::<slots::Journal>()
-                    .map_or(0, |journal| journal.refund(fuel_consumed));
+                // FIP-117-01: Exclude wallet-escrowed deferred fuel from EIP-3529 refund base so
+                // storage clears can NEVER multiply refund caps via dummy defers or dip below prepaid escrow!
+                let deferred_prepaid_fuel = u64::try_from(
+                    commit.deferred_wallet_prepaid_fort / fort_state::DEFERRED_FEE_PER_FUEL,
+                )
+                .unwrap_or(u64::MAX);
+                let execution_fuel = fuel_consumed.saturating_sub(deferred_prepaid_fuel);
+                let refund = store
+                    .data()
+                    .get_extension::<slots::Journal>()
+                    .map_or(0, |journal| journal.refund(execution_fuel));
                 Ok(VmExecutionResult {
                     events: store.data_mut().get_extension_mut::<slots::Journal>()
                         .map(|j| std::mem::take(&mut j.events)).unwrap_or_default(),
                     status: VmStatus::Success(output),
-                    fuel_consumed: fuel_consumed - refund,
+                    fuel_consumed: fuel_consumed.saturating_sub(refund),
                     write_batch: Some(commit.batch),
                     emitted_value_total: commit.emitted_value_total,
                     legacy_root_emitted_total: commit.legacy_root_emitted_total,
@@ -1480,6 +1570,10 @@ impl FortVm {
                     mode_b_custody_burned: commit.mode_b_custody_burned,
                     sponsor_custody_funded: commit.sponsor_custody_funded,
                     sponsor_custody_reclaimed: commit.sponsor_custody_reclaimed,
+                    deferred_wallet_prepaid_fort: commit.deferred_wallet_prepaid_fort,
+                    deferred_custody_prepaid_fort: commit.deferred_custody_prepaid_fort,
+                    touched_deferred_queue: commit.touched_deferred_queue,
+                    scheduled_deferred_count: commit.scheduled_deferred_count,
                     custody_final_balance: commit.custody_final_balance,
                     custody_final_balances: commit.custody_final_balances,
                 })
@@ -1494,9 +1588,14 @@ impl FortVm {
                     }
                     reason.truncate(end);
                 }
-                Ok(VmExecutionResult::failed(
+                let touched_deferred = store
+                    .data()
+                    .get_extension::<ContractCallState>()
+                    .is_some_and(|st| st.overlay.touched_deferred_queue());
+                Ok(VmExecutionResult::failed_with_deferred_touch(
                     VmStatus::Reverted(reason),
                     fuel_consumed,
+                    touched_deferred,
                 ))
             }
             Err(err) => {
@@ -1505,13 +1604,640 @@ impl FortVm {
                 if let Some(fatal) = extract_fatal_vm_error(&err) {
                     return Err(fatal);
                 }
+                let touched_deferred = store
+                    .data()
+                    .get_extension::<ContractCallState>()
+                    .is_some_and(|st| st.overlay.touched_deferred_queue());
                 let (is_oof, code) = classify_guest_trap(&err, store.data().out_of_fuel);
                 let status = if is_oof {
                     VmStatus::OutOfFuel
                 } else {
                     VmStatus::Trapped(code.to_string())
                 };
-                Ok(VmExecutionResult::failed(status, fuel_consumed))
+                Ok(VmExecutionResult::failed_with_deferred_touch(
+                    status,
+                    fuel_consumed,
+                    touched_deferred,
+                ))
+            }
+        }
+    }
+
+    /// Executes an inline `FIP-117` deferred frame (`timestamp <= block.timestamp`) inside the
+    /// active transaction's overlay and gas meter, authorizing ONLY `authorized_opcode`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_deferred_inline_frame(
+        &self,
+        code_hash: [u8; 32],
+        component_bytes: &[u8],
+        inline_ctx: ChainCallContext,
+        payload: Vec<u8>,
+        gas_limit: u64,
+        mut overlay: TxOverlay,
+        journal: Option<slots::Journal>,
+        delegate_depth: u8,
+        authorized_opcode: u32,
+        read_only: bool,
+        deferred_phase_funding: bool,
+        deferred_inline_depth: u8,
+    ) -> Result<(
+        std::result::Result<Vec<u8>, String>,
+        TxOverlay,
+        Option<slots::Journal>,
+        u64,
+        bool,
+    )> {
+        let cached = match self.compile_and_cache(code_hash, component_bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                return Ok((
+                    Err(format!("FIP-117 inline defer compilation failed: {e}")),
+                    overlay,
+                    journal,
+                    0,
+                    false,
+                ));
+            }
+        };
+
+        let target_addr = inline_ctx.contract_address;
+        let snapshot_clone = overlay.snapshot().clone();
+        let vm_clone = self.clone();
+        let mut store = match self.supervisor.build_chain_store(gas_limit, |_| {}) {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok((
+                    Err(format!("FIP-117 inline defer store init failed: {e}")),
+                    overlay,
+                    journal,
+                    0,
+                    false,
+                ));
+            }
+        };
+
+        let frame_save = overlay.push_call_frame(target_addr, 0, None, read_only);
+        store.data_mut().insert_extension(ContractCallState {
+            ctx: inline_ctx,
+            overlay,
+            delegate_depth,
+            v8_features: self.v8_features,
+            v9_fip114_l2: self.v9_fip114_l2,
+            v11_fip115: self.v11_fip115,
+            v12_clone_init: self.v12_clone_init,
+            v13_l3_composability: self.v13_l3_composability,
+            v15_features: self.v15_features,
+            chain_id: self.chain_id,
+            genesis_hash: self.genesis_hash,
+            is_init_frame: false,
+            vm_handle: Some(vm_clone),
+            storage_mode: cached.storage_mode,
+            in_deferred_context: true,
+            deferred_phase_funding,
+            deferred_authorized_opcode: Some(authorized_opcode),
+            deferred_opcode_entered: false,
+            deferred_inline_depth,
+        });
+        if let Some(j) = journal {
+            store.data_mut().insert_extension(j);
+        } else if self.slot_storage {
+            store.data_mut().insert_extension(slots::Journal::with_root(target_addr));
+        }
+
+        let instance = match cached.instance_pre.instantiate_async(&mut store).await {
+            Ok(inst) => inst,
+            Err(err) => {
+                if is_instantiate_pool_error(&err) {
+                    return Err(anyhow::Error::new(PoolExhaustedError(format!(
+                        "inline defer instantiate: {err:#}"
+                    ))));
+                }
+                if let Some(fatal) = extract_fatal_vm_error(&err) {
+                    return Err(fatal);
+                }
+                let remaining = store.get_fuel().unwrap_or(0);
+                let fuel_used = gas_limit.saturating_sub(remaining);
+                let mut out_overlay = std::mem::replace(
+                    &mut store
+                        .data_mut()
+                        .get_extension_mut::<ContractCallState>()
+                        .expect("ContractCallState present")
+                        .overlay,
+                    TxOverlay::new(target_addr, snapshot_clone),
+                );
+                out_overlay.pop_call_frame(frame_save);
+                let out_journal = store.data().get_extension::<slots::Journal>().cloned();
+                let (is_oof, code) = classify_guest_trap(&err, store.data().out_of_fuel);
+                return Ok((
+                    Err(code.to_string()),
+                    out_overlay,
+                    out_journal,
+                    fuel_used,
+                    is_oof,
+                ));
+            }
+        };
+
+        let exec_res: wasmtime::Result<std::result::Result<Vec<u8>, String>> = async {
+            if let Ok(func) = instance
+                .get_typed_func::<(Vec<u8>,), (std::result::Result<Vec<u8>, String>,)>(
+                    &mut store,
+                    "execute",
+                )
+            {
+                let (res,) = func.call_async(&mut store, (payload,)).await?;
+                Ok(res)
+            } else {
+                Err(wasmtime::Error::new(HostTrapError::new(
+                    HostTrapCode::HostError,
+                    "FIP-117 deferred target does not export `execute`",
+                )))
+            }
+        }
+        .await;
+
+        let remaining = store.get_fuel().unwrap_or(0);
+        let fuel_used = gas_limit.saturating_sub(remaining);
+        let mut out_overlay = std::mem::replace(
+            &mut store
+                .data_mut()
+                .get_extension_mut::<ContractCallState>()
+                .expect("ContractCallState present")
+                .overlay,
+            TxOverlay::new(target_addr, snapshot_clone),
+        );
+        out_overlay.pop_call_frame(frame_save);
+        let out_journal = store.data().get_extension::<slots::Journal>().cloned();
+
+        Ok(match exec_res {
+            Ok(Ok(bytes)) => (Ok(bytes), out_overlay, out_journal, fuel_used, false),
+            Ok(Err(reason)) => (Err(reason), out_overlay, out_journal, fuel_used, false),
+            Err(err) => {
+                if let Some(fatal) = extract_fatal_vm_error(&err) {
+                    return Err(fatal);
+                }
+                let (is_oof, code) = classify_guest_trap(&err, store.data().out_of_fuel);
+                (Err(code.to_string()), out_overlay, out_journal, fuel_used, is_oof)
+            }
+        })
+    }
+
+    /// Executes a single Phase 0 `FIP-117` consensus deferred execution entry back-to-back:
+    /// optional guard in VM-enforced `view` (`read_only = true`) context followed immediately
+    /// (with zero intervening state transitions) by the body in `external` context.
+    pub async fn execute_deferred_entry(
+        &self,
+        entry: &fort_state::DeferredExecution,
+        block_height: u64,
+        block_timestamp: u64,
+        snapshot: StateSnapshot,
+    ) -> Result<DeferredVmResult> {
+        anyhow::ensure!(
+            self.v15_features,
+            "FIP-117 deferred execution requires protocol version >= 15"
+        );
+        let failed = |guard_executed, guard_passed, body_executed, revert_reason, fuel_consumed| {
+            DeferredVmResult {
+                guard_executed,
+                guard_passed,
+                body_executed,
+                body_succeeded: false,
+                revert_reason,
+                fuel_consumed,
+                events: vec![],
+                write_batch: None,
+                emitted_value_total: 0,
+                legacy_root_emitted_total: 0,
+                custody_emitted_total: 0,
+                vesting_forwarded_total: 0,
+                custody_burned: 0,
+                mode_b_custody_burned: 0,
+                sponsor_custody_funded: 0,
+                sponsor_custody_reclaimed: 0,
+                deferred_custody_prepaid_fort: 0,
+                scheduled_deferred_count: 0,
+                custody_final_balances: BTreeMap::new(),
+            }
+        };
+
+        let _slot_permit = self
+            .slot_semaphore
+            .acquire()
+            .await
+            .map_err(|_| anyhow::anyhow!("VM slot semaphore closed"))?;
+
+        let effective_contract = entry.effective_contract;
+        let acct = snapshot.get_account(&effective_contract)?;
+        let Some(code_hash) = acct.code_hash else {
+            return Ok(failed(
+                false,
+                false,
+                false,
+                Some("effective contract has no deployed code".to_string()),
+                0,
+            ));
+        };
+        let Some(component_bytes) = snapshot.get_code(&code_hash)? else {
+            return Ok(failed(
+                false,
+                false,
+                false,
+                Some("effective contract code bytes missing".to_string()),
+                0,
+            ));
+        };
+        let cached = match self.compile_and_cache(code_hash, &component_bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                return Ok(failed(
+                    false,
+                    false,
+                    false,
+                    Some(format!("effective contract compilation failed: {e}")),
+                    0,
+                ));
+            }
+        };
+
+        let base_ctx = ChainCallContext {
+            block_height,
+            block_timestamp,
+            tx_hash: entry.defer_id,
+            caller_tag: effective_contract.0,
+            contract_address: effective_contract,
+            attached_value_commitment: [0u8; 32],
+            disclosed_value: None,
+            has_mode_b_deposit: false,
+        };
+
+        let mut guard_executed = false;
+        let mut guard_passed = true;
+        let mut guard_fuel_used = 0u64;
+
+        // 1. Optional Guard (`read_only = true` view context)
+        if let Some(guard_op) = entry.guard_opcode {
+            guard_executed = true;
+            let mut g_payload = Vec::with_capacity(4 + entry.parameters.len());
+            g_payload.extend_from_slice(&guard_op.to_be_bytes());
+            g_payload.extend_from_slice(&entry.parameters);
+
+            let mut guard_overlay =
+                TxOverlay::new_scoped(effective_contract, snapshot.clone(), AccessScope::Unrestricted, 0)
+                    .with_fip115_context(0, true)
+                    .with_fip115_active(self.v11_fip115)
+                    .with_deferred_context(self.chain_id, entry.defer_id, block_height);
+            let _save = guard_overlay.push_call_frame(effective_contract, 0, None, true);
+
+            let vm_clone = self.clone();
+            let storage_mode = cached.storage_mode;
+            let mut g_store = self
+                .supervisor
+                .build_chain_store(entry.gas_limit, |state| {
+                    state.insert_extension(ContractCallState {
+                        ctx: base_ctx.clone(),
+                        overlay: guard_overlay,
+                        delegate_depth: 0,
+                        v8_features: self.v8_features,
+                        v9_fip114_l2: self.v9_fip114_l2,
+                        v11_fip115: self.v11_fip115,
+                        v12_clone_init: self.v12_clone_init,
+                        v13_l3_composability: self.v13_l3_composability,
+                        v15_features: self.v15_features,
+                        chain_id: self.chain_id,
+                        genesis_hash: self.genesis_hash,
+                        is_init_frame: false,
+                        vm_handle: Some(vm_clone),
+                        storage_mode,
+                        in_deferred_context: true,
+                        deferred_phase_funding: true,
+                        deferred_authorized_opcode: Some(guard_op),
+                        deferred_opcode_entered: false,
+                        deferred_inline_depth: 0,
+                    });
+                    if self.slot_storage {
+                        state.insert_extension(slots::Journal::with_root(effective_contract));
+                    }
+                })
+                .context("failed to build deferred guard chain store")?;
+
+            let g_inst = match cached.instance_pre.instantiate_async(&mut g_store).await {
+                Ok(inst) => inst,
+                Err(err) => {
+                    if is_instantiate_pool_error(&err) {
+                        return Err(anyhow::Error::new(PoolExhaustedError(format!(
+                            "deferred guard instantiate: {err:#}"
+                        ))));
+                    }
+                    if let Some(fatal) = extract_fatal_vm_error(&err) {
+                        return Err(fatal);
+                    }
+                    let used = entry.gas_limit.saturating_sub(g_store.get_fuel().unwrap_or(0));
+                    let (_is_oof, code) = classify_guest_trap(&err, g_store.data().out_of_fuel);
+                    return Ok(failed(true, false, false, Some(code.to_string()), used));
+                }
+            };
+
+            let g_exec: wasmtime::Result<std::result::Result<Vec<u8>, String>> = async {
+                if let Ok(func) = g_inst
+                    .get_typed_func::<(Vec<u8>,), (std::result::Result<Vec<u8>, String>,)>(
+                        &mut g_store,
+                        "execute",
+                    )
+                {
+                    let (res,) = func.call_async(&mut g_store, (g_payload,)).await?;
+                    Ok(res)
+                } else {
+                    Err(wasmtime::Error::new(HostTrapError::new(
+                        HostTrapCode::HostError,
+                        "deferred contract does not export `execute`",
+                    )))
+                }
+            }
+            .await;
+
+            let guard_ret_copy = host::host_copy_fuel(match &g_exec {
+                Ok(Ok(out)) => out.len(),
+                Ok(Err(reason)) => reason.len(),
+                Err(_) => 0,
+            });
+            let guard_fuel_unclamped = entry
+                .gas_limit
+                .saturating_sub(g_store.get_fuel().unwrap_or(0))
+                .saturating_add(guard_ret_copy);
+            guard_fuel_used = guard_fuel_unclamped.min(entry.gas_limit);
+            if guard_fuel_unclamped > entry.gas_limit {
+                return Ok(failed(
+                    true,
+                    false,
+                    false,
+                    Some("out of fuel".to_string()),
+                    entry.gas_limit,
+                ));
+            }
+
+            match g_exec {
+                Ok(Ok(out)) if out.as_slice() == [1u8] => {
+                    guard_passed = true;
+                }
+                Ok(Ok(out)) if out.as_slice() == [0u8] => {
+                    return Ok(failed(true, false, false, None, guard_fuel_used));
+                }
+                Ok(Ok(_)) => {
+                    return Ok(failed(
+                        true,
+                        false,
+                        false,
+                        Some("deferred guard returned non-boolean output".to_string()),
+                        guard_fuel_used,
+                    ));
+                }
+                Ok(Err(mut reason)) => {
+                    const MAX_REVERT_REASON_BYTES: usize = 1_024;
+                    if reason.len() > MAX_REVERT_REASON_BYTES {
+                        let mut end = MAX_REVERT_REASON_BYTES;
+                        while !reason.is_char_boundary(end) {
+                            end = end.saturating_sub(1);
+                        }
+                        reason.truncate(end);
+                    }
+                    return Ok(failed(true, false, false, Some(reason), guard_fuel_used));
+                }
+                Err(err) => {
+                    if let Some(fatal) = extract_fatal_vm_error(&err) {
+                        return Err(fatal);
+                    }
+                    let (_is_oof, code) = classify_guest_trap(&err, g_store.data().out_of_fuel);
+                    return Ok(failed(
+                        true,
+                        false,
+                        false,
+                        Some(code.to_string()),
+                        guard_fuel_used,
+                    ));
+                }
+            }
+        }
+
+        // 2. Body (`external` context) immediately after guard with ZERO intervening state transitions.
+        let body_gas_limit = entry.gas_limit.saturating_sub(guard_fuel_used);
+        if body_gas_limit == 0 {
+            return Ok(failed(
+                guard_executed,
+                guard_passed,
+                true,
+                Some("out of fuel".to_string()),
+                entry.gas_limit,
+            ));
+        }
+
+        let mut b_payload = Vec::with_capacity(4 + entry.parameters.len());
+        b_payload.extend_from_slice(&entry.body_opcode.to_be_bytes());
+        b_payload.extend_from_slice(&entry.parameters);
+
+        let body_overlay = TxOverlay::new_scoped(
+            effective_contract,
+            snapshot,
+            AccessScope::Unrestricted,
+            acct.balance,
+        )
+        .with_fip115_context(0, true)
+        .with_fip115_active(self.v11_fip115)
+        .with_deferred_context(self.chain_id, entry.defer_id, block_height);
+
+        let vm_clone = self.clone();
+        let storage_mode = cached.storage_mode;
+        let mut b_store = self
+            .supervisor
+            .build_chain_store(body_gas_limit, |state| {
+                state.insert_extension(ContractCallState {
+                    ctx: base_ctx,
+                    overlay: body_overlay,
+                    delegate_depth: 0,
+                    v8_features: self.v8_features,
+                    v9_fip114_l2: self.v9_fip114_l2,
+                    v11_fip115: self.v11_fip115,
+                    v12_clone_init: self.v12_clone_init,
+                    v13_l3_composability: self.v13_l3_composability,
+                    v15_features: self.v15_features,
+                    chain_id: self.chain_id,
+                    genesis_hash: self.genesis_hash,
+                    is_init_frame: false,
+                    vm_handle: Some(vm_clone),
+                    storage_mode,
+                    in_deferred_context: true,
+                    deferred_phase_funding: true,
+                    deferred_authorized_opcode: Some(entry.body_opcode),
+                    deferred_opcode_entered: false,
+                    deferred_inline_depth: 0,
+                });
+                if self.slot_storage {
+                    state.insert_extension(slots::Journal::with_root(effective_contract));
+                }
+            })
+            .context("failed to build deferred body chain store")?;
+
+        let b_inst = match cached.instance_pre.instantiate_async(&mut b_store).await {
+            Ok(inst) => inst,
+            Err(err) => {
+                if is_instantiate_pool_error(&err) {
+                    return Err(anyhow::Error::new(PoolExhaustedError(format!(
+                        "deferred body instantiate: {err:#}"
+                    ))));
+                }
+                if let Some(fatal) = extract_fatal_vm_error(&err) {
+                    return Err(fatal);
+                }
+                let body_used = body_gas_limit.saturating_sub(b_store.get_fuel().unwrap_or(0));
+                let total_used = guard_fuel_used.saturating_add(body_used).min(entry.gas_limit);
+                let (_is_oof, code) = classify_guest_trap(&err, b_store.data().out_of_fuel);
+                return Ok(failed(
+                    guard_executed,
+                    guard_passed,
+                    true,
+                    Some(code.to_string()),
+                    total_used,
+                ));
+            }
+        };
+
+        let b_exec: wasmtime::Result<std::result::Result<Vec<u8>, String>> = async {
+            if let Ok(func) = b_inst
+                .get_typed_func::<(Vec<u8>,), (std::result::Result<Vec<u8>, String>,)>(
+                    &mut b_store,
+                    "execute",
+                )
+            {
+                let (res,) = func.call_async(&mut b_store, (b_payload,)).await?;
+                Ok(res)
+            } else {
+                Err(wasmtime::Error::new(HostTrapError::new(
+                    HostTrapCode::HostError,
+                    "deferred contract does not export `execute`",
+                )))
+            }
+        }
+        .await;
+
+        let body_ret_copy = host::host_copy_fuel(match &b_exec {
+            Ok(Ok(out)) => out.len(),
+            Ok(Err(reason)) => reason.len(),
+            Err(_) => 0,
+        });
+        let body_fuel_unclamped = body_gas_limit
+            .saturating_sub(b_store.get_fuel().unwrap_or(0))
+            .saturating_add(body_ret_copy);
+        let body_fuel_raw = body_fuel_unclamped.min(body_gas_limit);
+        if body_fuel_unclamped > body_gas_limit {
+            return Ok(failed(
+                guard_executed,
+                guard_passed,
+                true,
+                Some("out of fuel".to_string()),
+                entry.gas_limit,
+            ));
+        }
+        match b_exec {
+            Ok(Ok(out)) => {
+                if out.len() > MAX_RETURN_DATA_BYTES {
+                    let total_used = guard_fuel_used
+                        .saturating_add(body_fuel_raw)
+                        .min(entry.gas_limit);
+                    return Ok(failed(
+                        guard_executed,
+                        guard_passed,
+                        true,
+                        Some(format!(
+                            "return data size {} exceeds limit {}",
+                            out.len(),
+                            MAX_RETURN_DATA_BYTES
+                        )),
+                        total_used,
+                    ));
+                }
+                let refund = b_store
+                    .data()
+                    .get_extension::<slots::Journal>()
+                    .map_or(0, |j| j.refund(body_fuel_raw));
+                let body_fuel_net = body_fuel_raw.saturating_sub(refund);
+                let total_used = guard_fuel_used
+                    .saturating_add(body_fuel_net)
+                    .min(entry.gas_limit);
+                let events = b_store
+                    .data_mut()
+                    .get_extension_mut::<slots::Journal>()
+                    .map(|j| std::mem::take(&mut j.events))
+                    .unwrap_or_default();
+                let overlay = std::mem::replace(
+                    &mut b_store
+                        .data_mut()
+                        .get_extension_mut::<ContractCallState>()
+                        .expect("ContractCallState present")
+                        .overlay,
+                    TxOverlay::new(
+                        effective_contract,
+                        StateSnapshot::from_provider(Arc::new(
+                            fort_state::MemoryStateProvider::new(),
+                        )),
+                    ),
+                );
+                let commit = overlay.into_write_batch_with_custody();
+                Ok(DeferredVmResult {
+                    guard_executed,
+                    guard_passed,
+                    body_executed: true,
+                    body_succeeded: true,
+                    revert_reason: None,
+                    fuel_consumed: total_used,
+                    events,
+                    write_batch: Some(commit.batch),
+                    emitted_value_total: commit.emitted_value_total,
+                    legacy_root_emitted_total: commit.legacy_root_emitted_total,
+                    custody_emitted_total: commit.custody_emitted_total,
+                    vesting_forwarded_total: commit.vesting_forwarded_total,
+                    custody_burned: commit.custody_burned,
+                    mode_b_custody_burned: commit.mode_b_custody_burned,
+                    sponsor_custody_funded: commit.sponsor_custody_funded,
+                    sponsor_custody_reclaimed: commit.sponsor_custody_reclaimed,
+                    deferred_custody_prepaid_fort: commit.deferred_custody_prepaid_fort,
+                    scheduled_deferred_count: commit.scheduled_deferred_count,
+                    custody_final_balances: commit.custody_final_balances,
+                })
+            }
+            Ok(Err(mut reason)) => {
+                const MAX_REVERT_REASON_BYTES: usize = 1_024;
+                if reason.len() > MAX_REVERT_REASON_BYTES {
+                    let mut end = MAX_REVERT_REASON_BYTES;
+                    while !reason.is_char_boundary(end) {
+                        end = end.saturating_sub(1);
+                    }
+                    reason.truncate(end);
+                }
+                let total_used = guard_fuel_used
+                    .saturating_add(body_fuel_raw)
+                    .min(entry.gas_limit);
+                Ok(failed(
+                    guard_executed,
+                    guard_passed,
+                    true,
+                    Some(reason),
+                    total_used,
+                ))
+            }
+            Err(err) => {
+                if let Some(fatal) = extract_fatal_vm_error(&err) {
+                    return Err(fatal);
+                }
+                let total_used = guard_fuel_used
+                    .saturating_add(body_fuel_raw)
+                    .min(entry.gas_limit);
+                let (_is_oof, code) = classify_guest_trap(&err, b_store.data().out_of_fuel);
+                Ok(failed(
+                    guard_executed,
+                    guard_passed,
+                    true,
+                    Some(code.to_string()),
+                    total_used,
+                ))
             }
         }
     }

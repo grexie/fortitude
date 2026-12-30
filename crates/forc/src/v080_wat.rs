@@ -752,3 +752,36 @@ pub fn emit_v13_gas_host_wrappers(
         );
     }
 }
+
+/// Emits on-demand Protocol V15 (`FIP-117`) deferred execution host wrapper `$host_deferred`
+/// that invokes `solid:chain-ctx/deferred@0.1.0::deferred` and reverts cleanly on host `Err`.
+pub fn emit_v15_deferred_wrappers(out: &mut String, uses_deferred: bool) {
+    if !uses_deferred {
+        return;
+    }
+    out.push_str(
+        r#"  (func $host_deferred (param $ts i64) (param $has_guard i32) (param $guard_op i32) (param $body_op i32) (param $params_buf i32) (param $gas_limit i64)
+    (local $ret i32) (local $p i32) (local $l i32) (local $pp i32) (local $pl i32)
+    (if (global.get $reverted) (then (return)))
+    (if (local.get $params_buf)
+      (then
+        (local.set $pp (i32.add (local.get $params_buf) (i32.const 4)))
+        (local.set $pl (i32.load (local.get $params_buf)))))
+    (local.set $ret (call $alloc (i32.const 16)))
+    (call $ctx_deferred
+      (local.get $ts)
+      (local.get $has_guard)
+      (local.get $guard_op)
+      (local.get $body_op)
+      (local.get $pp)
+      (local.get $pl)
+      (local.get $gas_limit)
+      (local.get $ret))
+    (if (i32.ne (i32.load8_u (local.get $ret)) (i32.const 0))
+      (then
+        (local.set $p (i32.load offset=4 (local.get $ret)))
+        (local.set $l (i32.load offset=8 (local.get $ret)))
+        (call $set_revert (local.get $p) (local.get $l)))))
+"#,
+    );
+}

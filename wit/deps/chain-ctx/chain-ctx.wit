@@ -202,3 +202,27 @@ interface custody-notes {
         payload: list<u8>,
     ) -> result<list<u8>, string>;
 }
+
+/// FIP-117: Native Deferred Execution (`v0.8.8`, Protocol V15).
+interface deferred {
+    /// Schedules (or executes immediately inline if `timestamp <= block-timestamp()`) a one-shot
+    /// deferred continuation on the effective contract (`this`) with optional `view` guard opcode,
+    /// required `external` body opcode, by-value serialized captured parameters, and fuel limit
+    /// (`0` selects protocol default `DEFAULT_DEFERRED_GAS_LIMIT`).
+    deferred: func(
+        timestamp: u64,
+        guard-opcode: option<u32>,
+        body-opcode: u32,
+        parameters: list<u8>,
+        gas-limit: u64,
+    ) -> result<list<u8>, string>;
+
+    /// Returns `true` iff the current frame executes inside the VM's internal deferred dispatcher.
+    in-deferred-context: func() -> bool;
+
+    /// Single-entry VM authorization gate for compiler-generated deferred continuation opcodes.
+    /// Returns `true` iff the active frame is an authorized deferred dispatch matching `opcode`,
+    /// atomically consuming the single-entry passthrough token so subsequent subcalls/delegatecalls
+    /// cannot invoke continuation opcodes.
+    enter-deferred-opcode: func(opcode: u32) -> bool;
+}

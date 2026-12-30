@@ -391,6 +391,14 @@ pub enum Stmt {
         then_body: Vec<Stmt>,
         else_body: Vec<Stmt>,
     },
+    /// FIP-117 native deferred execution statement:
+    /// `defer(timestamp[, gasLimit]) [if (guard)] { body }`
+    Defer {
+        timestamp: Expr,
+        gas_limit: Option<Expr>,
+        guard: Option<Expr>,
+        body: Vec<Stmt>,
+    },
     While {
         cond: Expr,
         body: Vec<Stmt>,

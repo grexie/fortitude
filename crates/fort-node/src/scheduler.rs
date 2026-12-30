@@ -23,7 +23,9 @@ use fort_crypto::{
     SigAlg, StarkShieldedEngine,
 };
 use fort_state::{
-    AccessScope, BlockOverlay, StateProvider, StateRoots, StateSnapshot, StateWriteBatch,
+    block_timestamp_to_due_slot, AccessScope, BlockOverlay, ContractCustodyState,
+    DeferredEventLog, DeferredExecutionReceipt, StateProvider, StateRoots, StateSnapshot,
+    StateWriteBatch, DEFERRED_FEE_PER_FUEL, MAX_DEFERRED_GAS_PER_BLOCK, MAX_DEFERRED_PER_BLOCK,
 };
 use fort_vm::{ChainCallContext, FortVm, VmStatus};
 use futures::future::join_all;
@@ -425,6 +427,12 @@ pub struct BlockExecutionOutput {
     pub total_sponsor_funded: u128,
     /// Aggregate native FORT spent or reclaimed from `FIP-103` sponsor budgets in this block (`MONETARY-008`).
     pub total_sponsor_debited: u128,
+    /// Aggregate native FORT newly escrowed into `FIP-117` deferred execution slots in this block (`v0.8.8`).
+    pub total_deferred_escrowed: u128,
+    /// Aggregate native FORT released from `FIP-117` deferred escrow during Phase 0 execution in this block (`v0.8.8`).
+    pub total_deferred_released: u128,
+    /// Deterministic Phase 0 execution receipts for consumed `FIP-117` deferred entries (`v0.8.8`).
+    pub deferred_receipts: Vec<DeferredExecutionReceipt>,
 }
 
 /// Canonical base fee floor shared identically between mempool admission and block execution:
@@ -1113,6 +1121,8 @@ struct ExecutedTx {
     custody_debit: u128,
     sponsor_funded: u128,
     sponsor_debited: u128,
+    deferred_escrowed: u128,
+    touched_deferred_queue: bool,
 }
 
 impl From<SingleTxOutcome> for ExecutedTx {
@@ -1124,6 +1134,8 @@ impl From<SingleTxOutcome> for ExecutedTx {
             custody_debit: 0,
             sponsor_funded: 0,
             sponsor_debited: 0,
+            deferred_escrowed: 0,
+            touched_deferred_queue: false,
         }
     }
 }
@@ -1554,7 +1566,18 @@ pub async fn execute_block_staged_with_seals_and_hashes(
     // execution, receipt construction, proposer tip settlement, and SMT/note-tree staging onto a
     // blocking worker thread so Tokio async HTTP acceptors & BFT timers NEVER starve during
     // 16k–65k tx Tier-64 blocks! Bit-for-bit identical to the wave scheduler below.
-    let all_pure_shielded = txs.len() >= 64
+    let allow_deferred_execution = vm.v15_features();
+    let has_due_deferred = allow_deferred_execution
+        && !provider
+            .list_due_deferred(
+                block_timestamp_to_due_slot(block_timestamp_ms),
+                1,
+                MAX_DEFERRED_GAS_PER_BLOCK,
+            )?
+            .is_empty();
+
+    let all_pure_shielded = !has_due_deferred
+        && txs.len() >= 64
         && txs.iter().all(|env| {
             matches!(
                 &env.body.kind,
@@ -1834,6 +1857,9 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                     total_custody_debit: 0,
                     total_sponsor_funded: 0,
                     total_sponsor_debited: 0,
+                    total_deferred_escrowed: 0,
+                    total_deferred_released: 0,
+                    deferred_receipts: Vec::new(),
                 },
                 batch,
             ))
@@ -1876,9 +1902,298 @@ pub async fn execute_block_staged_with_seals_and_hashes(
     let mut total_custody_debit: u128 = 0;
     let mut total_sponsor_funded: u128 = 0;
     let mut total_sponsor_debited: u128 = 0;
+    let mut total_deferred_escrowed: u128 = 0;
+    let mut total_deferred_released: u128 = 0;
+    let mut deferred_receipts: Vec<DeferredExecutionReceipt> = Vec::new();
+
+    // Phase 0 (Protocol V15+, FIP-117): Deterministic Reserved-Slot Deferred Execution & Bounded
+    // Missed-Slot Catch-Up BEFORE any user transactions execute in parallel waves.
+    if allow_deferred_execution {
+        let due_slot = block_timestamp_to_due_slot(block_timestamp_ms);
+        let due_entries =
+            overlay.list_due_deferred(due_slot, MAX_DEFERRED_PER_BLOCK, MAX_DEFERRED_GAS_PER_BLOCK)?;
+        for entry in due_entries {
+            let snap = overlay.snapshot();
+            let d_res = vm
+                .execute_deferred_entry(&entry, block_height, block_timestamp_ms, snap.clone())
+                .await?;
+
+            // Exact-once removal: entry is unconditionally consumed even on guard=false, revert, trap, or OOF.
+            let mut entry_batch = StateWriteBatch::default();
+            entry_batch.deferred_updates.insert(entry.key(), None);
+            total_deferred_released = total_deferred_released.saturating_add(entry.prepaid_fort);
+
+            let fuel_used = d_res.fuel_consumed.min(entry.gas_limit);
+            let used_fort = u128::from(fuel_used)
+                .saturating_mul(DEFERRED_FEE_PER_FUEL)
+                .min(entry.prepaid_fort);
+            let unused_fort = entry.prepaid_fort.saturating_sub(used_fort);
+
+            let mut final_body_succeeded = d_res.body_succeeded;
+            let mut final_revert_reason = d_res.revert_reason.clone();
+            let mut receipt_events: Vec<DeferredEventLog> = Vec::new();
+
+            if final_body_succeeded {
+                let mut body_batch = d_res.write_batch.unwrap_or_default();
+                let mut conservation_ok = d_res
+                    .legacy_root_emitted_total
+                    .checked_add(d_res.custody_emitted_total)
+                    == Some(d_res.emitted_value_total);
+
+                // Reject duplicate shielded note commitments (`MONETARY-005`).
+                if conservation_ok {
+                    let mut entry_seen_cms = HashSet::new();
+                    for (cm, _) in &body_batch.new_notes {
+                        if !entry_seen_cms.insert(*cm)
+                            || seen_block_commitments.contains(cm)
+                            || overlay.has_note_commitment(cm)?
+                        {
+                            conservation_ok = false;
+                            final_revert_reason =
+                                Some("MONETARY-005: duplicate shielded note commitment in deferred body".into());
+                            break;
+                        }
+                    }
+                }
+
+                if conservation_ok && !d_res.custody_final_balances.is_empty() {
+                    let is_vesting_target =
+                        fort_state::is_fip101_vesting_contract(&entry.effective_contract);
+                    let mut sum_prev: Option<u128> = Some(0);
+                    let mut sum_final: Option<u128> = Some(0);
+                    let mut accts_to_update = Vec::with_capacity(d_res.custody_final_balances.len());
+                    for (&c_addr, &final_bal) in &d_res.custody_final_balances {
+                        let pre_acct = if let Some(cloned) = body_batch.accounts.get(&c_addr) {
+                            cloned.clone()
+                        } else {
+                            snap.get_account(&c_addr)?
+                        };
+                        sum_prev = sum_prev.and_then(|s| s.checked_add(pre_acct.balance));
+                        sum_final = sum_final.and_then(|s| s.checked_add(final_bal));
+                        let mut updated = pre_acct;
+                        updated.balance = final_bal;
+                        accts_to_update.push((c_addr, updated));
+                    }
+                    if is_vesting_target
+                        && !d_res
+                            .custody_final_balances
+                            .contains_key(&entry.effective_contract)
+                    {
+                        let lhs = sum_prev
+                            .and_then(|s| s.checked_add(d_res.vesting_forwarded_total))
+                            .and_then(|s| s.checked_add(d_res.sponsor_custody_reclaimed));
+                        let rhs = sum_final
+                            .and_then(|s| s.checked_add(d_res.custody_emitted_total))
+                            .and_then(|v| v.checked_add(d_res.custody_burned))
+                            .and_then(|v| v.checked_add(d_res.sponsor_custody_funded))
+                            .and_then(|v| v.checked_add(d_res.deferred_custody_prepaid_fort));
+                        let root_acct = snap.get_account(&entry.effective_contract)?;
+                        let root_debit = d_res
+                            .vesting_forwarded_total
+                            .checked_add(d_res.legacy_root_emitted_total);
+                        if lhs != rhs
+                            || lhs.is_none()
+                            || root_debit.is_none_or(|d| root_acct.balance < d)
+                        {
+                            conservation_ok = false;
+                            final_revert_reason = Some(
+                                "FIP-117: deferred vesting child custody conservation violated"
+                                    .into(),
+                            );
+                        } else {
+                            let mut updated_vesting = root_acct;
+                            updated_vesting.balance =
+                                updated_vesting.balance.saturating_sub(root_debit.unwrap());
+                            body_batch
+                                .accounts
+                                .insert(entry.effective_contract, updated_vesting);
+                            for (c_addr, updated) in accts_to_update {
+                                body_batch.accounts.insert(c_addr, updated);
+                            }
+                        }
+                    } else {
+                        let lhs = sum_prev
+                            .and_then(|s| s.checked_add(d_res.vesting_forwarded_total))
+                            .and_then(|s| s.checked_add(d_res.sponsor_custody_reclaimed));
+                        let rhs = sum_final
+                            .and_then(|s| s.checked_add(d_res.emitted_value_total))
+                            .and_then(|v| v.checked_add(d_res.custody_burned))
+                            .and_then(|v| v.checked_add(d_res.sponsor_custody_funded))
+                            .and_then(|v| v.checked_add(d_res.deferred_custody_prepaid_fort));
+                        if lhs != rhs || lhs.is_none() {
+                            conservation_ok = false;
+                            final_revert_reason = Some(
+                                "FIP-117: deferred body custody conservation invariant violated"
+                                    .into(),
+                            );
+                        } else {
+                            for (c_addr, updated) in accts_to_update {
+                                body_batch.accounts.insert(c_addr, updated);
+                            }
+                        }
+                    }
+                } else if conservation_ok {
+                    if d_res.sponsor_custody_funded > 0
+                        || d_res.sponsor_custody_reclaimed > 0
+                        || d_res.deferred_custody_prepaid_fort > 0
+                    {
+                        conservation_ok = false;
+                        final_revert_reason =
+                            Some("FIP-117: deferred custody/sponsor mutation without custody_final_balances".into());
+                    } else if d_res.emitted_value_total > 0 {
+                        let mut updated = snap.get_account(&entry.effective_contract)?;
+                        if updated.balance < d_res.emitted_value_total {
+                            conservation_ok = false;
+                            final_revert_reason =
+                                Some("FIP-117: insufficient contract balance for deferred payout".into());
+                        } else {
+                            updated.balance -= d_res.emitted_value_total;
+                            body_batch.accounts.insert(entry.effective_contract, updated);
+                        }
+                    }
+                }
+
+                if conservation_ok {
+                    for (cm, _) in &body_batch.new_notes {
+                        seen_block_commitments.insert(*cm);
+                    }
+                    let is_vesting = fort_state::is_fip101_vesting_contract(&entry.effective_contract);
+                    let contract_burned = d_res
+                        .custody_burned
+                        .saturating_add(d_res.mode_b_custody_burned);
+                    let custody_credit = if !is_vesting {
+                        d_res.sponsor_custody_reclaimed
+                    } else {
+                        d_res
+                            .vesting_forwarded_total
+                            .saturating_add(d_res.sponsor_custody_reclaimed)
+                    };
+                    let custody_debit = if !is_vesting {
+                        d_res
+                            .emitted_value_total
+                            .saturating_add(d_res.custody_burned)
+                            .saturating_add(d_res.sponsor_custody_funded)
+                            .saturating_add(d_res.deferred_custody_prepaid_fort)
+                    } else {
+                        d_res
+                            .custody_emitted_total
+                            .saturating_add(d_res.custody_burned)
+                            .saturating_add(d_res.sponsor_custody_funded)
+                            .saturating_add(d_res.deferred_custody_prepaid_fort)
+                    };
+                    total_contract_burned = total_contract_burned.saturating_add(contract_burned);
+                    total_custody_credit = total_custody_credit.saturating_add(custody_credit);
+                    total_custody_debit = total_custody_debit.saturating_add(custody_debit);
+                    total_sponsor_funded =
+                        total_sponsor_funded.saturating_add(d_res.sponsor_custody_funded);
+                    total_sponsor_debited =
+                        total_sponsor_debited.saturating_add(d_res.sponsor_custody_reclaimed);
+                    total_deferred_escrowed =
+                        total_deferred_escrowed.saturating_add(d_res.deferred_custody_prepaid_fort);
+                    receipt_events = d_res
+                        .events
+                        .into_iter()
+                        .map(|raw| {
+                            let (emitter, inner) = fort_vm::slots::unwrap_event_emitter(&raw);
+                            DeferredEventLog {
+                                contract: emitter.unwrap_or(entry.effective_contract),
+                                topic: "forlica".to_string(),
+                                data: inner.to_vec(),
+                            }
+                        })
+                        .collect();
+                    entry_batch.merge(body_batch);
+                } else {
+                    final_body_succeeded = false;
+                }
+            }
+
+            // Apply entry consumption + (if succeeded) body mutations BEFORE crediting unused prepaid FORT!
+            overlay.apply_tx_batch(entry_batch);
+
+            // Credit unused prepaid FORT to effective contract's FIP-115 free custody balance
+            // (or burn if immutable FIP-101 vesting contract / missing code).
+            let (fee_burned, unused_credited_custody) = if unused_fort > 0
+                && !fort_state::is_fip101_vesting_contract(&entry.effective_contract)
+            {
+                let mut acct = overlay.get_account(&entry.effective_contract)?;
+                let existing_cs = overlay.get_custody_state(&entry.effective_contract)?;
+                if existing_cs.is_some() || (acct.code_hash.is_some() && acct.balance == 0) {
+                    let next_bal = acct
+                        .balance
+                        .checked_add(unused_fort)
+                        .ok_or_else(|| anyhow::anyhow!("FIP-117 unused custody balance overflow"))?;
+                    let mut cs = existing_cs.unwrap_or(ContractCustodyState {
+                        custody_balance: acct.balance,
+                        reserved_total: 0,
+                        active_bucket_count: 0,
+                    });
+                    cs.custody_balance = cs
+                        .custody_balance
+                        .checked_add(unused_fort)
+                        .ok_or_else(|| anyhow::anyhow!("FIP-117 unused custody_balance overflow"))?;
+                    acct.balance = next_bal;
+                    let mut credit_batch = StateWriteBatch::default();
+                    credit_batch.accounts.insert(entry.effective_contract, acct);
+                    credit_batch
+                        .custody_updates
+                        .insert(entry.effective_contract, cs);
+                    overlay.apply_tx_batch(credit_batch);
+                    total_custody_credit = total_custody_credit.saturating_add(unused_fort);
+                    (used_fort, unused_fort)
+                } else {
+                    (entry.prepaid_fort, 0)
+                }
+            } else {
+                (entry.prepaid_fort, 0)
+            };
+
+            total_base_fee_burned = total_base_fee_burned.saturating_add(fee_burned);
+            deferred_receipts.push(DeferredExecutionReceipt {
+                defer_id: entry.defer_id,
+                target_slot: entry.target_slot,
+                seq: entry.seq,
+                effective_contract: entry.effective_contract,
+                guard_executed: d_res.guard_executed,
+                guard_passed: d_res.guard_passed,
+                body_executed: d_res.body_executed,
+                body_succeeded: final_body_succeeded,
+                revert_reason: final_revert_reason,
+                fuel_consumed: fuel_used,
+                fee_burned,
+                unused_credited_custody,
+                events: receipt_events,
+            });
+        }
+    }
+
+    // FIP-117 Cross-Wave Serializability Checkpoint:
+    // If multi-wave execution experiences a cross-wave deferred queue ordering inversion
+    // (a lower `tx_index` in wave `w > 0` interacts with the deferred queue after a higher
+    // `tx_index` in an earlier wave already touched/mutated it), we deterministically roll back
+    // to this exact post-Phase-0 checkpoint and execute `0..txs.len()` in strict canonical order.
+    let phase0_checkpoint = if allow_deferred_execution && waves.len() > 1 {
+        Some((
+            overlay.clone(),
+            total_base_fee_burned,
+            total_priority_tips,
+            total_contract_burned,
+            total_custody_credit,
+            total_custody_debit,
+            total_sponsor_funded,
+            total_sponsor_debited,
+            total_deferred_escrowed,
+        ))
+    } else {
+        None
+    };
+
+    let mut max_deferred_mutator_tx_idx: Option<usize> = None;
+    let mut max_deferred_toucher_tx_idx: Option<usize> = None;
+    let mut cross_wave_deferred_conflict = false;
 
     // Stage 3: Execute each wave concurrently against its immutable snapshot, then apply in order.
-    for wave in waves {
+    'wave_loop: for (wave_idx, wave) in waves.into_iter().enumerate() {
         let snapshot = overlay.snapshot();
         // Count how many txs in this wave touch each target contract so concurrent key-sharded
         // calls cannot race to withdraw from the same contract's `Account.balance` (`[C-02]`).
@@ -2070,7 +2385,79 @@ pub async fn execute_block_staged_with_seals_and_hashes(
         // Apply outcomes in strict canonical tx_index order for bit-for-bit determinism!
         outcomes.sort_by_key(|o| o.outcome.tx_index);
 
-        for executed in outcomes {
+        let wave_prep_map: HashMap<usize, (Option<String>, bool)> = wave_prep
+            .into_iter()
+            .map(|(idx, err, excl)| (idx, (err, excl)))
+            .collect();
+        let mut wave_deferred_dirty = false;
+
+        for mut executed in outcomes {
+            // FIP-117 Parallel Wave Race Elimination:
+            // If an earlier tx in this parallel wave scheduled a deferred entry AND this tx
+            // touched the deferred queue, deterministically re-execute ONLY this tx against
+            // the fresh post-earlier-tx `overlay.snapshot()` so `seq`, `defer_id`, and slot/
+            // global/per-contract caps are 100% identical to sequential execution!
+            if executed.touched_deferred_queue && wave_deferred_dirty {
+                let tx_idx = executed.outcome.tx_index;
+                let (stateful_err, target_exclusive) = wave_prep_map
+                    .get(&tx_idx)
+                    .cloned()
+                    .unwrap_or((None, true));
+                executed = execute_single_tx(
+                    tx_idx,
+                    chain_id,
+                    genesis_hash,
+                    block_height,
+                    block_timestamp_ms,
+                    allow_fee_sponsorship,
+                    sponsor_epoch_blocks,
+                    fixed_resource_fees,
+                    &txs[tx_idx],
+                    &pre_verified[tx_idx],
+                    stateful_err,
+                    target_exclusive,
+                    overlay.snapshot(),
+                    vm,
+                    fee_market,
+                )
+                .await?;
+            }
+
+            let executed_mutated_deferred = executed
+                .outcome
+                .write_batch
+                .as_ref()
+                .is_some_and(|b| !b.deferred_updates.is_empty());
+
+            // FIP-117 Cross-Wave Serializability Check (Hazard A & Hazard B):
+            // If wave_idx > 0 and this tx interacts with the deferred queue out of canonical
+            // `tx_index` order relative to a higher-index tx from an earlier wave, fall back
+            // to strict sequential canonical execution from the post-Phase-0 checkpoint.
+            if wave_idx > 0 {
+                let tx_idx = executed.outcome.tx_index;
+                let hazard_a = executed.touched_deferred_queue
+                    && max_deferred_mutator_tx_idx.is_some_and(|m| m > tx_idx);
+                let hazard_b = executed_mutated_deferred
+                    && max_deferred_toucher_tx_idx.is_some_and(|m| m > tx_idx);
+                if hazard_a || hazard_b {
+                    cross_wave_deferred_conflict = true;
+                    break 'wave_loop;
+                }
+            }
+
+            if executed_mutated_deferred {
+                wave_deferred_dirty = true;
+                max_deferred_mutator_tx_idx = Some(
+                    max_deferred_mutator_tx_idx
+                        .map_or(executed.outcome.tx_index, |m| m.max(executed.outcome.tx_index)),
+                );
+            }
+            if executed.touched_deferred_queue || executed_mutated_deferred {
+                max_deferred_toucher_tx_idx = Some(
+                    max_deferred_toucher_tx_idx
+                        .map_or(executed.outcome.tx_index, |m| m.max(executed.outcome.tx_index)),
+                );
+            }
             total_contract_burned =
                 total_contract_burned.saturating_add(executed.contract_burned);
             total_custody_credit =
@@ -2081,6 +2468,8 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                 total_sponsor_funded.saturating_add(executed.sponsor_funded);
             total_sponsor_debited =
                 total_sponsor_debited.saturating_add(executed.sponsor_debited);
+            total_deferred_escrowed =
+                total_deferred_escrowed.saturating_add(executed.deferred_escrowed);
             let outcome = executed.outcome;
             if let Some(target) = outcome.hotspot_target {
                 *gas_by_target.entry(target).or_insert(0) = gas_by_target
@@ -2107,6 +2496,193 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                 overlay.apply_tx_batch(batch);
             }
             receipts_map.insert(outcome.tx_index, outcome.receipt);
+        }
+    }
+
+    // Deterministic sequential fallback whenever parallel waves had a cross-wave FIP-117
+    // deferred queue ordering inversion (`HIGH-01`). Guarantees 100% canonical serializability!
+    if cross_wave_deferred_conflict {
+        if let Some((
+            saved_overlay,
+            saved_base_fee_burned,
+            saved_priority_tips,
+            saved_contract_burned,
+            saved_custody_credit,
+            saved_custody_debit,
+            saved_sponsor_funded,
+            saved_sponsor_debited,
+            saved_deferred_escrowed,
+        )) = phase0_checkpoint
+        {
+            overlay = saved_overlay;
+            total_base_fee_burned = saved_base_fee_burned;
+            total_priority_tips = saved_priority_tips;
+            total_contract_burned = saved_contract_burned;
+            total_custody_credit = saved_custody_credit;
+            total_custody_debit = saved_custody_debit;
+            total_sponsor_funded = saved_sponsor_funded;
+            total_sponsor_debited = saved_sponsor_debited;
+            total_deferred_escrowed = saved_deferred_escrowed;
+            receipts_map.clear();
+            new_notes_by_tx.clear();
+            seen_block_commitments.clear();
+            gas_by_target.clear();
+
+            for tx_idx in 0..txs.len() {
+                let env = &txs[tx_idx];
+                let pre = &pre_verified[tx_idx];
+                let mut stateful_err: Option<String> = None;
+                if pre.valid {
+                    if let TxKind::Shielded(s) = &env.body.kind {
+                        if let Some(ref sp) = s.fee_sponsor {
+                            let ref_height = block_height.saturating_sub(1);
+                            if sp.expiry_height <= ref_height
+                                || sp.expiry_height > ref_height.saturating_add(64)
+                            {
+                                stateful_err = Some(format!(
+                                    "FIP-103 sponsor expiry_height {} outside ({ref_height}, {}]",
+                                    sp.expiry_height,
+                                    ref_height.saturating_add(64)
+                                ));
+                            } else if overlay.has_sponsor_nonce(&sp.sponsor_id, sp.sponsor_nonce)? {
+                                stateful_err =
+                                    Some("FIP-103 sponsor nonce already consumed".to_string());
+                            } else if let Some(budget) =
+                                overlay.get_sponsor_budget(&sp.sponsor_id)?
+                            {
+                                let cur_ep = block_height / sponsor_epoch_blocks.max(1);
+                                let last_ep = overlay.get_sponsor_epoch(&sp.sponsor_id)?;
+                                let eff_spent =
+                                    effective_sponsor_epoch_spent(&budget, last_ep, cur_ep);
+                                if let Some(meta) =
+                                    overlay.get_sponsor_budget_meta(&sp.sponsor_id)?
+                                {
+                                    if meta.is_expired(block_timestamp_ms) {
+                                        stateful_err = Some(
+                                            "DAO-001: FIP-103 sponsor budget expired".to_string(),
+                                        );
+                                    } else if meta.target_contract.is_some()
+                                        && s.target_contract != meta.target_contract
+                                    {
+                                        stateful_err = Some(
+                                            "DAO-001: FIP-103 sponsor budget target_contract mismatch"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                                if stateful_err.is_none()
+                                    && sp.max_sponsored_fee > budget.max_fee_per_tx
+                                {
+                                    stateful_err = Some(format!(
+                                        "FIP-103 max_sponsored_fee {} exceeds sponsor cap {}",
+                                        sp.max_sponsored_fee, budget.max_fee_per_tx
+                                    ));
+                                } else if stateful_err.is_none()
+                                    && sp.max_sponsored_fee > budget.remaining_budget
+                                {
+                                    stateful_err = Some(
+                                        "FIP-103 insufficient sponsor remaining budget".to_string(),
+                                    );
+                                } else if stateful_err.is_none()
+                                    && eff_spent.saturating_add(sp.max_sponsored_fee)
+                                        > budget.max_spend_per_epoch
+                                {
+                                    stateful_err = Some(
+                                        "FIP-103 sponsor epoch spending cap exceeded".to_string(),
+                                    );
+                                }
+                            } else {
+                                stateful_err = Some("FIP-103 unknown sponsor_id".to_string());
+                            }
+                        }
+                        if stateful_err.is_none()
+                            && (!s.nullifiers.is_empty() || s.fee_sponsor.is_none())
+                        {
+                            if !overlay.is_known_note_root(&s.anchor_root)? {
+                                stateful_err = Some("unknown shielded anchor_root".to_string());
+                            } else {
+                                for nf in &s.nullifiers {
+                                    if overlay.has_nullifier(nf)? {
+                                        stateful_err = Some(
+                                            "shielded note double-spend (nullifier already spent)"
+                                                .to_string(),
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if stateful_err.is_none() {
+                            let mut tx_seen_cms: HashSet<[u8; 32]> = HashSet::new();
+                            for cm in &s.output_commitments {
+                                if seen_block_commitments.contains(cm)
+                                    || !tx_seen_cms.insert(*cm)
+                                    || overlay.has_note_commitment(cm)?
+                                {
+                                    stateful_err = Some(
+                                        "MONETARY-005: duplicate shielded output_commitment"
+                                            .to_string(),
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let executed = execute_single_tx(
+                    tx_idx,
+                    chain_id,
+                    genesis_hash,
+                    block_height,
+                    block_timestamp_ms,
+                    allow_fee_sponsorship,
+                    sponsor_epoch_blocks,
+                    fixed_resource_fees,
+                    env,
+                    pre,
+                    stateful_err,
+                    true,
+                    overlay.snapshot(),
+                    vm,
+                    fee_market,
+                )
+                .await?;
+                total_contract_burned =
+                    total_contract_burned.saturating_add(executed.contract_burned);
+                total_custody_credit =
+                    total_custody_credit.saturating_add(executed.custody_credit);
+                total_custody_debit =
+                    total_custody_debit.saturating_add(executed.custody_debit);
+                total_sponsor_funded =
+                    total_sponsor_funded.saturating_add(executed.sponsor_funded);
+                total_sponsor_debited =
+                    total_sponsor_debited.saturating_add(executed.sponsor_debited);
+                total_deferred_escrowed =
+                    total_deferred_escrowed.saturating_add(executed.deferred_escrowed);
+                let outcome = executed.outcome;
+                if let Some(target) = outcome.hotspot_target {
+                    *gas_by_target.entry(target).or_insert(0) = gas_by_target
+                        .get(&target)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(outcome.receipt.fuel_consumed);
+                }
+                total_base_fee_burned =
+                    total_base_fee_burned.saturating_add(outcome.receipt.base_fee_burned);
+                total_priority_tips =
+                    total_priority_tips.saturating_add(outcome.receipt.priority_tip);
+                if let Some(mut batch) = outcome.write_batch {
+                    let tx_notes = std::mem::take(&mut batch.new_notes);
+                    if !tx_notes.is_empty() {
+                        for (cm, _) in &tx_notes {
+                            seen_block_commitments.insert(*cm);
+                        }
+                        new_notes_by_tx.insert(outcome.tx_index, tx_notes);
+                    }
+                    overlay.apply_tx_batch(batch);
+                }
+                receipts_map.insert(outcome.tx_index, outcome.receipt);
+            }
         }
     }
 
@@ -2219,6 +2795,9 @@ pub async fn execute_block_staged_with_seals_and_hashes(
             total_custody_debit,
             total_sponsor_funded,
             total_sponsor_debited,
+            total_deferred_escrowed,
+            total_deferred_released,
+            deferred_receipts,
         },
         batch,
     ))
@@ -2317,7 +2896,7 @@ async fn execute_single_tx(
         }
         TxKind::Public(p) => {
             let sender = pre.public_sender.unwrap_or(Address::ZERO);
-            Ok(execute_public_tx(
+            execute_public_tx(
                 tx_index,
                 tx_hash,
                 block_height,
@@ -2331,8 +2910,7 @@ async fn execute_single_tx(
                 vm,
                 fee_market,
             )
-            .await?
-            .into())
+            .await
         }
         TxKind::System(sys) => {
             let pubkey = match &env.witness {
@@ -3467,6 +4045,8 @@ async fn execute_shielded_tx(
                 custody_debit: 0,
                 sponsor_funded: 0,
                 sponsor_debited: actual_fee,
+                deferred_escrowed: 0,
+                touched_deferred_queue: false,
             }
         } else if is_oof || s.disclosed_value.unwrap_or(0) > 0 || s.has_mode_b_deposit {
             SingleTxOutcome {
@@ -3641,6 +4221,8 @@ async fn execute_shielded_tx(
                 custody_debit: 0,
                 sponsor_funded: 0,
                 sponsor_debited: reclaimed,
+                deferred_escrowed: 0,
+                touched_deferred_queue: false,
             });
         }
 
@@ -3888,6 +4470,8 @@ async fn execute_shielded_tx(
             custody_debit: 0,
             sponsor_funded: deposit,
             sponsor_debited: 0,
+            deferred_escrowed: 0,
+            touched_deferred_queue: false,
         });
     }
 
@@ -3994,6 +4578,12 @@ async fn execute_shielded_tx(
     {
         Ok(res) => {
             let total_fuel = pq_fuel.saturating_add(res.fuel_consumed);
+            let touched_deferred = res.touched_deferred_queue;
+            let failed_post_vm = |status: String, fuel: u64| -> ExecutedTx {
+                let mut fail = failed_sponsored_or_shielded(status, fuel);
+                fail.touched_deferred_queue = touched_deferred;
+                fail
+            };
             match res.status {
                 VmStatus::Success(output) => {
                     let mut batch = res.write_batch.unwrap_or_default();
@@ -4018,7 +4608,7 @@ async fn execute_shielded_tx(
                         .checked_add(res.custody_emitted_total)
                         != Some(res.emitted_value_total)
                     {
-                        return Ok(failed_sponsored_or_shielded(
+                        return Ok(failed_post_vm(
                             "MONETARY-009: disjoint emitted totals diverge from emitted_value_total"
                                 .into(),
                             total_fuel,
@@ -4038,7 +4628,7 @@ async fn execute_shielded_tx(
                                 match snapshot.get_account(&c_addr) {
                                     Ok(a) => a,
                                     Err(e) => {
-                                        return Ok(failed_sponsored_or_shielded(
+                                        return Ok(failed_post_vm(
                                             format!(
                                                 "FIP-115 multi-contract account lookup failed: {e}"
                                             ),
@@ -4068,7 +4658,7 @@ async fn execute_shielded_tx(
                                 .and_then(|v| v.checked_add(res.custody_burned))
                                 .and_then(|v| v.checked_add(res.sponsor_custody_funded));
                             if lhs != rhs || lhs.is_none() {
-                                return Ok(failed_sponsored_or_shielded(
+                                return Ok(failed_post_vm(
                                     "MONETARY-009: FIP-115 child custody conservation violated"
                                         .into(),
                                     total_fuel,
@@ -4078,7 +4668,7 @@ async fn execute_shielded_tx(
                                 .vesting_forwarded_total
                                 .checked_add(res.legacy_root_emitted_total);
                             if root_debit.is_none_or(|d| contract_acct.balance < d) {
-                                return Ok(failed_sponsored_or_shielded(
+                                return Ok(failed_post_vm(
                                     "FIP-101 vesting cross-contract release conservation violated"
                                         .into(),
                                     total_fuel,
@@ -4101,7 +4691,7 @@ async fn execute_shielded_tx(
                                 .and_then(|v| v.checked_add(res.custody_burned))
                                 .and_then(|v| v.checked_add(res.sponsor_custody_funded));
                             if lhs != rhs || lhs.is_none() {
-                                return Ok(failed_sponsored_or_shielded(
+                                return Ok(failed_post_vm(
                                     "FIP-115 custody balance conservation invariant violated"
                                         .into(),
                                     total_fuel,
@@ -4113,7 +4703,7 @@ async fn execute_shielded_tx(
                         }
                     } else {
                         if res.sponsor_custody_funded > 0 || res.sponsor_custody_reclaimed > 0 {
-                            return Ok(failed_sponsored_or_shielded(
+                            return Ok(failed_post_vm(
                                 "DAO-001: sponsor custody bridge mutated without custody_final_balances"
                                     .into(),
                                 total_fuel,
@@ -4169,7 +4759,7 @@ async fn execute_shielded_tx(
                                 .cloned()
                                 .unwrap_or_else(|| budget.clone());
                             if next_budget.remaining_budget < actual_fee {
-                                return Ok(failed_sponsored_or_shielded(
+                                return Ok(failed_post_vm(
                                     "DAO-001: post-execution sponsor budget insufficient for tx fee"
                                         .into(),
                                     total_fuel,
@@ -4190,6 +4780,14 @@ async fn execute_shielded_tx(
                             let tip = s.fee.saturating_sub(burned);
                             (s.fee, burned, tip, 0)
                         };
+                    if burned < res.deferred_wallet_prepaid_fort {
+                        return Ok(failed_post_vm(
+                            "FIP-117: effective base fee insufficient to fund deferred execution escrow"
+                                .into(),
+                            total_fuel,
+                        ));
+                    }
+                    let net_burned = burned - res.deferred_wallet_prepaid_fort;
                     let sponsor_funded = res.sponsor_custody_funded;
                     let sponsor_debited = sponsor_fee_debited
                         .saturating_add(res.sponsor_custody_reclaimed);
@@ -4204,7 +4802,7 @@ async fn execute_shielded_tx(
                                 status: "Success".into(),
                                 fuel_consumed: total_fuel,
                                 gas_paid,
-                                base_fee_burned: burned,
+                                base_fee_burned: net_burned,
                                 priority_tip: tip,
                                 deployed_contract: None,
                                 events: res.events,
@@ -4218,10 +4816,14 @@ async fn execute_shielded_tx(
                         custody_debit,
                         sponsor_funded,
                         sponsor_debited,
+                        deferred_escrowed: res.deferred_wallet_prepaid_fort,
+                        touched_deferred_queue: res.touched_deferred_queue,
                     })
                 }
                 other => {
-                    Ok(failed_sponsored_or_shielded(format!("{other:?}"), total_fuel))
+                    let mut fail = failed_sponsored_or_shielded(format!("{other:?}"), total_fuel);
+                    fail.touched_deferred_queue = res.touched_deferred_queue;
+                    Ok(fail)
                 }
             }
         }
@@ -4297,7 +4899,7 @@ async fn execute_public_tx(
     snapshot: StateSnapshot,
     vm: &FortVm,
     fee_market: &LocalFeeMarket,
-) -> Result<SingleTxOutcome> {
+) -> Result<ExecutedTx> {
     let mut sender_acct = snapshot.get_account(&sender).unwrap_or_default();
     if p.nonce != sender_acct.nonce {
         return Ok(SingleTxOutcome {
@@ -4321,7 +4923,8 @@ async fn execute_public_tx(
             },
             write_batch: None,
             hotspot_target: p.to,
-        });
+        }
+        .into());
     }
 
     let base_fee = fee_market.base_fee_for(p.to);
@@ -4347,7 +4950,8 @@ async fn execute_public_tx(
             },
             write_batch: None,
             hotspot_target: p.to,
-        });
+        }
+        .into());
     }
 
     let max_gas_cost = (env.body.gas_limit as u128).saturating_mul(env.body.gas_price);
@@ -4371,7 +4975,8 @@ async fn execute_public_tx(
             },
             write_batch: None,
             hotspot_target: p.to,
-        });
+        }
+        .into());
     }
 
     // 1. Contract deployment (`to == None`).
@@ -4405,7 +5010,8 @@ async fn execute_public_tx(
                 },
                 write_batch: Some(batch),
                 hotspot_target: None,
-            });
+            }
+            .into());
         }
 
         // On-chain deploy rejects raw `.wat` text and enforces pre-parse size limits (`[M-03]`).
@@ -4468,7 +5074,8 @@ async fn execute_public_tx(
                     hotspot_target: None,
                 }
             }
-        });
+        }
+        .into());
     }
 
     let to = p.to.unwrap();
@@ -4503,7 +5110,8 @@ async fn execute_public_tx(
                 },
                 write_batch: Some(batch),
                 hotspot_target: Some(to),
-            });
+            }
+            .into());
         }
 
         sender_acct.balance = sender_acct.balance.saturating_sub(p.value);
@@ -4534,7 +5142,8 @@ async fn execute_public_tx(
             },
             write_batch: Some(batch),
             hotspot_target: Some(to),
-        });
+        }
+        .into());
     }
 
     // 3. Public contract invocation (still passes hashed caller_tag to `solid:chain-ctx`!).
@@ -4563,7 +5172,8 @@ async fn execute_public_tx(
             },
             write_batch: Some(batch),
             hotspot_target: Some(to),
-        });
+        }
+        .into());
     }
     let code_hash = to_acct.code_hash.unwrap();
     let code_bytes = snapshot.get_code(&code_hash).ok().flatten().unwrap_or_default();
@@ -4621,6 +5231,44 @@ async fn execute_public_tx(
 
             match res.status {
                 VmStatus::Success(output) => {
+                    let prepaid = res.deferred_wallet_prepaid_fort;
+                    if gas_paid < prepaid {
+                        let mut batch = StateWriteBatch::default();
+                        batch.accounts.insert(sender, sender_acct);
+                        return Ok(ExecutedTx {
+                            outcome: SingleTxOutcome {
+                                tx_index,
+                                receipt: TxReceipt {
+                                    tx_hash,
+                                    block_height,
+                                    tx_index: tx_index as u32,
+                                    success: false,
+                                    status: "FIP-117: paid tx gas insufficient to fund deferred execution escrow".into(),
+                                    fuel_consumed: total_fuel,
+                                    gas_paid,
+                                    base_fee_burned: burned,
+                                    priority_tip: tip,
+                                    deployed_contract: None,
+                                    events: vec![],
+                                    output: Vec::new(),
+                                },
+                                write_batch: Some(batch),
+                                hotspot_target: Some(to),
+                            },
+                            contract_burned: 0,
+                            custody_credit: 0,
+                            custody_debit: 0,
+                            sponsor_funded: 0,
+                            sponsor_debited: 0,
+                            deferred_escrowed: 0,
+                            touched_deferred_queue: res.touched_deferred_queue,
+                        });
+                    }
+                    let (net_burned, net_tip) = if burned >= prepaid {
+                        (burned - prepaid, tip)
+                    } else {
+                        (0, tip - (prepaid - burned))
+                    };
                     let mut batch = res.write_batch.unwrap_or_default();
                     if to == sender {
                         // Self-call (`[M-04]`): update `sender_acct` in place so gas deduction &
@@ -4638,24 +5286,33 @@ async fn execute_public_tx(
                         batch.accounts.insert(sender, sender_acct);
                         batch.accounts.insert(to, dest);
                     }
-                    Ok(SingleTxOutcome {
-                        tx_index,
-                        receipt: TxReceipt {
-                            tx_hash,
-                            block_height,
-                            tx_index: tx_index as u32,
-                            success: true,
-                            status: "Success".into(),
-                            fuel_consumed: total_fuel,
-                            gas_paid,
-                            base_fee_burned: burned,
-                            priority_tip: tip,
-                            deployed_contract: None,
-                            events: res.events,
-                            output,
+                    Ok(ExecutedTx {
+                        outcome: SingleTxOutcome {
+                            tx_index,
+                            receipt: TxReceipt {
+                                tx_hash,
+                                block_height,
+                                tx_index: tx_index as u32,
+                                success: true,
+                                status: "Success".into(),
+                                fuel_consumed: total_fuel,
+                                gas_paid,
+                                base_fee_burned: net_burned,
+                                priority_tip: net_tip,
+                                deployed_contract: None,
+                                events: res.events,
+                                output,
+                            },
+                            write_batch: Some(batch),
+                            hotspot_target: Some(to),
                         },
-                        write_batch: Some(batch),
-                        hotspot_target: Some(to),
+                        contract_burned: 0,
+                        custody_credit: 0,
+                        custody_debit: 0,
+                        sponsor_funded: 0,
+                        sponsor_debited: 0,
+                        deferred_escrowed: prepaid,
+                        touched_deferred_queue: res.touched_deferred_queue,
                     })
                 }
                 other => {
@@ -4663,24 +5320,33 @@ async fn execute_public_tx(
                     // while STILL deducting gas paid & incrementing nonce!
                     let mut batch = StateWriteBatch::default();
                     batch.accounts.insert(sender, sender_acct);
-                    Ok(SingleTxOutcome {
-                        tx_index,
-                        receipt: TxReceipt {
-                            tx_hash,
-                            block_height,
-                            tx_index: tx_index as u32,
-                            success: false,
-                            status: format!("{other:?}"),
-                            fuel_consumed: total_fuel,
-                            gas_paid,
-                            base_fee_burned: burned,
-                            priority_tip: tip,
-                            deployed_contract: None,
-                            events: vec![],
-                            output: Vec::new(),
+                    Ok(ExecutedTx {
+                        outcome: SingleTxOutcome {
+                            tx_index,
+                            receipt: TxReceipt {
+                                tx_hash,
+                                block_height,
+                                tx_index: tx_index as u32,
+                                success: false,
+                                status: format!("{other:?}"),
+                                fuel_consumed: total_fuel,
+                                gas_paid,
+                                base_fee_burned: burned,
+                                priority_tip: tip,
+                                deployed_contract: None,
+                                events: vec![],
+                                output: Vec::new(),
+                            },
+                            write_batch: Some(batch),
+                            hotspot_target: Some(to),
                         },
-                        write_batch: Some(batch),
-                        hotspot_target: Some(to),
+                        contract_burned: 0,
+                        custody_credit: 0,
+                        custody_debit: 0,
+                        sponsor_funded: 0,
+                        sponsor_debited: 0,
+                        deferred_escrowed: 0,
+                        touched_deferred_queue: res.touched_deferred_queue,
                     })
                 }
             }

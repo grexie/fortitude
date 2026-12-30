@@ -412,6 +412,11 @@ enum Commands {
         /// up to 4× `Batch1024` = 4,096 shielded txs/block, stripped leaf proofs, 500M block gas).
         #[arg(long, env = "FORT_PROTOCOL_V14", default_value_t = false)]
         protocol_v14: bool,
+        /// Start directly at Protocol V15 (`v0.8.8` FIP-117 Native Deferred Execution with
+        /// reserved consensus execution slots, defer-context-only continuation opcodes, and
+        /// upfront gas escrow).
+        #[arg(long, env = "FORT_PROTOCOL_V15", default_value_t = false)]
+        protocol_v15: bool,
         /// Optional post-quantum `ML-KEM-768` + `ML-DSA-65` TCP P2P bind address (e.g. `0.0.0.0:9665`).
         #[arg(long, env = "FORT_P2P_BIND")]
         p2p_bind: Option<SocketAddr>,
@@ -1226,6 +1231,7 @@ fn verify_certificate_against_pins(
 fn resolve_protocol_schedule(
     chain_id: u64,
     protocol_v14: bool,
+    protocol_v15: bool,
     is_bft: bool,
     dev: bool,
     env_seals_tier: Option<&str>,
@@ -1241,7 +1247,27 @@ fn resolve_protocol_schedule(
             );
         }
     }
-    if protocol_v14 {
+    if protocol_v14 && protocol_v15 && !dev {
+        anyhow::bail!(
+            "cannot specify both --protocol-v14 and --protocol-v15 simultaneously; pick one target genesis protocol"
+        );
+    }
+    if protocol_v15 {
+        let mut sched = fort_node::ProtocolSchedule::v15_088_genesis();
+        if let Some(raw) = non_empty_tier {
+            let tier = raw
+                .parse::<usize>()
+                .with_context(|| format!("invalid FORT_PROTOCOL_V14_SEALS_TIER='{raw}'"))?;
+            let v14 = fort_node::ProtocolSchedule::v14_with_seals_tier(tier).base;
+            sched.base.max_txs_per_block = v14.max_txs_per_block;
+            sched.base.max_block_gas = v14.max_block_gas;
+            for up in &mut sched.upgrades {
+                up.params.max_txs_per_block = v14.max_txs_per_block;
+                up.params.max_block_gas = v14.max_block_gas;
+            }
+        }
+        Ok(sched)
+    } else if protocol_v14 {
         let default_tier = if dev && !is_canonical {
             1
         } else {
@@ -2035,6 +2061,7 @@ async fn async_main() -> Result<()> {
             trusted_validators,
             mut consensus,
             mut protocol_v14,
+            mut protocol_v15,
             p2p_bind,
             p2p_advertise,
             p2p_peers,
@@ -2059,11 +2086,13 @@ async fn async_main() -> Result<()> {
             if dev {
                 role = "full".to_string();
                 consensus = "bft".to_string();
-                protocol_v14 = true;
+                protocol_v14 = false;
+                protocol_v15 = true;
                 bft_produce_empty = false;
                 min_quorum = 1;
+                let eff_tier = fort_node::prover_network::MAX_BATCH_SEALS_PER_BLOCK;
                 tracing::info!(
-                    "Devnet preset (--dev) active: role=full, consensus=bft, protocol=V14, bft_produce_empty=false, seals_tier=1"
+                    "Devnet preset (--dev) active: role=full, consensus=bft, protocol=V15 (FIP-117), bft_produce_empty=false, seals_tier={eff_tier}"
                 );
             }
             if std::env::args().any(|a| {
@@ -2249,6 +2278,7 @@ async fn async_main() -> Result<()> {
             cfg.protocol_schedule = resolve_protocol_schedule(
                 chain_id,
                 protocol_v14,
+                protocol_v15,
                 is_bft,
                 dev,
                 env_seals_tier.as_deref(),
@@ -6429,30 +6459,34 @@ mod tests {
     fn consensus008_rejects_seals_tier_override_on_canonical_4134_and_4314() {
         // Canonical Mainnet (4134) & Maranaia (4314) MUST reject FORT_PROTOCOL_V14_SEALS_TIER env override!
         assert!(
-            resolve_protocol_schedule(fort_node::MAINNET_CHAIN_ID, true, true, false, Some("64"))
+            resolve_protocol_schedule(fort_node::MAINNET_CHAIN_ID, true, false, true, false, Some("64"))
                 .unwrap_err()
                 .to_string()
                 .contains("CONSENSUS-008")
         );
         assert!(
-            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, true, true, false, Some("16"))
+            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, true, false, true, false, Some("16"))
                 .unwrap_err()
                 .to_string()
                 .contains("CONSENSUS-008")
         );
         // Without override, canonical chains resolve cleanly.
         assert!(
-            resolve_protocol_schedule(fort_node::MAINNET_CHAIN_ID, true, true, false, None).is_ok()
+            resolve_protocol_schedule(fort_node::MAINNET_CHAIN_ID, true, false, true, false, None).is_ok()
         );
         assert!(
-            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, true, true, false, None)
+            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, true, false, true, false, None)
                 .is_ok()
         );
         // Non-canonical dev/chaos chain 431404 MAY pass the flag cleanly (clamped by protocol params).
         let dev_sched =
-            resolve_protocol_schedule(431404, true, true, false, Some("64")).unwrap();
+            resolve_protocol_schedule(431404, true, false, true, false, Some("64")).unwrap();
         assert_eq!(dev_sched.base.protocol_version, 14);
         assert!(dev_sched.base.effective_max_batch_seals() >= 1);
+        let v15_sched =
+            resolve_protocol_schedule(431404, false, true, true, true, None).unwrap();
+        assert_eq!(v15_sched.base.protocol_version, 15);
+        assert!(v15_sched.base.allow_deferred_execution);
     }
 
     #[test]

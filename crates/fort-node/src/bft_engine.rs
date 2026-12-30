@@ -1512,17 +1512,32 @@ impl BftEngine {
             p.commit_qc.is_none()
                 && (!p.staged.block.txs.is_empty()
                     || !p.staged.block.equivocation_evidence.is_empty()
+                    || !p.staged.batch.deferred_updates.is_empty()
                     || p.height == 1)
         });
         let has_uncommitted_work = self.pending_chain.iter().any(|p| {
             p.commit_qc.is_none()
                 && (!p.staged.block.txs.is_empty()
                     || !p.staged.block.equivocation_evidence.is_empty()
+                    || !p.staged.batch.deferred_updates.is_empty()
                     || p.height == 1)
         });
+        let ancestor_layers: Vec<(Arc<fort_state::StateWriteBatch>, fort_state::StateRoots)> = self
+            .pending_chain
+            .iter()
+            .map(|p| (p.staged.batch.clone(), p.staged.roots))
+            .collect();
+        let now_ms_val = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let has_due_deferred = self
+            .node
+            .has_due_deferred_at(self.height, now_ms_val, &ancestor_layers);
         let has_propose_work = self.node.mempool_len() > 0
             || self.node.sealed_batch_queue_len() > 0
             || !self.evidence_pool.is_empty()
+            || has_due_deferred
             || needs_chained_confirm_block
             || self.high_qc_for_height.is_some()
             || self.lock_state.locked_block_hash.is_some()
@@ -1555,6 +1570,7 @@ impl BftEngine {
         {
             let effective_slot = if self.node.mempool_len() > 0
                 || self.node.sealed_batch_queue_len() > 0
+                || has_due_deferred
                 || needs_chained_confirm_block
             {
                 self.config.slot_interval.min(Duration::from_millis(20))
@@ -2248,7 +2264,9 @@ impl BftEngine {
             && !self.proposed_in_round
             && self.pending_chain.len() < MAX_CHAINED_PIPELINE_DEPTH
             && (self.node.sealed_batch_queue_len() > 0
-                || self.pending_chain.iter().any(|p| !p.staged.block.txs.is_empty()))
+                || self.pending_chain.iter().any(|p| {
+                    !p.staged.block.txs.is_empty() || !p.staged.batch.deferred_updates.is_empty()
+                }))
         {
             let comm = self.effective_committee();
             if self.proposer_for_slot(self.height, self.round, &comm)

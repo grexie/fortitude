@@ -50,6 +50,13 @@ pub const PROTOCOL_VERSION_V13_080: u32 = 13;
 /// - Auto-resolved deterministic canonical `FTDESC01` verifier descriptors
 /// - Expanded `max_txs_per_block = 4,096` and `max_block_gas = 500,000,000` for 1,000+ global TPS
 pub const PROTOCOL_VERSION_V14_083: u32 = 14;
+/// Protocol Version 15 (`v0.8.8`, `FIP-117` Native Deferred Execution + `STATE_ROOT_V2`):
+/// - Native consensus-enforced `defer(timestamp[, gasLimit]) [if (guard)] { ... }`
+/// - Reserved consensus execution slots (`1_000 ms/slot`, `32` entries / `16M` fuel per slot)
+///   with bounded batch catch-up (`64` entries / `32M` fuel per block) executed in Phase 0
+/// - Two-layer defer-context-only continuation opcode authorization with single-entry `FIP-1967` proxy passthrough
+/// - Exact `FIP-100`/`FIP-104` deferred escrow accounting (`SupplyStateExt.deferred_escrow_total`)
+pub const PROTOCOL_VERSION_V15_088: u32 = 15;
 /// Hardcoded earliest protocol version permitted once Protocol V13 has been achieved (`v0.8.0`).
 /// Historical pre-V13 blocks still replay under V1–V12, but once a chain reaches Protocol V13
 /// downgrading below V13 is unconditionally prohibited under any circumstances.
@@ -155,6 +162,10 @@ pub struct ProtocolParams {
     /// under verified seals, and auto-resolved canonical `FTDESC01` verifier descriptors.
     #[serde(default)]
     pub allow_multi_batch_seal: bool,
+    /// When `true` (Protocol V15+, `v0.8.8`, `FIP-117`), enables native deferred execution
+    /// (`solid:chain-ctx/deferred@0.1.0`), reserved consensus execution slots, and Phase 0 processing.
+    #[serde(default)]
+    pub allow_deferred_execution: bool,
 }
 
 impl ProtocolParams {
@@ -209,6 +220,7 @@ impl ProtocolParams {
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
             allow_multi_batch_seal: false,
+            allow_deferred_execution: false,
         }
     }
 
@@ -231,6 +243,7 @@ impl ProtocolParams {
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
             allow_multi_batch_seal: false,
+            allow_deferred_execution: false,
         }
     }
 
@@ -253,6 +266,7 @@ impl ProtocolParams {
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
             allow_multi_batch_seal: false,
+            allow_deferred_execution: false,
         }
     }
 
@@ -275,6 +289,7 @@ impl ProtocolParams {
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
             allow_multi_batch_seal: false,
+            allow_deferred_execution: false,
         }
     }
 
@@ -297,6 +312,7 @@ impl ProtocolParams {
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
             allow_multi_batch_seal: false,
+            allow_deferred_execution: false,
         }
     }
 
@@ -319,6 +335,7 @@ impl ProtocolParams {
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
             allow_multi_batch_seal: false,
+            allow_deferred_execution: false,
         }
     }
 
@@ -382,6 +399,11 @@ impl ProtocolParams {
         self.allow_multi_batch_seal || self.protocol_version >= PROTOCOL_VERSION_V14_083
     }
 
+    /// True when V15 (`v0.8.8`, `FIP-117`) native deferred execution is active.
+    pub fn enable_deferred_execution(&self) -> bool {
+        self.allow_deferred_execution || self.protocol_version >= PROTOCOL_VERSION_V15_088
+    }
+
     /// Consensus-governed maximum `KoalaBatchSeal` count per block for the active capacity tier
     /// (`1` on V13; `4` by default on V14, scaling deterministically across `4/8/16/32/64` tiers
     /// up to `MAX_BATCH_SEALS_PER_BLOCK_CEILING = 64`).
@@ -413,6 +435,7 @@ impl ProtocolParams {
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
             allow_multi_batch_seal: false,
+            allow_deferred_execution: false,
         }
     }
 
@@ -436,6 +459,7 @@ impl ProtocolParams {
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
             allow_multi_batch_seal: false,
+            allow_deferred_execution: false,
         }
     }
 
@@ -460,6 +484,7 @@ impl ProtocolParams {
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
             allow_multi_batch_seal: false,
+            allow_deferred_execution: false,
         }
     }
 
@@ -484,6 +509,7 @@ impl ProtocolParams {
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
             allow_multi_batch_seal: false,
+            allow_deferred_execution: false,
         }
     }
 
@@ -509,6 +535,7 @@ impl ProtocolParams {
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
             allow_multi_batch_seal: false,
+            allow_deferred_execution: false,
         }
     }
 
@@ -533,6 +560,7 @@ impl ProtocolParams {
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
             allow_multi_batch_seal: false,
+            allow_deferred_execution: false,
         }
     }
 
@@ -558,6 +586,7 @@ impl ProtocolParams {
             allow_storage_consensus: true,
             allow_weighted_bft_committee: true,
             allow_multi_batch_seal: false,
+            allow_deferred_execution: false,
         }
     }
 
@@ -600,7 +629,17 @@ impl ProtocolParams {
             allow_storage_consensus: true,
             allow_weighted_bft_committee: true,
             allow_multi_batch_seal: true,
+            allow_deferred_execution: false,
         }
+    }
+
+    /// Fortitude v0.8.8 Protocol V15 parameters activating `FIP-117` Native Deferred Execution
+    /// alongside all V14 multi-batch Proof Network capabilities.
+    pub fn v15_088_deferred() -> Self {
+        let mut p = Self::v14_083_batch_throughput();
+        p.protocol_version = PROTOCOL_VERSION_V15_088;
+        p.allow_deferred_execution = true;
+        p
     }
 }
 
@@ -922,6 +961,14 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.8.8-deferred-execution".into(),
+                    activation_height: 450,
+                    params: ProtocolParams::v15_088_deferred(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
@@ -974,6 +1021,14 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.8.8-deferred-execution".into(),
+                    activation_height: 50,
+                    params: ProtocolParams::v15_088_deferred(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
@@ -1001,6 +1056,14 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.8.8-deferred-execution".into(),
+                    activation_height: 3,
+                    params: ProtocolParams::v15_088_deferred(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
@@ -1017,11 +1080,38 @@ impl ProtocolSchedule {
         let params = ProtocolParams::v14_with_seals_tier(seals_tier);
         Self {
             base: params.clone(),
+            upgrades: vec![
+                UpgradeActivation {
+                    name: format!(
+                        "fortitude-v0.8.3-batch-throughput-tier{}-genesis",
+                        params.effective_max_batch_seals()
+                    ),
+                    activation_height: 1,
+                    params,
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: false,
+                },
+                UpgradeActivation {
+                    name: "fortitude-v0.8.8-deferred-execution".into(),
+                    activation_height: 1,
+                    params: ProtocolParams::v15_088_deferred(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
+            ],
+            local_upgrade_signal: None,
+        }
+    }
+
+    /// Direct Protocol V15 (`v0.8.8`, `FIP-117` Native Deferred Execution) schedule active from height 1.
+    pub fn v15_088_genesis() -> Self {
+        let params = ProtocolParams::v15_088_deferred();
+        Self {
+            base: params.clone(),
             upgrades: vec![UpgradeActivation {
-                name: format!(
-                    "fortitude-v0.8.3-batch-throughput-tier{}-genesis",
-                    params.effective_max_batch_seals()
-                ),
+                name: "fortitude-v0.8.8-deferred-execution-genesis".into(),
                 activation_height: 1,
                 params,
                 quorum_num: 2,

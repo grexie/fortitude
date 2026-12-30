@@ -3,6 +3,12 @@ use crate::custody::{
     fold_custody_notes_into_state_root, validate_custody_notes_snapshot_invariants,
     validate_custody_snapshot_invariants, ContractCustodyState, CustodyNoteRecord, ReservedBucket,
 };
+use crate::deferred::{
+    compute_deferred_commitment, compute_deferred_commitment_from_trie, deferred_leaf_key,
+    fold_deferred_into_state_root, validate_deferred_snapshot_invariants_arc, DeferredExecution,
+    MAX_DEFERRED_GAS_PER_SLOT, MAX_DEFERRED_PER_SLOT, MAX_PENDING_DEFERRED_PER_CONTRACT,
+    MAX_TOTAL_PENDING_DEFERRED,
+};
 use crate::trie::{
     compute_unified_state_root, smt_key_hash, smt_value_hash, Account, NoteCommitmentTree,
     ShieldedNoteRecord, SmtPageLoader, SparseMerkleTrie, NOTE_TREE_DEPTH,
@@ -286,10 +292,42 @@ impl SupplyState {
         sha3_256(&buf)
     }
 
-    /// Versioned `FIP-104` root preserving v1/v2 bit-for-bit when `ext` is zero and using v3
-    /// once `unspent_sponsor_budgets > 0 || testnet_genesis_liquid > 0`.
+    /// Explicit `FIP-104` v4 `supply_root` binding `deferred_escrow_total` (`FIP-117`, Protocol V15)
+    /// alongside all 17 v3 counters.
+    pub fn supply_root_v4(&self, ext: &SupplyStateExt) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(15 + 18 * 16);
+        buf.extend_from_slice(b"fort:supply:v4:");
+        for v in [
+            self.genesis_initial_minted,
+            self.validator_rewards_emitted,
+            self.validator_pending_liabilities,
+            self.ecosystem_grants_emitted,
+            self.community_adoption_emitted,
+            self.grexie_treasury_emitted,
+            self.security_research_emitted,
+            self.sponsored_transactions_emitted,
+            self.total_base_fee_burned,
+            self.total_contract_burned,
+            self.total_contract_custody,
+            self.total_priority_tips_paid,
+            self.legacy_v5_frozen_public_tips,
+            self.total_emitted,
+            self.issued_net_of_burns,
+            ext.unspent_sponsor_budgets,
+            ext.testnet_genesis_liquid,
+            ext.deferred_escrow_total,
+        ] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        sha3_256(&buf)
+    }
+
+    /// Versioned `FIP-104` root preserving v1/v2/v3 bit-for-bit when newer fields are zero and using v4
+    /// once `deferred_escrow_total > 0`.
     pub fn supply_root_with_ext(&self, ext: &SupplyStateExt) -> [u8; 32] {
-        if !ext.is_empty() {
+        if ext.deferred_escrow_total > 0 {
+            self.supply_root_v4(ext)
+        } else if !ext.is_empty() {
             self.supply_root_v3(ext)
         } else {
             self.supply_root()
@@ -297,7 +335,7 @@ impl SupplyState {
     }
 
     /// Verifies `FIP-104` conservation invariants including `unspent_sponsor_budgets` (`MONETARY-008`,
-    /// `DAO-001`) and non-mainnet `testnet_genesis_liquid` (`MONETARY-006`, `MONETARY-011`).
+    /// `DAO-001`), `deferred_escrow_total` (`FIP-117`), and non-mainnet `testnet_genesis_liquid` (`MONETARY-006`, `MONETARY-011`).
     pub fn verify_conservation_with_ext(
         &self,
         chain_id: u64,
@@ -312,16 +350,18 @@ impl SupplyState {
         let locked_l1 = self
             .total_contract_custody
             .checked_add(ext.unspent_sponsor_budgets)
-            .ok_or_else(|| anyhow::anyhow!("supply custody + unspent_sponsor_budgets overflow"))?;
+            .and_then(|v| v.checked_add(ext.deferred_escrow_total))
+            .ok_or_else(|| anyhow::anyhow!("supply custody + unspent_sponsor_budgets + deferred_escrow_total overflow"))?;
         let available_supply = self
             .issued_net_of_burns
             .checked_add(ext.testnet_genesis_liquid)
             .ok_or_else(|| anyhow::anyhow!("supply issued_net_of_burns + testnet_genesis_liquid overflow"))?;
         ensure!(
             locked_l1 <= available_supply,
-            "FIP-104 conservation violated: total_contract_custody ({}) + unspent_sponsor_budgets ({}) = {} > issued_net_of_burns ({}) + testnet_genesis_liquid ({}) = {}",
+            "FIP-104 conservation violated: total_contract_custody ({}) + unspent_sponsor_budgets ({}) + deferred_escrow_total ({}) = {} > issued_net_of_burns ({}) + testnet_genesis_liquid ({}) = {}",
             self.total_contract_custody,
             ext.unspent_sponsor_budgets,
+            ext.deferred_escrow_total,
             locked_l1,
             self.issued_net_of_burns,
             ext.testnet_genesis_liquid,
@@ -331,7 +371,7 @@ impl SupplyState {
     }
 }
 
-/// Extended `FIP-104` supply counters persisted alongside `ChainMeta` (`MONETARY-008`, `MONETARY-011`, `DAO-001`).
+/// Extended `FIP-104` supply counters persisted alongside `ChainMeta` (`MONETARY-008`, `MONETARY-011`, `DAO-001`, `FIP-117`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupplyStateExt {
     /// Total unspent native FORT currently held across all `FIP-103` `SponsorBudget` entries.
@@ -342,14 +382,28 @@ pub struct SupplyStateExt {
     /// strictly `0` on Mainnet (`Chain 4134`).
     #[serde(default)]
     pub testnet_genesis_liquid: u128,
+    /// Total prepaid atomic FORT currently escrowed across all pending `FIP-117` deferred executions.
+    /// Automatically reconciled against `SUM(deferred_executions.prepaid_fort)` on commit & import.
+    #[serde(default)]
+    pub deferred_escrow_total: u128,
 }
 
 impl SupplyStateExt {
     pub fn is_empty(&self) -> bool {
-        self.unspent_sponsor_budgets == 0 && self.testnet_genesis_liquid == 0
+        self.unspent_sponsor_budgets == 0
+            && self.testnet_genesis_liquid == 0
+            && self.deferred_escrow_total == 0
     }
 
     pub fn commitment(&self) -> [u8; 32] {
+        if self.deferred_escrow_total > 0 {
+            let mut buf = Vec::with_capacity(20 + 48);
+            buf.extend_from_slice(b"fort:supply-ext:v2:");
+            buf.extend_from_slice(&self.unspent_sponsor_budgets.to_le_bytes());
+            buf.extend_from_slice(&self.testnet_genesis_liquid.to_le_bytes());
+            buf.extend_from_slice(&self.deferred_escrow_total.to_le_bytes());
+            return sha3_256(&buf);
+        }
         let mut buf = Vec::with_capacity(20 + 32);
         buf.extend_from_slice(b"fort:supply-ext:v1:");
         buf.extend_from_slice(&self.unspent_sponsor_budgets.to_le_bytes());
@@ -953,9 +1007,19 @@ pub struct FullStateSnapshot {
     /// Authenticated extended `ChainMeta` consensus fields (`signaling_voters`, `prev_committee`, `active_committee`).
     #[serde(default, skip_serializing_if = "ChainMetaExt::is_empty")]
     pub chain_meta_ext: ChainMetaExt,
-    /// Authenticated extended `FIP-104` supply counters (`unspent_sponsor_budgets`, `testnet_genesis_liquid`).
+    /// Authenticated extended `FIP-104` supply counters (`unspent_sponsor_budgets`, `testnet_genesis_liquid`, `deferred_escrow_total`).
     #[serde(default, skip_serializing_if = "SupplyStateExt::is_empty")]
     pub supply_ext: SupplyStateExt,
+    /// Authenticated `FIP-117` monotonically increasing deferred execution sequence counter (`v0.8.8`, Protocol V15).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub deferred_next_seq: u64,
+    /// Authenticated `FIP-117` pending consensus deferred executions (`v0.8.8`, Protocol V15).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_executions: Vec<DeferredExecution>,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 impl FullStateSnapshot {
@@ -1093,6 +1157,17 @@ impl FullStateSnapshot {
         if !self.supply_ext.is_empty() {
             buf.extend_from_slice(b"fort:snap:supply-ext:v1:");
             buf.extend_from_slice(&self.supply_ext.commitment());
+        }
+        if self.deferred_next_seq > 0 || !self.deferred_executions.is_empty() {
+            let dm: BTreeMap<(u64, u64), DeferredExecution> = self
+                .deferred_executions
+                .iter()
+                .map(|e| (e.key(), e.clone()))
+                .collect();
+            if let Some(dr) = compute_deferred_commitment(self.deferred_next_seq, &dm) {
+                buf.extend_from_slice(b"fort:snap:deferred:v1:");
+                buf.extend_from_slice(&dr);
+            }
         }
         sha3_256(&buf)
     }
@@ -1389,6 +1464,12 @@ pub struct StateWriteBatch {
     /// Newly spent `FIP-115` Mode B `CustodyNote` commitments committed atomically (`v0.8.0`).
     #[serde(default)]
     pub spent_custody_notes: Vec<[u8; 32]>,
+    /// Optional `FIP-117` consensus deferred execution inserts (`Some`) / consumptions (`None`) keyed by `(target_slot, seq)` (`v0.8.8`).
+    #[serde(default)]
+    pub deferred_updates: BTreeMap<(u64, u64), Option<DeferredExecution>>,
+    /// Optional updated `FIP-117` monotonic sequence counter (`v0.8.8`).
+    #[serde(default)]
+    pub deferred_next_seq: Option<u64>,
     /// Optional updated durable chain metadata committed in the SAME atomic transaction (`[P0-03]`).
     pub meta: Option<ChainMeta>,
     /// Optional updated extended `ChainMeta` consensus fields (`signaling_voters`, `prev_committee`).
@@ -1446,6 +1527,17 @@ impl StateWriteBatch {
             self.custody_note_updates.insert(k, v);
         }
         self.spent_custody_notes.extend(other.spent_custody_notes);
+        for (k, v) in other.deferred_updates {
+            if let Some(ref entry) = v {
+                let next_s = entry.seq.saturating_add(1);
+                self.deferred_next_seq =
+                    Some(self.deferred_next_seq.map_or(next_s, |prev| prev.max(next_s)));
+            }
+            self.deferred_updates.insert(k, v);
+        }
+        if let Some(seq) = other.deferred_next_seq {
+            self.deferred_next_seq = Some(self.deferred_next_seq.map_or(seq, |prev| prev.max(seq)));
+        }
         if let Some(m) = other.meta {
             self.meta = Some(m);
         }
@@ -1472,6 +1564,17 @@ pub struct CertificateIndex {
     pub last: Option<u64>,
     pub count: u64,
     pub reconciled: u64,
+}
+
+/// Single-lock consistent snapshot of `FIP-117` deferred queue counters merged with a pending
+/// overlay (`ChainedStateOverlay` / `StateSnapshot`), eliminating torn multi-lock reads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeferredOverlayStats {
+    pub next_seq: u64,
+    pub slot_count: usize,
+    pub slot_gas: u64,
+    pub total_pending: usize,
+    pub contract_pending: usize,
 }
 
 /// Pluggable storage backend trait (following the same provider abstraction pattern as `solid-db`).
@@ -1978,6 +2081,96 @@ pub trait StateProvider: Send + Sync {
     fn has_spent_custody_note(&self, _note_cm: &[u8; 32]) -> Result<bool> {
         Ok(false)
     }
+    /// Returns the next monotonic `FIP-117` deferred sequence number (`v0.8.8`).
+    fn deferred_next_seq(&self) -> Result<u64> {
+        Ok(0)
+    }
+    /// Looks up a pending `FIP-117` deferred execution by its canonical `(target_slot, seq)` key.
+    fn get_deferred_entry(&self, _key: &(u64, u64)) -> Result<Option<DeferredExecution>> {
+        Ok(None)
+    }
+    /// Looks up a pending `FIP-117` deferred execution by its 32-byte `defer_id`.
+    fn get_deferred_by_id(&self, _defer_id: &[u8; 32]) -> Result<Option<DeferredExecution>> {
+        Ok(None)
+    }
+    /// Lists due `FIP-117` deferred executions (`target_slot <= due_slot`) in strict ascending `(target_slot, seq)`
+    /// order bounded by `(max_count, max_gas)` (`v0.8.8`).
+    fn list_due_deferred(
+        &self,
+        _due_slot: u64,
+        _max_count: usize,
+        _max_gas: u64,
+    ) -> Result<Vec<DeferredExecution>> {
+        Ok(Vec::new())
+    }
+    /// Lists pending `FIP-117` deferred executions (optionally filtered by `effective_contract`) up to `limit`.
+    fn list_pending_deferred(
+        &self,
+        _contract: Option<&Address>,
+        _limit: usize,
+    ) -> Result<Vec<DeferredExecution>> {
+        Ok(Vec::new())
+    }
+    /// Returns `(entry_count, total_reserved_gas)` currently scheduled in `target_slot`.
+    fn deferred_slot_stats(&self, _target_slot: u64) -> Result<(usize, u64)> {
+        Ok((0, 0))
+    }
+    /// Returns the global count of currently pending `FIP-117` deferred executions.
+    fn deferred_total_pending(&self) -> Result<usize> {
+        Ok(0)
+    }
+    /// Returns the count of currently pending `FIP-117` deferred executions for `contract`.
+    fn deferred_contract_pending(&self, _contract: &Address) -> Result<usize> {
+        Ok(0)
+    }
+    /// Computes `next_seq`, `target_slot` `(count, gas)`, `total_pending`, and `contract_pending`
+    /// merged with `overlay_updates` atomically under a SINGLE provider read lock.
+    fn deferred_overlay_stats(
+        &self,
+        target_slot: u64,
+        contract: &Address,
+        overlay_updates: &BTreeMap<(u64, u64), Option<DeferredExecution>>,
+    ) -> Result<DeferredOverlayStats> {
+        let mut next_seq = self.deferred_next_seq()?;
+        let (mut slot_count, mut slot_gas) = self.deferred_slot_stats(target_slot)?;
+        let mut total_pending = self.deferred_total_pending()?;
+        let mut contract_pending = self.deferred_contract_pending(contract)?;
+        for (&(slot, seq), opt) in overlay_updates {
+            let old = self.get_deferred_entry(&(slot, seq))?;
+            if let Some(ref o) = old {
+                total_pending = total_pending.saturating_sub(1);
+                if o.target_slot == target_slot {
+                    slot_count = slot_count.saturating_sub(1);
+                    slot_gas = slot_gas.saturating_sub(o.gas_limit);
+                }
+                if &o.effective_contract == contract {
+                    contract_pending = contract_pending.saturating_sub(1);
+                }
+            }
+            if let Some(ref n) = opt {
+                next_seq = next_seq.max(n.seq.saturating_add(1));
+                total_pending = total_pending.saturating_add(1);
+                if n.target_slot == target_slot {
+                    slot_count = slot_count.saturating_add(1);
+                    slot_gas = slot_gas.saturating_add(n.gas_limit);
+                }
+                if &n.effective_contract == contract {
+                    contract_pending = contract_pending.saturating_add(1);
+                }
+            }
+        }
+        Ok(DeferredOverlayStats {
+            next_seq,
+            slot_count,
+            slot_gas,
+            total_pending,
+            contract_pending,
+        })
+    }
+    /// Returns total atomic FORT currently escrowed in `FIP-117` pending deferred executions.
+    fn total_deferred_escrow(&self) -> Result<u128> {
+        Ok(self.get_supply_ext()?.deferred_escrow_total)
+    }
     /// Returns a live bottom-up SMT inclusion proof for `addr` inside `accounts_root` (`[A11]`).
     fn prove_account_smt(&self, _addr: &Address) -> Result<Option<Vec<(bool, [u8; 32])>>> {
         Ok(None)
@@ -2159,6 +2352,61 @@ pub fn credit_custody_reclaim_in_batch(
     Ok(())
 }
 
+/// Atomically credits `unused_fort` from a settled `FIP-117` deferred execution into `target`'s
+/// `FIP-115` free custody balance (updating both `Account.balance` and `ContractCustodyState.custody_balance`).
+///
+/// Returns `Ok(true)` if credited to `target`'s `FIP-115` custody, or `Ok(false)` if `target` is an
+/// immutable `FIP-101` vesting contract or lacks deployed contract code (in which case the caller
+/// must burn `unused_fort` into `total_base_fee_burned` to preserve `FIP-104` conservation).
+pub fn credit_deferred_unused_custody_in_batch(
+    provider: &dyn StateProvider,
+    batch: &mut StateWriteBatch,
+    target: &Address,
+    amount: u128,
+) -> Result<bool> {
+    if amount == 0 {
+        return Ok(false);
+    }
+    if crate::custody::is_fip101_vesting_contract(target) {
+        return Ok(false);
+    }
+    let mut acct = match batch.accounts.get(target) {
+        Some(a) => a.clone(),
+        None => provider.get_account(target)?.unwrap_or_default(),
+    };
+    let existing_custody = match batch.custody_updates.get(target) {
+        Some(cs) => Some(cs.clone()),
+        None => provider.get_custody_state(target)?,
+    };
+    let is_fip115_contract = existing_custody.is_some() || acct.code_hash.is_some();
+    if !is_fip115_contract {
+        return Ok(false);
+    }
+    acct.balance = acct
+        .balance
+        .checked_add(amount)
+        .ok_or_else(|| anyhow::anyhow!("FIP-117 account balance overflow on unused custody credit"))?;
+    let mut cs = existing_custody.unwrap_or(ContractCustodyState {
+        custody_balance: acct.balance.saturating_sub(amount),
+        reserved_total: 0,
+        active_bucket_count: 0,
+    });
+    cs.custody_balance = cs
+        .custody_balance
+        .checked_add(amount)
+        .ok_or_else(|| anyhow::anyhow!("FIP-117 custody_balance overflow on unused custody credit"))?;
+    ensure!(
+        cs.custody_balance == acct.balance,
+        "FIP-117 custody_balance ({}) != Account.balance ({}) for {}",
+        cs.custody_balance,
+        acct.balance,
+        target.to_bech32m()
+    );
+    batch.custody_updates.insert(*target, cs);
+    batch.accounts.insert(*target, acct);
+    Ok(true)
+}
+
 /// Read-only `StateProvider` projection pinned to a specific historical block height `H`.
 /// Wraps any archive-capable `StateProvider` so `FortVm` + `BlockOverlay` can execute arbitrary
 /// read-only contract calls (`fort_call` / `POST /call`), cross-contract calls, and `FIP-115`
@@ -2224,7 +2472,10 @@ impl StateProvider for HistoricalStateView {
         self.inner.get_chain_meta_ext()
     }
     fn get_supply_ext(&self) -> Result<SupplyStateExt> {
-        self.inner.get_supply_ext()
+        let mut ext = self.inner.get_supply_ext()?;
+        // Historical views inherit no-op deferred getters, so zero deferred escrow consistently.
+        ext.deferred_escrow_total = 0;
+        Ok(ext)
     }
     fn get_custody_state(&self, contract: &Address) -> Result<Option<ContractCustodyState>> {
         self.inner.get_custody_state_at(contract, self.height)
@@ -2308,6 +2559,8 @@ pub struct ChainedStateOverlay {
     ancestor_custody_buckets: std::collections::HashMap<(Address, [u8; 32]), ReservedBucket>,
     ancestor_custody_notes: std::collections::HashMap<(Address, [u8; 32]), Option<CustodyNoteRecord>>,
     ancestor_spent_custody_notes: std::collections::HashSet<[u8; 32]>,
+    ancestor_deferred_updates: BTreeMap<(u64, u64), Option<DeferredExecution>>,
+    ancestor_deferred_next_seq: Option<u64>,
     top_roots: StateRoots,
     top_meta: ChainMeta,
     top_meta_ext: ChainMetaExt,
@@ -2335,6 +2588,8 @@ impl ChainedStateOverlay {
         let mut ancestor_custody_buckets = std::collections::HashMap::new();
         let mut ancestor_custody_notes = std::collections::HashMap::new();
         let mut ancestor_spent_custody_notes = std::collections::HashSet::new();
+        let mut ancestor_deferred_updates = BTreeMap::new();
+        let mut ancestor_deferred_next_seq: Option<u64> = None;
 
         // Simulate exact `MAX_RETAINED_NOTE_ROOTS` (1,024) FIFO eviction and deterministic epoch
         // rollover roots across uncommitted ancestors (`STORAGE-013`).
@@ -2449,6 +2704,19 @@ impl ChainedStateOverlay {
             for cm in &batch.spent_custody_notes {
                 ancestor_spent_custody_notes.insert(*cm);
             }
+            for (k, v) in &batch.deferred_updates {
+                if let Some(ref entry) = v {
+                    let next_s = entry.seq.saturating_add(1);
+                    ancestor_deferred_next_seq = Some(
+                        ancestor_deferred_next_seq.map_or(next_s, |prev| prev.max(next_s)),
+                    );
+                }
+                ancestor_deferred_updates.insert(*k, v.clone());
+            }
+            if let Some(seq) = batch.deferred_next_seq {
+                ancestor_deferred_next_seq =
+                    Some(ancestor_deferred_next_seq.map_or(seq, |prev| prev.max(seq)));
+            }
         }
 
         let top_roots = ancestors
@@ -2473,11 +2741,46 @@ impl ChainedStateOverlay {
             .rev()
             .find_map(|(b, _)| b.chain_meta_ext.clone())
             .unwrap_or(base.get_chain_meta_ext()?);
-        let top_supply_ext = ancestors
+        // CRITICAL-01: Unconditionally reconcile `deferred_escrow_total` and
+        // `unspent_sponsor_budgets` against `base` + ancestor deltas so an uncommitted
+        // Chained HotStuff ancestor that drains escrow/budgets to zero (`supply_ext: None`)
+        // NEVER leaks stale non-zero escrow into pipelined child blocks!
+        let base_supply_ext = base.get_supply_ext()?;
+        let mut top_supply_ext = ancestors
             .iter()
             .rev()
             .find_map(|(b, _)| b.supply_ext.clone())
-            .unwrap_or(base.get_supply_ext()?);
+            .unwrap_or_else(|| base_supply_ext.clone());
+        let mut eff_deferred_escrow = base_supply_ext.deferred_escrow_total;
+        for (key, opt) in &ancestor_deferred_updates {
+            if let Some(old) = base.get_deferred_entry(key)? {
+                eff_deferred_escrow = eff_deferred_escrow
+                    .checked_sub(old.prepaid_fort)
+                    .ok_or_else(|| anyhow::anyhow!("ChainedStateOverlay deferred_escrow underflow"))?;
+            }
+            if let Some(new_e) = opt {
+                eff_deferred_escrow = eff_deferred_escrow
+                    .checked_add(new_e.prepaid_fort)
+                    .ok_or_else(|| anyhow::anyhow!("ChainedStateOverlay deferred_escrow overflow"))?;
+            }
+        }
+        top_supply_ext.deferred_escrow_total = eff_deferred_escrow;
+        let mut eff_sponsor_unspent = base_supply_ext.unspent_sponsor_budgets;
+        for (id, new_b) in &ancestor_sponsor_budgets {
+            if let Some(old_b) = base.get_sponsor_budget(id)? {
+                eff_sponsor_unspent = eff_sponsor_unspent
+                    .checked_sub(old_b.remaining_budget)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("ChainedStateOverlay unspent_sponsor_budgets underflow")
+                    })?;
+            }
+            eff_sponsor_unspent = eff_sponsor_unspent
+                .checked_add(new_b.remaining_budget)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("ChainedStateOverlay unspent_sponsor_budgets overflow")
+                })?;
+        }
+        top_supply_ext.unspent_sponsor_budgets = eff_sponsor_unspent;
 
         Ok(Self {
             base,
@@ -2500,6 +2803,8 @@ impl ChainedStateOverlay {
             ancestor_custody_buckets,
             ancestor_custody_notes,
             ancestor_spent_custody_notes,
+            ancestor_deferred_updates,
+            ancestor_deferred_next_seq,
             top_roots,
             top_meta,
             top_meta_ext,
@@ -2663,6 +2968,160 @@ impl StateProvider for ChainedStateOverlay {
         }
         self.base.has_spent_custody_note(note_cm)
     }
+    fn deferred_next_seq(&self) -> Result<u64> {
+        let base_seq = self.base.deferred_next_seq()?;
+        Ok(self
+            .ancestor_deferred_next_seq
+            .map_or(base_seq, |seq| base_seq.max(seq)))
+    }
+    fn get_deferred_entry(&self, key: &(u64, u64)) -> Result<Option<DeferredExecution>> {
+        if let Some(opt) = self.ancestor_deferred_updates.get(key) {
+            return Ok(opt.clone());
+        }
+        self.base.get_deferred_entry(key)
+    }
+    fn get_deferred_by_id(&self, defer_id: &[u8; 32]) -> Result<Option<DeferredExecution>> {
+        for opt in self.ancestor_deferred_updates.values() {
+            if let Some(e) = opt {
+                if &e.defer_id == defer_id {
+                    return Ok(Some(e.clone()));
+                }
+            }
+        }
+        if let Some(base_entry) = self.base.get_deferred_by_id(defer_id)? {
+            if let Some(opt) = self.ancestor_deferred_updates.get(&base_entry.key()) {
+                return Ok(opt.clone().filter(|e| &e.defer_id == defer_id));
+            }
+            return Ok(Some(base_entry));
+        }
+        Ok(None)
+    }
+    fn list_due_deferred(
+        &self,
+        due_slot: u64,
+        max_count: usize,
+        max_gas: u64,
+    ) -> Result<Vec<DeferredExecution>> {
+        if self.ancestor_deferred_updates.is_empty() {
+            return self.base.list_due_deferred(due_slot, max_count, max_gas);
+        }
+        // Only inspect keys `<= due_slot` (`O(max_count + touched_due)`, NEVER cloning 65,536 future entries!).
+        let due_updates: Vec<(&(u64, u64), &Option<DeferredExecution>)> = self
+            .ancestor_deferred_updates
+            .range(..=(due_slot, u64::MAX))
+            .collect();
+        if due_updates.is_empty() {
+            return self.base.list_due_deferred(due_slot, max_count, max_gas);
+        }
+        let touched_due = due_updates.len();
+        let mut merged: BTreeMap<(u64, u64), DeferredExecution> = self
+            .base
+            .list_due_deferred(due_slot, max_count.saturating_add(touched_due), u64::MAX)?
+            .into_iter()
+            .map(|e| (e.key(), e))
+            .collect();
+        for (k, v) in due_updates {
+            match v {
+                Some(e) => {
+                    merged.insert(*k, e.clone());
+                }
+                None => {
+                    merged.remove(k);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut gas_used = 0u64;
+        for entry in merged.into_values() {
+            if entry.target_slot > due_slot {
+                break;
+            }
+            if out.len() >= max_count || gas_used.saturating_add(entry.gas_limit) > max_gas {
+                break;
+            }
+            gas_used = gas_used.saturating_add(entry.gas_limit);
+            out.push(entry);
+        }
+        Ok(out)
+    }
+    fn list_pending_deferred(
+        &self,
+        contract: Option<&Address>,
+        limit: usize,
+    ) -> Result<Vec<DeferredExecution>> {
+        if self.ancestor_deferred_updates.is_empty() {
+            return self.base.list_pending_deferred(contract, limit);
+        }
+        let clamped_limit = limit.min(MAX_QUERY_LIMIT);
+        let deleted_count = self
+            .ancestor_deferred_updates
+            .values()
+            .filter(|v| v.is_none())
+            .count();
+        let mut merged: BTreeMap<(u64, u64), DeferredExecution> = self
+            .base
+            .list_pending_deferred(contract, clamped_limit.saturating_add(deleted_count))?
+            .into_iter()
+            .map(|e| (e.key(), e))
+            .collect();
+        for (k, v) in &self.ancestor_deferred_updates {
+            match v {
+                Some(e) => {
+                    if contract.map_or(true, |c| &e.effective_contract == c) {
+                        merged.insert(*k, e.clone());
+                    } else {
+                        merged.remove(k);
+                    }
+                }
+                None => {
+                    merged.remove(k);
+                }
+            }
+        }
+        Ok(merged.into_values().take(clamped_limit).collect())
+    }
+    fn deferred_overlay_stats(
+        &self,
+        target_slot: u64,
+        contract: &Address,
+        overlay_updates: &BTreeMap<(u64, u64), Option<DeferredExecution>>,
+    ) -> Result<DeferredOverlayStats> {
+        let mut combined = self.ancestor_deferred_updates.clone();
+        for (k, v) in overlay_updates {
+            combined.insert(*k, v.clone());
+        }
+        let mut stats = self
+            .base
+            .deferred_overlay_stats(target_slot, contract, &combined)?;
+        if let Some(seq) = self.ancestor_deferred_next_seq {
+            stats.next_seq = stats.next_seq.max(seq);
+        }
+        Ok(stats)
+    }
+    fn deferred_slot_stats(&self, target_slot: u64) -> Result<(usize, u64)> {
+        let stats = self.base.deferred_overlay_stats(
+            target_slot,
+            &Address::ZERO,
+            &self.ancestor_deferred_updates,
+        )?;
+        Ok((stats.slot_count, stats.slot_gas))
+    }
+    fn deferred_total_pending(&self) -> Result<usize> {
+        let stats = self.base.deferred_overlay_stats(
+            0,
+            &Address::ZERO,
+            &self.ancestor_deferred_updates,
+        )?;
+        Ok(stats.total_pending)
+    }
+    fn deferred_contract_pending(&self, contract: &Address) -> Result<usize> {
+        let stats = self.base.deferred_overlay_stats(
+            0,
+            contract,
+            &self.ancestor_deferred_updates,
+        )?;
+        Ok(stats.contract_pending)
+    }
     fn certificate_index(&self) -> Result<CertificateIndex> {
         self.base.certificate_index()
     }
@@ -2723,6 +3182,25 @@ pub(crate) struct MemoryStateInner {
     pub(crate) custody_notes: BTreeMap<(Address, [u8; 32]), CustodyNoteRecord>,
     /// Host-owned `FIP-115` Mode B spent `CustodyNote` commitments (`v0.8.0`).
     pub(crate) spent_custody_notes: BTreeSet<[u8; 32]>,
+    /// Consensus-committed `FIP-117` monotonic deferred sequence counter (`v0.8.8`).
+    pub(crate) deferred_next_seq: u64,
+    /// Consensus-committed `FIP-117` pending deferred executions keyed by `(target_slot, seq)` (`v0.8.8`).
+    pub(crate) deferred_executions: BTreeMap<(u64, u64), Arc<DeferredExecution>>,
+    /// Incremental CoW `SparseMerkleTrie` committing `(deferred_leaf_key(slot, seq) -> entry_commitment())`
+    /// in O(log N) per mutation and O(1) root lookup on untouched blocks (`HIGH-02`).
+    pub(crate) deferred_trie: SparseMerkleTrie,
+    /// O(1) secondary index `defer_id -> (target_slot, seq)` (`MEDIUM-02`).
+    pub(crate) deferred_by_id: HashMap<[u8; 32], (u64, u64)>,
+    /// O(1) secondary index `seq -> target_slot` enforcing global `seq` uniqueness (`HIGH-04`).
+    pub(crate) deferred_by_seq: HashMap<u64, u64>,
+    /// O(1) / O(limit) secondary index `effective_contract -> keys` (`MEDIUM-02`).
+    pub(crate) deferred_by_contract: HashMap<Address, BTreeSet<(u64, u64)>>,
+    /// O(1) secondary index `target_slot -> (count, total_gas)` (`HIGH-04`, `MEDIUM-02`).
+    pub(crate) deferred_by_slot: BTreeMap<u64, (usize, u64)>,
+    /// Exact cached count of pending deferred executions (allows O(1) root computation without cloning maps!).
+    pub(crate) deferred_count_cached: usize,
+    /// Exact cached sum of `prepaid_fort` across pending deferred executions.
+    pub(crate) deferred_escrow_cached: u128,
     /// Deterministic note-tree capacity per epoch (`DEFAULT_NOTE_TREE_EPOCH_CAPACITY = 2^20`, `[A07]`).
     pub(crate) note_tree_epoch_capacity: u64,
     pub(crate) known_note_roots: BTreeSet<[u8; 32]>,
@@ -2791,6 +3269,15 @@ impl Default for MemoryStateInner {
             custody_buckets: BTreeMap::new(),
             custody_notes: BTreeMap::new(),
             spent_custody_notes: BTreeSet::new(),
+            deferred_next_seq: 0,
+            deferred_executions: BTreeMap::new(),
+            deferred_trie: SparseMerkleTrie::default(),
+            deferred_by_id: HashMap::new(),
+            deferred_by_seq: HashMap::new(),
+            deferred_by_contract: HashMap::new(),
+            deferred_by_slot: BTreeMap::new(),
+            deferred_count_cached: 0,
+            deferred_escrow_cached: 0,
             note_tree_epoch_capacity: DEFAULT_NOTE_TREE_EPOCH_CAPACITY,
             known_note_roots: BTreeSet::new(),
             note_root_history: VecDeque::new(),
@@ -2851,6 +3338,296 @@ impl MemoryStateInner {
         Ok(())
     }
 
+    fn reconcile_deferred_escrow_total(&mut self) -> Result<()> {
+        self.supply_ext.deferred_escrow_total = self.deferred_escrow_cached;
+        Ok(())
+    }
+
+    /// Inserts a `DeferredExecution` into `MemoryStateInner`, strictly enforcing ALL commit-time
+    /// FIP-117 invariants (no overwrite, global `seq`/`defer_id` uniqueness, `seq + 1` i64 bounds,
+    /// global/slot/gas/per-contract caps) and updating the incremental O(log N) SMT + secondary indices.
+    pub(crate) fn insert_deferred_indexed(&mut self, entry: DeferredExecution) -> Result<()> {
+        entry.validate()?;
+        let next_s = entry
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("FIP-117: deferred seq overflow"))?;
+        let _ = i64::try_from(next_s)
+            .map_err(|_| anyhow::anyhow!("FIP-117: deferred next_seq exceeds i64"))?;
+        let key = entry.key();
+        ensure!(
+            !self.deferred_executions.contains_key(&key),
+            "FIP-117: cannot overwrite live deferred execution at ({}, {})",
+            key.0,
+            key.1
+        );
+        ensure!(
+            !self.deferred_by_seq.contains_key(&entry.seq),
+            "FIP-117: duplicate seq {} in deferred queue",
+            entry.seq
+        );
+        ensure!(
+            !self.deferred_by_id.contains_key(&entry.defer_id),
+            "FIP-117: duplicate defer_id 0x{} in deferred queue",
+            hex::encode(entry.defer_id)
+        );
+        ensure!(
+            self.deferred_count_cached < MAX_TOTAL_PENDING_DEFERRED,
+            "FIP-117: pending deferred count exceeds MAX_TOTAL_PENDING_DEFERRED ({MAX_TOTAL_PENDING_DEFERRED})"
+        );
+        let (slot_cnt, slot_gas) = self
+            .deferred_by_slot
+            .get(&entry.target_slot)
+            .copied()
+            .unwrap_or((0, 0));
+        let next_slot_cnt = slot_cnt + 1;
+        let next_slot_gas = slot_gas
+            .checked_add(entry.gas_limit)
+            .ok_or_else(|| anyhow::anyhow!("FIP-117: slot gas overflow"))?;
+        ensure!(
+            next_slot_cnt <= MAX_DEFERRED_PER_SLOT && next_slot_gas <= MAX_DEFERRED_GAS_PER_SLOT,
+            "FIP-117: slot {} exceeds reserved capacity",
+            entry.target_slot
+        );
+        let c_cnt = self
+            .deferred_by_contract
+            .get(&entry.effective_contract)
+            .map_or(0, BTreeSet::len);
+        ensure!(
+            c_cnt < MAX_PENDING_DEFERRED_PER_CONTRACT,
+            "FIP-117: contract {} exceeds MAX_PENDING_DEFERRED_PER_CONTRACT",
+            entry.effective_contract
+        );
+        let next_escrow = self
+            .deferred_escrow_cached
+            .checked_add(entry.prepaid_fort)
+            .ok_or_else(|| anyhow::anyhow!("FIP-117: deferred_escrow_total overflow"))?;
+
+        let commitment = entry.entry_commitment();
+        let leaf_k = deferred_leaf_key(entry.target_slot, entry.seq);
+        let arc_entry = Arc::new(entry);
+        self.deferred_trie.insert_hashed(leaf_k, commitment);
+        self.deferred_by_id.insert(arc_entry.defer_id, key);
+        self.deferred_by_seq
+            .insert(arc_entry.seq, arc_entry.target_slot);
+        self.deferred_by_contract
+            .entry(arc_entry.effective_contract)
+            .or_default()
+            .insert(key);
+        self.deferred_by_slot
+            .insert(arc_entry.target_slot, (next_slot_cnt, next_slot_gas));
+        self.deferred_executions.insert(key, arc_entry);
+        self.deferred_count_cached += 1;
+        self.deferred_escrow_cached = next_escrow;
+        self.deferred_next_seq = self.deferred_next_seq.max(next_s);
+        Ok(())
+    }
+
+    /// Snapshot/SQLite load helper enforcing `declared_next_seq <= i64::MAX` and `entry.seq < declared_next_seq`
+    /// without silently bumping `next_seq`.
+    pub(crate) fn insert_deferred_indexed_strict(
+        &mut self,
+        entry: DeferredExecution,
+        declared_next_seq: u64,
+    ) -> Result<()> {
+        let _ = i64::try_from(declared_next_seq).map_err(|_| {
+            anyhow::anyhow!("FIP-117: declared deferred_next_seq ({declared_next_seq}) exceeds i64")
+        })?;
+        ensure!(
+            entry.seq < declared_next_seq,
+            "FIP-117: deferred entry seq {} >= deferred_next_seq {declared_next_seq}",
+            entry.seq
+        );
+        let saved_next = self.deferred_next_seq;
+        self.insert_deferred_indexed(entry)?;
+        self.deferred_next_seq = saved_next;
+        Ok(())
+    }
+
+    /// Read-only pre-validation of ALL `FIP-117` deferred and `FIP-103` sponsor invariants
+    /// BEFORE `apply_batch_incremental_with_base` mutates ANY field of `self` (`NEW-01`, `NEW-02`).
+    fn prevalidate_batch_invariants(&self, batch: &StateWriteBatch) -> Result<()> {
+        // 1. Pre-check sponsor budget sum overflow (`reconcile_unspent_sponsor_budgets`).
+        if !batch.sponsor_updates.is_empty() {
+            let mut total: u128 = 0;
+            for (id, b) in &self.sponsor_budgets {
+                if !batch.sponsor_updates.contains_key(id) {
+                    total = total.checked_add(b.remaining_budget).ok_or_else(|| {
+                        anyhow::anyhow!("MONETARY-008: unspent_sponsor_budgets sum overflow")
+                    })?;
+                }
+            }
+            for b in batch.sponsor_updates.values() {
+                total = total.checked_add(b.remaining_budget).ok_or_else(|| {
+                    anyhow::anyhow!("MONETARY-008: unspent_sponsor_budgets sum overflow")
+                })?;
+            }
+        }
+
+        // 2. Pre-check `deferred_next_seq` i64 bound.
+        if let Some(seq) = batch.deferred_next_seq {
+            let _ = i64::try_from(seq)
+                .map_err(|_| anyhow::anyhow!("FIP-117: deferred_next_seq exceeds i64"))?;
+        }
+        if batch.deferred_updates.is_empty() {
+            return Ok(());
+        }
+
+        // 3. Enforce i64 bounds on ALL deletion & insertion keys (`NEW-02`) and simulate
+        //    deletions-before-insertions completely read-only against `self`.
+        let mut removed_keys: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut removed_ids: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut removed_seqs: BTreeSet<u64> = BTreeSet::new();
+        let mut sim_total_count = self.deferred_count_cached;
+        let mut sim_escrow = self.deferred_escrow_cached;
+        let mut slot_deltas: BTreeMap<u64, (usize, u64)> = BTreeMap::new();
+        let mut contract_counts: BTreeMap<Address, usize> = BTreeMap::new();
+
+        for (k, v) in &batch.deferred_updates {
+            let _ = i64::try_from(k.0)
+                .map_err(|_| anyhow::anyhow!("FIP-117: deferred target_slot ({}) exceeds i64", k.0))?;
+            let _ = i64::try_from(k.1)
+                .map_err(|_| anyhow::anyhow!("FIP-117: deferred seq ({}) exceeds i64", k.1))?;
+            if v.is_none() {
+                if let Some(existing) = self.deferred_executions.get(k) {
+                    removed_keys.insert(*k);
+                    removed_ids.insert(existing.defer_id);
+                    removed_seqs.insert(existing.seq);
+                    sim_total_count = sim_total_count.saturating_sub(1);
+                    sim_escrow = sim_escrow.saturating_sub(existing.prepaid_fort);
+                    let se = slot_deltas.entry(existing.target_slot).or_insert_with(|| {
+                        self.deferred_by_slot
+                            .get(&existing.target_slot)
+                            .copied()
+                            .unwrap_or((0, 0))
+                    });
+                    se.0 = se.0.saturating_sub(1);
+                    se.1 = se.1.saturating_sub(existing.gas_limit);
+                    let ce = contract_counts
+                        .entry(existing.effective_contract)
+                        .or_insert_with(|| {
+                            self.deferred_by_contract
+                                .get(&existing.effective_contract)
+                                .map_or(0, BTreeSet::len)
+                        });
+                    *ce = ce.saturating_sub(1);
+                }
+            }
+        }
+
+        let mut added_keys: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut added_ids: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut added_seqs: BTreeSet<u64> = BTreeSet::new();
+
+        for (k, v) in &batch.deferred_updates {
+            let Some(entry) = v else {
+                continue;
+            };
+            ensure!(
+                *k == entry.key(),
+                "FIP-117: deferred_updates key ({}, {}) != entry ({}, {})",
+                k.0,
+                k.1,
+                entry.target_slot,
+                entry.seq
+            );
+            entry.validate()?;
+            let next_s = entry
+                .seq
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("FIP-117: deferred seq overflow"))?;
+            let _ = i64::try_from(next_s)
+                .map_err(|_| anyhow::anyhow!("FIP-117: deferred next_seq exceeds i64"))?;
+            let key = entry.key();
+            ensure!(
+                (!self.deferred_executions.contains_key(&key) || removed_keys.contains(&key))
+                    && added_keys.insert(key),
+                "FIP-117: cannot overwrite live deferred execution at ({}, {})",
+                key.0,
+                key.1
+            );
+            ensure!(
+                (!self.deferred_by_seq.contains_key(&entry.seq)
+                    || removed_seqs.contains(&entry.seq))
+                    && added_seqs.insert(entry.seq),
+                "FIP-117: duplicate seq {} in deferred queue",
+                entry.seq
+            );
+            ensure!(
+                (!self.deferred_by_id.contains_key(&entry.defer_id)
+                    || removed_ids.contains(&entry.defer_id))
+                    && added_ids.insert(entry.defer_id),
+                "FIP-117: duplicate defer_id 0x{} in deferred queue",
+                hex::encode(entry.defer_id)
+            );
+            ensure!(
+                sim_total_count < MAX_TOTAL_PENDING_DEFERRED,
+                "FIP-117: pending deferred count exceeds MAX_TOTAL_PENDING_DEFERRED ({MAX_TOTAL_PENDING_DEFERRED})"
+            );
+            sim_total_count += 1;
+            let se = slot_deltas.entry(entry.target_slot).or_insert_with(|| {
+                self.deferred_by_slot
+                    .get(&entry.target_slot)
+                    .copied()
+                    .unwrap_or((0, 0))
+            });
+            se.0 += 1;
+            se.1 = se
+                .1
+                .checked_add(entry.gas_limit)
+                .ok_or_else(|| anyhow::anyhow!("FIP-117: slot gas overflow"))?;
+            ensure!(
+                se.0 <= MAX_DEFERRED_PER_SLOT && se.1 <= MAX_DEFERRED_GAS_PER_SLOT,
+                "FIP-117: slot {} exceeds reserved capacity",
+                entry.target_slot
+            );
+            let ce = contract_counts
+                .entry(entry.effective_contract)
+                .or_insert_with(|| {
+                    self.deferred_by_contract
+                        .get(&entry.effective_contract)
+                        .map_or(0, BTreeSet::len)
+                });
+            ensure!(
+                *ce < MAX_PENDING_DEFERRED_PER_CONTRACT,
+                "FIP-117: contract {} exceeds MAX_PENDING_DEFERRED_PER_CONTRACT",
+                entry.effective_contract
+            );
+            *ce += 1;
+            sim_escrow = sim_escrow
+                .checked_add(entry.prepaid_fort)
+                .ok_or_else(|| anyhow::anyhow!("FIP-117: deferred_escrow_total overflow"))?;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn remove_deferred_indexed(&mut self, key: &(u64, u64)) -> Option<Arc<DeferredExecution>> {
+        let removed = self.deferred_executions.remove(key)?;
+        self.deferred_trie
+            .remove_hashed(&deferred_leaf_key(removed.target_slot, removed.seq));
+        self.deferred_by_id.remove(&removed.defer_id);
+        self.deferred_by_seq.remove(&removed.seq);
+        if let Some(set) = self.deferred_by_contract.get_mut(&removed.effective_contract) {
+            set.remove(key);
+            if set.is_empty() {
+                self.deferred_by_contract.remove(&removed.effective_contract);
+            }
+        }
+        if let Some((cnt, gas)) = self.deferred_by_slot.get_mut(&removed.target_slot) {
+            *cnt = cnt.saturating_sub(1);
+            *gas = gas.saturating_sub(removed.gas_limit);
+            if *cnt == 0 {
+                self.deferred_by_slot.remove(&removed.target_slot);
+            }
+        }
+        self.deferred_count_cached = self.deferred_count_cached.saturating_sub(1);
+        self.deferred_escrow_cached = self
+            .deferred_escrow_cached
+            .saturating_sub(removed.prepaid_fort);
+        Some(removed)
+    }
+
     /// Computes canonical `state_root` folding custody, Mode B custody notes, `FIP-103` `sponsor_root`,
     /// and (at `active_protocol_version >= STATE_ROOT_V2_PROTOCOL_VERSION` or when `chain_meta_ext`
     /// is populated) `chain_meta_root` (`STORAGE-002`).
@@ -2876,6 +3653,14 @@ impl MemoryStateInner {
                 &self.sponsor_used_nonces,
                 &self.sponsor_budget_epochs,
                 &self.sponsor_meta,
+            ),
+        );
+        let r = fold_deferred_into_state_root(
+            r,
+            compute_deferred_commitment_from_trie(
+                self.deferred_next_seq,
+                self.deferred_count_cached,
+                self.deferred_trie.root(),
             ),
         );
         let chain_meta_root = if self.meta.active_protocol_version >= STATE_ROOT_V2_PROTOCOL_VERSION
@@ -2962,6 +3747,9 @@ impl MemoryStateInner {
             sponsor_meta,
             chain_meta_ext: self.chain_meta_ext.clone(),
             supply_ext: self.supply_ext.clone(),
+            deferred_next_seq: self.deferred_next_seq,
+            // HIGH-01: Streamed in compact binary `DeferredExecutions` chunks (NEVER inlined in JSON BaseShell!).
+            deferred_executions: Vec::new(),
         }
     }
 
@@ -3044,6 +3832,12 @@ impl MemoryStateInner {
             sponsor_meta,
             chain_meta_ext: self.chain_meta_ext.clone(),
             supply_ext: self.supply_ext.clone(),
+            deferred_next_seq: self.deferred_next_seq,
+            deferred_executions: self
+                .deferred_executions
+                .values()
+                .map(|e| e.as_ref().clone())
+                .collect(),
         }
     }
 
@@ -3166,6 +3960,14 @@ impl MemoryStateInner {
         if !self.supply_ext.is_empty() {
             buf.extend_from_slice(b"fort:snap:supply-ext:v1:");
             buf.extend_from_slice(&self.supply_ext.commitment());
+        }
+        if let Some(dr) = compute_deferred_commitment_from_trie(
+            self.deferred_next_seq,
+            self.deferred_count_cached,
+            self.deferred_trie.root(),
+        ) {
+            buf.extend_from_slice(b"fort:snap:deferred:v1:");
+            buf.extend_from_slice(&dr);
         }
         hasher.update(&buf);
         hasher.finalize().into()
@@ -3537,10 +4339,69 @@ impl MemoryStateInner {
             sim_supply_ext.unspent_sponsor_budgets = sb_tot
                 .values()
                 .fold(0u128, |acc, b| acc.saturating_add(b.remaining_budget));
+        } else {
+            sim_supply_ext.unspent_sponsor_budgets = 0;
+        }
+        let has_deferred = self.deferred_next_seq > 0
+            || self.deferred_count_cached > 0
+            || ancestors
+                .iter()
+                .any(|(b, _)| b.deferred_next_seq.is_some() || !b.deferred_updates.is_empty())
+            || batch.deferred_next_seq.is_some()
+            || !batch.deferred_updates.is_empty();
+        let mut sim_deferred_root: Option<[u8; 32]> = None;
+        if has_deferred {
+            let mut sim_next_seq = self.deferred_next_seq;
+            let mut sim_trie = self.deferred_trie.clone();
+            let mut sim_count = self.deferred_count_cached;
+            let mut sim_escrow = self.deferred_escrow_cached;
+            let mut overlay_entries: BTreeMap<(u64, u64), Option<DeferredExecution>> =
+                BTreeMap::new();
+            for b in ancestors.iter().map(|(b, _)| *b).chain(std::iter::once(batch)) {
+                if let Some(s) = b.deferred_next_seq {
+                    sim_next_seq = sim_next_seq.max(s);
+                }
+                for (k, v) in &b.deferred_updates {
+                    let prev_prepaid: Option<u128> = match overlay_entries.get(k) {
+                        Some(Some(prev)) => Some(prev.prepaid_fort),
+                        Some(None) => None,
+                        None => self.deferred_executions.get(k).map(|e| e.prepaid_fort),
+                    };
+                    if let Some(old_p) = prev_prepaid {
+                        sim_count = sim_count.saturating_sub(1);
+                        sim_escrow = sim_escrow.saturating_sub(old_p);
+                    }
+                    match v {
+                        Some(entry) => {
+                            sim_next_seq = sim_next_seq.max(entry.seq.saturating_add(1));
+                            sim_count = sim_count.saturating_add(1);
+                            sim_escrow = sim_escrow.saturating_add(entry.prepaid_fort);
+                            sim_trie.insert_hashed(
+                                deferred_leaf_key(entry.target_slot, entry.seq),
+                                entry.entry_commitment(),
+                            );
+                            overlay_entries.insert(*k, Some(entry.clone()));
+                        }
+                        None => {
+                            sim_trie.remove_hashed(&deferred_leaf_key(k.0, k.1));
+                            overlay_entries.insert(*k, None);
+                        }
+                    }
+                }
+            }
+            sim_supply_ext.deferred_escrow_total = sim_escrow;
+            sim_deferred_root =
+                compute_deferred_commitment_from_trie(sim_next_seq, sim_count, sim_trie.root());
+        } else {
+            sim_supply_ext.deferred_escrow_total = 0;
         }
         if !sim_supply_ext.is_empty() {
             buf.extend_from_slice(b"fort:snap:supply-ext:v1:");
             buf.extend_from_slice(&sim_supply_ext.commitment());
+        }
+        if let Some(dr) = sim_deferred_root {
+            buf.extend_from_slice(b"fort:snap:deferred:v1:");
+            buf.extend_from_slice(&dr);
         }
         hasher.update(&buf);
         hasher.finalize().into()
@@ -3587,6 +4448,9 @@ impl MemoryStateInner {
                 );
             }
         }
+        // `NEW-01` / `NEW-02`: Pre-validate all sponsor & FIP-117 deferred invariants BEFORE
+        // mutating any field of `self` so `MemoryStateProvider::commit_batch` is 100% atomic on error!
+        self.prevalidate_batch_invariants(batch)?;
 
         let mut dirty_accounts: BTreeSet<Address> = BTreeSet::new();
 
@@ -3706,6 +4570,32 @@ impl MemoryStateInner {
         for cm in &batch.spent_custody_notes {
             self.spent_custody_notes.insert(*cm);
         }
+        if let Some(seq) = batch.deferred_next_seq {
+            let _ = i64::try_from(seq)
+                .map_err(|_| anyhow::anyhow!("FIP-117: deferred_next_seq exceeds i64"))?;
+            self.deferred_next_seq = self.deferred_next_seq.max(seq);
+        }
+        // Apply deletions BEFORE insertions so Phase 0 consumptions free slot/global/contract
+        // capacity prior to user-wave insertions in the same block!
+        for (k, v) in &batch.deferred_updates {
+            if v.is_none() {
+                self.remove_deferred_indexed(k);
+            }
+        }
+        for (k, v) in &batch.deferred_updates {
+            if let Some(entry) = v {
+                ensure!(
+                    *k == entry.key(),
+                    "FIP-117: deferred_updates key ({}, {}) != entry ({}, {})",
+                    k.0,
+                    k.1,
+                    entry.target_slot,
+                    entry.seq
+                );
+                self.insert_deferred_indexed(entry.clone())?;
+            }
+        }
+        self.reconcile_deferred_escrow_total()?;
         let mut rollovers: Vec<ArchivedEpochRollover> = Vec::new();
         let mut appended_active_notes: Vec<ShieldedNoteRecord> = Vec::new();
         let note_root = if let Some(base_tree) = base_note_tree {
@@ -4122,6 +5012,21 @@ impl MemoryStateInner {
         }
         next.supply_ext.unspent_sponsor_budgets = computed_unspent;
 
+        next.deferred_next_seq = snapshot.deferred_next_seq;
+        for entry in &snapshot.deferred_executions {
+            next.insert_deferred_indexed_strict(entry.clone(), snapshot.deferred_next_seq)?;
+        }
+        let computed_deferred_escrow = validate_deferred_snapshot_invariants_arc(
+            next.deferred_next_seq,
+            &next.deferred_executions,
+        )?;
+        ensure!(
+            snapshot.supply_ext.deferred_escrow_total == computed_deferred_escrow,
+            "FIP-117: snapshot supply_ext.deferred_escrow_total ({}) != sum(prepaid_fort) ({computed_deferred_escrow})",
+            snapshot.supply_ext.deferred_escrow_total
+        );
+        next.supply_ext.deferred_escrow_total = computed_deferred_escrow;
+
         // Verify and restore any archived historical note-tree epochs carried in snapshots (`v0.6.0`, `[C-H9]`).
         if !snapshot.historical_epochs.is_empty() {
             if snapshot.historical_epochs.len() as u64 != snapshot.meta.note_tree_epoch {
@@ -4263,6 +5168,8 @@ impl MemoryStateInner {
                 || !snapshot.custody_buckets.is_empty()
                 || !snapshot.custody_notes.is_empty()
                 || !snapshot.spent_custody_notes.is_empty()
+                || snapshot.deferred_next_seq > 0
+                || !snapshot.deferred_executions.is_empty()
             {
                 bail!(
                     "snapshot containing V7+/V10+ extension state requires verified expected_manifest_hash"
@@ -4483,6 +5390,7 @@ impl StateProvider for MemoryStateProvider {
         let mut guard = self.inner.write().unwrap();
         guard.supply_ext = ext;
         guard.reconcile_unspent_sponsor_budgets()?;
+        guard.reconcile_deferred_escrow_total()?;
         Ok(())
     }
 
@@ -5247,6 +6155,154 @@ impl StateProvider for MemoryStateProvider {
         Ok(self.inner.read().unwrap().spent_custody_notes.contains(note_cm))
     }
 
+    fn deferred_next_seq(&self) -> Result<u64> {
+        Ok(self.inner.read().unwrap().deferred_next_seq)
+    }
+
+    fn get_deferred_entry(&self, key: &(u64, u64)) -> Result<Option<DeferredExecution>> {
+        Ok(self
+            .inner
+            .read()
+            .unwrap()
+            .deferred_executions
+            .get(key)
+            .map(|e| e.as_ref().clone()))
+    }
+
+    fn get_deferred_by_id(&self, defer_id: &[u8; 32]) -> Result<Option<DeferredExecution>> {
+        let guard = self.inner.read().unwrap();
+        Ok(guard
+            .deferred_by_id
+            .get(defer_id)
+            .and_then(|k| guard.deferred_executions.get(k))
+            .map(|e| e.as_ref().clone()))
+    }
+
+    fn list_due_deferred(
+        &self,
+        due_slot: u64,
+        max_count: usize,
+        max_gas: u64,
+    ) -> Result<Vec<DeferredExecution>> {
+        let guard = self.inner.read().unwrap();
+        let mut out = Vec::new();
+        let mut gas_used = 0u64;
+        for entry in guard
+            .deferred_executions
+            .range(..=(due_slot, u64::MAX))
+            .map(|(_, e)| e)
+        {
+            if out.len() >= max_count || gas_used.saturating_add(entry.gas_limit) > max_gas {
+                break;
+            }
+            gas_used = gas_used.saturating_add(entry.gas_limit);
+            out.push(entry.as_ref().clone());
+        }
+        Ok(out)
+    }
+
+    fn list_pending_deferred(
+        &self,
+        contract: Option<&Address>,
+        limit: usize,
+    ) -> Result<Vec<DeferredExecution>> {
+        let guard = self.inner.read().unwrap();
+        let cap = limit.min(MAX_QUERY_LIMIT);
+        if let Some(c) = contract {
+            let Some(keys) = guard.deferred_by_contract.get(c) else {
+                return Ok(Vec::new());
+            };
+            Ok(keys
+                .iter()
+                .take(cap)
+                .filter_map(|k| guard.deferred_executions.get(k))
+                .map(|e| e.as_ref().clone())
+                .collect())
+        } else {
+            Ok(guard
+                .deferred_executions
+                .values()
+                .take(cap)
+                .map(|e| e.as_ref().clone())
+                .collect())
+        }
+    }
+
+    fn deferred_slot_stats(&self, target_slot: u64) -> Result<(usize, u64)> {
+        Ok(self
+            .inner
+            .read()
+            .unwrap()
+            .deferred_by_slot
+            .get(&target_slot)
+            .copied()
+            .unwrap_or((0, 0)))
+    }
+
+    fn deferred_total_pending(&self) -> Result<usize> {
+        Ok(self.inner.read().unwrap().deferred_count_cached)
+    }
+
+    fn deferred_contract_pending(&self, contract: &Address) -> Result<usize> {
+        Ok(self
+            .inner
+            .read()
+            .unwrap()
+            .deferred_by_contract
+            .get(contract)
+            .map_or(0, BTreeSet::len))
+    }
+
+    fn deferred_overlay_stats(
+        &self,
+        target_slot: u64,
+        contract: &Address,
+        overlay_updates: &BTreeMap<(u64, u64), Option<DeferredExecution>>,
+    ) -> Result<DeferredOverlayStats> {
+        let guard = self.inner.read().unwrap();
+        let mut next_seq = guard.deferred_next_seq;
+        let (mut slot_count, mut slot_gas) = guard
+            .deferred_by_slot
+            .get(&target_slot)
+            .copied()
+            .unwrap_or((0, 0));
+        let mut total_pending = guard.deferred_count_cached;
+        let mut contract_pending = guard
+            .deferred_by_contract
+            .get(contract)
+            .map_or(0, BTreeSet::len);
+        for (key, opt) in overlay_updates {
+            if let Some(old) = guard.deferred_executions.get(key) {
+                total_pending = total_pending.saturating_sub(1);
+                if old.target_slot == target_slot {
+                    slot_count = slot_count.saturating_sub(1);
+                    slot_gas = slot_gas.saturating_sub(old.gas_limit);
+                }
+                if &old.effective_contract == contract {
+                    contract_pending = contract_pending.saturating_sub(1);
+                }
+            }
+            if let Some(new_e) = opt {
+                next_seq = next_seq.max(new_e.seq.saturating_add(1));
+                total_pending = total_pending.saturating_add(1);
+                if new_e.target_slot == target_slot {
+                    slot_count = slot_count.saturating_add(1);
+                    slot_gas = slot_gas.saturating_add(new_e.gas_limit);
+                }
+                if &new_e.effective_contract == contract {
+                    contract_pending = contract_pending.saturating_add(1);
+                }
+            }
+        }
+        Ok(DeferredOverlayStats {
+            next_seq,
+            slot_count,
+            slot_gas,
+            total_pending,
+            contract_pending,
+        })
+    }
+
     fn prove_account_smt(&self, addr: &Address) -> Result<Option<Vec<(bool, [u8; 32])>>> {
         let guard = self.inner.read().unwrap();
         if !guard.accounts.contains_key(addr) {
@@ -5349,6 +6405,35 @@ impl StateProvider for MemoryStateProvider {
             custody_buckets: guard.custody_buckets.clone(),
             custody_notes: guard.custody_notes.clone(),
             spent_custody_notes: guard.spent_custody_notes.clone(),
+            deferred_next_seq: guard.deferred_next_seq,
+            deferred_executions: if batch.deferred_updates.is_empty() {
+                BTreeMap::new()
+            } else {
+                guard.deferred_executions.clone()
+            },
+            deferred_trie: guard.deferred_trie.clone(),
+            deferred_by_id: if batch.deferred_updates.is_empty() {
+                HashMap::new()
+            } else {
+                guard.deferred_by_id.clone()
+            },
+            deferred_by_seq: if batch.deferred_updates.is_empty() {
+                HashMap::new()
+            } else {
+                guard.deferred_by_seq.clone()
+            },
+            deferred_by_contract: if batch.deferred_updates.is_empty() {
+                HashMap::new()
+            } else {
+                guard.deferred_by_contract.clone()
+            },
+            deferred_by_slot: if batch.deferred_updates.is_empty() {
+                BTreeMap::new()
+            } else {
+                guard.deferred_by_slot.clone()
+            },
+            deferred_count_cached: guard.deferred_count_cached,
+            deferred_escrow_cached: guard.deferred_escrow_cached,
             note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
             known_note_roots: guard.known_note_roots.clone(),
             note_root_history: guard.note_root_history.clone(),
@@ -5395,6 +6480,7 @@ impl StateProvider for MemoryStateProvider {
         let base_nf_root = guard.nullifier_trie.root();
         let base_note_root = guard.note_tree.root();
         let base_note_len = guard.note_tree.len();
+        let defer_mutated = !batch.deferred_updates.is_empty();
         let mut cloned = MemoryStateInner {
             accounts: guard.accounts.clone(),
             storage: BTreeMap::new(),
@@ -5422,6 +6508,35 @@ impl StateProvider for MemoryStateProvider {
             custody_buckets: guard.custody_buckets.clone(),
             custody_notes: guard.custody_notes.clone(),
             spent_custody_notes: guard.spent_custody_notes.clone(),
+            deferred_next_seq: guard.deferred_next_seq,
+            deferred_executions: if defer_mutated {
+                guard.deferred_executions.clone()
+            } else {
+                BTreeMap::new()
+            },
+            deferred_trie: guard.deferred_trie.clone(),
+            deferred_by_id: if defer_mutated {
+                guard.deferred_by_id.clone()
+            } else {
+                HashMap::new()
+            },
+            deferred_by_seq: if defer_mutated {
+                guard.deferred_by_seq.clone()
+            } else {
+                HashMap::new()
+            },
+            deferred_by_contract: if defer_mutated {
+                guard.deferred_by_contract.clone()
+            } else {
+                HashMap::new()
+            },
+            deferred_by_slot: if defer_mutated {
+                guard.deferred_by_slot.clone()
+            } else {
+                BTreeMap::new()
+            },
+            deferred_count_cached: guard.deferred_count_cached,
+            deferred_escrow_cached: guard.deferred_escrow_cached,
             note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
             known_note_roots: guard.known_note_roots.clone(),
             note_root_history: guard.note_root_history.clone(),
@@ -5499,6 +6614,8 @@ impl StateProvider for MemoryStateProvider {
             && ((guard.note_tree.len() as u64).saturating_add(total_new_notes) > cap
                 || (guard.note_tree.len() as u64) >= cap);
 
+        let defer_mutated = active.iter().any(|(b, _)| !b.deferred_updates.is_empty())
+            || !batch.deferred_updates.is_empty();
         let mut cloned = MemoryStateInner {
             accounts: guard.accounts.clone(),
             storage: BTreeMap::new(),
@@ -5526,6 +6643,35 @@ impl StateProvider for MemoryStateProvider {
             custody_buckets: guard.custody_buckets.clone(),
             custody_notes: guard.custody_notes.clone(),
             spent_custody_notes: guard.spent_custody_notes.clone(),
+            deferred_next_seq: guard.deferred_next_seq,
+            deferred_executions: if defer_mutated {
+                guard.deferred_executions.clone()
+            } else {
+                BTreeMap::new()
+            },
+            deferred_trie: guard.deferred_trie.clone(),
+            deferred_by_id: if defer_mutated {
+                guard.deferred_by_id.clone()
+            } else {
+                HashMap::new()
+            },
+            deferred_by_seq: if defer_mutated {
+                guard.deferred_by_seq.clone()
+            } else {
+                HashMap::new()
+            },
+            deferred_by_contract: if defer_mutated {
+                guard.deferred_by_contract.clone()
+            } else {
+                HashMap::new()
+            },
+            deferred_by_slot: if defer_mutated {
+                guard.deferred_by_slot.clone()
+            } else {
+                BTreeMap::new()
+            },
+            deferred_count_cached: guard.deferred_count_cached,
+            deferred_escrow_cached: guard.deferred_escrow_cached,
             note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
             known_note_roots: guard.known_note_roots.clone(),
             note_root_history: guard.note_root_history.clone(),
@@ -7699,6 +8845,18 @@ impl SqliteStateProvider {
             CREATE TABLE IF NOT EXISTS custody_note_spent (
                 note_cm BLOB PRIMARY KEY
             );
+            CREATE TABLE IF NOT EXISTS deferred_executions (
+                target_slot INTEGER NOT NULL,
+                seq INTEGER NOT NULL,
+                defer_id BLOB NOT NULL,
+                contract BLOB NOT NULL,
+                entry_json TEXT NOT NULL,
+                PRIMARY KEY (target_slot, seq)
+            );
+            CREATE TABLE IF NOT EXISTS deferred_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                next_seq INTEGER NOT NULL
+            );
             "#,
         )
         .context("failed to initialize SQLite state tables")?;
@@ -8516,6 +9674,59 @@ impl SqliteStateProvider {
                 &inner.spent_custody_notes,
             )?;
 
+            if let Some(ns_i64) = conn
+                .query_row(
+                    "SELECT next_seq FROM deferred_meta WHERE id = 1",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+            {
+                inner.deferred_next_seq = u64::try_from(ns_i64)
+                    .map_err(|_| anyhow::anyhow!("negative deferred_meta.next_seq in SQLite"))?;
+            }
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT target_slot, seq, defer_id, contract, entry_json FROM deferred_executions ORDER BY target_slot ASC, seq ASC",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (slot_i64, seq_i64, defer_id_blob, contract_blob, ejson) = row?;
+                    let slot = u64::try_from(slot_i64)
+                        .map_err(|_| anyhow::anyhow!("negative target_slot in deferred_executions"))?;
+                    let seq = u64::try_from(seq_i64)
+                        .map_err(|_| anyhow::anyhow!("negative seq in deferred_executions"))?;
+                    let entry: DeferredExecution = serde_json::from_str(&ejson).with_context(|| {
+                        format!("corrupt DeferredExecution JSON in SQLite at ({slot}, {seq})")
+                    })?;
+                    ensure!(
+                        entry.target_slot == slot && entry.seq == seq,
+                        "SQLite deferred_executions PK mismatch at ({slot}, {seq})"
+                    );
+                    ensure!(
+                        defer_id_blob.as_slice() == entry.defer_id.as_slice()
+                            && contract_blob.as_slice() == entry.effective_contract.as_bytes(),
+                        "SQLite deferred_executions denormalized defer_id/contract mismatch at ({slot}, {seq})"
+                    );
+                    // LOW-01: Never silently fabricate `deferred_next_seq` when `deferred_meta` is corrupt/missing.
+                    let expected_next_seq = inner.deferred_next_seq;
+                    inner.insert_deferred_indexed_strict(entry, expected_next_seq)?;
+                }
+            }
+            let loaded_deferred_escrow = validate_deferred_snapshot_invariants_arc(
+                inner.deferred_next_seq,
+                &inner.deferred_executions,
+            )?;
+            inner.supply_ext.deferred_escrow_total = loaded_deferred_escrow;
+
             let mut all_addrs: BTreeSet<Address> = inner.accounts.keys().copied().collect();
             for addr in inner.storage_tries.keys() {
                 all_addrs.insert(*addr);
@@ -9083,16 +10294,21 @@ impl StateProvider for SqliteStateProvider {
     fn commit_supply_ext(&self, mut ext: SupplyStateExt) -> Result<()> {
         let _writer = self.writer_lock.lock().unwrap();
         let _snap_guard = self.snapshot_barrier.write().unwrap();
-        let (chain_meta_ext, unspent) = {
+        let (chain_meta_ext, unspent, deferred_escrow) = {
             let guard = self.cache.inner.read().unwrap();
             let sum = guard
                 .sponsor_budgets
                 .values()
                 .try_fold(0u128, |acc, b| acc.checked_add(b.remaining_budget))
                 .ok_or_else(|| anyhow::anyhow!("unspent_sponsor_budgets sum overflow"))?;
-            (guard.chain_meta_ext.clone(), sum)
+            (
+                guard.chain_meta_ext.clone(),
+                sum,
+                guard.deferred_escrow_cached,
+            )
         };
         ext.unspent_sponsor_budgets = unspent;
+        ext.deferred_escrow_total = deferred_escrow;
         let ext_json = serde_json::to_string(&chain_meta_ext)?;
         let supply_json = serde_json::to_string(&ext)?;
         {
@@ -9920,6 +11136,57 @@ impl StateProvider for SqliteStateProvider {
 
     fn has_spent_custody_note(&self, note_cm: &[u8; 32]) -> Result<bool> {
         self.cache.has_spent_custody_note(note_cm)
+    }
+
+    fn deferred_next_seq(&self) -> Result<u64> {
+        self.cache.deferred_next_seq()
+    }
+
+    fn get_deferred_entry(&self, key: &(u64, u64)) -> Result<Option<DeferredExecution>> {
+        self.cache.get_deferred_entry(key)
+    }
+
+    fn get_deferred_by_id(&self, defer_id: &[u8; 32]) -> Result<Option<DeferredExecution>> {
+        self.cache.get_deferred_by_id(defer_id)
+    }
+
+    fn list_due_deferred(
+        &self,
+        due_slot: u64,
+        max_count: usize,
+        max_gas: u64,
+    ) -> Result<Vec<DeferredExecution>> {
+        self.cache.list_due_deferred(due_slot, max_count, max_gas)
+    }
+
+    fn list_pending_deferred(
+        &self,
+        contract: Option<&Address>,
+        limit: usize,
+    ) -> Result<Vec<DeferredExecution>> {
+        self.cache.list_pending_deferred(contract, limit)
+    }
+
+    fn deferred_slot_stats(&self, target_slot: u64) -> Result<(usize, u64)> {
+        self.cache.deferred_slot_stats(target_slot)
+    }
+
+    fn deferred_total_pending(&self) -> Result<usize> {
+        self.cache.deferred_total_pending()
+    }
+
+    fn deferred_contract_pending(&self, contract: &Address) -> Result<usize> {
+        self.cache.deferred_contract_pending(contract)
+    }
+
+    fn deferred_overlay_stats(
+        &self,
+        target_slot: u64,
+        contract: &Address,
+        overlay_updates: &BTreeMap<(u64, u64), Option<DeferredExecution>>,
+    ) -> Result<DeferredOverlayStats> {
+        self.cache
+            .deferred_overlay_stats(target_slot, contract, overlay_updates)
     }
 
     fn set_note_tree_epoch_capacity(&self, capacity: u64) {
@@ -10937,6 +12204,35 @@ impl StateProvider for SqliteStateProvider {
                 custody_buckets: guard.custody_buckets.clone(),
                 custody_notes: guard.custody_notes.clone(),
                 spent_custody_notes: guard.spent_custody_notes.clone(),
+                deferred_next_seq: guard.deferred_next_seq,
+                deferred_executions: if batch.deferred_updates.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    guard.deferred_executions.clone()
+                },
+                deferred_trie: guard.deferred_trie.clone(),
+                deferred_by_id: if batch.deferred_updates.is_empty() {
+                    HashMap::new()
+                } else {
+                    guard.deferred_by_id.clone()
+                },
+                deferred_by_seq: if batch.deferred_updates.is_empty() {
+                    HashMap::new()
+                } else {
+                    guard.deferred_by_seq.clone()
+                },
+                deferred_by_contract: if batch.deferred_updates.is_empty() {
+                    HashMap::new()
+                } else {
+                    guard.deferred_by_contract.clone()
+                },
+                deferred_by_slot: if batch.deferred_updates.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    guard.deferred_by_slot.clone()
+                },
+                deferred_count_cached: guard.deferred_count_cached,
+                deferred_escrow_cached: guard.deferred_escrow_cached,
                 note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
                 known_note_roots: guard.known_note_roots.clone(),
                 note_root_history: guard.note_root_history.clone(),
@@ -11329,6 +12625,8 @@ impl StateProvider for SqliteStateProvider {
         if batch.chain_meta_ext.is_some()
             || batch.supply_ext.is_some()
             || !batch.sponsor_updates.is_empty()
+            || !batch.deferred_updates.is_empty()
+            || batch.deferred_next_seq.is_some()
         {
             let ext_json = serde_json::to_string(&staged.chain_meta_ext)?;
             let supply_json = serde_json::to_string(&staged.supply_ext)?;
@@ -11420,6 +12718,37 @@ impl StateProvider for SqliteStateProvider {
             )?;
             for cm in &batch.spent_custody_notes {
                 stmt.execute(params![cm.as_slice()])?;
+            }
+        }
+        if !batch.deferred_updates.is_empty() || batch.deferred_next_seq.is_some() {
+            tx.execute(
+                "INSERT OR REPLACE INTO deferred_meta (id, next_seq) VALUES (1, ?1)",
+                params![i64::try_from(staged.deferred_next_seq)?],
+            )?;
+            let mut ins = tx.prepare_cached(
+                "INSERT OR REPLACE INTO deferred_executions (target_slot, seq, defer_id, contract, entry_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            let mut del = tx.prepare_cached(
+                "DELETE FROM deferred_executions WHERE target_slot = ?1 AND seq = ?2",
+            )?;
+            for (&(slot, seq), opt) in &batch.deferred_updates {
+                let slot_i64 = i64::try_from(slot)?;
+                let seq_i64 = i64::try_from(seq)?;
+                match opt {
+                    Some(entry) => {
+                        let ejson = serde_json::to_string(entry)?;
+                        ins.execute(params![
+                            slot_i64,
+                            seq_i64,
+                            entry.defer_id.as_slice(),
+                            entry.effective_contract.as_bytes().as_slice(),
+                            ejson
+                        ])?;
+                    }
+                    None => {
+                        del.execute(params![slot_i64, seq_i64])?;
+                    }
+                }
             }
         }
         let mut committed_block_hash: Option<(u64, [u8; 32])> = None;
@@ -11600,6 +12929,13 @@ impl StateProvider for SqliteStateProvider {
         staged.local_bft_locks = std::mem::take(&mut guard.local_bft_locks);
         staged.local_bft_locks_by_height = std::mem::take(&mut guard.local_bft_locks_by_height);
         staged.pending_evidence = std::mem::take(&mut guard.pending_evidence);
+        if batch.deferred_updates.is_empty() {
+            staged.deferred_executions = std::mem::take(&mut guard.deferred_executions);
+            staged.deferred_by_id = std::mem::take(&mut guard.deferred_by_id);
+            staged.deferred_by_seq = std::mem::take(&mut guard.deferred_by_seq);
+            staged.deferred_by_contract = std::mem::take(&mut guard.deferred_by_contract);
+            staged.deferred_by_slot = std::mem::take(&mut guard.deferred_by_slot);
+        }
         staged.cached_notes_manifest = guard.cached_notes_manifest.clone();
         *guard = staged;
         Ok(roots)
@@ -11724,7 +13060,7 @@ impl StateProvider for SqliteStateProvider {
             self.verify_and_renew_lease_locked(&conn)?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute_batch(
-                "DELETE FROM accounts; DELETE FROM storage; DELETE FROM account_history; DELETE FROM storage_history; DELETE FROM custody_history; DELETE FROM custody_bucket_history; DELETE FROM code; DELETE FROM nullifiers; DELETE FROM nullifier_smt_pages; DELETE FROM nullifier_smt_meta; DELETE FROM nullifier_smt_gc; DELETE FROM shielded_notes; DELETE FROM note_roots; DELETE FROM chain_meta; DELETE FROM chain_meta_ext; DELETE FROM sponsor_budgets; DELETE FROM sponsor_budget_meta; DELETE FROM sponsor_used_nonces; DELETE FROM sponsor_budget_epochs; DELETE FROM custody_states; DELETE FROM custody_buckets; DELETE FROM custody_notes; DELETE FROM custody_note_spent;",
+                "DELETE FROM accounts; DELETE FROM storage; DELETE FROM account_history; DELETE FROM storage_history; DELETE FROM custody_history; DELETE FROM custody_bucket_history; DELETE FROM code; DELETE FROM nullifiers; DELETE FROM nullifier_smt_pages; DELETE FROM nullifier_smt_meta; DELETE FROM nullifier_smt_gc; DELETE FROM shielded_notes; DELETE FROM note_roots; DELETE FROM chain_meta; DELETE FROM chain_meta_ext; DELETE FROM sponsor_budgets; DELETE FROM sponsor_budget_meta; DELETE FROM sponsor_used_nonces; DELETE FROM sponsor_budget_epochs; DELETE FROM custody_states; DELETE FROM custody_buckets; DELETE FROM custody_notes; DELETE FROM custody_note_spent; DELETE FROM deferred_executions; DELETE FROM deferred_meta;",
             )?;
             let snap_h = next_inner.meta.height;
             let snap_h_i64 = i64::try_from(snap_h)?;
@@ -11952,6 +13288,25 @@ impl StateProvider for SqliteStateProvider {
                 )?;
                 for cm in &next_inner.spent_custody_notes {
                     stmt.execute(params![cm.as_slice()])?;
+                }
+            }
+            if next_inner.deferred_next_seq > 0 || !next_inner.deferred_executions.is_empty() {
+                tx.execute(
+                    "INSERT OR REPLACE INTO deferred_meta (id, next_seq) VALUES (1, ?1)",
+                    params![i64::try_from(next_inner.deferred_next_seq)?],
+                )?;
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO deferred_executions (target_slot, seq, defer_id, contract, entry_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for entry in next_inner.deferred_executions.values() {
+                    let ejson = serde_json::to_string(entry.as_ref())?;
+                    stmt.execute(params![
+                        i64::try_from(entry.target_slot)?,
+                        i64::try_from(entry.seq)?,
+                        entry.defer_id.as_slice(),
+                        entry.effective_contract.as_bytes().as_slice(),
+                        ejson
+                    ])?;
                 }
             }
             // [C-H9] Replace historical epoch tables atomically when the snapshot carries verified

@@ -2,6 +2,7 @@
 //! nullifier set, and pluggable `StateProvider` backends (`MemoryStateProvider`, `SqliteStateProvider`).
 
 pub mod custody;
+pub mod deferred;
 pub mod overlay;
 pub mod provider;
 pub mod snapshot_stream;
@@ -22,15 +23,29 @@ pub use custody::{
     MAX_EXTENSION_WINDOW, MAX_REBALANCE_OPS, MAX_SEALED_AEAD_BYTES, MIN_BUCKET_AMOUNT,
     ML_KEM_768_CT_BYTES,
 };
+pub use deferred::{
+    block_timestamp_to_due_slot, compute_deferred_commitment,
+    compute_deferred_commitment_from_trie, deferred_leaf_key, deferred_prepaid_fort_for_gas,
+    derive_defer_id, fold_deferred_into_state_root, timestamp_to_target_slot,
+    validate_deferred_snapshot_invariants, validate_deferred_snapshot_invariants_arc,
+    DeferredEventLog, DeferredExecution, DeferredExecutionReceipt, ScheduleDeferredError,
+    DEFAULT_DEFERRED_GAS_LIMIT, DEFERRED_FEE_PER_FUEL, DEFERRED_SCHEDULE_OVERHEAD_FUEL,
+    DEFERRED_SLOT_INTERVAL_MS, FUEL_DEFERRED_ENTER_OPCODE, FUEL_DEFERRED_IN_CONTEXT,
+    MAX_DEFERRED_GAS_LIMIT, MAX_DEFERRED_GAS_PER_BLOCK, MAX_DEFERRED_GAS_PER_SLOT,
+    MAX_DEFERRED_HORIZON_SLOTS, MAX_DEFERRED_INLINE_DEPTH, MAX_DEFERRED_PARAMS_BYTES,
+    MAX_DEFERRED_PER_BLOCK, MAX_DEFERRED_PER_SLOT, MAX_PENDING_DEFERRED_PER_CONTRACT,
+    MAX_TOTAL_PENDING_DEFERRED, MIN_DEFERRED_GAS_LIMIT,
+};
 pub use overlay::{
     AccessScope, BlockOverlay, FrameCustodySavepoint, StateSnapshot, TxOverlay, TxOverlayCommit,
 };
 pub use provider::{
     compute_sponsor_commitment, credit_custody_reclaim_in_batch,
+    credit_deferred_unused_custody_in_batch,
     extract_header_json_from_block_storage, extract_parent_hash_from_block_storage,
     fold_chain_meta_into_state_root, fold_sponsor_into_state_root,
-    validate_bft_lock_for_height_transition, ArchivedEpochSnapshot, BftLockState, ChainMeta,
-    ChainMetaExt, ChainedStateOverlay, FeeSponsorBudget, FullStateSnapshot, HistoricalStateView,
+    ArchivedEpochSnapshot, BftLockState, ChainMeta, ChainMetaExt, ChainedStateOverlay,
+    DeferredOverlayStats, FeeSponsorBudget, FullStateSnapshot, HistoricalStateView,
     MemoryStateProvider, PendingEvidenceRecord, PersistedCommitteeSeat, PersistedCommitteeSnapshot,
     SponsorBudget, SponsorBudgetMeta, SqliteStateProvider, StateFuelSchedule, StateProvider,
     StateRoots, StateWriteBatch, SupplyState, SupplyStateExt, DEFAULT_NOTE_TREE_EPOCH_CAPACITY,

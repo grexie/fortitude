@@ -526,7 +526,9 @@ fn rest_route_permit_cost(method: &Method, path: &str) -> usize {
             || path == "/storage/sectors"
             || path == "/archive/segments"
             || path == "/prover/status"
-            || path == "/committee")
+            || path == "/committee"
+            || path == "/deferred"
+            || path.starts_with("/deferred/"))
     {
         4
     } else if *method == Method::POST && (path == "/call" || path == "/tx" || path == "/system-tx") {
@@ -954,6 +956,9 @@ fn parse_address_flexible(s: &str) -> Result<Address, String> {
 
 fn parse_hash32(s: &str) -> Result<[u8; 32], String> {
     let hex_s = s.trim().trim_start_matches("0x");
+    if hex_s.len() != 64 {
+        return Err("hash must be exactly 32 bytes (64 hex chars)".into());
+    }
     let bytes = hex::decode(hex_s).map_err(|_| "invalid hex hash".to_string())?;
     <[u8; 32]>::try_from(bytes).map_err(|_| "hash must be exactly 32 bytes (64 hex chars)".into())
 }
@@ -2580,8 +2585,11 @@ fn build_supply_value(node: &FortNode) -> Value {
         "finalized_height": finalized_height,
         "supply_root": root,
         "header_supply_root": header_supply_root,
-        "invariants_ok": snap.verify_invariants_for_chain(node.chain_id()).is_ok(),
+        "invariants_ok": snap.verify_invariants_for_chain_with_ext(node.chain_id(), &supply_ext).is_ok(),
         "snapshot": snap.to_json_strings(),
+        "unspent_sponsor_budgets": supply_ext.unspent_sponsor_budgets.to_string(),
+        "testnet_genesis_liquid": supply_ext.testnet_genesis_liquid.to_string(),
+        "deferred_escrow_total": supply_ext.deferred_escrow_total.to_string(),
         "finality_certificate": cert.map(finality_cert_to_rpc_json),
     })
 }
@@ -2613,6 +2621,20 @@ fn build_protocol_params_value(node: &FortNode) -> Value {
             "max_public_blocks": fort_crypto::MAX_L2_PUBLIC_BLOCKS,
             "max_proof_bytes": fort_crypto::MAX_L2_PROOF_BYTES,
             "prover_fee_per_weight": crate::economics::PROVER_FEE_PER_WEIGHT.to_string(),
+        },
+        "fip117": {
+            "enabled": params.enable_deferred_execution(),
+            "slot_interval_ms": fort_state::DEFERRED_SLOT_INTERVAL_MS,
+            "min_gas_limit": fort_state::MIN_DEFERRED_GAS_LIMIT,
+            "default_gas_limit": fort_state::DEFAULT_DEFERRED_GAS_LIMIT,
+            "max_gas_limit": fort_state::MAX_DEFERRED_GAS_LIMIT,
+            "max_per_slot": fort_state::MAX_DEFERRED_PER_SLOT,
+            "max_gas_per_slot": fort_state::MAX_DEFERRED_GAS_PER_SLOT,
+            "max_per_block": fort_state::MAX_DEFERRED_PER_BLOCK,
+            "max_gas_per_block": fort_state::MAX_DEFERRED_GAS_PER_BLOCK,
+            "max_horizon_slots": fort_state::MAX_DEFERRED_HORIZON_SLOTS,
+            "max_total_pending": fort_state::MAX_TOTAL_PENDING_DEFERRED,
+            "max_pending_per_contract": fort_state::MAX_PENDING_DEFERRED_PER_CONTRACT,
         },
         "shielded_verifier": "plonky3-koalabear-poseidon2-v3",
     })
@@ -3179,6 +3201,111 @@ async fn handle_http_route(
             StatusCode::OK,
             crate::economics::preview_with_active(node.chain_id(), active),
         );
+    }
+
+    if method == Method::GET && path == "/deferred" {
+        if ensure_rpc_ready(&node, &policy).is_err() {
+            return rest_quorum_not_ready();
+        }
+        let mut contract_filter: Option<Address> = None;
+        let mut limit: usize = 64;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "contract" && !v.is_empty() {
+                    match parse_address_flexible(v) {
+                        Ok(addr) => contract_filter = Some(addr),
+                        Err(e) => {
+                            return json_response(
+                                StatusCode::BAD_REQUEST,
+                                json!({ "error": format!("invalid contract filter: {e}") }),
+                            );
+                        }
+                    }
+                } else if k == "limit" && !v.is_empty() {
+                    match v.parse::<usize>() {
+                        Ok(n) => limit = n.min(256),
+                        Err(_) => {
+                            return json_response(
+                                StatusCode::BAD_REQUEST,
+                                json!({ "error": format!("invalid limit parameter: {v}") }),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let node_c = node.clone();
+        return match run_blocking_rpc(&policy, move || {
+            let p = node_c.provider();
+            let next_seq = p.deferred_next_seq().map_err(|e| (-32000, e.to_string()))?;
+            let total_pending = p
+                .deferred_total_pending()
+                .map_err(|e| (-32000, e.to_string()))?;
+            let escrow_total = p
+                .total_deferred_escrow()
+                .map_err(|e| (-32000, e.to_string()))?;
+            let entries = p
+                .list_pending_deferred(contract_filter.as_ref(), limit)
+                .map_err(|e| (-32000, e.to_string()))?;
+            Ok(json!({
+                "next_seq": next_seq,
+                "pending_count": total_pending,
+                "escrow_total": escrow_total.to_string(),
+                "entries": entries.into_iter().map(|e| json!({
+                    "defer_id": hex::encode(e.defer_id),
+                    "target_slot": e.target_slot,
+                    "seq": e.seq,
+                    "scheduled_timestamp_ms": e.scheduled_timestamp_ms,
+                    "effective_contract": e.effective_contract.to_bech32m(),
+                    "has_guard": e.guard_opcode.is_some(),
+                    "gas_limit": e.gas_limit,
+                    "prepaid_fort": e.prepaid_fort.to_string(),
+                    "scheduled_height": e.scheduled_height,
+                })).collect::<Vec<_>>(),
+            }))
+        })
+        .await
+        {
+            Ok(v) => json_response(StatusCode::OK, v),
+            Err((_, e)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
+        };
+    }
+
+    if method == Method::GET && path.starts_with("/deferred/") {
+        if ensure_rpc_ready(&node, &policy).is_err() {
+            return rest_quorum_not_ready();
+        }
+        let id_hex = &path["/deferred/".len()..];
+        let Ok(defer_id) = parse_hash32(id_hex) else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid defer_id hex" }));
+        };
+        let node_c = node.clone();
+        return match run_blocking_rpc(&policy, move || {
+            let Some(e) = node_c
+                .provider()
+                .get_deferred_by_id(&defer_id)
+                .map_err(|e| (-32000, e.to_string()))?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(json!({
+                "defer_id": hex::encode(e.defer_id),
+                "target_slot": e.target_slot,
+                "seq": e.seq,
+                "scheduled_timestamp_ms": e.scheduled_timestamp_ms,
+                "effective_contract": e.effective_contract.to_bech32m(),
+                "has_guard": e.guard_opcode.is_some(),
+                "gas_limit": e.gas_limit,
+                "prepaid_fort": e.prepaid_fort.to_string(),
+                "scheduled_height": e.scheduled_height,
+            })))
+        })
+        .await
+        {
+            Ok(Some(v)) => json_response(StatusCode::OK, v),
+            Ok(None) => json_response(StatusCode::NOT_FOUND, json!({ "error": "deferred execution not found" })),
+            Err((_, e)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
+        };
     }
 
     if method == Method::GET && path.starts_with("/sponsor/") {

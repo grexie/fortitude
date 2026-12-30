@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Ultra-slim multi-stage build for Fortitude v0.8.7 ECS Fargate & standalone nodes (BFT validator & public RPC/faucet)
+# Ultra-slim multi-stage build for Fortitude v0.8.8 ECS Fargate & standalone nodes (BFT validator & public RPC/faucet)
 # Pure-Rust HTTPS SigV4 replaces `awscli` completely (zero Python/CLI subprocess bloat).
 # Base images are pinned by immutable multi-arch OCI manifest digest (`[NODE-M08]`, `NETWORK-014`).
 # Compatible with parent build context containing both `fort/` and `solid-wasm/`.
@@ -29,7 +29,7 @@ FROM ${RUNTIME_BASE_IMAGE}
 ARG FORT_GIT_SHA=unknown
 ARG SOLID_WASM_GIT_SHA=unknown
 LABEL org.opencontainers.image.title="Fortitude ECS Fargate Node" \
-      org.opencontainers.image.version="0.8.7" \
+      org.opencontainers.image.version="0.8.8" \
       org.opencontainers.image.revision="${FORT_GIT_SHA}" \
       com.fortitude.solid-wasm.revision="${SOLID_WASM_GIT_SHA}"
 

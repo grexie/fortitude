@@ -28,7 +28,7 @@ pub(crate) fn eip150_child_fuel(remaining: u64, gas_cap: Option<u64>) -> u64 {
 
 /// Truncates a guest-visible revert reason to `1_024` UTF-8 bytes without splitting code points.
 #[inline]
-fn clamp_revert_reason(mut reason: String) -> String {
+pub(crate) fn clamp_revert_reason(mut reason: String) -> String {
     const MAX_REASON: usize = 1_024;
     if reason.len() > MAX_REASON {
         let mut end = MAX_REASON;
@@ -117,6 +117,21 @@ pub struct ContractCallState {
     pub vm_handle: Option<crate::FortVm>,
     /// Storage mode (`None`, `Kv`, or `Slots`) of the active call chain (`[VM-C02]`).
     pub storage_mode: StorageMode,
+    /// `true` iff this frame executes inside the VM's internal `FIP-117` deferred dispatcher
+    /// (Phase 0 consensus slot dispatch or inline `timestamp <= block.timestamp`).
+    pub in_deferred_context: bool,
+    /// `true` throughout an entire Phase 0 deferred execution tree (including child `call-contract`
+    /// and `delegate-call` frames) so any nested future `defer(...)` funds directly from the
+    /// effective contract's `FIP-115` free custody balance rather than a non-existent wallet tx.
+    pub deferred_phase_funding: bool,
+    /// Single-use authorized continuation opcode for the active deferred dispatch frame (`None`
+    /// for all external txs, `call-contract`, `static-call`, `clone-contract`, and post-entry `delegate-call`).
+    pub deferred_authorized_opcode: Option<u32>,
+    /// Flips to `true` once `enter-deferred-opcode` succeeds or once the single-use passthrough
+    /// token is handed off via `delegate-call` (preventing double-entry or sub-delegate replay).
+    pub deferred_opcode_entered: bool,
+    /// Nesting depth of inline `defer(timestamp <= block.timestamp)` dispatches (`<= MAX_DEFERRED_INLINE_DEPTH`).
+    pub deferred_inline_depth: u8,
 }
 
 /// Registers `solid:chain-state/kv@0.1.0`, `solid:crypto-pq/primitives@0.1.0`, and
@@ -1035,6 +1050,14 @@ impl HostExtension for FortHostExtension {
                             child_fuel_used.saturating_add(host_copy_fuel(ret_bytes_len)),
                         )?;
 
+                        let res = match res {
+                            Ok(out) if out.len() > crate::MAX_RETURN_DATA_BYTES => Err(format!(
+                                "cloned init return data {} exceeds limit {}",
+                                out.len(),
+                                crate::MAX_RETURN_DATA_BYTES
+                            )),
+                            other => other,
+                        };
                         match (res, maybe_batch) {
                             (Ok(_), Some(child_batch)) => {
                                 if !child_events.is_empty() {
@@ -1229,6 +1252,14 @@ impl HostExtension for FortHostExtension {
                             child_fuel_used.saturating_add(host_copy_fuel(ret_bytes_len)),
                         )?;
 
+                        let res = match res {
+                            Ok(out) if out.len() > crate::MAX_RETURN_DATA_BYTES => Err(format!(
+                                "cloned init return data {} exceeds limit {}",
+                                out.len(),
+                                crate::MAX_RETURN_DATA_BYTES
+                            )),
+                            other => other,
+                        };
                         match (res, maybe_batch) {
                             (Ok(out), Some(child_batch)) => {
                                 if !child_events.is_empty() {
@@ -1458,7 +1489,14 @@ async fn exec_delegate_call_host(
         (code_hash, code)
     };
 
-    let (overlay_cp, child_overlay) = {
+    let (
+        overlay_cp,
+        child_overlay,
+        child_in_deferred,
+        child_deferred_phase_funding,
+        child_deferred_authorized_opcode,
+        child_deferred_inline_depth,
+    ) = {
         let st = store
             .data_mut()
             .get_extension_mut::<ContractCallState>()
@@ -1468,10 +1506,45 @@ async fn exec_delegate_call_host(
                     "missing ContractCallState",
                 ))
             })?;
+        // FIP-117 Single-Entry Proxy Passthrough Token:
+        // Propagate `deferred_authorized_opcode` into a `delegate-call` ONLY before the
+        // continuation opcode has been entered AND ONLY when `payload[0..4]` matches the
+        // authorized opcode (enabling `FIP-1967` proxy forwarding while unconditionally blocking
+        // post-entry or arbitrary continuation opcode invocation).
+        let payload_sel = if payload.len() >= 4 {
+            Some(u32::from_be_bytes([
+                payload[0], payload[1], payload[2], payload[3],
+            ]))
+        } else {
+            None
+        };
+        let passthrough_opcode = if st.in_deferred_context
+            && !st.deferred_opcode_entered
+            && st.deferred_authorized_opcode.is_some()
+            && st.deferred_authorized_opcode == payload_sel
+        {
+            // Consume single-entry token on parent frame immediately so proxy cannot replay it twice.
+            st.deferred_opcode_entered = true;
+            st.deferred_authorized_opcode
+        } else {
+            None
+        };
+        // FIP-117-06: Confine `in-deferred-context() == true` strictly to the authorized
+        // deferred frame and its single-entry FIP-1967 proxy passthrough chain (matching foundry-fortitude).
+        let child_in_deferred = passthrough_opcode.is_some();
+        let child_phase_funding = st.deferred_phase_funding;
+        let child_inline_depth = st.deferred_inline_depth;
         let cp = st.overlay.checkpoint();
         let dummy = TxOverlay::new(ctx.contract_address, st.overlay.snapshot().clone());
         let owned = std::mem::replace(&mut st.overlay, dummy);
-        (cp, owned)
+        (
+            cp,
+            owned,
+            child_in_deferred,
+            child_phase_funding,
+            passthrough_opcode,
+            child_inline_depth,
+        )
     };
     let journal_cp = store.data().get_extension::<slots::Journal>().cloned();
     let child_journal = journal_cp.clone();
@@ -1490,6 +1563,10 @@ async fn exec_delegate_call_host(
             depth + 1,
             caller_storage_mode,
             is_init_frame,
+            child_in_deferred,
+            child_deferred_phase_funding,
+            child_deferred_authorized_opcode,
+            child_deferred_inline_depth,
         )
         .await
         .map_err(map_nested_vm_err)?;
@@ -1843,7 +1920,7 @@ async fn exec_call_contract_host(
     let dummy_snap = fort_state::StateSnapshot::from_provider(std::sync::Arc::new(
         fort_state::MemoryStateProvider::new(),
     ));
-    let parent_overlay = {
+    let (parent_overlay, parent_deferred_phase_funding, parent_deferred_inline_depth) = {
         let st = store
             .data_mut()
             .get_extension_mut::<ContractCallState>()
@@ -1853,10 +1930,13 @@ async fn exec_call_contract_host(
                     "missing ContractCallState",
                 ))
             })?;
-        std::mem::replace(
+        let phase_funding = st.deferred_phase_funding;
+        let inline_depth = st.deferred_inline_depth;
+        let ov = std::mem::replace(
             &mut st.overlay,
             TxOverlay::new(ctx.contract_address, dummy_snap),
-        )
+        );
+        (ov, phase_funding, inline_depth)
     };
     let journal_cp = store.data().get_extension::<crate::slots::Journal>().cloned();
     let parent_journal = journal_cp.clone();
@@ -1891,6 +1971,8 @@ async fn exec_call_contract_host(
             forwarded_value,
             None,
             false,
+            parent_deferred_phase_funding,
+            parent_deferred_inline_depth,
         )
         .await
         .map_err(map_nested_vm_err)?;
@@ -2063,7 +2145,7 @@ async fn exec_static_call_host(
     let dummy_snap = fort_state::StateSnapshot::from_provider(std::sync::Arc::new(
         fort_state::MemoryStateProvider::new(),
     ));
-    let parent_overlay = {
+    let (parent_overlay, parent_deferred_phase_funding, parent_deferred_inline_depth) = {
         let st = store
             .data_mut()
             .get_extension_mut::<ContractCallState>()
@@ -2073,10 +2155,13 @@ async fn exec_static_call_host(
                     "missing ContractCallState",
                 ))
             })?;
-        std::mem::replace(
+        let phase_funding = st.deferred_phase_funding;
+        let inline_depth = st.deferred_inline_depth;
+        let ov = std::mem::replace(
             &mut st.overlay,
             TxOverlay::new(ctx.contract_address, dummy_snap),
-        )
+        );
+        (ov, phase_funding, inline_depth)
     };
     let journal_cp = store.data().get_extension::<crate::slots::Journal>().cloned();
     let parent_journal = journal_cp.clone();
@@ -2107,6 +2192,8 @@ async fn exec_static_call_host(
             0,
             None,
             true,
+            parent_deferred_phase_funding,
+            parent_deferred_inline_depth,
         )
         .await
         .map_err(map_nested_vm_err)?;

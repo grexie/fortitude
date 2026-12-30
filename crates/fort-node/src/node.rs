@@ -2068,16 +2068,23 @@ impl FortNode {
         }
         // `STORAGE-002`: Populate `batch.meta`, `batch.chain_meta_ext`, and `batch.supply_ext`
         // STRICTLY BEFORE computing `final_roots` via `preview_batch_roots_staged(batch)`!
+        // Always persist `Some(next_supply_ext)` when FIP-104 supply tracking or deferred/sponsor
+        // mutations are present so draining escrow/budgets back to 0 explicitly zeroes `supply_ext`
+        // across Chained HotStuff overlays and `commit_batch` (`CRITICAL-01`).
         batch.meta = Some(consensus_meta_base);
         batch.chain_meta_ext = if next_meta_ext.is_empty() {
             None
         } else {
             Some(next_meta_ext)
         };
-        batch.supply_ext = if next_supply_ext.is_empty() {
-            None
-        } else {
+        batch.supply_ext = if active_params.enable_fip104_supply_root()
+            || !next_supply_ext.is_empty()
+            || !batch.deferred_updates.is_empty()
+            || !batch.sponsor_updates.is_empty()
+        {
             Some(next_supply_ext)
+        } else {
+            None
         };
 
         let final_roots = base_provider.preview_batch_roots_staged(batch)?;
@@ -3630,11 +3637,13 @@ impl FortNode {
 
         fm_snapshot.update_after_block(&exec_out.gas_by_target);
         let prev_meta = self.provider.get_chain_meta().unwrap_or_default();
-        let mut next_supply_ext = self.provider.get_supply_ext().unwrap_or_default();
-        next_supply_ext.unspent_sponsor_budgets = next_supply_ext
-            .unspent_sponsor_budgets
-            .saturating_add(exec_out.total_sponsor_funded)
-            .saturating_sub(exec_out.total_sponsor_debited);
+        let next_supply_ext = Self::compute_next_supply_ext(
+            self.provider.get_supply_ext()?,
+            exec_out.total_sponsor_funded,
+            exec_out.total_sponsor_debited,
+            exec_out.total_deferred_escrowed,
+            exec_out.total_deferred_released,
+        )?;
         let (_, post_fee_supply_state) = self.next_supply_commitment(
             &active_params,
             &prev_meta,
@@ -3839,7 +3848,11 @@ impl FortNode {
             }
         }
         if self.config.max_retained_blocks > 0 {
-            let note_epoch_start = self.provider.active_note_epoch_and_len().ok();
+            let note_epoch_start = Self::compact_block_note_layout(
+                &block,
+                &batch,
+                self.provider.active_note_epoch_and_len().ok(),
+            );
             if let Ok(blk_json) =
                 crate::packed::encode_block_storage_with_note_layout(&block, None, note_epoch_start)
             {
@@ -4214,6 +4227,133 @@ impl FortNode {
 
     pub fn provider(&self) -> &Arc<dyn StateProvider> {
         &self.provider
+    }
+
+    /// Determines whether `FORTBK03:` compact note-stripping is safe for `block` given `batch`
+    /// (`Pass 2 NEW-HIGH-01`). Returns `None` (forcing lossless `FORTBK01:`) whenever Phase 0
+    /// deferred execution or any non-tx subsystem appended/touched notes so user tx note leaf
+    /// offsets can NEVER shift relative to `base_note_epoch_len`!
+    fn compact_block_note_layout(
+        block: &Block,
+        batch: &StateWriteBatch,
+        base_note_epoch_len: Option<(u64, u64)>,
+    ) -> Option<(u64, u64)> {
+        let base = base_note_epoch_len?;
+        if !batch.deferred_updates.is_empty() {
+            return None;
+        }
+        let mut expected_user_tx_notes: usize = 0;
+        for (tx, rcpt) in block.txs.iter().zip(block.receipts.iter()) {
+            if !rcpt.success {
+                return None;
+            }
+            if let TxKind::Shielded(s) = &tx.kind {
+                expected_user_tx_notes =
+                    expected_user_tx_notes.saturating_add(s.encrypted_notes.len());
+            }
+        }
+        if batch.new_notes.len() != expected_user_tx_notes {
+            return None;
+        }
+        Some(base)
+    }
+
+    /// Checked transition for `SupplyStateExt` (`FIP-103` sponsor budgets & `FIP-117` deferred escrow).
+    /// Fails closed on any overflow or underflow instead of silently saturating.
+    fn compute_next_supply_ext(
+        prev: fort_state::SupplyStateExt,
+        sponsor_funded: u128,
+        sponsor_debited: u128,
+        deferred_escrowed: u128,
+        deferred_released: u128,
+    ) -> Result<fort_state::SupplyStateExt> {
+        let unspent_sponsor_budgets = prev
+            .unspent_sponsor_budgets
+            .checked_add(sponsor_funded)
+            .ok_or_else(|| anyhow::anyhow!("FIP-103 supply_ext unspent_sponsor_budgets overflow"))?
+            .checked_sub(sponsor_debited)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "FIP-103 supply_ext unspent_sponsor_budgets underflow ({} + {} < {})",
+                    prev.unspent_sponsor_budgets,
+                    sponsor_funded,
+                    sponsor_debited
+                )
+            })?;
+        let deferred_escrow_total = prev
+            .deferred_escrow_total
+            .checked_add(deferred_escrowed)
+            .ok_or_else(|| anyhow::anyhow!("FIP-117 supply_ext deferred_escrow_total overflow"))?
+            .checked_sub(deferred_released)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "FIP-117 supply_ext deferred_escrow_total underflow ({} + {} < {})",
+                    prev.deferred_escrow_total,
+                    deferred_escrowed,
+                    deferred_released
+                )
+            })?;
+        Ok(fort_state::SupplyStateExt {
+            unspent_sponsor_budgets,
+            deferred_escrow_total,
+            ..prev
+        })
+    }
+
+    /// Returns `true` if Protocol V15 (`FIP-117`) is active at `height` and at least one
+    /// consensus-committed deferred execution is due at `timestamp_ms`, taking into account any
+    /// uncommitted Chained HotStuff ancestor batches (`ancestor_layers`) WITHOUT cloning full
+    /// `ChainedStateOverlay` maps on the 40ms BFT tick hot path.
+    pub fn has_due_deferred_at(
+        &self,
+        height: u64,
+        timestamp_ms: u64,
+        ancestor_layers: &[(Arc<StateWriteBatch>, StateRoots)],
+    ) -> bool {
+        if !self
+            .active_protocol_params(height)
+            .enable_deferred_execution()
+        {
+            return false;
+        }
+        let due_slot = fort_state::block_timestamp_to_due_slot(timestamp_ms);
+        if ancestor_layers.is_empty() {
+            return self
+                .provider
+                .list_due_deferred(due_slot, 1, u64::MAX)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+        }
+        let mut overlay_due: std::collections::BTreeMap<(u64, u64), bool> =
+            std::collections::BTreeMap::new();
+        for (batch, _) in ancestor_layers {
+            for (&key, val) in &batch.deferred_updates {
+                if key.0 <= due_slot {
+                    overlay_due.insert(key, val.is_some());
+                }
+            }
+        }
+        if overlay_due.values().any(|&present| present) {
+            return true;
+        }
+        let due_deletions = overlay_due.values().filter(|&&present| !present).count();
+        let fetch_limit = due_deletions.saturating_add(1);
+        let Ok(base_due) = self.provider.list_due_deferred(due_slot, fetch_limit, u64::MAX) else {
+            return false;
+        };
+        base_due
+            .into_iter()
+            .any(|entry| !overlay_due.contains_key(&entry.key()))
+    }
+
+    /// Returns `true` when at least one deferred execution is currently due at wall-clock `now_ms`.
+    pub fn has_due_deferred_now(&self) -> bool {
+        let next_height = self.latest_height() + 1;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        self.has_due_deferred_at(next_height, now_ms, &[])
     }
 
     /// Mints a genesis shielded note privately for `recipient` (local devnet/testnet genesis only —
@@ -5883,11 +6023,13 @@ impl FortNode {
 
         let receipt_hashes: Vec<[u8; 32]> = exec_out.receipts.iter().map(|r| r.digest()).collect();
         let prev_meta = self.provider.get_chain_meta().unwrap_or_default();
-        let mut next_supply_ext = self.provider.get_supply_ext().unwrap_or_default();
-        next_supply_ext.unspent_sponsor_budgets = next_supply_ext
-            .unspent_sponsor_budgets
-            .saturating_add(exec_out.total_sponsor_funded)
-            .saturating_sub(exec_out.total_sponsor_debited);
+        let next_supply_ext = Self::compute_next_supply_ext(
+            self.provider.get_supply_ext()?,
+            exec_out.total_sponsor_funded,
+            exec_out.total_sponsor_debited,
+            exec_out.total_deferred_escrowed,
+            exec_out.total_deferred_released,
+        )?;
         let (_, post_fee_supply_state) = self.next_supply_commitment(
             &active_params,
             &prev_meta,
@@ -6041,7 +6183,11 @@ impl FortNode {
 
         // Single crash-safe atomic commit of ledger + ChainMeta + block + receipts (`[P0-03]`, `STORAGE-002`)!
         if self.config.max_retained_blocks > 0 {
-            let note_epoch_start = self.provider.active_note_epoch_and_len().ok();
+            let note_epoch_start = Self::compact_block_note_layout(
+                &block,
+                &batch,
+                self.provider.active_note_epoch_and_len().ok(),
+            );
             if let Ok(blk_json) =
                 crate::packed::encode_block_storage_with_note_layout(&block, None, note_epoch_start)
             {
@@ -6766,11 +6912,13 @@ impl FortNode {
         // & compute post-block roots off Tokio workers BEFORE header signing (`STORAGE-002`)!
         fm_snapshot.update_after_block(&exec_out.gas_by_target);
         let prev_meta = active_provider.get_chain_meta().unwrap_or_default();
-        let mut next_supply_ext = active_provider.get_supply_ext().unwrap_or_default();
-        next_supply_ext.unspent_sponsor_budgets = next_supply_ext
-            .unspent_sponsor_budgets
-            .saturating_add(exec_out.total_sponsor_funded)
-            .saturating_sub(exec_out.total_sponsor_debited);
+        let next_supply_ext = Self::compute_next_supply_ext(
+            active_provider.get_supply_ext()?,
+            exec_out.total_sponsor_funded,
+            exec_out.total_sponsor_debited,
+            exec_out.total_deferred_escrowed,
+            exec_out.total_deferred_released,
+        )?;
         let (_, post_fee_supply_state) = self.next_supply_commitment(
             &active_params,
             &prev_meta,
@@ -7546,11 +7694,13 @@ impl FortNode {
 
         fm_snapshot.update_after_block(&exec_out.gas_by_target);
         let prev_meta = active_provider.get_chain_meta().unwrap_or_default();
-        let mut next_supply_ext = active_provider.get_supply_ext().unwrap_or_default();
-        next_supply_ext.unspent_sponsor_budgets = next_supply_ext
-            .unspent_sponsor_budgets
-            .saturating_add(exec_out.total_sponsor_funded)
-            .saturating_sub(exec_out.total_sponsor_debited);
+        let next_supply_ext = Self::compute_next_supply_ext(
+            active_provider.get_supply_ext()?,
+            exec_out.total_sponsor_funded,
+            exec_out.total_sponsor_debited,
+            exec_out.total_deferred_escrowed,
+            exec_out.total_deferred_released,
+        )?;
         let (_, post_fee_supply_state) = self.next_supply_commitment(
             &active_params,
             &prev_meta,
@@ -7807,17 +7957,21 @@ impl FortNode {
         owned_batch.finality_cert_record = Some((height, cert_json));
 
         // Capture exact pre-commit `(note_epoch, leaf_offset)` so `FORTBK03:` compact blocks
-        // transparently rehydrate & verify `encrypted_notes` across epoch rollovers (`STORAGE-003`).
-        let pre_commit_note_epoch_len = self
-            .provider
-            .active_note_epoch_and_len()
-            .ok()
-            .or_else(|| {
-                owned_batch
-                    .precomputed_transition
-                    .as_ref()
-                    .map(|pt| (self.provider.note_tree_epoch(), pt.base_note_len as u64))
-            });
+        // transparently rehydrate & verify `encrypted_notes` across epoch rollovers (`STORAGE-003`),
+        // disabling `FORTBK03:` whenever Phase 0 deferred / non-tx notes exist (`NEW-HIGH-01`).
+        let pre_commit_note_epoch_len = Self::compact_block_note_layout(
+            &staged.block,
+            &owned_batch,
+            self.provider
+                .active_note_epoch_and_len()
+                .ok()
+                .or_else(|| {
+                    owned_batch
+                        .precomputed_transition
+                        .as_ref()
+                        .map(|pt| (self.provider.note_tree_epoch(), pt.base_note_len as u64))
+                }),
+        );
 
         // Offload block/receipt serialization AND durable SQLite `commit_batch` onto the blocking
         // thread pool so Tokio async worker threads driving HTTP RPC (`/status`, `/prover/status`,
@@ -8047,7 +8201,7 @@ impl FortNode {
                 tokio::select! {
                     _ = &mut rx => break,
                     _ = ticker.tick() => {
-                        if produce_empty_blocks || node.mempool_len() > 0 {
+                        if produce_empty_blocks || node.mempool_len() > 0 || node.has_due_deferred_now() {
                             if let Err(e) = node.produce_block_now().await {
                                 tracing::warn!("block production error: {e}");
                             }
@@ -8471,11 +8625,13 @@ impl FortNode {
             }
         }
         fm_next.update_after_block(&out.gas_by_target);
-        let mut next_supply_ext = provider.get_supply_ext().unwrap_or_default();
-        next_supply_ext.unspent_sponsor_budgets = next_supply_ext
-            .unspent_sponsor_budgets
-            .saturating_add(out.total_sponsor_funded)
-            .saturating_sub(out.total_sponsor_debited);
+        let next_supply_ext = Self::compute_next_supply_ext(
+            provider.get_supply_ext()?,
+            out.total_sponsor_funded,
+            out.total_sponsor_debited,
+            out.total_deferred_escrowed,
+            out.total_deferred_released,
+        )?;
         let post_fee_supply = if active_params.enable_fip104_supply_root() {
             let prev = prev_meta
                 .supply_snapshot

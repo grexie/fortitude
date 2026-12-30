@@ -164,3 +164,25 @@ Key analogies and intentional differences handled by `forc`:
 4. **`keccak256` vs. `sha3` & FIP-4 Selectors:** `keccak256(...)` computes bit-exact Ethereum `Keccak-256` (`0x01` pad, pure integer-only Wasm, emitted on demand), matching V7 `slots` mapping hashing; `sha3(...)` calls host NIST `SHA3-256` (`0x06` pad). Contract method dispatch ALWAYS uses compact **FIP-4** 4-byte `SHA3-256` selectors (`0x00000000` reserved for creator-only `init`).
 5. **Inline Yul Assembly → Solid IR:** Yul `mload`/`mstore`/`mstore8`/`msize`/`mcopy` target a lazily allocated, bounds-checked 64 KiB big-endian virtual EVM memory arena (with `0x40` initialized to `0x80` and outer `bytes`/`string` locals bridged as `[u256_be(len) || payload]`). `sload`/`sstore` bridge LE 256-bit Yul words to V7 big-endian 32-byte storage slots (`var.slot` and `var.offset` match 1-for-1). In `forc >= 0.8.7`, `tload`/`tstore` call host `solid:chain-state/slots@0.1.0::{tload, tstore}` (EIP-1153 `TxOverlay`-checkpointed transient storage, safe across reentrant calls and rolled back on revert). `call`/`staticcall`/`delegatecall` lower to Fortitude's `call-contract-gas`, `static-call-gas`, and `delegate-call-gas` host primitives with `returndatasize()`/`returndatacopy()` and raw `return(p, n)` passthrough.
 6. **Rejected Shielded-Incompatible Opcodes:** `origin()`, `selfdestruct()`, `create()`, `create2()`, `balance(other)`, `extcode*`, `prevrandao()`, `coinbase()`, `basefee()`, and floating-point literals/types fail fast at compile time with actionable diagnostics pointing to their Fortitude replacements (`caller()`, `cloneContract` / `FORTCLN1`, `FRC-165`, `FIP-115`, `FIP-1967`).
+
+---
+
+## Native Deferred Execution (`FIP-117`, Protocol V15, `forc >= 0.8.8`)
+
+Forlica supports native, consensus-enforced deferred execution directly in language syntax without off-chain keepers or external transaction relayers (see [FIP-117](./FIP-117.md)):
+
+```solidity
+function scheduleNext() internal {
+    defer(block.timestamp + 1 hours, 300000) if (!this.paused) {
+        rebalance();
+        distributeFees();
+        scheduleNext();
+    }
+}
+```
+
+- **Forms:** `defer(timestamp) { ... }`, `defer(timestamp, gasLimit) { ... }`, `defer(timestamp) if (guard) { ... }`, and `defer(timestamp, gasLimit) if (guard) { ... }`.
+- **Execution & Slots:** When `timestamp <= block.timestamp`, executes immediately inline on the active gas meter (`MAX_DEFERRED_INLINE_DEPTH = 4`). Otherwise commits into reserved consensus execution slot `target_slot = ceil(timestamp / 1000)` (`MAX_DEFERRED_PER_SLOT = 32`, `MAX_DEFERRED_GAS_PER_SLOT = 16_000_000`) and executes deterministically in Phase 0 at the start of the first block reaching `target_slot` (with bounded missed-slot catch-up `MAX_DEFERRED_PER_BLOCK = 64` / `MAX_DEFERRED_GAS_PER_BLOCK = 32_000_000`).
+- **By-Value Capture & Effective Scope:** Referenced outer locals are captured **by value** into canonical FIP-4 `parameters` (`<= 4,096` bytes). State variables (`this.<stateVar>`) resolve dynamically against the effective contract scope (the proxy address/storage/custody for `FIP-1967` proxies).
+- **Defer-Context-Only Opcodes:** Generated continuation opcodes are excluded from the public ABI and gated by `solid:chain-ctx/deferred@0.1.0::enter-deferred-opcode(op)` — external calls, `call-contract`, `static-call`, and replay `delegatecall` invocations revert unconditionally with `"unauthorized deferred opcode invocation"`.
+- **Gas & Self-Funding:** Wallet-originated future `defer` deducts `25_000 + gasLimit` upfront from the outer tx fuel meter (reverting `OutOfFuel` on insufficient gas) and escrows `gasLimit * 1_000_000` atomic FORT; unused gas at execution is credited back to the contract's `FIP-115` free custody balance. Nested `defer` scheduled from inside a Phase 0 deferred body self-funds directly from the contract's `FIP-115` free custody.

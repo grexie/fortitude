@@ -43,6 +43,8 @@ pub const FORTSS02_STREAM_VERSION: u32 = 2;
 pub const DEFAULT_STREAM_NOTES_PER_CHUNK: usize = 8_192;
 /// Default 32-byte nullifiers emitted per streaming binary chunk (2 MiB raw).
 pub const DEFAULT_STREAM_NULLIFIERS_PER_CHUNK: usize = 65_536;
+/// Default `FIP-117` deferred executions emitted per streaming binary chunk (~2 MiB max raw).
+pub const DEFAULT_STREAM_DEFERRED_PER_CHUNK: usize = 512;
 /// Hard per-chunk byte limit enforced BEFORE hashing, caching, or decoding (`STORAGE-010`).
 pub const MAX_STREAM_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 /// Hard serialized manifest byte cap enforced before deserialization (`STORAGE-010`).
@@ -54,12 +56,13 @@ const CHUNK_TAG_BASE_SHELL: u8 = 0;
 const CHUNK_TAG_ACTIVE_NOTES: u8 = 1;
 const CHUNK_TAG_NULLIFIERS: u8 = 2;
 const CHUNK_TAG_HISTORICAL_EPOCH_NOTES: u8 = 3;
+const CHUNK_TAG_DEFERRED_EXECUTIONS: u8 = 4;
 
 /// Identifies the semantic payload stored in each content-addressed `FORTSS02` chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SnapshotChunkKind {
     /// Lightweight metadata/accounts/storage/code/custody/sponsor shell with EMPTY `notes`,
-    /// `nullifiers`, and `historical_epochs` (`STORAGE-005`).
+    /// `nullifiers`, `historical_epochs`, and `deferred_executions` (`STORAGE-005`, `FIP-117`).
     BaseShell,
     /// Binary slice of active-epoch shielded notes `[start_index .. start_index + count)`.
     ActiveNotes { start_index: u64, count: u32 },
@@ -71,6 +74,8 @@ pub enum SnapshotChunkKind {
         start_index: u64,
         count: u32,
     },
+    /// Binary slice of `FIP-117` pending deferred executions in ascending `(target_slot, seq)` order.
+    DeferredExecutions { chunk_seq: u32, count: u32 },
 }
 
 /// Content-addressed descriptor committed inside `StreamingSnapshotManifest`.
@@ -163,6 +168,11 @@ impl StreamingSnapshotManifest {
                     buf.extend_from_slice(&start_index.to_le_bytes());
                     buf.extend_from_slice(&count.to_le_bytes());
                 }
+                SnapshotChunkKind::DeferredExecutions { chunk_seq, count } => {
+                    buf.push(CHUNK_TAG_DEFERRED_EXECUTIONS);
+                    buf.extend_from_slice(&chunk_seq.to_le_bytes());
+                    buf.extend_from_slice(&count.to_le_bytes());
+                }
             }
             buf.extend_from_slice(&ch.byte_len.to_le_bytes());
             buf.extend_from_slice(&ch.sha3_256);
@@ -223,6 +233,8 @@ impl StreamingSnapshotManifest {
         let mut active_cursor = 0u64;
         let mut nf_seq = 0u32;
         let mut nf_total = 0u64;
+        let mut def_seq = 0u32;
+        let mut def_total = 0usize;
         let mut hist_cursors: BTreeMap<u64, u64> = BTreeMap::new();
 
         for (idx, desc) in self.chunks.iter().enumerate() {
@@ -277,6 +289,23 @@ impl StreamingSnapshotManifest {
                     *cur = cur
                         .checked_add(u64::from(count))
                         .ok_or_else(|| anyhow::anyhow!("HistoricalEpochNotes count overflow"))?;
+                }
+                SnapshotChunkKind::DeferredExecutions { chunk_seq, count } => {
+                    ensure!(count > 0, "empty DeferredExecutions chunk at index {idx}");
+                    ensure!(
+                        chunk_seq == def_seq,
+                        "non-sequential DeferredExecutions chunk_seq at {idx}: expected {def_seq}, got {chunk_seq}"
+                    );
+                    def_seq = def_seq
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("DeferredExecutions chunk_seq overflow"))?;
+                    def_total = def_total
+                        .checked_add(count as usize)
+                        .ok_or_else(|| anyhow::anyhow!("DeferredExecutions count overflow"))?;
+                    ensure!(
+                        def_total <= crate::MAX_TOTAL_PENDING_DEFERRED,
+                        "DeferredExecutions total {def_total} exceeds MAX_TOTAL_PENDING_DEFERRED"
+                    );
                 }
             }
         }
@@ -502,13 +531,15 @@ impl VerifiedSnapshotChunkCache {
     }
 }
 
-/// Encodes the lightweight `BaseShell` chunk (NEVER containing `notes`, `nullifiers`, or `historical_epochs`).
+/// Encodes the lightweight `BaseShell` chunk (NEVER containing `notes`, `nullifiers`,
+/// `historical_epochs`, or `deferred_executions`).
 pub fn encode_base_shell_chunk(shell: &FullStateSnapshot) -> Result<Vec<u8>> {
     ensure!(
         shell.notes.is_empty()
             && shell.nullifiers.is_empty()
-            && shell.historical_epochs.is_empty(),
-        "STORAGE-005: BaseShell chunk must NOT inline notes, nullifiers, or historical_epochs"
+            && shell.historical_epochs.is_empty()
+            && shell.deferred_executions.is_empty(),
+        "STORAGE-005: BaseShell chunk must NOT inline notes, nullifiers, historical_epochs, or deferred_executions"
     );
     let json = serde_json::to_vec(shell)?;
     let mut out = Vec::with_capacity(FORTSS02_STREAM_MAGIC.len() + 1 + json.len());
@@ -524,7 +555,7 @@ pub fn encode_base_shell_chunk(shell: &FullStateSnapshot) -> Result<Vec<u8>> {
 }
 
 /// Decodes a verified `BaseShell` chunk, rejecting any chunk that attempts to inline
-/// `notes`, `nullifiers`, or `historical_epochs` into JSON (`STORAGE-005`).
+/// `notes`, `nullifiers`, `historical_epochs`, or `deferred_executions` into JSON (`STORAGE-005`, `FIP-117`).
 pub fn decode_base_shell_chunk(bytes: &[u8]) -> Result<FullStateSnapshot> {
     ensure!(
         bytes.len() > FORTSS02_STREAM_MAGIC.len() + 1
@@ -537,10 +568,157 @@ pub fn decode_base_shell_chunk(bytes: &[u8]) -> Result<FullStateSnapshot> {
     ensure!(
         shell.notes.is_empty()
             && shell.nullifiers.is_empty()
-            && shell.historical_epochs.is_empty(),
-        "STORAGE-005: BaseShell JSON must not inline notes, nullifiers, or historical_epochs"
+            && shell.historical_epochs.is_empty()
+            && shell.deferred_executions.is_empty(),
+        "STORAGE-005: BaseShell JSON must not inline notes, nullifiers, historical_epochs, or deferred_executions"
     );
     Ok(shell)
+}
+
+fn encode_deferred_chunk(
+    chunk_seq: u32,
+    entries: &[&crate::DeferredExecution],
+) -> Result<Vec<u8>> {
+    // Fixed binary layout per entry (133 + params.len() bytes, zero hex expansion, zero serde ambiguity):
+    // target_slot(8) || seq(8) || defer_id(32) || scheduled_timestamp_ms(8) || effective_contract(32)
+    // || has_guard(1) || guard_opcode(4) || body_opcode(4) || gas_limit(8) || prepaid_fort(16)
+    // || scheduled_height(8) || params_len(4) || parameters(params_len)
+    let count = u32::try_from(entries.len())?;
+    let total_params: usize = entries.iter().map(|e| e.parameters.len()).sum();
+    let mut out = Vec::with_capacity(17 + entries.len() * 133 + total_params);
+    out.extend_from_slice(FORTSS02_STREAM_MAGIC);
+    out.push(CHUNK_TAG_DEFERRED_EXECUTIONS);
+    out.extend_from_slice(&chunk_seq.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    for entry in entries {
+        ensure!(
+            entry.parameters.len() <= crate::MAX_DEFERRED_PARAMS_BYTES,
+            "deferred entry parameters len {} exceeds cap {}",
+            entry.parameters.len(),
+            crate::MAX_DEFERRED_PARAMS_BYTES
+        );
+        out.extend_from_slice(&entry.target_slot.to_le_bytes());
+        out.extend_from_slice(&entry.seq.to_le_bytes());
+        out.extend_from_slice(&entry.defer_id);
+        out.extend_from_slice(&entry.scheduled_timestamp_ms.to_le_bytes());
+        out.extend_from_slice(entry.effective_contract.as_bytes());
+        match entry.guard_opcode {
+            Some(op) => {
+                out.push(1);
+                out.extend_from_slice(&op.to_le_bytes());
+            }
+            None => {
+                out.push(0);
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&entry.body_opcode.to_le_bytes());
+        out.extend_from_slice(&entry.gas_limit.to_le_bytes());
+        out.extend_from_slice(&entry.prepaid_fort.to_le_bytes());
+        out.extend_from_slice(&entry.scheduled_height.to_le_bytes());
+        let params_len = u32::try_from(entry.parameters.len())?;
+        out.extend_from_slice(&params_len.to_le_bytes());
+        out.extend_from_slice(&entry.parameters);
+    }
+    ensure!(
+        out.len() <= MAX_STREAM_CHUNK_BYTES,
+        "deferred executions chunk size {} exceeds cap {MAX_STREAM_CHUNK_BYTES}",
+        out.len()
+    );
+    Ok(out)
+}
+
+fn decode_deferred_chunk(
+    bytes: &[u8],
+    expected_seq: u32,
+    expected_count: u32,
+) -> Result<Vec<crate::DeferredExecution>> {
+    const HDR_LEN: usize = 8 + 1 + 4 + 4;
+    const ENTRY_FIXED_LEN: usize = 8 + 8 + 32 + 8 + 32 + 1 + 4 + 4 + 8 + 16 + 8 + 4;
+    ensure!(
+        bytes.len() >= HDR_LEN
+            && &bytes[..8] == FORTSS02_STREAM_MAGIC
+            && bytes[8] == CHUNK_TAG_DEFERRED_EXECUTIONS,
+        "invalid FORTSS02 deferred executions chunk header"
+    );
+    let chunk_seq = u32::from_le_bytes(bytes[9..13].try_into().unwrap());
+    let count = u32::from_le_bytes(bytes[13..17].try_into().unwrap());
+    ensure!(
+        chunk_seq == expected_seq && count == expected_count,
+        "FORTSS02 deferred executions chunk header mismatch"
+    );
+    let mut off = HDR_LEN;
+    let mut out = Vec::with_capacity((count as usize).min(4096));
+    for i in 0..count {
+        ensure!(
+            off + ENTRY_FIXED_LEN <= bytes.len(),
+            "truncated FORTSS02 deferred execution fixed header at {i}"
+        );
+        let target_slot = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        off += 8;
+        let seq = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        off += 8;
+        let defer_id: [u8; 32] = bytes[off..off + 32].try_into().unwrap();
+        off += 32;
+        let scheduled_timestamp_ms = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        off += 8;
+        let contract_bytes: [u8; 32] = bytes[off..off + 32].try_into().unwrap();
+        let effective_contract = Address(contract_bytes);
+        off += 32;
+        let has_guard = bytes[off];
+        off += 1;
+        let guard_raw = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        off += 4;
+        let guard_opcode = match has_guard {
+            0 => {
+                ensure!(
+                    guard_raw == 0,
+                    "non-zero guard_opcode payload with has_guard=0 at {i}"
+                );
+                None
+            }
+            1 => Some(guard_raw),
+            other => bail!("invalid FORTSS02 deferred has_guard flag {other} at {i}"),
+        };
+        let body_opcode = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        off += 4;
+        let gas_limit = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        off += 8;
+        let prepaid_fort = u128::from_le_bytes(bytes[off..off + 16].try_into().unwrap());
+        off += 16;
+        let scheduled_height = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        off += 8;
+        let params_len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        ensure!(
+            params_len <= crate::MAX_DEFERRED_PARAMS_BYTES,
+            "FORTSS02 deferred parameters len {params_len} exceeds cap at {i}"
+        );
+        ensure!(
+            off + params_len <= bytes.len(),
+            "truncated FORTSS02 deferred execution parameters at {i}"
+        );
+        let parameters = bytes[off..off + params_len].to_vec();
+        off += params_len;
+        out.push(crate::DeferredExecution {
+            target_slot,
+            seq,
+            defer_id,
+            scheduled_timestamp_ms,
+            effective_contract,
+            guard_opcode,
+            body_opcode,
+            parameters,
+            gas_limit,
+            prepaid_fort,
+            scheduled_height,
+        });
+    }
+    ensure!(
+        off == bytes.len(),
+        "trailing bytes in FORTSS02 deferred executions chunk"
+    );
+    Ok(out)
 }
 
 fn encode_notes_chunk(
@@ -971,6 +1149,46 @@ impl SqliteStateProvider {
             }
         }
 
+        // 5. Stream FIP-117 DeferredExecutions in compact binary chunks (never inlining into BaseShell JSON!).
+        if !guard.deferred_executions.is_empty() {
+            let mut def_seq = 0u32;
+            let mut page: Vec<&crate::DeferredExecution> =
+                Vec::with_capacity(DEFAULT_STREAM_DEFERRED_PER_CHUNK);
+            for entry in guard.deferred_executions.values() {
+                page.push(entry.as_ref());
+                if page.len() == DEFAULT_STREAM_DEFERRED_PER_CHUNK {
+                    let chunk_bytes = encode_deferred_chunk(def_seq, &page)?;
+                    let desc = SnapshotChunkDescriptor {
+                        kind: SnapshotChunkKind::DeferredExecutions {
+                            chunk_seq: def_seq,
+                            count: page.len() as u32,
+                        },
+                        byte_len: chunk_bytes.len() as u64,
+                        sha3_256: sha3_256(&chunk_bytes),
+                    };
+                    sink(&desc, chunk_bytes)?;
+                    chunks.push(desc);
+                    def_seq = def_seq
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("deferred chunk_seq overflow"))?;
+                    page.clear();
+                }
+            }
+            if !page.is_empty() {
+                let chunk_bytes = encode_deferred_chunk(def_seq, &page)?;
+                let desc = SnapshotChunkDescriptor {
+                    kind: SnapshotChunkKind::DeferredExecutions {
+                        chunk_seq: def_seq,
+                        count: page.len() as u32,
+                    },
+                    byte_len: chunk_bytes.len() as u64,
+                    sha3_256: sha3_256(&chunk_bytes),
+                };
+                sink(&desc, chunk_bytes)?;
+                chunks.push(desc);
+            }
+        }
+
         let manifest = StreamingSnapshotManifest {
             version: FORTSS02_STREAM_VERSION,
             chain_id,
@@ -1215,6 +1433,37 @@ impl SqliteStateProvider {
             );
         }
         next_inner.supply_ext.unspent_sponsor_budgets = computed_unspent;
+
+        next_inner.deferred_next_seq = shell.deferred_next_seq;
+        // 1b. Fetch & verify streamed binary `DeferredExecutions` chunks in ascending `(target_slot, seq)` order!
+        let mut prev_def_key: Option<(u64, u64)> = None;
+        for (idx, desc) in manifest.chunks.iter().enumerate() {
+            if let SnapshotChunkKind::DeferredExecutions { chunk_seq, count } = desc.kind {
+                let raw = fetch_and_verify(idx)?;
+                let entries = decode_deferred_chunk(&raw, chunk_seq, count)?;
+                for entry in entries {
+                    let key = entry.key();
+                    if let Some(prev) = prev_def_key {
+                        ensure!(
+                            key > prev,
+                            "FORTSS02 deferred execution keys out of strict ascending order"
+                        );
+                    }
+                    prev_def_key = Some(key);
+                    next_inner.insert_deferred_indexed_strict(entry, shell.deferred_next_seq)?;
+                }
+            }
+        }
+        let computed_deferred_escrow = crate::validate_deferred_snapshot_invariants_arc(
+            next_inner.deferred_next_seq,
+            &next_inner.deferred_executions,
+        )?;
+        ensure!(
+            shell.supply_ext.deferred_escrow_total == computed_deferred_escrow,
+            "FIP-117: streaming snapshot deferred_escrow_total ({}) != sum(prepaid_fort) ({computed_deferred_escrow})",
+            shell.supply_ext.deferred_escrow_total
+        );
+        next_inner.supply_ext.deferred_escrow_total = computed_deferred_escrow;
 
         // 2. Fetch & verify ActiveNotes chunks (bounded by single epoch capacity).
         let mut active_leaves: Vec<[u8; 32]> = Vec::with_capacity(manifest.active_note_count as usize);
@@ -1480,7 +1729,8 @@ impl SqliteStateProvider {
                  DELETE FROM chain_meta_ext; DELETE FROM sponsor_budgets; DELETE FROM sponsor_budget_meta; \
                  DELETE FROM sponsor_used_nonces; DELETE FROM sponsor_budget_epochs; \
                  DELETE FROM custody_states; DELETE FROM custody_buckets; DELETE FROM custody_notes; \
-                 DELETE FROM custody_note_spent; DELETE FROM historical_epoch_roots; \
+                 DELETE FROM custody_note_spent; DELETE FROM deferred_executions; DELETE FROM deferred_meta; \
+                 DELETE FROM historical_epoch_roots; \
                  DELETE FROM historical_epoch_notes; DELETE FROM historical_epoch_nodes; \
                  DELETE FROM historical_epoch_node_chunks;",
             )?;
@@ -1737,6 +1987,25 @@ impl SqliteStateProvider {
                 )?;
                 for cm in &next_inner.spent_custody_notes {
                     stmt.execute(params![cm.as_slice()])?;
+                }
+            }
+            if next_inner.deferred_next_seq > 0 || !next_inner.deferred_executions.is_empty() {
+                tx.execute(
+                    "INSERT OR REPLACE INTO deferred_meta (id, next_seq) VALUES (1, ?1)",
+                    params![i64::try_from(next_inner.deferred_next_seq)?],
+                )?;
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO deferred_executions (target_slot, seq, defer_id, contract, entry_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for entry in next_inner.deferred_executions.values() {
+                    let ejson = serde_json::to_string(entry.as_ref())?;
+                    stmt.execute(params![
+                        i64::try_from(entry.target_slot)?,
+                        i64::try_from(entry.seq)?,
+                        entry.defer_id.as_slice(),
+                        entry.effective_contract.as_bytes().as_slice(),
+                        ejson
+                    ])?;
                 }
             }
             tx.commit()?;

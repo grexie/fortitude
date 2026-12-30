@@ -204,6 +204,7 @@ fn contains_circuit_block(stmts: &[Stmt]) -> bool {
             Stmt::While { body, .. }
             | Stmt::DoWhile { body, .. }
             | Stmt::For { body, .. }
+            | Stmt::Defer { body, .. }
             | Stmt::Block(body)
             | Stmt::Unchecked(body) => {
                 if contains_circuit_block(body) {
@@ -276,6 +277,9 @@ fn collect_top_level_circuit_blocks<'a>(
             }
             Stmt::Unchecked(body) if contains_circuit_block(body) => {
                 bail!("shielded function `{fn_name}` cannot nest `circuit {{ ... }}` inside `unchecked`");
+            }
+            Stmt::Defer { body, .. } if contains_circuit_block(body) => {
+                bail!("shielded function `{fn_name}` cannot nest `circuit {{ ... }}` inside `defer`");
             }
             Stmt::TryCatch {
                 then_body,
@@ -518,6 +522,9 @@ fn unroll_circuit_stmts_inner(
             }
             Stmt::While { .. } | Stmt::DoWhile { .. } => {
                 bail!("unbounded `while`/`do..while` loops are forbidden inside `circuit {{ ... }}` (FIP-114 Level 2)")
+            }
+            Stmt::Defer { .. } => {
+                bail!("`defer` is forbidden inside `circuit {{ ... }}` (FIP-117)")
             }
             Stmt::If { .. } => {
                 bail!("runtime `if` branches are forbidden inside `circuit {{ ... }}`; use `require_if(flag, ...)`")

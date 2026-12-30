@@ -1471,7 +1471,7 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                 let dummy_snap = fort_state::StateSnapshot::from_provider(std::sync::Arc::new(
                     fort_state::MemoryStateProvider::new(),
                 ));
-                let parent_overlay = {
+                let (parent_overlay, parent_deferred_phase_funding, parent_deferred_inline_depth) = {
                     let st = store
                         .data_mut()
                         .get_extension_mut::<ContractCallState>()
@@ -1481,10 +1481,13 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                                 "missing ContractCallState",
                             ))
                         })?;
-                    std::mem::replace(
+                    let phase_funding = st.deferred_phase_funding;
+                    let inline_depth = st.deferred_inline_depth;
+                    let ov = std::mem::replace(
                         &mut st.overlay,
                         TxOverlay::new(ctx.contract_address, dummy_snap),
-                    )
+                    );
+                    (ov, phase_funding, inline_depth)
                 };
                 let journal_cp = store.data().get_extension::<crate::slots::Journal>().cloned();
                 let parent_journal = journal_cp.clone();
@@ -1515,6 +1518,8 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                         0,
                         Some(forwarded_val_cm),
                         false,
+                        parent_deferred_phase_funding,
+                        parent_deferred_inline_depth,
                     )
                     .await
                     .map_err(map_nested_vm_err)?;

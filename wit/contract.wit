@@ -50,3 +50,28 @@ world contract-v13 {
     /// and returns output bytes or a revert reason string.
     export execute: func(payload: list<u8>) -> result<list<u8>, string>;
 }
+
+/// Fortitude (FORT) Protocol V15 (`v0.8.8`) smart contract world adding `FIP-117`
+/// native deferred execution (`solid:chain-ctx/deferred@0.1.0`).
+world contract-v15 {
+    import solid:chain-state/slots@0.1.0;
+    import solid:crypto-pq/primitives@0.1.0;
+    import solid:chain-ctx/context@0.1.0;
+    import solid:chain-ctx/custody@0.1.0;
+    import solid:chain-ctx/custody-notes@0.1.0;
+    import solid:chain-ctx/deferred@0.1.0;
+
+    /// Deterministic contract entrypoint. Receives arbitrary call payload bytes
+    /// and returns output bytes or a revert reason string.
+    export execute: func(payload: list<u8>) -> result<list<u8>, string>;
+}
+
+/// Legacy `kv` storage Protocol V15 world adding `FIP-117` deferred execution.
+world contract-v15-kv {
+    import solid:chain-state/kv@0.1.0;
+    import solid:crypto-pq/primitives@0.1.0;
+    import solid:chain-ctx/context@0.1.0;
+    import solid:chain-ctx/deferred@0.1.0;
+
+    export execute: func(payload: list<u8>) -> result<list<u8>, string>;
+}

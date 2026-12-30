@@ -2035,6 +2035,8 @@ mod tests {
             sponsor_meta: Vec::new(),
             chain_meta_ext: Default::default(),
             supply_ext: Default::default(),
+            deferred_executions: Vec::new(),
+            deferred_next_seq: 0,
         };
         let legacy_json = serde_json::to_vec(&snap).unwrap();
         let bin = encode_fortss02_snapshot(snap.clone()).unwrap();

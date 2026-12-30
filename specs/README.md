@@ -1,19 +1,19 @@
 # Fortitude Standards — FIPs & FRCs
 
 **Fortitude Improvement Proposals (FIPs)** specify core protocol, VM, consensus, monetary policy, Proof-of-Storage, fee market, and account standards (analogous to Ethereum EIPs).  
-**Fortitude Requests for Comment (FRCs)** specify application-level smart contract interfaces and token standards (analogous to Ethereum ERCs), authored in **[Forlica (`.for`)](./FORLICA.md)** and compiled by **`forc >= 0.8.7`** using canonical integer types (`uint256`, `uint128`, exact non-power-of-2 integer widths, big-endian `bytes32`/`tag32`) without floating-point opcodes.
+**Fortitude Requests for Comment (FRCs)** specify application-level smart contract interfaces and token standards (analogous to Ethereum ERCs), authored in **[Forlica (`.for`)](./FORLICA.md)** and compiled by **`forc >= 0.8.8`** using canonical integer types (`uint256`, `uint128`, exact non-power-of-2 integer widths, big-endian `bytes32`/`tag32`) without floating-point opcodes.
 
 Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte method selector** derived from its canonical signature string via NIST FIPS 202 **SHA3-256** (`SHA3-256(signature)[0..4]`), defined in [FIP-4](./FIP-4.md).
 
 > **RFC-2119 & Implementation-Status Discipline (`DOCS-015`):** Throughout `specs/`, `MUST`, `MUST NOT`, `REQUIRED`, `SHOULD`, and `MAY` are interpreted per RFC 2119. Each specification distinguishes three activation tiers:
-> 1. **Active on Testnet (`Chain 4314`):** Enforced in live Maranaia `v0.8.7` (Protocol V14) consensus/VM execution.
-> 2. **Wired in `v0.8.7` (Pending Activation / `v0.9.0` Audit):** Implemented in `fort` `v0.8.7` code, gated behind epoch/chain activation or external audit review prior to `v1.0.0` Mainnet (`Chain 4134`).
+> 1. **Active on Testnet (`Chain 4314`):** Enforced in live Maranaia `v0.8.8` (Protocol V15) consensus/VM execution.
+> 2. **Wired in `v0.8.8` (Pending Activation / `v0.9.0` Audit):** Implemented in `fort` `v0.8.8` code, gated behind epoch/chain activation or external audit review prior to `v1.0.0` Mainnet (`Chain 4134`).
 > 3. **Mainnet `v1.0.0` Target / Archived:** Planned for `v1.0.0` Mainnet activation or formally superseded.
 
 ## Language & Compiler
-- **[Forlica & `forc` Specification](./FORLICA.md)** — Solidity-style deterministic integer-only smart contract language (`.for`) compiling via **`forc >= 0.8.7`** to Fortitude WASI Preview 2 `.wasm`/`.solid` components (host-backed `tload`/`tstore`, `custody.emitSealedOutput`, big-endian `bytes32`/`tag32`, exact non-power-of-2 widths, `FTL2ST02` automatic `(chain_id, this.address)` domain binding, and contract-name-independent canonical `verifier_id`).
+- **[Forlica & `forc` Specification](./FORLICA.md)** — Solidity-style deterministic integer-only smart contract language (`.for`) compiling via **`forc >= 0.8.8`** to Fortitude WASI Preview 2 `.wasm`/`.solid` components (`FIP-117` native `defer(...)`, host-backed `tload`/`tstore`, `custody.emitSealedOutput`, big-endian `bytes32`/`tag32`, exact non-power-of-2 widths, `FTL2ST02` automatic `(chain_id, this.address)` domain binding, and contract-name-independent canonical `verifier_id`).
 
-## Core Protocol Standards (FIPs — `v0.8.7` / Protocol V14 BFT)
+## Core Protocol Standards (FIPs — `v0.8.8` / Protocol V15 BFT)
 
 | Spec | Title | Ethereum Analog | Implementation Status (`v0.8.7`) |
 |---|---|---|---|
@@ -25,7 +25,7 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 | [FIP-2930](./FIP-2930.md) | Explicit State Access Lists (`read_set` / `write_set`) for Parallel Waves | EIP-2930 | Active on Testnet |
 | [FIP-4337](./FIP-4337.md) | Native Post-Quantum Account Abstraction & WebAuthn PRF Wallets (`AAAccount.for` & `EntryPoint.for` `v0.8.7` `userop:v2`, scoped session keys, sealed withdrawal) | EIP-4337 | Active Reference (`v0.8.7`) |
 
-## Economics, Governance, Custody, Settlement & Proof-of-Storage (`FIP-100`–`FIP-116` & `FRC-134`/`FRC-135`)
+## Economics, Governance, Custody, Deferred Execution & Proof-of-Storage (`FIP-100`–`FIP-117` & `FRC-134`/`FRC-135`)
 
 > **Implementation Posture (`v0.8.7` / Protocol V14):** `FIP-100`–`FIP-116` and `FRC-134`/`FRC-135` are feature-frozen in **`v0.8.7` (Protocol V14)** with internal security remediations applied (canonical 5-pool `40M` DAO v2 schedule in [FIP-101-treasuries.json](./FIP-101-treasuries.json), `FIP-103` Mode B0 + `FORT103F` PoP / `FORT103R`, `FIP-104` `v1`/`v2`/`v3` `supply_root`, `FIP-106` 11-layer DRG + Feistel Expander `KoalaSdrSealAir` `FTSEAL03`, `FIP-114` `FTL2ST02`, `FIP-115` `v2` Mode B ctx + `stealth_pk_hash` invariant, and all 11 `SystemTxAction` epoch transitions wired in `execute_system_tx`). Storage-proof credits, penalties, mainnet emissions, and storage-weighted committee activation remain observation-only on Maranaia `Chain 4314` ahead of **`v0.9.0`** independent third-party audits and **`v1.0.0`** Mainnet (`Chain 4134`).
 
@@ -48,6 +48,7 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 | [FIP-114](./FIP-114.md) | Programmable Shielded Contracts & Forlica ZK Primitives (L1–L3, `FTL2ST02`/`FTL2PF02`, `256 KiB` cap, `p3-security` `83–98` bits proven / `98–116` bits conjectured) | Active on Testnet (`v0.8.7`) |
 | [FIP-115](./FIP-115.md) | General Shielded Contract Custody & Exclusive Reservation Buckets (Mode A & Mode B `v2`, mandatory `stealth_pk_hash`, `FORT103F` precompile exception) | Active on Testnet (`v0.8.7`) |
 | [FIP-116](./FIP-116.md) | Fortitude Grants DAO, Ring-Fenced 20-Year Vesting Treasury (`30M FORT`), Pool 4 `FORT103F`/`FORT103R` Bridge & Governance (`v0.8.7` contract vs `v1.0.0` private voting target) | `v0.8.7` Reference Active / `v1.0.0` Target Features Documented |
+| [FIP-117](./FIP-117.md) | Native Deferred Execution (`defer(timestamp, gasLimit?) if (guard?) { ... }`, `solid:chain-ctx/deferred@0.1.0`, reserved 1s consensus slots, bounded catch-up batches, self-funding custody recurrence & defer-context-only opcodes) | Active on Testnet (`v0.8.8`, Protocol V15) |
 
 ## Private Shielded ZK Contract Standards (`FIP-114` Level 2 — Zero Wallet Addresses Exposed)
 

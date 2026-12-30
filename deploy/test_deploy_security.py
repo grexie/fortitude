@@ -1,4 +1,4 @@
-"""Security & release-hygiene regression linter for Fortitude v0.8.7 deployment configs.
+"""Security & release-hygiene regression linter for Fortitude v0.8.8 deployment configs.
 
 Enforces:
 - NETWORK-008: Public RPC services never mount or load validator.env / validator seeds.
@@ -94,7 +94,7 @@ class DeploySecurityLinterTests(unittest.TestCase):
             # Updated log prefix (no stale v051)
             prefix = container["logConfiguration"]["options"]["awslogs-stream-prefix"]
             self.assertNotIn("v051", prefix, name)
-            self.assertIn("v087", prefix, name)
+            self.assertIn("v088", prefix, name)
 
     def test_network014_dockerfiles_pin_digests_and_enforce_cargo_locked(self):
         digest_re = re.compile(r"^FROM\s+\S+@sha256:[0-9a-f]{64}\b")
@@ -139,14 +139,14 @@ class DeploySecurityLinterTests(unittest.TestCase):
         self.assertIn("--require-quorum-readiness", rpc_unit)
         self.assertIn("NoNewPrivileges=true", rpc_unit)
         self.assertIn("ProtectSystem=strict", rpc_unit)
-        self.assertIn("v0.8.7", rpc_unit)
+        self.assertIn("v0.8.8", rpc_unit)
 
         val_unit = (DEPLOY_DIR / "systemd" / "fort-validator.service").read_text()
         self.assertIn("--min-quorum 3", val_unit)
         self.assertIn("--p2p-allow-public-followers false", val_unit)
         self.assertIn("--require-durable-signer", val_unit)
         self.assertIn("NoNewPrivileges=true", val_unit)
-        self.assertIn("v0.8.7", val_unit)
+        self.assertIn("v0.8.8", val_unit)
 
     def test_bench007_solid_toml_uses_chain_4314(self):
         solid_toml = (REPO_ROOT / "solid.toml").read_text()
