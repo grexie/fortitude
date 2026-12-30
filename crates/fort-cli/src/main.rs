@@ -3420,7 +3420,11 @@ async fn async_main() -> Result<()> {
                 }
                 if let Some(wasm_path) = fir1_wasm {
                     let raw = std::fs::read(&wasm_path)?;
-                    let prepared = node.vm().prepare_contract(&raw)?;
+                    let fir1_proto = node
+                        .active_protocol_params(node.latest_height())
+                        .protocol_version
+                        .max(13);
+                    let prepared = node.vm().for_protocol(fir1_proto).prepare_contract(&raw)?;
                     // Build a zero-value, shielded call using the existing writer in memory.
                     let build_shielded_tx = |target_contract: Option<Address>,
                                              deploy_salt: Option<[u8; 32]>,
@@ -7236,5 +7240,81 @@ mod tests {
         let mem: Arc<dyn StateProvider> = Arc::new(MemoryStateProvider::new());
         tier.bind_provider(mem).unwrap();
         assert!(tier.bound.get().is_some());
+    }
+
+    #[test]
+    fn fir1_call_contract_component_prepares_under_v13_to_v17_and_rejects_v12() {
+        let base_vm = FortVm::with_defaults()
+            .unwrap()
+            .with_chain_context(4314, default_genesis_hash(4314));
+        let wat = r#"
+        (component
+          (import "solid:chain-ctx/context@0.1.0"
+            (instance $ctx
+              (export "call-contract"
+                (func (param "target" (list u8)) (param "payload" (list u8)) (param "value" (list u8)) (result (result (list u8) (error string))))
+              )
+            )
+          )
+          (alias export $ctx "call-contract" (func $cc))
+          (core module $mem_mod
+            (memory (export "memory") 20 32)
+            (global $bump (mut i32) (i32.const 65536))
+            (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+              (local $ptr i32)
+              (local.set $ptr (global.get $bump))
+              (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
+              (local.get $ptr)
+            )
+          )
+          (core instance $mem_inst (instantiate $mem_mod))
+          (alias core export $mem_inst "memory" (core memory $mem))
+          (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+          (core func $c_cc (canon lower (func $cc) (memory $mem) (realloc $realloc)))
+          (core module $logic
+            (import "env" "memory" (memory 20 32))
+            (import "host" "call-contract" (func $call_contract (param i32 i32 i32 i32 i32 i32 i32)))
+            (func (export "execute") (param i32 i32) (result i32)
+              (i32.store (i32.const 4096) (i32.const 0))
+              (i32.store (i32.const 4100) (i32.const 0))
+              (i32.store (i32.const 4104) (i32.const 0))
+              (i32.const 4096)
+            )
+          )
+          (core instance $logic_inst (instantiate $logic
+            (with "env" (instance (export "memory" (memory $mem))))
+            (with "host" (instance (export "call-contract" (func $c_cc))))
+          ))
+          (func $exec (param "payload" (list u8)) (result (result (list u8) (error string)))
+            (canon lift (core func $logic_inst "execute") (memory $mem) (realloc $realloc))
+          )
+          (export "execute" (func $exec))
+        )"#;
+
+        assert!(
+            base_vm.prepare_contract(wat.as_bytes()).is_err(),
+            "unversioned base VM (protocol=0) must reject solid:chain-ctx/context@0.1.0 call-contract"
+        );
+        assert!(
+            base_vm.for_protocol(12).prepare_contract(wat.as_bytes()).is_err(),
+            "protocol=12 VM must reject V13+ call-contract import"
+        );
+        for pv in [13u32, 16, 17] {
+            base_vm
+                .for_protocol(pv)
+                .prepare_contract(wat.as_bytes())
+                .unwrap_or_else(|e| panic!("protocol={pv} must prepare call-contract component: {e}"));
+        }
+
+        let fir1_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/fir1-token/target/wasm32-wasip2/release/fir1_token.wasm");
+        if fir1_path.is_file() {
+            let fir1_raw = std::fs::read(&fir1_path).unwrap();
+            assert!(base_vm.prepare_contract(&fir1_raw).is_err());
+            base_vm
+                .for_protocol(16)
+                .prepare_contract(&fir1_raw)
+                .expect("fir1_token.wasm must prepare cleanly on protocol=16");
+        }
     }
 }
