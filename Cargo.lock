@@ -3414,7 +3414,7 @@ dependencies = [
 [[package]]
 name = "solid-core"
 version = "0.1.0"
-source = "git+https://github.com/grexie/solid.git?rev=75685a3935c2bc7ab9103304787819c56a801cad#75685a3935c2bc7ab9103304787819c56a801cad"
+source = "git+https://github.com/grexie/solid.git?rev=3d3c9613ea9266955c42f0cd18fbf7a02c1e31cb#3d3c9613ea9266955c42f0cd18fbf7a02c1e31cb"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3444,7 +3444,7 @@ dependencies = [
 [[package]]
 name = "solid-pkg"
 version = "0.1.0"
-source = "git+https://github.com/grexie/solid.git?rev=75685a3935c2bc7ab9103304787819c56a801cad#75685a3935c2bc7ab9103304787819c56a801cad"
+source = "git+https://github.com/grexie/solid.git?rev=3d3c9613ea9266955c42f0cd18fbf7a02c1e31cb#3d3c9613ea9266955c42f0cd18fbf7a02c1e31cb"
 dependencies = [
  "anyhow",
  "base64",
@@ -3467,6 +3467,7 @@ dependencies = [
  "wasmtime",
  "wat",
  "wit-component 0.225.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -3634,7 +3635,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -5049,6 +5050,20 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zerotrie"

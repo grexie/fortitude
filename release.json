@@ -4,6 +4,6 @@
   "protocol_version": 16,
   "handoff_ref": "FORT-4314-v0.8.11-R1",
   "s3_archive_prefix": "testnet-maranaia",
-  "solid_revision": "75685a3935c2bc7ab9103304787819c56a801cad",
+  "solid_revision": "3d3c9613ea9266955c42f0cd18fbf7a02c1e31cb",
   "fort_zk_wasm_sha256": "8062dff48cc7103a81b7cae26366ebaa282ceb16edab8b21a7a80395481cb417"
 }

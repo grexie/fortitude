@@ -478,6 +478,7 @@ async fn fip114_level1_forlica_poseidon2_zk_verify_and_shielded_helpers() {
                     &comp,
                     ctx,
                     payload,
+                    // Standard MAX_TX_GAS ceiling (10M fuel); 8-byte `$memcpy` keeps 52-query STARK verification well within budget (`TEST-002`).
                     10_000_000,
                     StateSnapshot::from_provider(provider.clone()),
                     AccessScope::Unrestricted,

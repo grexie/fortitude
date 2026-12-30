@@ -27,8 +27,8 @@ repository = "https://github.com/grexie/fortitude"
 
 [workspace.dependencies]
 # Upstream Solid runtime (public open-source grexie/solid, amended with deterministic Chain Mode)
-solid-core = { git = "https://github.com/grexie/solid.git", rev = "75685a3935c2bc7ab9103304787819c56a801cad" }
-solid-pkg = { git = "https://github.com/grexie/solid.git", rev = "75685a3935c2bc7ab9103304787819c56a801cad" }
+solid-core = { git = "https://github.com/grexie/solid.git", rev = "3d3c9613ea9266955c42f0cd18fbf7a02c1e31cb" }
+solid-pkg = { git = "https://github.com/grexie/solid.git", rev = "3d3c9613ea9266955c42f0cd18fbf7a02c1e31cb" }
 
 # Wasmtime & Wasm tooling (pinned to match solid-core)
 wasmtime = { version = "50.0.1", features = ["component-model", "async", "cranelift"] }

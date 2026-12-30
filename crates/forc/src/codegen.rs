@@ -1185,7 +1185,17 @@ impl<'a> Codegen<'a> {
   )
 
   (func $memcpy (param $dst i32) (param $src i32) (param $len i32)
-    (local $i i32)
+    (local $i i32) (local $end8 i32)
+    (local.set $end8 (i32.and (local.get $len) (i32.const -8)))
+    (block $brk8
+      (loop $lp8
+        (br_if $brk8 (i32.ge_u (local.get $i) (local.get $end8)))
+        (i64.store align=1 (i32.add (local.get $dst) (local.get $i))
+          (i64.load align=1 (i32.add (local.get $src) (local.get $i))))
+        (local.set $i (i32.add (local.get $i) (i32.const 8)))
+        (br $lp8)
+      )
+    )
     (block $brk
       (loop $lp
         (br_if $brk (i32.ge_u (local.get $i) (local.get $len)))
