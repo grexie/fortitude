@@ -61,7 +61,7 @@ import {
 } from "../components/ExternalLinkGuard";
 import { PoolBadge, StatusPill } from "../components/StatusPill";
 import { VestingChart } from "../components/VestingChart";
-import { HONEYPOT_ORIGIN, honeypotWallet, type HoneypotSession } from "../wallet/honeypot";
+import { HONEYPOT_ORIGIN, type HoneypotSession } from "../wallet/honeypot";
 
 interface ProposalsPageProps {
   snapshot: DaoStateSnapshot;
@@ -254,6 +254,10 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
     };
   }, [snapshot.chainId, selected?.id, discussionToken]);
 
+  useEffect(() => {
+    setReactError(null);
+  }, [walletSession?.sessionTopic]);
+
   const handleProposalReact = async (dir: 1 | -1) => {
     if (!selected || reactBusy) return;
     if (!walletSession) {
@@ -275,7 +279,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
         });
       } catch (err: any) {
         if (err?.status === 401) {
-          clearDiscussionToken(walletSession.fortAddress);
+          await clearDiscussionToken(walletSession.fortAddress);
           token = await ensureDiscussionSession(walletSession, snapshot.chainId);
           setDiscussionToken(token);
           next = await reactToProposal({
@@ -698,13 +702,12 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                   {waitingSignIn && reactBusy && (
                     <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#C7D2FE] bg-[#EEF2FF] px-3 py-2 text-[12px] text-[#3730A3] dark:border-[#312E81] dark:bg-[#1E1B4B]/60 dark:text-[#C7D2FE]">
                       <span>
-                        Switch to your connected <strong>Honeypot Wallet</strong> tab to approve the free sign-in message (0 gas) — or reconnect if you reloaded/closed Honeypot.
+                        Switch to your connected <strong>Honeypot Wallet</strong> tab to approve the free sign-in message (0 gas) — or click <strong>Reconnect Honeypot</strong> if you reloaded/closed Honeypot (the sign-in prompt will appear automatically right after).
                       </span>
                       <button
                         type="button"
                         onClick={() => {
-                          clearDiscussionToken(walletSession?.fortAddress);
-                          honeypotWallet.disconnect();
+                          setReactError(null);
                           onConnectWallet();
                         }}
                         className="inline-flex items-center gap-1 rounded-full bg-[#4F46E5] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#4338CA]"

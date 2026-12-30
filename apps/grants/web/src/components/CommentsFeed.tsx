@@ -21,6 +21,7 @@ import {
   ensureDiscussionSession,
   fetchDiscussionMe,
   getSavedDiscussionToken,
+  markDiscussionAuthenticated,
   modBlockUser,
   modGrantModerator,
   modListBlocked,
@@ -46,7 +47,7 @@ import {
   type GrantProposal,
   type ParticipantRecord,
 } from "../api/types";
-import { honeypotWallet, type HoneypotSession } from "../wallet/honeypot";
+import type { HoneypotSession } from "../wallet/honeypot";
 import { LinkifiedText } from "./ExternalLinkGuard";
 
 interface CommentsFeedProps {
@@ -188,6 +189,10 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
         if (!active) return;
         setSessionIsAuthority(me.is_bootstrap_authority);
         setSessionIsModerator(me.is_moderator);
+        if (me.authenticated && walletSession?.fortAddress) {
+          markDiscussionAuthenticated(walletSession.fortAddress);
+          onDiscussionAuthenticated?.("cookie");
+        }
       })
       .catch(() => {
         if (!active) return;
@@ -198,6 +203,10 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
       active = false;
     };
   }, [walletSession?.fortAddress, chainId]);
+
+  useEffect(() => {
+    setError(null);
+  }, [walletSession?.sessionTopic]);
 
   useEffect(() => {
     const t = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -223,7 +232,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
       return await fn(token);
     } catch (err: any) {
       if (err?.status === 401) {
-        clearDiscussionToken(walletSession.fortAddress);
+        await clearDiscussionToken(walletSession.fortAddress);
         token = await ensureDiscussionSession(walletSession, chainId);
         onDiscussionAuthenticated?.(token);
         return await fn(token);
@@ -339,7 +348,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
     } catch (err: any) {
       // Refresh session once if cached token predates Bootstrap Grant Authority claim or expired
       if (err?.status === 401 || (err?.status === 403 && isBootstrapAuthority)) {
-        clearDiscussionToken(walletSession.fortAddress);
+        await clearDiscussionToken(walletSession.fortAddress);
         token = await ensureDiscussionSession(walletSession, chainId);
         onDiscussionAuthenticated?.(token);
         return await fn(token);
@@ -1216,13 +1225,12 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                 {waitingSignIn && (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#C7D2FE] bg-[#EEF2FF] px-3 py-2 text-[12px] text-[#3730A3] dark:border-[#312E81] dark:bg-[#1E1B4B]/60 dark:text-[#C7D2FE]">
                     <span>
-                      Switch to your connected <strong>Honeypot Wallet</strong> tab to approve the free sign-in message (0 gas) — or reconnect if you reloaded/closed Honeypot.
+                      Switch to your connected <strong>Honeypot Wallet</strong> tab to approve the free sign-in message (0 gas) — or click <strong>Reconnect Honeypot</strong> if you reloaded/closed Honeypot (the sign-in prompt will appear automatically right after).
                     </span>
                     <button
                       type="button"
                       onClick={() => {
-                        clearDiscussionToken(walletSession?.fortAddress);
-                        honeypotWallet.disconnect();
+                        setError(null);
                         onConnectWallet();
                       }}
                       className="inline-flex items-center gap-1 rounded-full bg-[#4F46E5] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#4338CA]"

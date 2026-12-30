@@ -16,7 +16,7 @@ import {
   type L1SponsorStatus,
   type NetworkId,
 } from "./api/types";
-import { clearDiscussionToken } from "./api/commentsApi";
+import { clearDiscussionToken, isWaitingForDiscussionSignIn } from "./api/commentsApi";
 import { computeL1SponsorTelemetry, isSponsorAllowlistedCalldata } from "./codec/fip4";
 import { Layout } from "./components/Layout";
 import { OverviewPage } from "./pages/OverviewPage";
@@ -259,8 +259,12 @@ export const App: React.FC = () => {
         daoContract ? [daoContract] : undefined
       );
       const prevAddr = walletSession?.fortAddress?.toLowerCase();
-      if (prevAddr && prevAddr !== sess.fortAddress.toLowerCase()) {
-        clearDiscussionToken(walletSession?.fortAddress);
+      if (
+        prevAddr &&
+        prevAddr !== sess.fortAddress.toLowerCase() &&
+        !isWaitingForDiscussionSignIn()
+      ) {
+        void clearDiscussionToken(walletSession?.fortAddress);
       }
       setWalletSession(sess);
       const directTag = normalizeTag32Hex(sess.contractTags?.[daoContract]);

@@ -1,0 +1,278 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { x25519 } from "@noble/curves/ed25519";
+import { sha256 } from "@noble/hashes/sha256";
+import { bytesToHex, hexToBytes, toBase64Url } from "../codec/fip4";
+import { HoneypotGrantsWallet, type HoneypotSession } from "./honeypot";
+
+const te = new TextEncoder();
+const td = new TextDecoder();
+
+function fromBase64Url(input: string): Uint8Array {
+  const b64 = input.replace(/-/g, "+").replace(/_/g, "/");
+  const pad = b64.length % 4 === 0 ? "" : "=".repeat(4 - (b64.length % 4));
+  const bin = atob(b64 + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function encryptEnv(keyHex: string, payload: unknown, aad: string): Promise<string> {
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const k = await crypto.subtle.importKey("raw", hexToBytes(keyHex) as BufferSource, { name: "AES-GCM" }, false, [
+    "encrypt",
+  ]);
+  const ct = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: iv as BufferSource, additionalData: te.encode(aad) as BufferSource },
+    k,
+    te.encode(JSON.stringify(payload)) as BufferSource
+  );
+  const out = new Uint8Array(1 + 12 + ct.byteLength);
+  out[0] = 0x01;
+  out.set(iv, 1);
+  out.set(new Uint8Array(ct), 13);
+  return toBase64Url(out);
+}
+
+async function decryptEnv<T = Record<string, unknown>>(
+  keyHex: string,
+  b64: string,
+  aad: string
+): Promise<T> {
+  const raw = fromBase64Url(b64);
+  const k = await crypto.subtle.importKey("raw", hexToBytes(keyHex) as BufferSource, { name: "AES-GCM" }, false, [
+    "decrypt",
+  ]);
+  const pt = await crypto.subtle.decrypt(
+    {
+      name: "AES-GCM",
+      iv: raw.subarray(1, 13) as BufferSource,
+      additionalData: te.encode(aad) as BufferSource,
+    },
+    k,
+    raw.subarray(13) as BufferSource
+  );
+  return JSON.parse(td.decode(new Uint8Array(pt))) as T;
+}
+
+async function deriveSessionKeyAsWallet(
+  walletPrivHex: string,
+  proposerPubHex: string
+): Promise<{ sessionKeyHex: string; sessionTopic: string }> {
+  const shared = x25519.getSharedSecret(hexToBytes(walletPrivHex), hexToBytes(proposerPubHex));
+  const hkdfKey = await crypto.subtle.importKey("raw", shared as BufferSource, "HKDF", false, [
+    "deriveBits",
+  ]);
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: new Uint8Array(32),
+      info: te.encode("honeypot:wc:e2e:v2"),
+    },
+    hkdfKey,
+    256
+  );
+  const sessionKey = new Uint8Array(bits);
+  return {
+    sessionKeyHex: bytesToHex(sessionKey),
+    sessionTopic: bytesToHex(sha256(sessionKey)),
+  };
+}
+
+describe("HoneypotGrantsWallet reconnect & signMessage hot-swap", () => {
+  const origFetch = globalThis.fetch;
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  const origSessionStorage = (globalThis as Record<string, unknown>).sessionStorage;
+
+  afterEach(() => {
+    globalThis.fetch = origFetch;
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+    if (origSessionStorage === undefined) delete (globalThis as Record<string, unknown>).sessionStorage;
+    else (globalThis as Record<string, unknown>).sessionStorage = origSessionStorage;
+  });
+
+  it("seamlessly re-publishes a pending fort_signMessage onto the new session after reconnect", async () => {
+    const store = new Map<string, string>();
+    (globalThis as Record<string, unknown>).sessionStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+      removeItem: (k: string) => store.delete(k),
+    };
+    (globalThis as Record<string, unknown>).window = {
+      location: { origin: "https://grants.fortitude.grexie.com" },
+      open: vi.fn(() => ({ focus: vi.fn() })),
+    };
+
+    const oldKey = "11".repeat(32);
+    const oldTopic = bytesToHex(sha256(hexToBytes(oldKey)));
+    const oldSession: HoneypotSession = {
+      sessionTopic: oldTopic,
+      sessionKeyHex: oldKey,
+      safetyCode: "AAAA-BBBB",
+      chains: ["fortitude:4314"],
+      methods: ["fort_signTransaction", "fort_signMessage"],
+      accounts: ["fortitude:4314:fort1oldaddress0000000000000000000000000000000000000000000000"],
+      fortAddress: "fort1oldaddress0000000000000000000000000000000000000000000000",
+      publicKeyHex: "aa".repeat(1952),
+      chainId: 4314,
+      connectedAt: Date.now() - 100_000,
+    };
+    store.set("fortitude_grants:honeypot_session:v1", JSON.stringify(oldSession));
+
+    const mailboxes = new Map<string, Array<Record<string, unknown>>>();
+    let newSessionKey = "";
+    let newSessionTopic = "";
+    const walletSenderId = "wallet_test_1";
+    const newFortAddr = "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3";
+    const newPubKeyHex = "bb".repeat(1952);
+    let oldTopicDeleted = false;
+
+    const settlePendingPairing = async (uri: string) => {
+      const m = uri.match(/symKey=([0-9a-f]+)/i);
+      if (!m) throw new Error("missing symKey");
+      const symKey = m[1];
+      const topic = bytesToHex(sha256(hexToBytes(symKey)));
+      const list = mailboxes.get(topic) ?? [];
+      for (const item of list) {
+        const dec = await decryptEnv(symKey, String(item.ciphertext), `${topic}:${item.sender}`);
+        if (dec.type === "wc_session_propose") {
+          const wPriv = x25519.utils.randomPrivateKey();
+          const wPub = x25519.getPublicKey(wPriv);
+          const derived = await deriveSessionKeyAsWallet(
+            bytesToHex(wPriv),
+            String(dec.proposerPublicKey)
+          );
+          newSessionKey = derived.sessionKeyHex;
+          newSessionTopic = derived.sessionTopic;
+          const settleCt = await encryptEnv(
+            symKey,
+            {
+              type: "wc_session_settle",
+              proposalId: dec.id,
+              responderPublicKey: bytesToHex(wPub),
+              accounts: [`fortitude:4314:${newFortAddr}`],
+              chains: ["fortitude:4314"],
+              methods: ["fort_signTransaction", "fort_signMessage"],
+              fortitudeMeta: { publicKeyHex: newPubKeyHex },
+              ts: Date.now(),
+            },
+            `${topic}:${walletSenderId}`
+          );
+          list.push({
+            id: "msg_settle",
+            topic,
+            sender: walletSenderId,
+            ciphertext: settleCt,
+            ts: Date.now(),
+            sk: "sk_settle",
+          });
+          return;
+        }
+      }
+      throw new Error("wc_session_propose not found in pairing mailbox");
+    };
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (url.endsWith("/api/wc/publish")) {
+        const topic = String(body.topic);
+        const list = mailboxes.get(topic) ?? [];
+        list.push(body);
+        mailboxes.set(topic, list);
+
+        if (topic === oldTopic) {
+          const dec = await decryptEnv(oldKey, String(body.ciphertext), `${topic}:${body.sender}`);
+          if (dec.type === "wc_session_delete") {
+            oldTopicDeleted = true;
+          }
+        } else if (newSessionTopic && topic === newSessionTopic) {
+          const dec = await decryptEnv(newSessionKey, String(body.ciphertext), `${topic}:${body.sender}`);
+          if (dec.type === "wc_session_request" && dec.method === "fort_signMessage") {
+            expect((dec.params as string[])[1]).toBe(newFortAddr);
+            const respCt = await encryptEnv(
+              newSessionKey,
+              {
+                type: "wc_session_response",
+                id: dec.id,
+                result: "0xdeadbeef",
+                ts: Date.now(),
+              },
+              `${topic}:${walletSenderId}`
+            );
+            list.push({
+              id: "msg_resp",
+              topic,
+              sender: walletSenderId,
+              ciphertext: respCt,
+              ts: Date.now(),
+              sk: "sk_resp",
+            });
+          }
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.endsWith("/api/wc/poll")) {
+        const topic = String(body.topic);
+        return new Response(JSON.stringify({ messages: mailboxes.get(topic) ?? [] }), {
+          status: 200,
+        });
+      }
+      if (url.endsWith("/api/wc/ack")) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      throw new Error(`unexpected fetch url: ${url}`);
+    }) as typeof fetch;
+
+    const wallet = new HoneypotGrantsWallet();
+    // 1. Start signMessage on the stale/dead oldSession (no reply ever arrives on oldTopic).
+    const signPromise = wallet.signMessage(4314, "Sign in to Fortitude Grants DAO");
+
+    // 2. While signMessage is waiting, reconnect Honeypot (without calling disconnect()).
+    await new Promise((r) => setTimeout(r, 80));
+    const reconnected = await wallet.connect(4314, (uri) => {
+      void settlePendingPairing(uri);
+    });
+    expect(reconnected.fortAddress).toBe(newFortAddr);
+    expect(reconnected.publicKeyHex).toBe(newPubKeyHex);
+
+    // 3. The pending signMessage MUST hot-swap onto the new session and resolve with the signature!
+    const sig = await signPromise;
+    expect(sig).toBe("0xdeadbeef");
+    expect(oldTopicDeleted).toBe(true);
+  });
+
+  it("aborts a pending signMessage cleanly when disconnect() is explicitly invoked", async () => {
+    const store = new Map<string, string>();
+    (globalThis as Record<string, unknown>).sessionStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+      removeItem: (k: string) => store.delete(k),
+    };
+    const key = "22".repeat(32);
+    const topic = bytesToHex(sha256(hexToBytes(key)));
+    store.set(
+      "fortitude_grants:honeypot_session:v1",
+      JSON.stringify({
+        sessionTopic: topic,
+        sessionKeyHex: key,
+        safetyCode: "CCCC-DDDD",
+        chains: ["fortitude:4314"],
+        methods: ["fort_signMessage"],
+        accounts: ["fortitude:4314:fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3"],
+        fortAddress: "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3",
+        chainId: 4314,
+        connectedAt: Date.now(),
+      })
+    );
+    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ messages: [] }), { status: 200 })) as typeof fetch;
+
+    const wallet = new HoneypotGrantsWallet();
+    const pending = wallet.signMessage(4314, "hello");
+    await new Promise((r) => setTimeout(r, 80));
+    wallet.disconnect();
+    await expect(pending).rejects.toThrow(/disconnected/i);
+  });
+});

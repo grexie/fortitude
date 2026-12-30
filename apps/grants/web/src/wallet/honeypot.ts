@@ -190,6 +190,9 @@ export class HoneypotGrantsWallet {
   private readonly selfId = csprngId("grants");
   private readonly relayOrigin = HONEYPOT_ORIGIN;
   private walletWindow: Window | null = null;
+  private activeConnect: Promise<HoneypotSession> | null = null;
+  private disconnectGen = 0;
+  private sessionSwitchGen = 0;
   public session: HoneypotSession | null = null;
 
   constructor() {
@@ -261,6 +264,25 @@ export class HoneypotGrantsWallet {
   }
 
   async connect(
+    chainId: number,
+    onPendingLink?: (uri: string, walletUrl: string) => void,
+    contractTagTargets?: string[]
+  ): Promise<HoneypotSession> {
+    if (this.activeConnect) {
+      return this.activeConnect;
+    }
+    const run = this.connectInner(chainId, onPendingLink, contractTagTargets);
+    this.activeConnect = run;
+    try {
+      return await run;
+    } finally {
+      if (this.activeConnect === run) {
+        this.activeConnect = null;
+      }
+    }
+  }
+
+  private async connectInner(
     chainId: number,
     onPendingLink?: (uri: string, walletUrl: string) => void,
     contractTagTargets?: string[]
@@ -379,7 +401,16 @@ export class HoneypotGrantsWallet {
               chainId,
               connectedAt: Date.now(),
             };
+            const prevSession = this.session;
             this.saveSession(next);
+            this.sessionSwitchGen += 1;
+            if (prevSession && prevSession.sessionTopic !== next.sessionTopic) {
+              void this.publish(prevSession.sessionTopic, prevSession.sessionKeyHex, {
+                type: "wc_session_delete",
+                reason: "Replaced by refreshed Fortitude Grants DAO session",
+                ts: Date.now(),
+              }).catch(() => {});
+            }
             return next;
           }
         } catch (err) {
@@ -410,49 +441,75 @@ export class HoneypotGrantsWallet {
     if (!this.session) {
       throw new Error("Connect your Honeypot wallet before submitting transactions.");
     }
-    const reqId = csprngId("req");
     const caipChain = `fortitude:${args.chainId}`;
-    const txObj: Record<string, unknown> = {
-      chain_id: args.chainId,
-      genesis_hash: args.genesisHash.replace(/^0x/i, "").toLowerCase(),
-      from: this.session.fortAddress,
-      to: args.contractAddress,
-      value: (args.attachedValueWei ?? 0n).toString(),
-      data: args.dataHex.startsWith("0x") ? args.dataHex : `0x${args.dataHex}`,
-      gas_limit: args.gasLimit ?? 1_500_000,
+    const sendOnSession = async (sess: HoneypotSession): Promise<string> => {
+      const reqId = csprngId("req");
+      const txObj: Record<string, unknown> = {
+        chain_id: args.chainId,
+        genesis_hash: args.genesisHash.replace(/^0x/i, "").toLowerCase(),
+        from: sess.fortAddress,
+        to: args.contractAddress,
+        value: (args.attachedValueWei ?? 0n).toString(),
+        data: args.dataHex.startsWith("0x") ? args.dataHex : `0x${args.dataHex}`,
+        gas_limit: args.gasLimit ?? 1_500_000,
+      };
+      if (args.sponsored && args.sponsorUrl) {
+        txObj.sponsored = true;
+        txObj.sponsor_url = args.sponsorUrl;
+      }
+      await this.publish(sess.sessionTopic, sess.sessionKeyHex, {
+        type: "wc_session_request",
+        id: reqId,
+        chainId: caipChain,
+        method: "fort_signTransaction",
+        params: [txObj],
+        ts: Date.now(),
+      });
+      try {
+        this.walletWindow?.focus();
+      } catch {}
+      return reqId;
     };
-    if (args.sponsored && args.sponsorUrl) {
-      txObj.sponsored = true;
-      txObj.sponsor_url = args.sponsorUrl;
-    }
 
-    await this.publish(this.session.sessionTopic, this.session.sessionKeyHex, {
-      type: "wc_session_request",
-      id: reqId,
-      chainId: caipChain,
-      method: "fort_signTransaction",
-      params: [txObj],
-      ts: Date.now(),
-    });
+    const startDisconnectGen = this.disconnectGen;
+    let activeSwitchGen = this.sessionSwitchGen;
+    let activeSession = this.session;
+    let reqId = await sendOnSession(activeSession);
 
-    try {
-      this.walletWindow?.focus();
-    } catch {}
-
-    const deadline = Date.now() + 180_000;
+    let deadline = Date.now() + 180_000;
     while (Date.now() < deadline) {
-      const msgs = await this.poll(this.session.sessionTopic, this.session.sessionKeyHex);
+      if (this.disconnectGen !== startDisconnectGen || !this.session) {
+        throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
+      }
+      if (this.sessionSwitchGen !== activeSwitchGen) {
+        activeSwitchGen = this.sessionSwitchGen;
+        activeSession = this.session;
+        reqId = await sendOnSession(activeSession);
+        deadline = Date.now() + 180_000;
+      }
+      const msgs = await this.poll(activeSession.sessionTopic, activeSession.sessionKeyHex);
+      if (this.disconnectGen !== startDisconnectGen || !this.session) {
+        throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
+      }
+      if (this.sessionSwitchGen !== activeSwitchGen) continue;
       for (const m of msgs) {
         if (m.sender === this.selfId) continue;
         try {
           const dec = await e2eDecrypt<Record<string, unknown>>(
-            this.session.sessionKeyHex,
+            activeSession.sessionKeyHex,
             m.ciphertext,
-            `${this.session.sessionTopic}:${m.sender}`
+            `${activeSession.sessionTopic}:${m.sender}`
           );
           if (!isFreshTs(dec.ts)) continue;
+          if (dec.type === "wc_session_delete") {
+            if (m.sk) void this.ack(activeSession.sessionTopic, activeSession.sessionKeyHex, [m.sk]);
+            if (this.session?.sessionTopic === activeSession.sessionTopic) {
+              this.saveSession(null);
+            }
+            throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
+          }
           if (dec.type === "wc_session_response" && dec.id === reqId) {
-            if (m.sk) void this.ack(this.session.sessionTopic, this.session.sessionKeyHex, [m.sk]);
+            if (m.sk) void this.ack(activeSession.sessionTopic, activeSession.sessionKeyHex, [m.sk]);
             const errObj = dec.error as { message?: string } | undefined;
             if (errObj) throw new Error(errObj.message || "Transaction rejected in Honeypot");
             return String(dec.result ?? "");
@@ -469,49 +526,71 @@ export class HoneypotGrantsWallet {
   /**
    * Requests an off-chain domain-separated ML-DSA-65 message signature (`fort_signMessage`)
    * from Honeypot Wallet (0 gas, never touches funds).
+   *
+   * If the user reconnects Honeypot while this request is waiting (e.g. after closing/reloading
+   * the Honeypot tab), automatically re-publishes the sign request onto the freshly established
+   * session so the user approves once and never hits a "Wallet connection reset" dead-end.
    */
   async signMessage(chainId: number, message: string): Promise<string> {
     if (!this.session) {
       throw new Error("Connect your Honeypot wallet first.");
     }
-    const reqId = csprngId("msg");
     const caipChain = `fortitude:${chainId}`;
-    await this.publish(this.session.sessionTopic, this.session.sessionKeyHex, {
-      type: "wc_session_request",
-      id: reqId,
-      chainId: caipChain,
-      method: "fort_signMessage",
-      params: [message, this.session.fortAddress],
-      ts: Date.now(),
-    });
+    const sendOnSession = async (sess: HoneypotSession): Promise<string> => {
+      const reqId = csprngId("msg");
+      await this.publish(sess.sessionTopic, sess.sessionKeyHex, {
+        type: "wc_session_request",
+        id: reqId,
+        chainId: caipChain,
+        method: "fort_signMessage",
+        params: [message, sess.fortAddress],
+        ts: Date.now(),
+      });
+      try {
+        this.walletWindow?.focus();
+      } catch {}
+      return reqId;
+    };
 
-    try {
-      this.walletWindow?.focus();
-    } catch {}
+    const startDisconnectGen = this.disconnectGen;
+    let activeSwitchGen = this.sessionSwitchGen;
+    let activeSession = this.session;
+    let reqId = await sendOnSession(activeSession);
 
-    const startGen = this.pollAbortGen;
-    const deadline = Date.now() + 180_000;
+    let deadline = Date.now() + 180_000;
     while (Date.now() < deadline) {
-      if (this.pollAbortGen !== startGen || !this.session) {
-        throw new Error("Wallet connection reset — reconnect Honeypot and try again.");
+      if (this.disconnectGen !== startDisconnectGen || !this.session) {
+        throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
       }
-      const msgs = await this.poll(this.session.sessionTopic, this.session.sessionKeyHex);
+      if (this.sessionSwitchGen !== activeSwitchGen) {
+        activeSwitchGen = this.sessionSwitchGen;
+        activeSession = this.session;
+        reqId = await sendOnSession(activeSession);
+        deadline = Date.now() + 180_000;
+      }
+      const msgs = await this.poll(activeSession.sessionTopic, activeSession.sessionKeyHex);
+      if (this.disconnectGen !== startDisconnectGen || !this.session) {
+        throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
+      }
+      if (this.sessionSwitchGen !== activeSwitchGen) continue;
       for (const m of msgs) {
         if (m.sender === this.selfId) continue;
         try {
           const dec = await e2eDecrypt<Record<string, unknown>>(
-            this.session.sessionKeyHex,
+            activeSession.sessionKeyHex,
             m.ciphertext,
-            `${this.session.sessionTopic}:${m.sender}`
+            `${activeSession.sessionTopic}:${m.sender}`
           );
           if (!isFreshTs(dec.ts)) continue;
           if (dec.type === "wc_session_delete") {
-            if (m.sk) void this.ack(this.session.sessionTopic, this.session.sessionKeyHex, [m.sk]);
-            this.saveSession(null);
+            if (m.sk) void this.ack(activeSession.sessionTopic, activeSession.sessionKeyHex, [m.sk]);
+            if (this.session?.sessionTopic === activeSession.sessionTopic) {
+              this.saveSession(null);
+            }
             throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
           }
           if (dec.type === "wc_session_response" && dec.id === reqId) {
-            if (m.sk) void this.ack(this.session.sessionTopic, this.session.sessionKeyHex, [m.sk]);
+            if (m.sk) void this.ack(activeSession.sessionTopic, activeSession.sessionKeyHex, [m.sk]);
             const errObj = dec.error as { message?: string } | undefined;
             if (errObj) throw new Error(errObj.message || "Signature rejected in Honeypot");
             return String(dec.result ?? "");
@@ -525,10 +604,8 @@ export class HoneypotGrantsWallet {
     throw new Error("Timed out waiting for message signature in Honeypot.");
   }
 
-  private pollAbortGen = 0;
-
   disconnect(): void {
-    this.pollAbortGen += 1;
+    this.disconnectGen += 1;
     if (this.session) {
       void this.publish(this.session.sessionTopic, this.session.sessionKeyHex, {
         type: "wc_session_delete",

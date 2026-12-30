@@ -129,18 +129,24 @@ export function getSavedDiscussionToken(address: string | undefined | null): str
   return cookieAuthAddresses.has(address.toLowerCase()) ? COOKIE_AUTH_SENTINEL : null;
 }
 
-export function saveDiscussionToken(address: string, _token: string, _expiresAtMs: number): void {
+export function markDiscussionAuthenticated(address: string | undefined | null): void {
   scrubLegacyLocalStorageTokens();
-  cookieAuthAddresses.add(address.toLowerCase());
+  if (address) cookieAuthAddresses.add(address.toLowerCase());
 }
 
-export function clearDiscussionToken(address: string | undefined | null): void {
+export function saveDiscussionToken(address: string, _token: string, _expiresAtMs: number): void {
+  markDiscussionAuthenticated(address);
+}
+
+export function clearDiscussionToken(address: string | undefined | null): Promise<void> {
   scrubLegacyLocalStorageTokens();
   if (address) cookieAuthAddresses.delete(address.toLowerCase());
-  void fetch("/api/comments/auth/logout", {
+  return fetch("/api/comments/auth/logout", {
     method: "POST",
     credentials: "same-origin",
-  }).catch(() => {});
+  })
+    .then(() => undefined)
+    .catch(() => undefined);
 }
 
 function authHeaders(token: string | null): Record<string, string> {
@@ -172,7 +178,8 @@ export async function ensureDiscussionSession(
       }
     } catch {}
 
-    if (!walletSession.publicKeyHex) {
+    const initialSession = honeypotWallet.session ?? walletSession;
+    if (!initialSession.publicKeyHex) {
       throw new Error(
         "Reconnect your Honeypot wallet once so Grants can verify your ML-DSA-65 public key for off-chain comments and reactions."
       );
@@ -197,13 +204,22 @@ export async function ensureDiscussionSession(
       setSignInWaiting(-1);
     }
 
+    // Re-read the active session after signing in case the user reconnected Honeypot (possibly
+    // switching accounts) while the sign-in prompt was pending.
+    const activeSession = honeypotWallet.session ?? walletSession;
+    if (!activeSession.publicKeyHex) {
+      throw new Error(
+        "Reconnect your Honeypot wallet once so Grants can verify your ML-DSA-65 public key for off-chain comments and reactions."
+      );
+    }
+
     const verRes = await fetch("/api/comments/auth/verify", {
       method: "POST",
       credentials: "same-origin",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         nonce: chalData.nonce,
-        public_key_hex: walletSession.publicKeyHex,
+        public_key_hex: activeSession.publicKeyHex,
         signature_hex: signatureHex,
       }),
     });
@@ -211,7 +227,7 @@ export async function ensureDiscussionSession(
     if (!verRes.ok || !verData.author_id) {
       throw new Error(verData.error || "Failed to verify wallet signature");
     }
-    cookieAuthAddresses.add(addrKey);
+    cookieAuthAddresses.add(activeSession.fortAddress.toLowerCase());
     return COOKIE_AUTH_SENTINEL;
   })();
 
