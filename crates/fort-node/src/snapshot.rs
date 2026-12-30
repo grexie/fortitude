@@ -748,17 +748,33 @@ impl PinnedSnapshotStore {
         })
     }
 
+    fn is_fresh_pin(
+        cur_h: u64,
+        guard: &PinnedStoreState,
+        refresh_every_blocks: u64,
+    ) -> Option<ChunkedSnapshotManifest> {
+        let mh = guard.latest_manifest_hash?;
+        let entry = guard.entries.get(&mh)?;
+        // Never keep an uncertified height-0 (or pre-quorum) genesis pin cached across
+        // `refresh_every_blocks` once Block 1+ has finalized (`v0.8.10` Maranaia boot fix).
+        if (guard.latest_height == 0 || entry.manifest.finality_cert.is_none())
+            && cur_h > guard.latest_height
+        {
+            return None;
+        }
+        if cur_h < guard.latest_height.saturating_add(refresh_every_blocks) {
+            return Some(entry.manifest.clone());
+        }
+        None
+    }
+
     /// Returns the currently pinned manifest, refreshing from `FortNode` if stale or empty (single-flight).
     pub fn get_or_pin_latest(&self) -> Result<ChunkedSnapshotManifest> {
         let cur_h = self.node.latest_height();
         {
             let guard = self.state.read().unwrap();
-            if let Some(mh) = guard.latest_manifest_hash {
-                if cur_h < guard.latest_height.saturating_add(self.refresh_every_blocks) {
-                    if let Some(entry) = guard.entries.get(&mh) {
-                        return Ok(entry.manifest.clone());
-                    }
-                }
+            if let Some(m) = Self::is_fresh_pin(cur_h, &guard, self.refresh_every_blocks) {
+                return Ok(m);
             }
         }
         let _sf = self.pin_lock.lock().unwrap();
@@ -766,12 +782,8 @@ impl PinnedSnapshotStore {
         let cur_h2 = self.node.latest_height();
         {
             let guard = self.state.read().unwrap();
-            if let Some(mh) = guard.latest_manifest_hash {
-                if cur_h2 < guard.latest_height.saturating_add(self.refresh_every_blocks) {
-                    if let Some(entry) = guard.entries.get(&mh) {
-                        return Ok(entry.manifest.clone());
-                    }
-                }
+            if let Some(m) = Self::is_fresh_pin(cur_h2, &guard, self.refresh_every_blocks) {
+                return Ok(m);
             }
         }
         self.pin_now_locked()
@@ -2109,5 +2121,42 @@ mod tests {
         assert_eq!(decoded.known_note_roots, snap.known_note_roots);
         assert_eq!(decoded.code, snap.code);
         assert_eq!(decoded.storage, snap.storage);
+    }
+
+    #[tokio::test]
+    async fn pinned_snapshot_store_refreshes_height_zero_pin_once_block_1_finalizes() {
+        let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let node = make_bft_node(kp.clone(), vec![kp.address()], None);
+        let store = PinnedSnapshotStore::new(node.clone(), None, 4096, 50);
+
+        // Pin during the genesis boot window (height 0, no FinalityCertificate yet).
+        let m0 = store.get_or_pin_latest().unwrap();
+        assert_eq!(m0.height, 0);
+        assert!(m0.finality_cert.is_none());
+
+        // Finalize Block 1 (far below refresh_every_blocks = 50).
+        let mut eng = crate::BftEngine::new(
+            node.clone(),
+            BftEngineConfig {
+                slot_interval: Duration::from_millis(0),
+                ..Default::default()
+            },
+            Arc::new(crate::BftRuntimeStats::default()),
+        )
+        .unwrap();
+        let _ = eng.tick().await.unwrap();
+        assert_eq!(node.latest_height(), 1);
+
+        // Store MUST immediately replace the uncertified height-0 pin with certified height-1!
+        let m1 = store.get_or_pin_latest().unwrap();
+        assert_eq!(m1.height, 1);
+        assert!(m1.finality_cert.is_some());
+
+        // Subsequent blocks within refresh_every_blocks = 50 keep the certified height-1 pin cached.
+        let _ = eng.tick().await.unwrap();
+        assert_eq!(node.latest_height(), 2);
+        let m1_cached = store.get_or_pin_latest().unwrap();
+        assert_eq!(m1_cached.height, 1);
+        assert_eq!(m1_cached.manifest_hash, m1.manifest_hash);
     }
 }
