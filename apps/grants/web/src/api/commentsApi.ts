@@ -1,3 +1,4 @@
+import { formatErrorDetails } from "../analytics/consoleSanitizer";
 import { honeypotWallet, type HoneypotSession } from "../wallet/honeypot";
 
 export type CommentStance = "comment" | "approve" | "reject";
@@ -156,7 +157,10 @@ export function clearDiscussionToken(address: string | undefined | null): Promis
     body: "{}",
   })
     .then(() => undefined)
-    .catch(() => undefined);
+    .catch((e: unknown) => {
+      console.error("[grants:comments] logout failed", formatErrorDetails(e));
+      return undefined;
+    });
 }
 
 function authHeaders(token: string | null): Record<string, string> {
@@ -203,7 +207,9 @@ export async function ensureDiscussionSession(
     });
     const chalData = await chalRes.json().catch(() => ({}));
     if (!chalRes.ok || !chalData.nonce || !chalData.message) {
-      throw new Error(chalData.error || "Failed to start discussion sign-in");
+      const reason = chalData.error || "Failed to start discussion sign-in";
+      console.error("[grants:comments] authChallenge failed", { status: chalRes.status, reason });
+      throw new Error(reason);
     }
 
     setSignInWaiting(1);
@@ -235,7 +241,9 @@ export async function ensureDiscussionSession(
     });
     const verData = await verRes.json().catch(() => ({}));
     if (!verRes.ok || !verData.author_id) {
-      throw new Error(verData.error || "Failed to verify wallet signature");
+      const reason = verData.error || "Failed to verify wallet signature";
+      console.error("[grants:comments] authVerify failed", { status: verRes.status, reason });
+      throw new Error(reason);
     }
     cookieAuthAddresses.add(activeSession.fortAddress.toLowerCase());
     return COOKIE_AUTH_SENTINEL;

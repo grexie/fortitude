@@ -16,6 +16,7 @@ import {
   Wallet,
   X,
 } from "lucide-react";
+import { formatErrorDetails } from "../analytics/consoleSanitizer";
 import {
   clearDiscussionToken,
   ensureDiscussionSession,
@@ -218,7 +219,9 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
       .then((res) => {
         if (active) setSummaries(res);
       })
-      .catch(() => {});
+      .catch((e: unknown) => {
+        console.error("[grants:proposals] fetchProposalsDiscussionSummary failed", formatErrorDetails(e));
+      });
     return () => {
       active = false;
     };
@@ -249,7 +252,8 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
           },
         }));
       })
-      .catch(() => {
+      .catch((e: unknown) => {
+        console.error("[grants:proposals] fetchProposalDiscussion failed", formatErrorDetails(e));
         if (active) {
           setComments([]);
           setHiddenReportedCount(0);
@@ -311,6 +315,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
         },
       }));
     } catch (e: unknown) {
+      console.error("[grants:proposals] reactToProposal failed", formatErrorDetails(e));
       setReactError(e instanceof Error ? e.message : "Could not save reaction.");
     } finally {
       setReactBusy(false);
@@ -344,6 +349,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
       const hash = await onExecuteTx(label, dataHex, 0n, payoutSlots);
       if (hash) setTxResult({ label, hash });
     } catch (e: unknown) {
+      console.error(`[grants:proposals] ${label} failed`, formatErrorDetails(e));
       setTxError(e instanceof Error ? e.message : "Transaction failed");
     } finally {
       setBusyAction(null);
@@ -494,7 +500,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                       {p.title}
                     </div>
                     <div className="mt-1 flex items-center justify-between gap-2 text-[12px] text-[#71717A] dark:text-[#8B949E]">
-                      <span className="truncate">
+                      <span data-pii="true" className="ph-no-capture truncate">
                         {p.applicantHandle || shortHex(p.applicant, 8, 6)}
                         {p.voterCount > 0 ? ` · ${p.voterCount} on-chain vote${p.voterCount === 1 ? "" : "s"}` : ""}
                       </span>
@@ -593,7 +599,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                     {selected.title}
                   </h2>
                   <div className="mt-1.5 flex flex-wrap items-center gap-4 text-[12px] text-[#71717A] dark:text-[#8B949E]">
-                    <span>
+                    <span data-pii="true" className="ph-no-capture">
                       Applicant:{" "}
                       <strong className="text-[#111113] dark:text-[#EAECEF]">
                         {selected.applicantHandle || shortHex(selected.applicant, 10, 6)}
@@ -750,7 +756,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                       Contract Sponsorship Grant (Pool 4, Non-Extractable)
                     </div>
                     <div className="mt-1.5 grid grid-cols-1 gap-2 font-mono text-[11.5px] sm:grid-cols-3">
-                      <div>
+                      <div data-pii="true" className="ph-no-capture">
                         <span className="fs-label block font-sans">Target Contract</span>
                         <a
                           href={`${net.explorerUrl}/contract/${selected.sponsoredContract}`}
@@ -1184,7 +1190,8 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                                 claim.payoutSlots
                               );
                             }}
-                            className="fs-btn-emerald"
+                            className="ph-no-capture fs-btn-emerald"
+                            data-pii="true"
                             title={
                               isRecipient
                                 ? "Seal a confidential OS-CSPRNG ML-KEM-1024 shielded FORT output directly in Honeypot"
@@ -1228,7 +1235,8 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                               setRevokeAsFraud(false);
                               setRevokeTarget(selected);
                             }}
-                            className="fs-btn-danger"
+                            data-pii="true"
+                            className="ph-no-capture fs-btn-danger"
                           >
                             <Ban className="h-3.5 w-3.5" />
                             Revoke &amp; Clawback
@@ -1305,7 +1313,8 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
           }}
         >
           <div
-            className="w-full max-w-md rounded-xl border border-[#E5E5E0] bg-white shadow-xl dark:border-[#262932] dark:bg-[#15171C]"
+            data-pii="true"
+            className="ph-no-capture w-full max-w-md rounded-xl border border-[#E5E5E0] bg-white shadow-xl dark:border-[#262932] dark:bg-[#15171C]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between border-b border-[#E5E5E0] px-5 py-3.5 dark:border-[#20242C]">
@@ -1539,6 +1548,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                     );
                     setReportProposalTarget(null);
                   } catch (e: unknown) {
+                    console.error("[grants:proposals] submitContentReport failed", formatErrorDetails(e));
                     setReactError(
                       e instanceof Error ? e.message : "Could not submit proposal report."
                     );

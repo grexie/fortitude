@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BrowserRouter, Route, Routes } from "react-router-dom";
+import { formatErrorDetails } from "./analytics/consoleSanitizer";
 import {
   advanceSnapshotVestingOnBlock,
   buildEmptySnapshot,
@@ -86,7 +87,10 @@ export const App: React.FC = () => {
     void fetch(`/api/sponsor/status?chain=${chainId}`, { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => setSponsorStatus(data))
-      .catch(() => setSponsorStatus(null));
+      .catch((e: unknown) => {
+        console.error("[grants:app] fetchSponsorStatus failed", { chainId, ...formatErrorDetails(e) });
+        setSponsorStatus(null);
+      });
   }, [chainId]);
 
   const reloadState = useCallback(
@@ -111,7 +115,9 @@ export const App: React.FC = () => {
           .then((data) => {
             if (data) setSponsorStatus(data);
           })
-          .catch(() => {});
+          .catch((e: unknown) => {
+            console.error("[grants:app] refreshSponsorStatus failed", { chainId, ...formatErrorDetails(e) });
+          });
         if (snap.isLive) {
           initialRetryCountRef.current = 0;
           setLoadError(null);
@@ -142,7 +148,10 @@ export const App: React.FC = () => {
             chainId,
             daoContract,
             walletSession.fortAddress
-          ).catch(() => null);
+          ).catch((e: unknown) => {
+            console.error("[grants:app] lookupCallerTagByDisplayAddr failed", { chainId, ...formatErrorDetails(e) });
+            return null;
+          });
           setMyCallerTag(normalizeTag32Hex(tag));
         } else if (snap.isLive) {
           setMyCallerTag(null);
@@ -300,6 +309,7 @@ export const App: React.FC = () => {
       if (directTag) setMyCallerTag(directTag);
       setPendingLink(null);
     } catch (e: unknown) {
+      console.error("[grants:app] connectWallet failed", { chainId, ...formatErrorDetails(e) });
       setWalletError(e instanceof Error ? e.message : "Failed to connect Honeypot Wallet");
     } finally {
       setConnecting(false);

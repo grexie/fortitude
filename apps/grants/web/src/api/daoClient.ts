@@ -6,6 +6,7 @@
  * Never holds private keys; every mutation produces exact FIP-4 calldata sent to Honeypot.
  */
 
+import { formatErrorDetails } from "../analytics/consoleSanitizer";
 import {
   Fip4Reader,
   bytesToHex,
@@ -92,7 +93,8 @@ export async function fetchBlockHeaderTimestamp(
       return hdr.timestamp_ms;
     }
     return null;
-  } catch {
+  } catch (e: unknown) {
+    console.error("[grants:rpc] fetchBlockHeaderTimestamp failed", { chainId, height, ...formatErrorDetails(e) });
     return null;
   }
 }
@@ -204,7 +206,9 @@ export async function fetchServerConfig(): Promise<{
     if (data.dao_contract_4314) daoContracts[4314] = data.dao_contract_4314;
     if (data.dao_contract_4134) daoContracts[4134] = data.dao_contract_4134;
     return { daoContracts };
-  } catch {
+    return { daoContracts };
+  } catch (e: unknown) {
+    console.error("[grants:rpc] fetchServerConfig failed", formatErrorDetails(e));
     return { daoContracts: {} };
   }
 }
@@ -257,7 +261,11 @@ export async function callContractView(
     } catch (e) {
       lastErr = e;
       if (e instanceof Error && e.message.startsWith("RPC /call failed (HTTP 4")) {
+        console.error("[grants:rpc] callContractView failed", { chainId, attempt, ...formatErrorDetails(e) });
         throw e;
+      }
+      if (attempt === 2) {
+        console.error("[grants:rpc] callContractView failed", { chainId, attempt, ...formatErrorDetails(e) });
       }
     }
   }
@@ -694,8 +702,9 @@ export async function fetchDaoSnapshot(
         };
       }
     }
-  } catch {
+  } catch (e: unknown) {
     // Offline or RPC unreachable: fall through gracefully
+    console.error("[grants:rpc] fetchDaoStatus failed", { chainId, ...formatErrorDetails(e) });
   }
 
   if (!daoContract) {

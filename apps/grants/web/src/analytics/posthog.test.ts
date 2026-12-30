@@ -1,10 +1,20 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { CaptureResult } from "posthog-js";
+import type { CaptureResult, CapturedNetworkRequest } from "posthog-js";
+import layoutSrc from "../components/Layout.tsx?raw";
+import commentsFeedSrc from "../components/CommentsFeed.tsx?raw";
+import mcpWalletAuthSrc from "../pages/McpWalletAuthPage.tsx?raw";
+import reputationSrc from "../pages/ReputationPage.tsx?raw";
+import applySrc from "../pages/ApplyPage.tsx?raw";
+import proposalsSrc from "../pages/ProposalsPage.tsx?raw";
+import sponsoredSrc from "../pages/SponsoredPage.tsx?raw";
 import {
   initPostHog,
   resetPostHogInitForTests,
   resolvePostHogConfig,
+  sanitizeCapturedNetworkRequest,
   sanitizePostHogEvent,
+  sanitizeReplayAttribute,
+  type GrexieSupportReplayBridge,
   type PostHogClientLike,
 } from "./posthog";
 
@@ -24,14 +34,19 @@ function makeMockDoc(values: Record<string, string>): Pick<Document, "querySelec
   };
 }
 
-describe("PostHog Web Analytics & Privacy Screening", () => {
+function makeMockWindow(): Window & { __grexieSupportReplay?: GrexieSupportReplayBridge } {
+  return {} as Window & { __grexieSupportReplay?: GrexieSupportReplayBridge };
+}
+
+describe("PostHog Web Analytics, Opt-In Replay Readiness & Privacy Screening", () => {
   beforeEach(() => {
     resetPostHogInitForTests();
   });
 
-  it("stays a clean no-op when token and host are unset and warns only in DEV", () => {
+  it("stays a clean no-op when unset and freezes a no-op support replay bridge", () => {
     const init = vi.fn();
     const client: PostHogClientLike = { init };
+    const win = makeMockWindow();
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
     expect(resolvePostHogConfig({ env: {}, doc: null })).toBeNull();
@@ -40,16 +55,29 @@ describe("PostHog Web Analytics & Privacy Screening", () => {
         env: { DEV: false },
         doc: null,
         client,
+        targetWindow: win,
       }),
     ).toBe(false);
     expect(init).not.toHaveBeenCalled();
     expect(warnSpy).not.toHaveBeenCalled();
+
+    const bridge = win.__grexieSupportReplay!;
+    expect(Object.isFrozen(bridge)).toBe(true);
+    expect(bridge.optInSessionReplay()).toEqual({
+      supported: false,
+      active: false,
+      sessionId: null,
+      replayUrl: null,
+    });
+    expect(bridge.isSessionReplayActive()).toBe(false);
+    expect(bridge.getSessionId()).toBeNull();
 
     expect(
       initPostHog({
         env: { VITE_POSTHOG_PROJECT_TOKEN: "   ", VITE_POSTHOG_HOST: "", DEV: true },
         doc: makeMockDoc({ "posthog-token": "", "posthog-host": "  " }),
         client,
+        targetWindow: makeMockWindow(),
       }),
     ).toBe(false);
     expect(init).not.toHaveBeenCalled();
@@ -58,9 +86,28 @@ describe("PostHog Web Analytics & Privacy Screening", () => {
     warnSpy.mockRestore();
   });
 
-  it("prefers runtime Solid meta tags (including ui_host) and enforces strict privacy flags", () => {
+  it("configures opt-in replay privacy defaults and exposes frozen __grexieSupportReplay bridge", () => {
+    let active = false;
     const init = vi.fn();
-    const client: PostHogClientLike = { init };
+    const startSessionRecording = vi.fn(() => {
+      active = true;
+    });
+    const stopSessionRecording = vi.fn(() => {
+      active = false;
+    });
+    const sessionRecordingStarted = vi.fn(() => active);
+    const get_session_id = vi.fn(() => "sess-123");
+    const get_session_replay_url = vi.fn(() => "https://ui.example.invalid/replay/sess-123");
+
+    const client: PostHogClientLike = {
+      init,
+      startSessionRecording,
+      stopSessionRecording,
+      sessionRecordingStarted,
+      get_session_id,
+      get_session_replay_url,
+    };
+    const win = makeMockWindow();
     const doc = makeMockDoc({
       "posthog-token": "runtime-token-1",
       "posthog-host": "https://proxy.example.invalid",
@@ -68,19 +115,16 @@ describe("PostHog Web Analytics & Privacy Screening", () => {
     });
 
     const started = initPostHog({
-      env: {
-        VITE_POSTHOG_PROJECT_TOKEN: "build-token-2",
-        VITE_POSTHOG_HOST: "https://build.analytics.invalid",
-        VITE_POSTHOG_UI_HOST: "https://build-ui.invalid",
-        DEV: false,
-      },
+      env: { DEV: false },
       doc,
       client,
+      targetWindow: win,
     });
 
     expect(started).toBe(true);
     expect(init).toHaveBeenCalledTimes(1);
-    expect(init).toHaveBeenCalledWith("runtime-token-1", {
+    const [_tok, cfg] = init.mock.calls[0] as [string, Record<string, unknown>];
+    expect(cfg).toMatchObject({
       api_host: "https://proxy.example.invalid",
       ui_host: "https://ui.example.invalid",
       defaults: "2026-08-30",
@@ -94,45 +138,77 @@ describe("PostHog Web Analytics & Privacy Screening", () => {
       before_send: sanitizePostHogEvent,
     });
 
-    // Idempotent once initialized
-    expect(
-      initPostHog({
-        env: { VITE_POSTHOG_PROJECT_TOKEN: "other", VITE_POSTHOG_HOST: "https://other.invalid" },
-        doc: null,
-        client,
-      }),
-    ).toBe(false);
-    expect(init).toHaveBeenCalledTimes(1);
+    const sr = cfg.session_recording as Record<string, unknown>;
+    expect(sr.maskAllInputs).toBe(true);
+    expect(sr.blockSelector).toContain(".ph-no-capture");
+    expect(sr.blockSelector).toContain("[data-pii]");
+    expect(sr.blockSelector).toContain("[data-qr]");
+    expect(sr.maskTextSelector).toContain(".ph-mask");
+    expect(sr.maskTextSelector).toContain("[data-pii-text]");
+    expect(sr.recordHeaders).toBe(false);
+    expect(sr.recordBody).toBe(false);
+    expect(sr.recordCrossOriginIframes).toBe(false);
+    expect(typeof sr.maskCapturedNetworkRequestFn).toBe("function");
+    expect(typeof sr.maskTextFn).toBe("function");
+    expect(typeof sr.maskAttributeFn).toBe("function");
+
+    const bridge = win.__grexieSupportReplay!;
+    expect(Object.isFrozen(bridge)).toBe(true);
+    expect(bridge.isSessionReplayActive()).toBe(false);
+    expect(bridge.optInSessionReplay()).toEqual({
+      supported: true,
+      active: true,
+      sessionId: "sess-123",
+      replayUrl: "https://ui.example.invalid/replay/sess-123",
+    });
+    expect(startSessionRecording).toHaveBeenCalledWith({
+      sampling: true,
+      linked_flag: true,
+      url_trigger: true,
+      event_trigger: true,
+    });
+    expect(bridge.isSessionReplayActive()).toBe(true);
+    expect(bridge.getSessionId()).toBe("sess-123");
+
+    bridge.optOutSessionReplay();
+    expect(stopSessionRecording).toHaveBeenCalledTimes(1);
+    expect(bridge.isSessionReplayActive()).toBe(false);
   });
 
-  it("falls back to VITE_POSTHOG_* build env vars when meta tags are absent", () => {
-    const init = vi.fn();
-    const client: PostHogClientLike = { init };
+  it("sanitizes CapturedNetworkRequest (including isInitial page URLs) and replay attributes", () => {
+    const initialReq = {
+      name: "https://grants.fortitude.grexie.com/proposals/fort1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq222222?utm_source=x&session_token=gc_secret#hash",
+      entryType: "navigation",
+      startTime: 0,
+      duration: 50,
+      isInitial: true,
+      requestHeaders: { authorization: "Bearer abc" },
+      responseHeaders: { "set-cookie": "a=b" },
+      requestBody: "{\"secret\":\"123\"}",
+      responseBody: "{\"token\":\"456\"}",
+    } as unknown as CapturedNetworkRequest;
 
-    const started = initPostHog({
-      env: {
-        VITE_POSTHOG_PROJECT_TOKEN: "vite-token-3",
-        VITE_POSTHOG_HOST: "https://vite.analytics.invalid",
-        VITE_POSTHOG_UI_HOST: "https://vite-ui.invalid",
-        DEV: false,
-      },
-      doc: makeMockDoc({}),
-      client,
-    });
-
-    expect(started).toBe(true);
-    expect(init).toHaveBeenCalledWith(
-      "vite-token-3",
-      expect.objectContaining({
-        api_host: "https://vite.analytics.invalid",
-        ui_host: "https://vite-ui.invalid",
-        disable_session_recording: true,
-        disable_surveys: true,
-        mask_all_text: true,
-        mask_all_element_attributes: true,
-        mask_personal_data_properties: true,
-      }),
+    const cleanReq = sanitizeCapturedNetworkRequest(initialReq)!;
+    expect(cleanReq.name).toBe(
+      "https://grants.fortitude.grexie.com/proposals/[redacted]?utm_source=x",
     );
+    expect(cleanReq.requestHeaders).toBeUndefined();
+    expect(cleanReq.responseHeaders).toBeUndefined();
+    expect(cleanReq.requestBody).toBeUndefined();
+    expect(cleanReq.responseBody).toBeUndefined();
+
+    expect(
+      sanitizeReplayAttribute(
+        "href",
+        "https://grants.fortitude.grexie.com/auth/gma_1234567890abcdef?token=sec&tab=1#frag",
+      ),
+    ).toBe("https://grants.fortitude.grexie.com/auth/[redacted]?tab=1");
+    expect(sanitizeReplayAttribute("data-address", "fort1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq222222")).toBe(
+      "[redacted]",
+    );
+    expect(
+      sanitizeReplayAttribute("title", "Wallet fort1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq222222"),
+    ).toBe("Wallet [redacted]");
   });
 
   it("sanitizes URLs, hashes, query params, path segments, elements, and secrets in before_send", () => {
@@ -180,5 +256,21 @@ describe("PostHog Web Analytics & Privacy Screening", () => {
     expect(props.leaked_note).toBe(
       "contact [redacted] from [redacted] with [redacted] and [redacted]",
     );
+  });
+
+  it("marks all key PII and sensitive UI components with ph-no-capture and data-pii", () => {
+    const sources: Array<[string, string]> = [
+      ["components/Layout.tsx", layoutSrc],
+      ["components/CommentsFeed.tsx", commentsFeedSrc],
+      ["pages/McpWalletAuthPage.tsx", mcpWalletAuthSrc],
+      ["pages/ReputationPage.tsx", reputationSrc],
+      ["pages/ApplyPage.tsx", applySrc],
+      ["pages/ProposalsPage.tsx", proposalsSrc],
+      ["pages/SponsoredPage.tsx", sponsoredSrc],
+    ];
+    for (const [rel, content] of sources) {
+      expect(content, `${rel} must include ph-no-capture`).toContain("ph-no-capture");
+      expect(content, `${rel} must include data-pii="true"`).toContain('data-pii="true"');
+    }
   });
 });

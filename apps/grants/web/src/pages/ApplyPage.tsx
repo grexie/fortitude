@@ -23,6 +23,7 @@ import {
   sha3Hex,
   shortHex,
 } from "../codec/fip4";
+import { formatErrorDetails } from "../analytics/consoleSanitizer";
 import { encodeSubmitProposalCalldata } from "../api/daoClient";
 import { VestingChart } from "../components/VestingChart";
 import type { HoneypotSession } from "../wallet/honeypot";
@@ -135,6 +136,7 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
       const hash = await onExecuteTx("Submit Grant Proposal", calldata);
       if (hash) setTxHash(hash);
     } catch (e: unknown) {
+      console.error("[grants:apply] submitProposal failed", formatErrorDetails(e));
       setErr(e instanceof Error ? e.message : "Failed to submit proposal");
     } finally {
       setBusy(false);
@@ -373,7 +375,8 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
                       value={sponsoredContract}
                       onChange={(e) => setSponsoredContract(e.target.value)}
                       placeholder="fort1..."
-                      className="fs-input font-mono"
+                      data-pii="true"
+                      className="ph-no-capture fs-input font-mono"
                       required
                     />
                   </div>
@@ -411,7 +414,10 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E5E5E0] pt-3 dark:border-[#20242C]">
-              <div className="text-[12px] text-[#71717A] dark:text-[#8B949E]">
+              <div
+                data-pii="true"
+                className="ph-no-capture text-[12px] text-[#71717A] dark:text-[#8B949E]"
+              >
                 Shielded payout target:{" "}
                 <strong className="font-mono text-[#111113] dark:text-white">
                   {myParticipant?.registered

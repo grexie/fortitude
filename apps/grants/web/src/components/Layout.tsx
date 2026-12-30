@@ -248,7 +248,8 @@ export const Layout: React.FC<LayoutProps> = ({
             <button
               type="button"
               onClick={() => setWalletModalOpen(true)}
-              className="inline-flex h-[34px] items-center gap-2 rounded-lg bg-[#111113] px-3 text-[12.5px] font-semibold text-white transition-colors hover:bg-[#27272A] dark:bg-[#F4F4F5] dark:text-[#111113] dark:hover:bg-[#E4E4E7]"
+              data-pii="true"
+              className="ph-no-capture inline-flex h-[34px] items-center gap-2 rounded-lg bg-[#111113] px-3 text-[12.5px] font-semibold text-white transition-colors hover:bg-[#27272A] dark:bg-[#F4F4F5] dark:text-[#111113] dark:hover:bg-[#E4E4E7]"
             >
               {walletSession
                 ? myParticipant?.handle || shortHex(walletSession.fortAddress, 8, 4)
@@ -337,7 +338,8 @@ export const Layout: React.FC<LayoutProps> = ({
                 will open at Mainnet Genesis. Email{" "}
                 <a
                   href="mailto:hello@grexie.com"
-                  className="font-medium text-[#111113] underline underline-offset-4 hover:text-[#4E2A9E] dark:text-white dark:hover:text-[#C4B5FD]"
+                  data-pii="true"
+                  className="ph-no-capture font-medium text-[#111113] underline underline-offset-4 hover:text-[#4E2A9E] dark:text-white dark:hover:text-[#C4B5FD]"
                 >
                   hello@grexie.com
                 </a>{" "}
@@ -480,7 +482,10 @@ export const Layout: React.FC<LayoutProps> = ({
                 </div>
               )}
 
-              <div className="rounded-lg border border-[#E5E5E0] p-3.5 dark:border-[#262932]">
+              <div
+                data-pii="true"
+                className="ph-no-capture rounded-lg border border-[#E5E5E0] p-3.5 dark:border-[#262932]"
+              >
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <div className="font-semibold text-[#111113] dark:text-white">
@@ -603,7 +608,8 @@ export const Layout: React.FC<LayoutProps> = ({
                 value={draftContract}
                 onChange={(e) => setDraftContract(e.target.value)}
                 placeholder={net.defaultDaoContract || "fort1..."}
-                className="fs-input mb-4 font-mono"
+                data-pii="true"
+                className="ph-no-capture fs-input mb-4 font-mono"
               />
               <div className="flex justify-end gap-2">
                 <button

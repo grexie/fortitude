@@ -33,6 +33,7 @@ import {
   encodeSyncDecayedReputationCalldata,
   isGrantAuthorityCaller,
 } from "../api/daoClient";
+import { formatErrorDetails } from "../analytics/consoleSanitizer";
 import { CopyButton } from "../components/StatusPill";
 import { HONEYPOT_ORIGIN, type HoneypotSession } from "../wallet/honeypot";
 
@@ -96,6 +97,7 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
       const hash = await onExecuteTx(label, dataHex, valueWei);
       if (hash) setTxResult({ label, hash });
     } catch (e: unknown) {
+      console.error(`[grants:reputation] ${label} failed`, formatErrorDetails(e));
       setTxError(e instanceof Error ? e.message : "Transaction failed");
     } finally {
       setBusy(null);
@@ -118,6 +120,7 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
       });
       await runTx("Register Participant Profile", data);
     } catch (e: unknown) {
+      console.error("[grants:reputation] registerParticipant failed", formatErrorDetails(e));
       setTxError(e instanceof Error ? e.message : "Invalid registration input");
     }
   };
@@ -133,6 +136,7 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
       });
       await runTx("Update Participant Reputation", data);
     } catch (e: unknown) {
+      console.error("[grants:reputation] setReputation failed", formatErrorDetails(e));
       setTxError(e instanceof Error ? e.message : "Invalid reputation parameters");
     }
   };
@@ -144,6 +148,7 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
       if (wei <= 0n) throw new Error("Funding amount must be positive");
       await runTx(`Fund Pool ${fundPoolId} (FIP-115)`, encodeFundPoolCalldata(fundPoolId), wei);
     } catch (e: unknown) {
+      console.error("[grants:reputation] fundPool failed", formatErrorDetails(e));
       setTxError(e instanceof Error ? e.message : "Invalid funding amount");
     }
   };
@@ -223,7 +228,8 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
                   onChange={(e) => setHandle(e.target.value)}
                   maxLength={64}
                   placeholder="e.g. alice.dev or pq-research-lab"
-                  className="fs-input"
+                  data-pii="true"
+                  className="ph-no-capture fs-input"
                   required
                 />
               </div>
@@ -233,7 +239,8 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
                   value={profileUri}
                   onChange={(e) => setProfileUri(e.target.value)}
                   placeholder="https://github.com/..."
-                  className="fs-input font-mono text-[12px]"
+                  data-pii="true"
+                  className="ph-no-capture fs-input font-mono text-[12px]"
                 />
               </div>
             </div>
@@ -247,12 +254,14 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
                 value={forts3Input}
                 onChange={(e) => setForts3Input(e.target.value)}
                 placeholder="forts3:... (2,147-character FIP-118 ML-KEM-1024 checksummed shielded address copied from Honeypot)"
-                className="fs-input font-mono text-[11.5px]"
+                data-pii="true"
+                className="ph-no-capture fs-input font-mono text-[11.5px]"
                 required
               />
               {forts3Check && (
                 <div
-                  className={`mt-1.5 flex items-center gap-1.5 text-[12px] font-medium ${
+                  data-pii="true"
+                  className={`ph-no-capture mt-1.5 flex items-center gap-1.5 text-[12px] font-medium ${
                     forts3Check.ok
                       ? "text-[#198754] dark:text-[#56D39A]"
                       : "text-[#DC3545] dark:text-[#F87171]"
@@ -277,7 +286,10 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E5E5E0] pt-3 dark:border-[#20242C]">
-              <span className="text-[12px] text-[#71717A] dark:text-[#8B949E]">
+              <span
+                data-pii="true"
+                className="ph-no-capture text-[12px] text-[#71717A] dark:text-[#8B949E]"
+              >
                 {walletSession
                   ? `Connected Honeypot: ${shortHex(walletSession.fortAddress, 12, 8)} (display linking uses ML-DSA-65 PoP)`
                   : "Connect Honeypot in header to register"}
@@ -388,7 +400,7 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
                           : undefined
                       }
                     >
-                      <td>
+                      <td data-pii="true" className="ph-no-capture">
                         <div className="flex items-center gap-2 font-medium text-[#111113] dark:text-white">
                           <span>{p.handle}</span>
                           {isAuth && (
@@ -444,7 +456,7 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
 
       {/* Grexie Initial Grant Authority Console — visible strictly to the authorized connected Honeypot account */}
       {isAuthority && (
-      <div className="fs-card overflow-hidden">
+      <div data-pii="true" className="ph-no-capture fs-card overflow-hidden">
         <div className="fs-card-header bg-[#FAFAF8] dark:bg-[#171A21]">
           <div className="flex items-center gap-2">
             <Crown className="h-4 w-4 text-[#D97706] dark:text-[#FBBF24]" />

@@ -12,6 +12,7 @@
 
 import { x25519 } from "@noble/curves/ed25519";
 import { sha256 } from "@noble/hashes/sha256";
+import { formatErrorDetails } from "../analytics/consoleSanitizer";
 import { bytesToHex, hexToBytes, toBase64Url } from "../codec/fip4";
 
 export const HONEYPOT_ORIGIN = "https://honeypot.grexie.com";
@@ -240,7 +241,9 @@ export class HoneypotGrantsWallet {
       body: JSON.stringify({ id, topic, sender: this.selfId, ciphertext, ts, auth }),
     });
     if (!res.ok) {
-      throw new Error(`Honeypot relay publish failed (HTTP ${res.status})`);
+      const err = new Error(`Honeypot relay publish failed (HTTP ${res.status})`);
+      console.error("[grants:wallet] relayPublish failed", { status: res.status, reason: err.message });
+      throw err;
     }
   }
 
@@ -253,7 +256,10 @@ export class HoneypotGrantsWallet {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ topic, auth, limit: 40 }),
     });
-    if (!res.ok) return [];
+    if (!res.ok) {
+      console.error("[grants:wallet] relayPoll failed", { status: res.status, reason: `HTTP ${res.status}` });
+      return [];
+    }
     const data = (await res.json()) as { messages?: RelayEnvelope[] };
     return Array.isArray(data?.messages) ? data.messages : [];
   }
@@ -269,7 +275,9 @@ export class HoneypotGrantsWallet {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ topic, auth, sks }),
       });
-    } catch {}
+    } catch (e: unknown) {
+      console.error("[grants:wallet] relayAck failed", formatErrorDetails(e));
+    }
   }
 
   async connect(
@@ -340,6 +348,7 @@ export class HoneypotGrantsWallet {
         ts: Date.now(),
       });
     } catch (err) {
+      console.error("[grants:wallet] wcSessionPropose failed", { chainId, ...formatErrorDetails(err) });
       try {
         pendingTab?.close?.();
       } catch {}
@@ -451,7 +460,9 @@ export class HoneypotGrantsWallet {
                 type: "wc_session_delete",
                 reason: "Replaced by refreshed Fortitude Grants DAO session",
                 ts: Date.now(),
-              }).catch(() => {});
+              }).catch((e: unknown) => {
+                console.error("[grants:wallet] closeReplacedSession failed", formatErrorDetails(e));
+              });
             }
             return next;
           }
@@ -689,7 +700,9 @@ export class HoneypotGrantsWallet {
         type: "wc_session_delete",
         reason: "User disconnected from Fortitude Grants DAO",
         ts: Date.now(),
-      }).catch(() => {});
+      }).catch((e: unknown) => {
+        console.error("[grants:wallet] disconnectNotify failed", formatErrorDetails(e));
+      });
     }
     this.saveSession(null);
   }

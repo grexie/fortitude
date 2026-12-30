@@ -15,6 +15,7 @@ import {
   Wallet,
   X,
 } from "lucide-react";
+import { formatErrorDetails } from "../analytics/consoleSanitizer";
 import {
   cancelDiscussionSignIn,
   clearDiscussionToken,
@@ -197,7 +198,8 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
           onDiscussionAuthenticated?.("cookie");
         }
       })
-      .catch(() => {
+      .catch((e: unknown) => {
+        console.error("[grants:comments] fetchDiscussionMe failed", formatErrorDetails(e));
         if (!active) return;
         setSessionIsAuthority(false);
         setSessionIsModerator(false);
@@ -272,6 +274,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
       }
     } catch (e: unknown) {
       if (!isSignInCancelledError(e)) {
+        console.error("[grants:comments] postProposalComment failed", formatErrorDetails(e));
         setError(e instanceof Error ? e.message : "Could not post comment.");
       }
     } finally {
@@ -318,6 +321,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
     } catch (e: unknown) {
       onCommentsChange(prevComments);
       if (!isSignInCancelledError(e)) {
+        console.error("[grants:comments] toggleCommentLike failed", formatErrorDetails(e));
         setError(e instanceof Error ? e.message : "Could not toggle like.");
       }
     } finally {
@@ -343,6 +347,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
       setConfirmDeleteId(null);
     } catch (e: unknown) {
       if (!isSignInCancelledError(e)) {
+        console.error("[grants:comments] deleteProposalComment failed", formatErrorDetails(e));
         setError(e instanceof Error ? e.message : "Could not delete comment.");
       }
     } finally {
@@ -386,6 +391,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
         setModerators(mods);
       }
     } catch (e: unknown) {
+      console.error("[grants:comments] loadModerationLists failed", formatErrorDetails(e));
       setError(e instanceof Error ? e.message : "Failed to load moderation lists.");
     } finally {
       setModLoading(false);
@@ -430,6 +436,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
       onModerationChanged?.();
       if (showModPanel && canModerate) void loadModerationLists();
     } catch (e: unknown) {
+      console.error("[grants:comments] submitContentReport failed", formatErrorDetails(e));
       setError(e instanceof Error ? e.message : "Could not submit report.");
     } finally {
       setReportBusy(false);
@@ -469,6 +476,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
       onModerationChanged?.();
       void loadModerationLists();
     } catch (e: unknown) {
+      console.error("[grants:comments] modResolveReport failed", formatErrorDetails(e));
       setError(e instanceof Error ? e.message : "Failed to act on report.");
     } finally {
       setModBusy(false);
@@ -504,6 +512,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
       onModerationChanged?.();
       if (showModPanel) void loadModerationLists();
     } catch (e: unknown) {
+      console.error("[grants:comments] modBlockUser failed", formatErrorDetails(e));
       setError(e instanceof Error ? e.message : "Failed to block user.");
     } finally {
       setModBusy(false);
@@ -519,6 +528,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
       setBlockedUsers((prev) => prev.filter((u) => u.author_id !== authorId));
       setNotice(`Unblocked ${authorId}.`);
     } catch (e: unknown) {
+      console.error("[grants:comments] modUnblockUser failed", formatErrorDetails(e));
       setError(e instanceof Error ? e.message : "Failed to unblock user.");
     } finally {
       setModBusy(false);
@@ -538,6 +548,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
       setNotice(`Granted moderation privileges to ${authorId.trim()}.`);
       if (showModPanel) void loadModerationLists();
     } catch (e: unknown) {
+      console.error("[grants:comments] modGrantModerator failed", formatErrorDetails(e));
       setError(e instanceof Error ? e.message : "Failed to grant moderator privileges.");
     } finally {
       setModBusy(false);
@@ -553,6 +564,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
       setModerators((prev) => prev.filter((m) => m.author_id !== authorId));
       setNotice(`Revoked moderation privileges from ${authorId}.`);
     } catch (e: unknown) {
+      console.error("[grants:comments] modRevokeModerator failed", formatErrorDetails(e));
       setError(e instanceof Error ? e.message : "Failed to revoke moderator privileges.");
     } finally {
       setModBusy(false);
@@ -635,7 +647,8 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
         <div className="flex items-start gap-2.5">
           {/* Avatar */}
           <div
-            className={`flex shrink-0 items-center justify-center rounded-full bg-gradient-to-br font-semibold text-white shadow-xs ${avatarGradientFor(
+            data-pii="true"
+            className={`ph-no-capture flex shrink-0 items-center justify-center rounded-full bg-gradient-to-br font-semibold text-white shadow-xs ${avatarGradientFor(
               c.author_id
             )} ${isReply ? "h-7 w-7 text-[10.5px]" : "h-8 w-8 text-[11px]"}`}
           >
@@ -646,7 +659,10 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
           <div className="min-w-0 flex-1">
             <div className="rounded-2xl bg-[#F5F5F2] px-3.5 py-2.5 dark:bg-[#171A21]">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[12.5px] font-semibold text-[#111113] dark:text-white">
+                <span
+                  data-pii="true"
+                  className="ph-no-capture text-[12.5px] font-semibold text-[#111113] dark:text-white"
+                >
                   {displayName}
                 </span>
                 {renderStancePill(c.stance)}
@@ -766,7 +782,8 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                     setBlockPurgeExisting(true);
                     setBlockTarget({ authorId: c.author_id, displayName });
                   }}
-                  className="inline-flex items-center gap-0.5 hover:text-[#DC2626] dark:hover:text-[#F87171]"
+                  data-pii="true"
+                  className="ph-no-capture inline-flex items-center gap-0.5 hover:text-[#DC2626] dark:hover:text-[#F87171]"
                   title="Block user and purge all their comments and likes/dislikes"
                 >
                   <Ban className="h-3 w-3" />
@@ -779,7 +796,8 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                   type="button"
                   disabled={modBusy}
                   onClick={() => void handleGrantModerator(c.author_id, displayName)}
-                  className="inline-flex items-center gap-0.5 hover:text-[#4E2A9E] dark:hover:text-[#A78BFA]"
+                  data-pii="true"
+                  className="ph-no-capture inline-flex items-center gap-0.5 hover:text-[#4E2A9E] dark:hover:text-[#A78BFA]"
                   title="Grant discussion moderation privileges to this user"
                 >
                   <UserCheck className="h-3 w-3" />
@@ -960,7 +978,10 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
 
         {/* Bootstrap Grant Authority / Moderator Drawer */}
         {canModerate && showModPanel && (
-          <div className="mb-4 space-y-3 rounded-xl border border-[#DDD6FE] bg-[#FAF5FF] p-3.5 text-[12px] dark:border-[#312456] dark:bg-[#151126]">
+          <div
+            data-pii="true"
+            className="ph-no-capture mb-4 space-y-3 rounded-xl border border-[#DDD6FE] bg-[#FAF5FF] p-3.5 text-[12px] dark:border-[#312456] dark:bg-[#151126]"
+          >
             <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 font-semibold text-[#4E2A9E] dark:text-[#C4B5FD]">
                 <Shield className="h-3.5 w-3.5" />
@@ -1170,7 +1191,8 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
           <div className="mb-4 rounded-xl border border-[#E5E5E0] bg-[#FAFAF8] p-3 dark:border-[#23272F] dark:bg-[#12141A]">
             <div className="flex items-start gap-2.5">
               <div
-                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gradient-to-br text-[11px] font-semibold text-white ${avatarGradientFor(
+                data-pii="true"
+                className={`ph-no-capture flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gradient-to-br text-[11px] font-semibold text-white ${avatarGradientFor(
                   walletSession.fortAddress
                 )}`}
               >
@@ -1222,7 +1244,8 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                       onChange={(e) => setCustomHandle(e.target.value)}
                       placeholder="Display name (optional)"
                       maxLength={32}
-                      className="fs-input h-7 w-40 py-0 text-[11.5px]"
+                      data-pii="true"
+                      className="ph-no-capture fs-input h-7 w-40 py-0 text-[11.5px]"
                     />
                   )}
                 </div>
@@ -1441,7 +1464,8 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
           onClick={() => !modBusy && setBlockTarget(null)}
         >
           <div
-            className="w-full max-w-md overflow-hidden rounded-xl border border-[#E5E5E0] bg-white shadow-2xl dark:border-[#242934] dark:bg-[#13161C]"
+            data-pii="true"
+            className="ph-no-capture w-full max-w-md overflow-hidden rounded-xl border border-[#E5E5E0] bg-white shadow-2xl dark:border-[#242934] dark:bg-[#13161C]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between border-b border-[#E5E5E0] px-5 py-3.5 dark:border-[#20242C]">

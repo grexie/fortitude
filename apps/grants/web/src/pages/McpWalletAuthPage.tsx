@@ -9,6 +9,7 @@ import {
   Wallet,
   XCircle,
 } from "lucide-react";
+import { formatErrorDetails } from "../analytics/consoleSanitizer";
 import type { ParticipantRecord } from "../api/types";
 import { honeypotWallet, type HoneypotSession } from "../wallet/honeypot";
 
@@ -72,6 +73,7 @@ export const McpWalletAuthPage: React.FC<McpWalletAuthPageProps> = ({
         if (!active) return;
         setMeta(data as McpAuthMetadata);
       } catch (e: unknown) {
+        console.error("[grants:auth] loadMcpWalletAuth failed", formatErrorDetails(e));
         if (active) setError(e instanceof Error ? e.message : "Failed to load authorization request.");
       } finally {
         if (active) setLoading(false);
@@ -137,6 +139,7 @@ export const McpWalletAuthPage: React.FC<McpWalletAuthPageProps> = ({
         default_handle: String(appData.default_handle || ""),
       });
     } catch (e: unknown) {
+      console.error("[grants:auth] approveMcpWalletAuth failed", formatErrorDetails(e));
       setError(e instanceof Error ? e.message : "Wallet authorization failed.");
     } finally {
       setBusy(false);
@@ -156,7 +159,10 @@ export const McpWalletAuthPage: React.FC<McpWalletAuthPageProps> = ({
 
         <div className="space-y-4 p-5">
           {error && (
-            <div className="flex items-start gap-2 rounded-lg border border-[#F5C2C7] bg-[#FEF2F2] px-3.5 py-2.5 text-[12.5px] text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2A1216] dark:text-[#FCA5A5]">
+            <div
+              data-pii="true"
+              className="ph-no-capture flex items-start gap-2 rounded-lg border border-[#F5C2C7] bg-[#FEF2F2] px-3.5 py-2.5 text-[12.5px] text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2A1216] dark:text-[#FCA5A5]"
+            >
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
               <span>{error}</span>
             </div>
@@ -185,7 +191,7 @@ export const McpWalletAuthPage: React.FC<McpWalletAuthPageProps> = ({
                   to pick up its 30-day pseudonymous discussion session. You can close this tab.
                 </p>
                 {approvedInfo?.author_id && (
-                  <div className="mt-2 font-mono text-[11.5px]">
+                  <div data-pii="true" className="ph-no-capture mt-2 font-mono text-[11.5px]">
                     Pseudonymous ID: <strong>{approvedInfo.author_id}</strong>
                     {approvedInfo.default_handle ? ` (${approvedInfo.default_handle})` : ""}
                   </div>
@@ -233,7 +239,10 @@ export const McpWalletAuthPage: React.FC<McpWalletAuthPageProps> = ({
               </div>
 
               {meta.requested_scopes?.includes("moderation:write") && (
-                <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[#FDE68A] bg-[#FFFBEB] p-3 text-[12px] text-[#92400E] dark:border-[#78350F] dark:bg-[#291E0B] dark:text-[#FCD34D]">
+                <label
+                  data-pii="true"
+                  className="ph-no-capture flex cursor-pointer items-start gap-2.5 rounded-lg border border-[#FDE68A] bg-[#FFFBEB] p-3 text-[12px] text-[#92400E] dark:border-[#78350F] dark:bg-[#291E0B] dark:text-[#FCD34D]"
+                >
                   <input
                     type="checkbox"
                     checked={grantModerationOptIn}
@@ -260,7 +269,8 @@ export const McpWalletAuthPage: React.FC<McpWalletAuthPageProps> = ({
                   maxLength={32}
                   disabled={busy}
                   placeholder="e.g. grexie.dev (leave blank for anonymous Member ID)"
-                  className="fs-input w-full text-[13px]"
+                  data-pii="true"
+                  className="ph-no-capture fs-input w-full text-[13px]"
                 />
               </div>
 

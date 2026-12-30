@@ -20,6 +20,7 @@ import {
   encodeBridgePool4ToL1Calldata,
   encodeReclaimSponsorshipCalldata,
 } from "../api/daoClient";
+import { formatErrorDetails } from "../analytics/consoleSanitizer";
 import { CopyButton } from "../components/StatusPill";
 import type { HoneypotSession } from "../wallet/honeypot";
 
@@ -70,6 +71,7 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
       );
       if (hash) setMsg(`Bridged Pool 4 allocation to L1 FIP-103 paymaster! Tx: ${hash}`);
     } catch (e: unknown) {
+      console.error("[grants:sponsored] bridgePool4ToL1 failed", formatErrorDetails(e));
       setErr(e instanceof Error ? e.message : "Bridge to L1 failed");
     } finally {
       setBusy(null);
@@ -87,6 +89,7 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
       );
       if (hash) setMsg(`Reclaimed expired sponsorship allowance! Tx: ${hash}`);
     } catch (e: unknown) {
+      console.error("[grants:sponsored] reclaimExpiredSponsorship failed", formatErrorDetails(e));
       setErr(e instanceof Error ? e.message : "Reclaim failed");
     } finally {
       setBusy(null);
@@ -218,7 +221,7 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
                   const expired = snapshot.blockTimestampMs >= sc.expiresAt;
                   return (
                     <tr key={sc.targetContract}>
-                      <td>
+                      <td data-pii="true" className="ph-no-capture">
                         <div className="font-medium text-[#111113] dark:text-white">
                           {sc.projectTitle || `Proposal #${sc.proposalId}`}
                         </div>

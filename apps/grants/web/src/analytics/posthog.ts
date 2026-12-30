@@ -1,4 +1,10 @@
-import posthog, { type CaptureResult } from "posthog-js";
+import posthog, { type CaptureResult, type CapturedNetworkRequest } from "posthog-js";
+import {
+  REDACTED,
+  redactSensitiveText,
+  sanitizePathnameValue,
+  sanitizeUrlString,
+} from "./redact";
 
 export interface PostHogAnalyticsConfig {
   token: string;
@@ -8,6 +14,25 @@ export interface PostHogAnalyticsConfig {
 
 export interface PostHogClientLike {
   init: typeof posthog.init;
+  startSessionRecording?: typeof posthog.startSessionRecording;
+  stopSessionRecording?: typeof posthog.stopSessionRecording;
+  sessionRecordingStarted?: typeof posthog.sessionRecordingStarted;
+  get_session_id?: typeof posthog.get_session_id;
+  get_session_replay_url?: typeof posthog.get_session_replay_url;
+}
+
+export interface SupportReplayOptInResult {
+  supported: boolean;
+  active: boolean;
+  sessionId: string | null;
+  replayUrl: string | null;
+}
+
+export interface GrexieSupportReplayBridge {
+  optInSessionReplay(): SupportReplayOptInResult;
+  optOutSessionReplay(): void;
+  isSessionReplayActive(): boolean;
+  getSessionId(): string | null;
 }
 
 export interface InitPostHogOptions {
@@ -21,20 +46,15 @@ export interface InitPostHogOptions {
   };
   doc?: Pick<Document, "querySelector"> | null;
   client?: PostHogClientLike;
+  targetWindow?: Window & { __grexieSupportReplay?: GrexieSupportReplayBridge };
   force?: boolean;
 }
 
-const ALLOWED_QUERY_PARAMS = new Set([
-  "utm_source",
-  "utm_medium",
-  "utm_campaign",
-  "utm_term",
-  "utm_content",
-  "ref",
-  "network",
-  "tab",
-  "page",
-]);
+declare global {
+  interface Window {
+    __grexieSupportReplay?: GrexieSupportReplayBridge;
+  }
+}
 
 const URL_PROPERTY_KEYS = new Set([
   "$current_url",
@@ -52,7 +72,9 @@ const PATH_PROPERTY_KEYS = new Set([
   "pathname",
 ]);
 
-const REDACTED = "[redacted]";
+const SESSION_REPLAY_BLOCK_SELECTOR =
+  '.ph-no-capture, [data-ph-no-capture], [data-pii], input[type="file"], canvas[data-qr], [data-qr]';
+const SESSION_REPLAY_MASK_TEXT_SELECTOR = ".ph-mask, [data-pii-text]";
 
 let analyticsInitialized = false;
 
@@ -78,9 +100,11 @@ export function resolvePostHogConfig(
   const viteEnv = (import.meta as unknown as { env?: InitPostHogOptions["env"] }).env;
   const env = options.env ?? viteEnv ?? {};
 
-  const token = readMetaContent(doc, "posthog-token") || (env.VITE_POSTHOG_PROJECT_TOKEN ?? "").trim();
+  const token =
+    readMetaContent(doc, "posthog-token") || (env.VITE_POSTHOG_PROJECT_TOKEN ?? "").trim();
   const host = readMetaContent(doc, "posthog-host") || (env.VITE_POSTHOG_HOST ?? "").trim();
-  const uiHost = readMetaContent(doc, "posthog-ui-host") || (env.VITE_POSTHOG_UI_HOST ?? "").trim();
+  const uiHost =
+    readMetaContent(doc, "posthog-ui-host") || (env.VITE_POSTHOG_UI_HOST ?? "").trim();
 
   if (!token || !host) {
     return null;
@@ -88,93 +112,58 @@ export function resolvePostHogConfig(
   return uiHost ? { token, host, uiHost } : { token, host };
 }
 
-export function scrubSensitiveText(input: string): string {
-  let s = input;
-  // Fortitude stealth addresses, L1 Bech32m addresses, 0x hashes/keys, WalletConnect URIs, PostHog tokens
-  s = s.replace(/forts[123]:[A-Za-z0-9_-]{20,}/g, REDACTED);
-  s = s.replace(/fort1[a-z0-9]{20,}/g, REDACTED);
-  s = s.replace(/0x[0-9a-fA-F]{32,}/g, REDACTED);
-  s = s.replace(/wc:[^\s"']+/g, REDACTED);
-  s = s.replace(/ph[a-z]_[A-Za-z0-9_-]{20,}/g, REDACTED);
-  // Bearer & JWT tokens
-  s = s.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, `Bearer ${REDACTED}`);
-  s = s.replace(/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/g, REDACTED);
-  // Email addresses
-  s = s.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, REDACTED);
-  // IPv4 and bracketed/multi-segment IPv6 addresses
-  s = s.replace(
-    /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g,
-    REDACTED,
-  );
-  s = s.replace(/\[(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\]/g, `[${REDACTED}]`);
-  s = s.replace(/\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}\b/g, REDACTED);
-  return s;
-}
+export { redactSensitiveText as scrubSensitiveText, sanitizePath, sanitizeUrlString } from "./redact";
 
-function isSensitivePathSegment(seg: string): boolean {
-  if (!seg) return false;
-  if (/^0x[0-9a-fA-F]{16,}$/i.test(seg)) return true;
-  if (/^fort1[a-z0-9]{20,}$/i.test(seg)) return true;
-  if (/^forts[123]:[A-Za-z0-9_-]+$/i.test(seg)) return true;
-  if (/^[0-9a-fA-F]{64,}$/.test(seg)) return true;
-  if (/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/i.test(seg)) {
-    return true;
-  }
-  if (/^(?:gc|gma|usr|rpt|act|sh_live)_[A-Za-z0-9_-]{8,}$/.test(seg)) return true;
-  if (/^ph[a-z]_[A-Za-z0-9_-]{12,}$/.test(seg)) return true;
-  return false;
-}
-
-export function sanitizePath(rawPath: string): string {
-  const clean = rawPath.split("#")[0].split("?")[0];
-  const parts = clean.split("/").map((seg) => {
-    if (isSensitivePathSegment(seg)) {
-      return REDACTED;
+export function sanitizeReplayAttribute(name: string, value: string): string {
+  const lowName = name.trim().toLowerCase();
+  const trimmed = value.trim();
+  if (
+    lowName === "href" ||
+    lowName === "src" ||
+    lowName === "action" ||
+    lowName === "formaction" ||
+    lowName === "data-href" ||
+    /^https?:\/\//i.test(trimmed)
+  ) {
+    if (/^https?:\/\//i.test(trimmed)) {
+      return sanitizeUrlString(trimmed, true);
     }
-    return scrubSensitiveText(seg);
-  });
-  return parts.join("/");
-}
-
-function filterSearchParams(rawQuery: string): string {
-  if (!rawQuery) return "";
-  const params = new URLSearchParams(rawQuery);
-  const kept = new URLSearchParams();
-  for (const [k, v] of params.entries()) {
-    if (ALLOWED_QUERY_PARAMS.has(k)) {
-      kept.append(k, scrubSensitiveText(v));
+    if (trimmed.startsWith("/")) {
+      return sanitizePathnameValue(trimmed);
     }
   }
-  const out = kept.toString();
-  return out ? `?${out}` : "";
+  if (
+    lowName === "data-pii" ||
+    lowName === "data-address" ||
+    lowName === "data-tag"
+  ) {
+    return REDACTED;
+  }
+  return redactSensitiveText(value);
 }
 
-export function sanitizeUrlString(raw: string): string {
-  try {
-    const u = new URL(raw);
-    if (u.protocol !== "http:" && u.protocol !== "https:") {
-      return scrubSensitiveText(raw);
-    }
-    u.username = "";
-    u.password = "";
-    u.hash = "";
-    const filteredQuery = filterSearchParams(u.search);
-    const cleanPath = sanitizePath(u.pathname);
-    return `${u.origin}${cleanPath}${filteredQuery}`;
-  } catch {
-    return scrubSensitiveText(raw);
-  }
-}
+export function sanitizeCapturedNetworkRequest(
+  data: CapturedNetworkRequest,
+): CapturedNetworkRequest | null | undefined {
+  if (!data) return data;
+  const cleanName =
+    typeof data.name === "string"
+      ? /^https?:\/\//i.test(data.name.trim())
+        ? sanitizeUrlString(data.name.trim(), true)
+        : data.name.startsWith("/")
+          ? sanitizePathnameValue(data.name)
+          : redactSensitiveText(data.name)
+      : data.name;
 
-function sanitizePathnameValue(raw: string): string {
-  const noHash = raw.split("#")[0];
-  const qIdx = noHash.indexOf("?");
-  if (qIdx >= 0) {
-    const pathPart = noHash.slice(0, qIdx);
-    const queryPart = noHash.slice(qIdx + 1);
-    return `${sanitizePath(pathPart)}${filterSearchParams(queryPart)}`;
-  }
-  return sanitizePath(noHash);
+  const clean: CapturedNetworkRequest = {
+    ...data,
+    name: cleanName,
+  };
+  delete clean.requestHeaders;
+  delete clean.responseHeaders;
+  delete clean.requestBody;
+  delete clean.responseBody;
+  return clean;
 }
 
 function sanitizeValue(key: string, val: unknown, depth: number): unknown {
@@ -183,12 +172,12 @@ function sanitizeValue(key: string, val: unknown, depth: number): unknown {
   }
   if (typeof val === "string") {
     if (URL_PROPERTY_KEYS.has(key) || /^https?:\/\//i.test(val.trim())) {
-      return sanitizeUrlString(val.trim());
+      return sanitizeUrlString(val.trim(), true);
     }
     if (PATH_PROPERTY_KEYS.has(key)) {
       return sanitizePathnameValue(val);
     }
-    return scrubSensitiveText(val);
+    return redactSensitiveText(val);
   }
   if (Array.isArray(val)) {
     return val.map((item) => sanitizeValue(key, item, depth + 1));
@@ -222,11 +211,82 @@ export function sanitizePostHogEvent(event: CaptureResult): CaptureResult | null
   return next;
 }
 
+function installSupportReplayBridge(
+  client: PostHogClientLike,
+  enabled: boolean,
+  targetWin?: Window & { __grexieSupportReplay?: GrexieSupportReplayBridge },
+): void {
+  const win = targetWin ?? (typeof window !== "undefined" ? window : undefined);
+  if (!win) return;
+
+  const bridge: GrexieSupportReplayBridge = Object.freeze({
+    optInSessionReplay(): SupportReplayOptInResult {
+      if (!enabled) {
+        return { supported: false, active: false, sessionId: null, replayUrl: null };
+      }
+      try {
+        client.startSessionRecording?.({
+          sampling: true,
+          linked_flag: true,
+          url_trigger: true,
+          event_trigger: true,
+        });
+      } catch {}
+      let sessionId: string | null = null;
+      let replayUrl: string | null = null;
+      let active = false;
+      try {
+        active = Boolean(client.sessionRecordingStarted?.());
+      } catch {}
+      try {
+        const sid = client.get_session_id?.();
+        sessionId = sid ? sid : null;
+      } catch {}
+      try {
+        const url = client.get_session_replay_url?.();
+        replayUrl = url ? url : null;
+      } catch {}
+      return { supported: true, active, sessionId, replayUrl };
+    },
+    optOutSessionReplay(): void {
+      if (!enabled) return;
+      try {
+        client.stopSessionRecording?.();
+      } catch {}
+    },
+    isSessionReplayActive(): boolean {
+      if (!enabled) return false;
+      try {
+        return Boolean(client.sessionRecordingStarted?.());
+      } catch {
+        return false;
+      }
+    },
+    getSessionId(): string | null {
+      if (!enabled) return null;
+      try {
+        const sid = client.get_session_id?.();
+        return sid ? sid : null;
+      } catch {
+        return null;
+      }
+    },
+  });
+
+  Object.defineProperty(win, "__grexieSupportReplay", {
+    value: bridge,
+    configurable: true,
+    enumerable: true,
+    writable: false,
+  });
+}
+
 export function initPostHog(options: InitPostHogOptions = {}): boolean {
   if (analyticsInitialized && !options.force) {
     return false;
   }
 
+  const client = options.client ?? posthog;
   const config = resolvePostHogConfig(options);
   if (!config) {
     const viteEnv = (import.meta as unknown as { env?: { DEV?: boolean } }).env;
@@ -236,15 +296,26 @@ export function initPostHog(options: InitPostHogOptions = {}): boolean {
         "[analytics] PostHog disabled: POSTHOG_PROJECT_TOKEN / POSTHOG_HOST not configured.",
       );
     }
+    installSupportReplayBridge(client, false, options.targetWindow);
     return false;
   }
 
-  const client = options.client ?? posthog;
   client.init(config.token, {
     api_host: config.host,
     ...(config.uiHost ? { ui_host: config.uiHost } : {}),
     defaults: "2026-08-30",
     disable_session_recording: true,
+    session_recording: {
+      maskAllInputs: true,
+      blockSelector: SESSION_REPLAY_BLOCK_SELECTOR,
+      maskTextSelector: SESSION_REPLAY_MASK_TEXT_SELECTOR,
+      recordHeaders: false,
+      recordBody: false,
+      recordCrossOriginIframes: false,
+      maskCapturedNetworkRequestFn: (data) => sanitizeCapturedNetworkRequest(data),
+      maskTextFn: (text) => redactSensitiveText(text),
+      maskAttributeFn: (name, value) => sanitizeReplayAttribute(name, value),
+    },
     disable_surveys: true,
     capture_performance: { web_vitals: true },
     person_profiles: "identified_only",
@@ -254,6 +325,7 @@ export function initPostHog(options: InitPostHogOptions = {}): boolean {
     before_send: sanitizePostHogEvent,
   });
   analyticsInitialized = true;
+  installSupportReplayBridge(client, true, options.targetWindow);
   return true;
 }
 
