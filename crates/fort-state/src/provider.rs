@@ -14011,6 +14011,7 @@ mod storage_staging_tests {
 
     fn dummy_encrypted_note() -> EncryptedNote {
         EncryptedNote {
+            kem_alg: fort_crypto::KEM_ALG_ML_KEM_1024,
             kem_ciphertext: vec![0u8; 32],
             ephemeral_tag: [0u8; 4],
             ciphertext: vec![0u8; 144],
@@ -15097,6 +15098,7 @@ mod storage_staging_tests {
                 b.new_notes.push((
                     cm,
                     EncryptedNote {
+                        kem_alg: fort_crypto::KEM_ALG_ML_KEM_1024,
                         ephemeral_tag: [(h as u8) ^ 1; 4],
                         kem_ciphertext: vec![(h as u8) ^ 2; 64],
                         ciphertext: vec![(i & 0xff) as u8; 48],
@@ -15189,6 +15191,7 @@ mod storage_staging_tests {
         sql.set_note_tree_epoch_capacity(64);
 
         let dummy_note = |tag: u32| EncryptedNote {
+            kem_alg: fort_crypto::KEM_ALG_ML_KEM_1024,
             ephemeral_tag: tag.to_le_bytes(),
             kem_ciphertext: vec![0xAB; 64],
             mac: [0xCD; 32],

@@ -3,14 +3,17 @@
 //! Uses `HidingFriPcs` (4 random blinding codewords) + `MerkleTreeHidingMmcs` (`LEAF_SALT = 4` =>
 //! 124-bit per-leaf hiding salts) + portable RFC 8439 `ChaCha12Rng`.
 //!
-//! Hardened FRI soundness parameters (`ZK-002`, gated in CI by `p3-security`):
-//! - Recursive leaf config (`make_leaf_config`): `log_blowup = 8`, `num_queries = 20`,
-//!   `query_pow_bits = 20`, `commit_pow_bits = 12` (proven Johnson LDR `> 90` bits single-proof /
-//!   `> 80` bits after `Batch1024` union bound; `batch_pow = 0` due to `p3-recursion` constraint).
+//! Hardened FRI soundness parameters (`ZK-001` / `ZK-002` v0.8.10, gated in CI by `p3-security`):
+//! - Recursive leaf config (`make_leaf_config`): `log_blowup = 4`, `num_queries = 52`,
+//!   `query_pow_bits = 18`, `commit_pow_bits = 16`, `batch_pow_bits = 20`, `ood_pow_bits = 12`
+//!   (both batch-phase and OOD PoW verified in-circuit via patched `p3-recursion`): **`110.44` bits
+//!   proven Johnson LDR single-proof / `100.44` bits proven after full `Batch1024` `-10b` union
+//!   bound** (`115.01` / `105.01` bits conjectured, constrained by ALI on 508 constraints over
+//!   `|F_{p^4}| = 2^124`), with a 16× smaller LDE domain (`2^14` vs `2^18`) for faster browser WASM proving.
 //! - Standalone non-recursive STARK config (`make_standalone_stark_config`, used by `Fip114L2Air`,
-//!   `CustodyTransformAir`, and `KoalaSdrSealAir`): additionally enables
-//!   `batch_proof_of_work_bits = 18` and `ood_proof_of_work_bits = 12` (`>= 112` bits conjectured,
-//!   `>= 85` bits proven Johnson LDR under `p3-security`).
+//!   `CustodyTransformAir`, and `KoalaSdrSealAir`): uses the same `batch_pow_bits = 20` and
+//!   `ood_pow_bits = 12` (`111.06` / `108.32` / `108.26` bits proven Johnson LDR; `116.03` /
+//!   `115.36` / `115.03` bits conjectured under `p3-security`).
 
 use super::air::{
     build_main_trace_unchecked, validate_koala_witness, FortV05KoalaAir, KoalaPublic, KoalaWitness,
@@ -175,23 +178,25 @@ pub type Comp16 = TruncatedPermutation<Perm16, 2, 8, 16>;
 
 /// 4 × 31-bit = 124-bit per-leaf Merkle hiding salts for zero-knowledge blinding.
 pub const LEAF_SALT: usize = 4;
-pub const LEAF_LOG_BLOWUP: usize = 8;
-pub const LEAF_NUM_QUERIES: usize = 20;
-pub const LEAF_POW_BITS: usize = 20;
-pub const LEAF_COMMIT_POW_BITS: usize = 12;
+pub const LEAF_LOG_BLOWUP: usize = 4;
+pub const LEAF_NUM_QUERIES: usize = 52;
+pub const LEAF_POW_BITS: usize = 18;
+pub const LEAF_COMMIT_POW_BITS: usize = 16;
+pub const LEAF_BATCH_POW_BITS: usize = 20;
+pub const LEAF_OOD_POW_BITS: usize = 12;
 pub const LEAF_CAP_HEIGHT: usize = 4;
 pub const LEAF_LOG_FINAL_POLY_LEN: usize = 7;
 pub const LEAF_NUM_RANDOM_CODEWORDS: usize = 4;
 
 /// Additional grinding sites enabled on standalone non-recursively-verified STARKs
-/// (`Fip114L2Air`, `CustodyTransformAir`, `KoalaSdrSealAir`, `ZK-002`).
-pub const STANDALONE_BATCH_POW_BITS: usize = 18;
+/// (`Fip114L2Air`, `CustodyTransformAir`, `KoalaSdrSealAir`, `ZK-001` / `ZK-002`).
+pub const STANDALONE_BATCH_POW_BITS: usize = 20;
 pub const STANDALONE_OOD_POW_BITS: usize = 12;
 
 /// Canonical wire magic for Fortitude blinded KoalaBear wallet leaf proofs.
 pub const KOALA_LEAF_MAGIC: &[u8; 8] = b"FTKOAL01";
-/// Maximum allowed serialized blinded leaf proof size (128 KiB ceiling for hardened `q = 20` proofs).
-pub const MAX_KOALA_LEAF_BYTES: usize = 131_072;
+/// Maximum allowed serialized blinded leaf proof size (256 KiB ceiling for >100-bit proven `q = 52` proofs).
+pub const MAX_KOALA_LEAF_BYTES: usize = 262_144;
 
 pub type HidingMmcs = MerkleTreeHidingMmcs<
     <F as Field>::Packing,
@@ -227,8 +232,8 @@ pub fn make_leaf_config(
             zk_seed.zeroize();
             s
         },
-        0,
-        0,
+        LEAF_BATCH_POW_BITS,
+        LEAF_OOD_POW_BITS,
     )
 }
 
@@ -321,11 +326,13 @@ fn leaf_preprocessed() -> &'static CachedLeafPreprocessed {
             .expect("FortV05KoalaAir has preprocessed columns");
 
         let mut hasher = Sha3_256::new();
-        hasher.update(b"fort:v087:verifier:koala-leaf:v2:");
+        hasher.update(b"fort:v0810:verifier:koala-leaf:v3:");
         hasher.update(&(LEAF_LOG_BLOWUP as u32).to_le_bytes());
         hasher.update(&(LEAF_NUM_QUERIES as u32).to_le_bytes());
         hasher.update(&(LEAF_POW_BITS as u32).to_le_bytes());
         hasher.update(&(LEAF_COMMIT_POW_BITS as u32).to_le_bytes());
+        hasher.update(&(LEAF_BATCH_POW_BITS as u32).to_le_bytes());
+        hasher.update(&(LEAF_OOD_POW_BITS as u32).to_le_bytes());
         hasher.update(&(LEAF_CAP_HEIGHT as u32).to_le_bytes());
         hasher.update(&(LEAF_LOG_FINAL_POLY_LEN as u32).to_le_bytes());
         hasher.update(&(LEAF_NUM_RANDOM_CODEWORDS as u32).to_le_bytes());

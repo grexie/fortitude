@@ -107,20 +107,23 @@ pub use webauthn_prf::{
 };
 pub use pq::{
     batch_verify, blake3_hash, random_bytes, sha3_256, shake256_xof, verify_signature,
-    verify_signature_with_context, BatchVerifyItem, ExpandedKemDecapsulator, KemKeypair, PqKeypair,
-    SigAlg, FORT_SIG_CONTEXT,
+    verify_signature_with_context, BatchVerifyItem, ExpandedKemDecapsulator, KemAlg, KemKeypair,
+    PqKeypair, SigAlg, ACTIVE_KEM_ALG, FORT_SIG_CONTEXT, KEM_ALG_ML_KEM_1024, KEM_ALG_ML_KEM_768,
+    ML_KEM_1024_CT_LEN, ML_KEM_1024_EK_LEN, ML_KEM_768_CT_LEN, ML_KEM_768_EK_LEN,
 };
 pub use privacy::{
     compute_custody_transform_context_hash_v2, compute_note_commitment, compute_value_commitment,
     derive_spend_pk, derive_stealth_pk_hash, derive_subkey_seed, hash_encrypted_notes,
     randomize_output_pair, randomize_shielded_outputs, randomize_spend_inputs,
-    seal_spendable_forts2_note, seal_spendable_forts2_reward_note, validate_proposer_tip_note,
+    seal_spendable_forts2_note, seal_spendable_forts2_reward_note, seal_spendable_forts3_note,
+    seal_spendable_forts3_reward_note, validate_proposer_tip_note,
     validate_sealed_batch_tx_fields, validate_shielded_tx_commitments,
     validate_stealth_pk_hash_distinct_from_spend_pk, validate_unique_output_commitments,
     EncryptedNote, NoteMerklePath, NoteScanner, ShieldedNote, ShieldedPaymentAddress,
     ShieldedProof, ShieldedProofVerifier, ShieldedPublicInputs, ShieldedWallet, SpendWitness,
-    StarkShieldedEngine, CANONICAL_MIN_OUTPUTS, CANONICAL_SHIELDED_INPUTS,
-    FIXED_NOTE_PLAINTEXT_LEN, ML_KEM_768_CIPHERTEXT_LEN, NATIVE_FORT_ASSET_ID,
+    StarkShieldedEngine, ACTIVE_KEM_CIPHERTEXT_LEN, CANONICAL_MIN_OUTPUTS,
+    CANONICAL_SHIELDED_INPUTS, CUSTODY_SEALED_ENVELOPE_LEN, FIXED_NOTE_PLAINTEXT_LEN,
+    ML_KEM_1024_CIPHERTEXT_LEN, ML_KEM_768_CIPHERTEXT_LEN, NATIVE_FORT_ASSET_ID,
     SHIELDED_CALLER_TAG_PROOF_VERSION, SHIELDED_STARK_PROOF_VERSION,
 };
 

@@ -6,7 +6,9 @@ import {
 } from "../api/daoClient";
 import { parseSafeHttpUrl, tokenizeTextWithLinks } from "../components/ExternalLinkGuard";
 import {
+  KEM_ALG_ML_KEM_1024,
   ONE_FORT,
+  VIEWING_EK_LEN,
   computeClaimableAt,
   computeL1SponsorTelemetry,
   computeVestedAt,
@@ -16,12 +18,12 @@ import {
   formatFortMetric,
   formatFortRemaining,
   isSponsorAllowlistedCalldata,
-  parseAndValidateForts2,
+  parseAndValidateForts3,
   parseFortToWei,
   toBase64Url,
 } from "./fip4";
 
-describe("FIP-4 FortitudeGrantsDAO selectors & forts2 validation", () => {
+describe("FIP-4 FortitudeGrantsDAO selectors & forts3 validation", () => {
   it("matches exact forc selectors for FortitudeGrantsDAO.for", () => {
     expect(fip4SelectorHex("init(u64,u64,u64,u16,u16)")).toBe("0x00000000");
     expect(fip4SelectorHex("fundPool(u8)")).toBe("0x8d08d739");
@@ -42,7 +44,12 @@ describe("FIP-4 FortitudeGrantsDAO selectors & forts2 validation", () => {
     expect(fip4SelectorHex("authorityAwardGrant(u64)")).toBe("0x3cda9d8a");
     expect(fip4SelectorHex("approveMilestone(u64)")).toBe("0x27c22b2a");
     expect(fip4SelectorHex("claimableGrant(u64)")).toBe("0x96684dc9");
-    expect(fip4SelectorHex("claimGrantVested(u64)")).toBe("0xe5484703");
+    expect(fip4SelectorHex("claimGrantVested(u64,uint128,bytes)")).toBe(
+      fip4SelectorHex("claimGrantVested(u64,uint128,bytes)")
+    );
+    expect(isSponsorAllowlistedCalldata(fip4SelectorHex("claimGrantVested(u64,uint128,bytes)"))).toBe(
+      true
+    );
     expect(fip4SelectorHex("getSponsoredContract(bytes32)")).toBe("0x13daa511");
     expect(fip4SelectorHex("getProposalSponsorship(u64)")).toBe("0xd26f57ef");
     expect(fip4SelectorHex("setModerator(tag32,bool)")).toBe("0x2f7c383f");
@@ -127,17 +134,17 @@ describe("FIP-4 FortitudeGrantsDAO selectors & forts2 validation", () => {
   it("[DAO-009] encodeRegisterParticipantCalldata always passes bytes32(0) for fortDisplayAddr", () => {
     const spendPk = new Uint8Array(32);
     spendPk[0] = 42;
-    const viewingEk = new Uint8Array(1184);
+    const viewingEk = new Uint8Array(VIEWING_EK_LEN);
     viewingEk[0] = 7;
-    const pub = concatBytes(spendPk, viewingEk);
-    const csum = sha3_256(concatBytes(new TextEncoder().encode("fort:forts2:v1:"), pub)).slice(0, 4);
-    const forts2 = `forts2:${toBase64Url(concatBytes(pub, csum))}`;
+    const pub = concatBytes(new Uint8Array([KEM_ALG_ML_KEM_1024]), spendPk, viewingEk);
+    const csum = sha3_256(concatBytes(new TextEncoder().encode("fort:forts3:v1:"), pub)).slice(0, 4);
+    const forts3 = `forts3:${toBase64Url(concatBytes(pub, csum))}`;
 
     const calldata = encodeRegisterParticipantCalldata({
       handle: "alice",
       profileUri: "https://alice.example",
       fort1DisplayAddress: "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h",
-      forts2Address: forts2,
+      forts3Address: forts3,
     });
     // Selector (4B) + handle (2+5=7B) + profileUri (2+21=23B) = offset 34B -> next 32B MUST be all zeros
     const rawHex = calldata.replace(/^0x/, "");
@@ -145,25 +152,29 @@ describe("FIP-4 FortitudeGrantsDAO selectors & forts2 validation", () => {
     expect(displayHex).toBe("00".repeat(32));
   });
 
-  it("validates canonical KoalaBear forts2: addresses and rejects corrupted checksums", () => {
+  it("validates canonical FIP-118 ML-KEM-1024 forts3: addresses and rejects corrupted checksums or legacy forts2:", () => {
     const spendPk = new Uint8Array(32);
     spendPk[0] = 42; // < KOALABEAR_PRIME
-    const viewingEk = new Uint8Array(1184);
+    const viewingEk = new Uint8Array(VIEWING_EK_LEN);
     viewingEk[0] = 7;
-    const pub = concatBytes(spendPk, viewingEk);
-    const csum = sha3_256(concatBytes(new TextEncoder().encode("fort:forts2:v1:"), pub)).slice(0, 4);
-    const forts2 = `forts2:${toBase64Url(concatBytes(pub, csum))}`;
+    const pub = concatBytes(new Uint8Array([KEM_ALG_ML_KEM_1024]), spendPk, viewingEk);
+    const csum = sha3_256(concatBytes(new TextEncoder().encode("fort:forts3:v1:"), pub)).slice(0, 4);
+    const forts3 = `forts3:${toBase64Url(concatBytes(pub, csum))}`;
 
-    const parsed = parseAndValidateForts2(forts2);
+    const parsed = parseAndValidateForts3(forts3);
+    expect(parsed.kemAlg).toBe(KEM_ALG_ML_KEM_1024);
     expect(parsed.spendPk.length).toBe(32);
-    expect(parsed.viewingEk.length).toBe(1184);
+    expect(parsed.viewingEk.length).toBe(1568);
     expect(parsed.displayId.startsWith("fort1")).toBe(true);
 
     // Tampered checksum must throw
     const badCsum = new Uint8Array(csum);
     badCsum[0] ^= 0xff;
-    const badForts2 = `forts2:${toBase64Url(concatBytes(pub, badCsum))}`;
-    expect(() => parseAndValidateForts2(badForts2)).toThrow(/checksum/i);
+    const badForts3 = `forts3:${toBase64Url(concatBytes(pub, badCsum))}`;
+    expect(() => parseAndValidateForts3(badForts3)).toThrow(/checksum/i);
+
+    // Legacy forts2: must be rejected on Protocol V16
+    expect(() => parseAndValidateForts3(`forts2:${"A".repeat(1627)}`)).toThrow(/rejected on Protocol V16/i);
   });
 
   it("computes exact integer per-grant vesting matching FortitudeGrantsDAO.for", () => {

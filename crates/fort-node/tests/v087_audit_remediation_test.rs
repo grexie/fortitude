@@ -358,7 +358,8 @@ async fn consensus_007_and_010_genesis_doc_hash_and_ancestor_tx_replay_rejection
 fn zk_001_and_grok_zk_002_sealed_batch_invariants_and_cold_verifier_id() {
     let pq_fuel = fort_crypto::PqFuelSchedule::default();
     let enc = EncryptedNote {
-        kem_ciphertext: vec![0xAA; 1088],
+        kem_alg: fort_crypto::KEM_ALG_ML_KEM_1024,
+        kem_ciphertext: vec![0xAA; 1568],
         ephemeral_tag: [1, 2, 3, 4],
         ciphertext: vec![0xBB; 144],
         mac: [0xCC; 32],
@@ -554,7 +555,7 @@ async fn monetary_001_002_003_004_006_system_tx_pro_rata_post_escrow_and_mainnet
     let mut prover_addrs = BTreeMap::new();
     prover_addrs.insert(
         [0x33; 32],
-        prover_wallet.payment_address().to_forts2().unwrap(),
+        prover_wallet.payment_address().to_forts3().unwrap(),
     );
     let work_weights = EpochWorkWeights {
         archive_shards_by_provider: BTreeMap::new(),

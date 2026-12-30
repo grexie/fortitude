@@ -35,7 +35,7 @@ FROM ${RUNTIME_BASE_IMAGE}
 ARG FORT_GIT_SHA=unknown
 ARG SOLID_WASM_GIT_SHA=unknown
 LABEL org.opencontainers.image.title="Fortitude Node & Forlica Compiler" \
-      org.opencontainers.image.version="0.8.9" \
+      org.opencontainers.image.version="0.8.10" \
       org.opencontainers.image.revision="${FORT_GIT_SHA}" \
       com.fortitude.solid-wasm.revision="${SOLID_WASM_GIT_SHA}"
 
@@ -43,10 +43,12 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl && \
     rm -rf /var/lib/apt/lists/* && \
     useradd --uid 65532 --no-create-home --shell /usr/sbin/nologin fort && \
-    mkdir -p /data && chown 65532:65532 /data
+    mkdir -p /data /etc/fortitude/genesis && chown 65532:65532 /data
 
 COPY --from=builder /src/fort/target/release/fort /usr/local/bin/fort
 COPY --from=builder /src/fort/target/release/forc /usr/local/bin/forc
+COPY --from=builder /src/fort/deploy/genesis/maranaia-v0.8.10.json /etc/fortitude/genesis/maranaia-v0.8.10.json
+RUN chmod 644 /etc/fortitude/genesis/maranaia-v0.8.10.json
 
 USER 65532:65532
 VOLUME ["/data"]

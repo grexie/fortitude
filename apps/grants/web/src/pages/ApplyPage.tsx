@@ -151,7 +151,7 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
         </h1>
         <p className="mt-0.5 text-[12.5px] text-[#71717A] dark:text-[#8B949E]">
           Open to anyone registered on-chain with a validated Honeypot{" "}
-          <code className="font-mono">forts2:</code> receiving address. Per-grant vesting terms are
+          <code className="font-mono">forts3:</code> receiving address. Per-grant vesting terms are
           enforced directly by <code className="font-mono">FortitudeGrantsDAO</code>.
         </p>
       </div>
@@ -163,8 +163,8 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
             <Info className="h-4 w-4 shrink-0" />
             <span>
               {!walletSession
-                ? "Connect your Honeypot wallet and register your forts2: receiving address before submitting."
-                : "Your connected Honeypot wallet is not registered yet. Register your handle and forts2: receiving address once so awarded vested grants pay directly into Honeypot."}
+                ? "Connect your Honeypot wallet and register your forts3: receiving address before submitting."
+                : "Your connected Honeypot wallet is not registered yet. Register your handle and forts3: receiving address once so awarded vested grants pay directly into Honeypot."}
             </span>
           </div>
           <Link to="/reputation" className="fs-btn-primary py-1 text-[12px]">
@@ -416,7 +416,7 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
                 <strong className="font-mono text-[#111113] dark:text-white">
                   {myParticipant?.registered
                     ? `${myParticipant.handle} (${shortHex(myParticipant.spendPk, 10, 6)})`
-                    : "Register forts2: first"}
+                    : "Register forts3: first"}
                 </strong>
               </div>
               <button type="submit" disabled={!walletSession || busy} className="fs-btn-primary">
@@ -523,9 +523,10 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
               Shielded Grant Reception in Honeypot
             </div>
             Once your grant passes reputation voting and timelock, claim unlocked tranches anytime
-            via <code className="font-mono">claimGrantVested(proposalId)</code>. The DAO mints a
-            fresh <strong>ML-KEM-768 shielded FORT note</strong> directly to your registered{" "}
-            <code className="font-mono">forts2:</code> address—visible immediately inside Honeypot.
+            via <code className="font-mono">claimGrantVested(proposalId, amount, sealedEnvelope)</code>.
+            Honeypot seals a fresh OS-CSPRNG <strong>ML-KEM-1024 shielded FORT note</strong> using a
+            one-time stealth key (<code className="font-mono">custody.emitSealedOutput</code>)—visible
+            immediately inside Honeypot.
           </div>
         </div>
       </form>

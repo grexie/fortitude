@@ -2,8 +2,8 @@
 //! No constructor, admin entry point, or caller-supplied recipient.
 //!
 //! Supported immutable genesis `CONFIG` layouts:
-//! - Role `0` (`grexie_treasury`, 10M FORT, 10-year linear): 1225 bytes
-//!   `role(1) || genesis_ms(8) || spend_pk(32) || viewing_ek(1184)`
+//! - Role `0` (`grexie_treasury`, 10M FORT, 10-year linear): 1610 bytes
+//!   `role(1) || genesis_ms(8) || spend_pk(32) || kem_alg(1 = 0x02) || viewing_ek(1568)` (`FIP-118` ML-KEM-1024)
 //!   -> releases via `context::emit_shielded_output(..., b"FIP-101")`.
 //! - Roles `1..=4` (Fortitude Grants DAO pools: 15M / 6M / 7M / 2M FORT, 20-year linear): 42 bytes
 //!   `role(1) || genesis_ms(8) || dao_contract(32) || pool_id(1)`
@@ -98,7 +98,7 @@ impl Guest for Treasury {
         // Genesis is the sole writer of configuration. A copy deployed by a
         // regular user has no treasury allocation or initialized state.
         let config = kv::get(vesting::CONFIG).ok_or("missing genesis configuration")?;
-        let is_shielded_cfg = config.len() == 1225;
+        let is_shielded_cfg = config.len() == 1610;
         let is_dao_feed_cfg = config.len() == 42;
         if !is_shielded_cfg && !is_dao_feed_cfg {
             return Err("invalid vesting configuration".into());

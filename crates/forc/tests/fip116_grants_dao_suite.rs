@@ -11,7 +11,8 @@
 
 use forc::{compile_for, StorageTarget};
 use fort_crypto::{
-    fip4_selector, sha3_256, Address, PqKeypair, ShieldedWallet, SigAlg, NATIVE_FORT_ASSET_ID,
+    fip4_selector, sha3_256, Address, EncryptedNote, PqKeypair, ShieldedWallet, SigAlg,
+    NATIVE_FORT_ASSET_ID,
 };
 use fort_state::{
     AccessScope, Account, MemoryStateProvider, StateProvider, StateSnapshot, StateWriteBatch,
@@ -42,12 +43,33 @@ fn decode_u128(b: &[u8]) -> u128 {
 }
 
 fn forts2_checksum(spend_pk: &[u8; 32], viewing_ek: &[u8]) -> [u8; 4] {
-    let mut pre = Vec::with_capacity(15 + 32 + viewing_ek.len());
-    pre.extend_from_slice(b"fort:forts2:v1:");
+    let mut pre = Vec::with_capacity(15 + 1 + 32 + viewing_ek.len());
+    pre.extend_from_slice(b"fort:forts3:v1:");
+    pre.push(fort_crypto::KEM_ALG_ML_KEM_1024);
     pre.extend_from_slice(spend_pk);
     pre.extend_from_slice(viewing_ek);
     let h = sha3_256(&pre);
     [h[0], h[1], h[2], h[3]]
+}
+
+fn encode_claim_sealed(wallet: &ShieldedWallet, pid: u64, amount: u128) -> Vec<u8> {
+    let addr = wallet.payment_address();
+    let (note, enc) = EncryptedNote::seal(&addr, amount, NATIVE_FORT_ASSET_ID, b"FIP-116 Grant")
+        .expect("seal FIP-115 grant output with OS CSPRNG");
+    let mut env = Vec::with_capacity(1813);
+    env.extend_from_slice(&note.stealth_pk_hash);
+    env.extend_from_slice(&note.blinding);
+    env.push(enc.kem_alg);
+    env.extend_from_slice(&enc.kem_ciphertext);
+    env.extend_from_slice(&enc.ephemeral_tag);
+    env.extend_from_slice(&enc.mac);
+    env.extend_from_slice(&enc.ciphertext);
+    assert_eq!(env.len(), 1813);
+    let mut pl = fip4_selector("claimGrantVested(u64,uint128,bytes)").to_vec();
+    pl.extend_from_slice(&pid.to_le_bytes());
+    pl.extend_from_slice(&amount.to_le_bytes());
+    push_bytes(&mut pl, &env);
+    pl
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -366,12 +388,11 @@ async fn fip116_grants_dao_full_lifecycle_vesting_honeypot_payouts_and_sponsorsh
     ).await;
     assert!(r.status.is_success(), "finalizeAndAward failed: {:?}", r.status);
 
-    // 9. Per-Grant Vesting + Real Honeypot Shielded Payout Decryption!
+    // 9. Per-Grant Vesting + Real Honeypot Confidential Caller-Sealed Payout Decryption (`PRIVACY-001`)!
     // At award (before 30d cliff): 20% upfront = 2,000 FORT claimable immediately!
-    let mut claim_pl = fip4_selector("claimGrantVested(u64)").to_vec();
-    claim_pl.extend_from_slice(&pid1.to_le_bytes());
+    let claim_pl_1 = encode_claim_sealed(&alice_wallet, pid1, 2_000 * FORT);
     let r = vm_call_with_value(
-        &vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 23, t_award + 1_000, 0, claim_pl.clone(),
+        &vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 23, t_award + 1_000, 0, claim_pl_1,
     ).await;
     let VmStatus::Success(out) = &r.status else { panic!("upfront claim failed: {:?}", r.status) };
     assert_eq!(decode_u128(out), 2_000 * FORT);
@@ -417,8 +438,9 @@ async fn fip116_grants_dao_full_lifecycle_vesting_honeypot_payouts_and_sponsorsh
 
     // After 7d challenge window: 1/2 milestones approved -> msCap = 5,000 FORT; already claimed 2,000 -> 3,000 FORT claimable!
     let t_ms1_ready = t_mid + 7 * DAY_MS + 1_000;
+    let claim_pl_2 = encode_claim_sealed(&alice_wallet, pid1, 3_000 * FORT);
     let r = vm_call_with_value(
-        &vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 27, t_ms1_ready, 0, claim_pl.clone(),
+        &vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 27, t_ms1_ready, 0, claim_pl_2,
     ).await;
     let VmStatus::Success(out) = r.status else { panic!("mid claim failed: {:?}", r.status) };
     assert_eq!(decode_u128(&out), 3_000 * FORT);
@@ -433,8 +455,9 @@ async fn fip116_grants_dao_full_lifecycle_vesting_honeypot_payouts_and_sponsorsh
         &vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 28, t_end + 500, 0, ms_pl,
     ).await;
     assert!(r.status.is_success());
+    let claim_pl_3 = encode_claim_sealed(&alice_wallet, pid1, 5_000 * FORT);
     let r = vm_call_with_value(
-        &vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 29, t_end + 7 * DAY_MS + 1_000, 0, claim_pl,
+        &vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 29, t_end + 7 * DAY_MS + 1_000, 0, claim_pl_3,
     ).await;
     let VmStatus::Success(out) = r.status else { panic!("final claim failed: {:?}", r.status) };
     assert_eq!(decode_u128(&out), 5_000 * FORT);
@@ -473,8 +496,7 @@ async fn fip116_grants_dao_full_lifecycle_vesting_honeypot_payouts_and_sponsorsh
     assert!(r.status.is_success(), "authorityAwardGrant failed: {:?}", r.status);
 
     // Pool 4 is STRICTLY NON-EXTRACTABLE: claimGrantVested MUST revert!
-    let mut bad_claim = fip4_selector("claimGrantVested(u64)").to_vec();
-    bad_claim.extend_from_slice(&pid2.to_le_bytes());
+    let bad_claim = encode_claim_sealed(&alice_wallet, pid2, 1 * FORT);
     let r = vm_call_with_value(
         &vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 32, t_end + 4_000, 0, bad_claim,
     ).await;
@@ -876,8 +898,7 @@ async fn fip116_dao006_400_day_post_genesis_governance_and_milestone_continuity(
     assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, bob, 75, t_400 + 7 * DAY_MS, 0, fin).await.status.is_success());
 
     // DAO-003: Even with 1 milestone, 0% upfront, 0 cliff, 0 vesting -> claimable is 0 BEFORE milestone approval!
-    let mut clm = fip4_selector("claimGrantVested(u64)").to_vec();
-    clm.extend_from_slice(&pid.to_le_bytes());
+    let clm = encode_claim_sealed(&alice_wallet, pid, 10_000 * FORT);
     assert!(
         !vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 76, t_400 + 8 * DAY_MS, 0, clm.clone()).await.status.is_success(),
         "DAO-003: 1-milestone grant MUST NOT skip milestone review!"
@@ -1124,8 +1145,7 @@ async fn fip116_dao001_and_dao003_moderator_expiry_queued_gov_clear_voter_cap_an
     fd.extend_from_slice(&dispute_id.to_le_bytes());
     assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 43, t_disp + 7 * DAY_MS, 0, fd).await.status.is_success());
 
-    let mut clm = fip4_selector("claimGrantVested(u64)").to_vec();
-    clm.extend_from_slice(&pid.to_le_bytes());
+    let clm = encode_claim_sealed(&w, pid, 10_000 * FORT);
     let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 44, t_disp + 7 * DAY_MS + 1_000, 0, clm).await.status else {
         panic!("Alice claim after DAO dispute affirmation failed");
     };

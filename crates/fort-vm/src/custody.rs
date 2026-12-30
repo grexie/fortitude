@@ -8,15 +8,17 @@ use crate::{map_nested_vm_err, ContractCallState, HostTrapCode, HostTrapError, S
 use fort_crypto::{
     compute_note_commitment, sha3_256, try_koala_compute_custody_note_commitment_bytes,
     validate_stealth_pk_hash_distinct_from_spend_pk, verify_custody_transform, Address,
-    CustodyTransformPublic, EncryptedNote, ShieldedPaymentAddress, KOALABEAR_MODULUS,
-    MAX_CUSTODY_TRANSFORM_PROOF_BYTES, NATIVE_FORT_ASSET_ID,
+    CustodyTransformPublic, EncryptedNote, KemAlg, ShieldedPaymentAddress, ACTIVE_KEM_ALG,
+    KEM_ALG_ML_KEM_1024, KOALABEAR_MODULUS, MAX_CUSTODY_TRANSFORM_PROOF_BYTES, ML_KEM_1024_EK_LEN,
+    NATIVE_FORT_ASSET_ID,
 };
 use fort_state::{
     BucketState, CustodyNoteRecord, RebalanceOp, TxOverlay, FUEL_CUSTODY_MUTATE,
     FUEL_CUSTODY_NOTE_ACCEPT, FUEL_CUSTODY_NOTE_READ, FUEL_CUSTODY_PUSH_PAYOUT, FUEL_CUSTODY_READ,
     FUEL_CUSTODY_REBALANCE_BASE, FUEL_CUSTODY_REBALANCE_PER_OP, FUEL_CUSTODY_RESERVE_NEW,
     FUEL_CUSTODY_RESIZE_RECYCLE, FUEL_CUSTODY_SEALED_PAYOUT, FUEL_CUSTODY_TRANSFORM_BASE,
-    FUEL_CUSTODY_TRANSFORM_PER_KIB, MAX_REBALANCE_OPS, MAX_SEALED_AEAD_BYTES, ML_KEM_768_CT_BYTES,
+    FUEL_CUSTODY_TRANSFORM_PER_KIB, MAX_REBALANCE_OPS, MAX_SEALED_AEAD_BYTES,
+    SEALED_KEM_HEADER_CT_BYTES,
 };
 use solid_core::{consume_host_fuel, WorkerState};
 use wasmtime::component::{ComponentType, Lift, Linker, Lower};
@@ -191,8 +193,11 @@ fn validate_koala_spend_pk(spend_pk: &[u8; 32]) -> Result<(), String> {
     Ok(())
 }
 
-/// Verifies a caller-sealed off-chain CSPRNG `WitSealedNoteEnvelope` (`FIP-115` §3.1) and
+/// Verifies a caller-sealed off-chain CSPRNG `WitSealedNoteEnvelope` (`FIP-115` §3.1, `FIP-118`) and
 /// computes its exact deterministic note commitment bound to `value` and `NATIVE_FORT_ASSET_ID`.
+///
+/// Requires the explicit FIP-118 KEM algorithm tag prefix (`0x02` = ML-KEM-1024) followed by the
+/// 1,568-byte ML-KEM-1024 ciphertext (`1,569` bytes total in `envelope.kem-ciphertext`).
 fn verify_and_build_sealed_note(
     value: u128,
     env: WitSealedNoteEnvelope,
@@ -200,11 +205,18 @@ fn verify_and_build_sealed_note(
     let spend_pk = parse_bytes32(&env.spend_pk, "envelope.spend-pk")?;
     validate_koala_spend_pk(&spend_pk)?;
     let blinding = parse_bytes32(&env.blinding, "envelope.blinding")?;
-    if env.kem_ciphertext.len() != ML_KEM_768_CT_BYTES {
+    if env.kem_ciphertext.len() != SEALED_KEM_HEADER_CT_BYTES {
         return Err(format!(
-            "envelope.kem-ciphertext must be {} bytes, got {}",
-            ML_KEM_768_CT_BYTES,
+            "envelope.kem-ciphertext must be {} bytes (kem_alg=0x02 || mlkem1024_ct[1568]), got {}",
+            SEALED_KEM_HEADER_CT_BYTES,
             env.kem_ciphertext.len()
+        ));
+    }
+    let kem_alg = env.kem_ciphertext[0];
+    if kem_alg != KEM_ALG_ML_KEM_1024 {
+        return Err(format!(
+            "FIP-118: envelope kem_alg 0x{kem_alg:02x} != active ML-KEM-1024 (0x{:02x})",
+            KEM_ALG_ML_KEM_1024
         ));
     }
     if env.aead_ciphertext.len() != CANONICAL_SEALED_AEAD_BYTES
@@ -221,11 +233,14 @@ fn verify_and_build_sealed_note(
     let ciphertext = env.aead_ciphertext[36..].to_vec();
     let cm = compute_note_commitment(value, &spend_pk, &NATIVE_FORT_ASSET_ID, &blinding);
     let enc = EncryptedNote {
-        kem_ciphertext: env.kem_ciphertext,
+        kem_alg,
+        kem_ciphertext: env.kem_ciphertext[1..].to_vec(),
         ephemeral_tag,
         ciphertext,
         mac,
     };
+    enc.validate_canonical_wire_sizes()
+        .map_err(|e| e.to_string())?;
     Ok((cm, enc))
 }
 
@@ -242,33 +257,48 @@ fn build_deterministic_push_note(
 ) -> Result<([u8; 32], EncryptedNote), String> {
     let spend_pk = parse_bytes32(&spend_pk_bytes, "spend-pk")?;
     validate_koala_spend_pk(&spend_pk)?;
-    if recipient_ek.len() != 1184 {
+    let viewing_ek = if recipient_ek.len() == 1 + ML_KEM_1024_EK_LEN {
+        if recipient_ek[0] != KEM_ALG_ML_KEM_1024 {
+            return Err(format!(
+                "FIP-118: recipient-ek kem_alg 0x{:02x} != active ML-KEM-1024 (0x02)",
+                recipient_ek[0]
+            ));
+        }
+        recipient_ek[1..].to_vec()
+    } else if recipient_ek.len() == ML_KEM_1024_EK_LEN {
+        recipient_ek
+    } else {
         return Err(format!(
-            "recipient-ek must be 1184-byte ML-KEM-768 key, got {}",
+            "recipient-ek must be {}-byte ML-KEM-1024 key (or {}-byte tagged 0x02 || ek), got {}",
+            ML_KEM_1024_EK_LEN,
+            1 + ML_KEM_1024_EK_LEN,
             recipient_ek.len()
         ));
-    }
+    };
     if memo.len() > 64 {
         return Err(format!("memo exceeds 64 bytes (got {})", memo.len()));
     }
     let mut kem_buf = Vec::with_capacity(96);
-    kem_buf.extend_from_slice(b"fort:fip115:push:kem:v1:");
+    kem_buf.extend_from_slice(b"fort:fip115:push:kem:v2:");
+    kem_buf.push(ACTIVE_KEM_ALG.to_byte());
     kem_buf.extend_from_slice(&tx_hash);
     kem_buf.extend_from_slice(contract_addr.as_bytes());
     kem_buf.extend_from_slice(&seq.to_le_bytes());
     let kem_seed = sha3_256(&kem_buf);
 
     let mut blind_buf = Vec::with_capacity(98);
-    blind_buf.extend_from_slice(b"fort:fip115:push:blind:v1:");
+    blind_buf.extend_from_slice(b"fort:fip115:push:blind:v2:");
+    blind_buf.push(ACTIVE_KEM_ALG.to_byte());
     blind_buf.extend_from_slice(&tx_hash);
     blind_buf.extend_from_slice(contract_addr.as_bytes());
     blind_buf.extend_from_slice(&seq.to_le_bytes());
     let blinding = sha3_256(&blind_buf);
 
     let recipient = ShieldedPaymentAddress {
+        kem_alg: KemAlg::MlKem1024,
         display_id: Address::ZERO,
         spend_pk,
-        viewing_ek: recipient_ek,
+        viewing_ek,
     };
     let (note, enc) = EncryptedNote::seal_deterministic(
         &recipient,
@@ -1041,11 +1071,17 @@ fn parse_hidden_user_output(
     out: WitSealedHiddenOutput,
 ) -> Result<([u8; 32], EncryptedNote), String> {
     let cm = parse_bytes32(&out.note_commitment, "out-user-note.note-commitment")?;
-    if out.kem_ciphertext.len() != ML_KEM_768_CT_BYTES {
+    if out.kem_ciphertext.len() != SEALED_KEM_HEADER_CT_BYTES {
         return Err(format!(
-            "out-user-note.kem-ciphertext must be {} bytes, got {}",
-            ML_KEM_768_CT_BYTES,
+            "out-user-note.kem-ciphertext must be {} bytes (kem_alg=0x02 || mlkem1024_ct[1568]), got {}",
+            SEALED_KEM_HEADER_CT_BYTES,
             out.kem_ciphertext.len()
+        ));
+    }
+    let kem_alg = out.kem_ciphertext[0];
+    if kem_alg != KEM_ALG_ML_KEM_1024 {
+        return Err(format!(
+            "FIP-118: out-user-note kem_alg 0x{kem_alg:02x} != active ML-KEM-1024 (0x02)"
         ));
     }
     if out.aead_ciphertext.len() != CANONICAL_SEALED_AEAD_BYTES
@@ -1060,15 +1096,16 @@ fn parse_hidden_user_output(
     let ephemeral_tag: [u8; 4] = out.aead_ciphertext[0..4].try_into().unwrap();
     let mac: [u8; 32] = out.aead_ciphertext[4..36].try_into().unwrap();
     let ciphertext = out.aead_ciphertext[36..].to_vec();
-    Ok((
-        cm,
-        EncryptedNote {
-            kem_ciphertext: out.kem_ciphertext,
-            ephemeral_tag,
-            ciphertext,
-            mac,
-        },
-    ))
+    let enc = EncryptedNote {
+        kem_alg,
+        kem_ciphertext: out.kem_ciphertext[1..].to_vec(),
+        ephemeral_tag,
+        ciphertext,
+        mac,
+    };
+    enc.validate_canonical_wire_sizes()
+        .map_err(|e| e.to_string())?;
+    Ok((cm, enc))
 }
 
 /// Registers `solid:chain-ctx/custody-notes@0.1.0` (`FIP-115` Mode B / Level 3) on `linker`.

@@ -56,7 +56,7 @@ def template():
                                  UnhealthyThresholdCount=2, Matcher={"HttpCode": "200"})
         resources[listener] = resource("ElasticLoadBalancingV2::Listener",
                                        LoadBalancerArn=ref(lb), Port=8541 + i, Protocol="HTTPS",
-                                       SslPolicy="ELBSecurityPolicy-TLS13-1-2-2021-06",
+                                       SslPolicy="ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09",
                                        Certificates=[{"CertificateArn": ref("Certificate")}],
                                        DefaultActions=[{"Type": "forward", "TargetGroupArn": ref(tg)}])
         env = {"FORT_IMAGE_DIGEST": {"Fn::Select": [1, {"Fn::Split": ["@", ref("Image")]}]},

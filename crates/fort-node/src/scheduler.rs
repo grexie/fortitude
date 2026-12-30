@@ -951,6 +951,22 @@ pub fn parallel_pre_verify_with_seals(
                             public_sender: None,
                         };
                     }
+                    // FIP-118 §3 Single-KEM-Per-Epoch Anonymity-Set Rule: every newly created
+                    // shielded note MUST carry the sole active epoch KEM (`0x02` = ML-KEM-1024,
+                    // 1,568-byte CT, 144-byte payload) so ciphertext sizes never partition the
+                    // anonymity set.
+                    for (idx, enc) in s.encrypted_notes.iter().enumerate() {
+                        if let Err(e) = enc.validate_canonical_wire_sizes() {
+                            return PreVerifyOutcome {
+                                valid: false,
+                                reason: Some(format!(
+                                    "FIP-118: encrypted_notes[{idx}] rejected: {e}"
+                                )),
+                                pq_fuel: shielded_pq_cost,
+                                public_sender: None,
+                            };
+                        }
+                    }
                     // Grok MONETARY-005: Reject duplicate output_commitments within a single transaction!
                     if let Err(e) =
                         fort_crypto::validate_unique_output_commitments(&s.output_commitments)
@@ -3267,16 +3283,17 @@ fn execute_system_tx(
                 );
                 let valid_addr = std::str::from_utf8(reward_payment_address)
                     .ok()
-                    .and_then(|s| fort_crypto::ShieldedPaymentAddress::from_shielded_str(s).ok())
+                    .and_then(|s| fort_crypto::ShieldedPaymentAddress::from_forts3(s).ok())
                     .or_else(|| {
                         serde_json::from_slice::<fort_crypto::ShieldedPaymentAddress>(
                             reward_payment_address,
                         )
                         .ok()
-                    });
+                    })
+                    .filter(|a| a.validate_active_v16_keys().is_ok());
                 anyhow::ensure!(
                     valid_addr.is_some(),
-                    "RegisterValidator reward_payment_address must be a valid forts2: or ShieldedPaymentAddress"
+                    "RegisterValidator reward_payment_address must be a valid FIP-118 ML-KEM-1024 forts3: or ShieldedPaymentAddress"
                 );
                 // `Grok NETWORK-001`: Enforce strict per-epoch cap on new unregistered provider registrations
                 // to stop 0-FORT Sybil provider table bloat!

@@ -12,8 +12,9 @@ use super::air::{FortV05KoalaAir, KoalaPublic, PUB_N};
 use super::hash::{bytes32_to_koala_hashed, KoalaDigest, KOALABEAR_MODULUS};
 use super::prover::{
     decode_koala_leaf_proof, koala_leaf_preprocessed_vk, make_leaf_config, ChaCha12Rng, Challenge,
-    Comp16, Dft, Hash16, LeafCfg, LeafProof, P2Challenger, PlainMmcs16, LEAF_COMMIT_POW_BITS,
-    LEAF_LOG_BLOWUP, LEAF_LOG_FINAL_POLY_LEN, LEAF_NUM_QUERIES, LEAF_POW_BITS, LEAF_SALT,
+    Comp16, Dft, Hash16, LeafCfg, LeafProof, P2Challenger, PlainMmcs16, LEAF_BATCH_POW_BITS,
+    LEAF_COMMIT_POW_BITS, LEAF_LOG_BLOWUP, LEAF_LOG_FINAL_POLY_LEN, LEAF_NUM_QUERIES,
+    LEAF_POW_BITS, LEAF_SALT,
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::{HashMap, VecDeque};
@@ -87,8 +88,8 @@ pub const OUTER_DOM: u32 = 0x4654_0203;
 
 /// Maximum compact verifier descriptor size (`<= 4,096 B` per FIP-114 / Proof Network spec).
 pub const MAX_DESCRIPTOR_BYTES: usize = 4_096;
-/// Maximum outer BLAKE3 batch seal size (256 KiB ceiling; actual seals are ~135–160 KiB).
-pub const MAX_OUTER_SEAL_BYTES: usize = 256 * 1024;
+/// Maximum outer BLAKE3 batch seal size (512 KiB ceiling; >100-bit proven `q = 48` seals are ~272–320 KiB).
+pub const MAX_OUTER_SEAL_BYTES: usize = 512 * 1024;
 pub const SEAL_WIRE_MAGIC: &[u8; 8] = b"FTSEAL01";
 pub const DESC_WIRE_MAGIC: &[u8; 8] = b"FTDESC01";
 /// Versioned statement-bound public-input envelope for `verify_host_stark`:
@@ -149,16 +150,17 @@ pub type OutConfig =
 pub type OuterSealProof = BatchStarkProof<OutConfig>;
 pub type OuterSealVerifier = CircuitVerifier<OutConfig>;
 
-/// Outer BLAKE3 FRI parameters (`ZK-002` v0.8.7 hardened, gated in CI by `p3-security`):
-/// `log_blowup = 5`, `num_queries = 28`, `query_pow_bits = 20`, `commit_pow_bits = 12`,
-/// `batch_pow_bits = 18`, `ood_pow_bits = 12`, `lookup_pow_bits = 12`.
-/// Achieves >= 88-bit proven Johnson LDR / >= 112-bit conjectured soundness at `deg_bits = 16` (`Batch1024`).
-pub const OUTER_LOG_BLOWUP: usize = 5;
-pub const OUTER_NUM_QUERIES: usize = 28;
-pub const OUTER_POW_BITS: usize = 20;
-pub const OUTER_COMMIT_POW_BITS: usize = 12;
-pub const OUTER_BATCH_POW_BITS: usize = 18;
-pub const OUTER_OOD_POW_BITS: usize = 12;
+/// Outer BLAKE3 FRI parameters (`ZK-001` / `ZK-002` v0.8.10 hardened, gated in CI by `p3-security`):
+/// `log_blowup = 4`, `num_queries = 50`, `query_pow_bits = 18`, `commit_pow_bits = 14`,
+/// `batch_pow_bits = 20`, `ood_pow_bits = 14`, `lookup_pow_bits = 12`.
+/// Achieves >= 102-bit proven Johnson LDR / >= 113-bit conjectured soundness at the true compiled
+/// `Batch1024` outer trace `deg_bits = 17`.
+pub const OUTER_LOG_BLOWUP: usize = 4;
+pub const OUTER_NUM_QUERIES: usize = 50;
+pub const OUTER_POW_BITS: usize = 18;
+pub const OUTER_COMMIT_POW_BITS: usize = 14;
+pub const OUTER_BATCH_POW_BITS: usize = 20;
+pub const OUTER_OOD_POW_BITS: usize = 14;
 pub const OUTER_LOOKUP_POW_BITS: usize = 12;
 pub const OUTER_CAP_HEIGHT: usize = 2;
 
@@ -170,23 +172,36 @@ pub const CANONICAL_CHAIN_ID_MAINNET: u32 = 4134;
 pub const CANONICAL_CHAIN_ID_TESTNET: u32 = 4314;
 pub const CANONICAL_CHAIN_ID_DEVNET: u32 = 4080;
 
-/// Recursive inner stage FRI parameters (`ZK-002` v0.8.7 hardened; `batch_pow`/`ood_pow` = 0 per `p3-recursion`).
-pub const L1_BIN_LOG_BLOWUP: u32 = 3;
-pub const L1_BIN_NUM_QUERIES: u32 = 46;
-pub const L1_BIN_COMMIT_POW_BITS: u32 = 10;
-pub const L1_BIN_QUERY_POW_BITS: u32 = 20;
-pub const L1_QUAT_LOG_BLOWUP: u32 = 2;
-pub const L1_QUAT_NUM_QUERIES: u32 = 80;
-pub const L1_QUAT_COMMIT_POW_BITS: u32 = 10;
-pub const L1_QUAT_QUERY_POW_BITS: u32 = 20;
-pub const L2_QUAT_LOG_BLOWUP: u32 = 2;
-pub const L2_QUAT_NUM_QUERIES: u32 = 72;
-pub const L2_QUAT_COMMIT_POW_BITS: u32 = 10;
-pub const L2_QUAT_QUERY_POW_BITS: u32 = 20;
+/// Recursive inner stage FRI parameters (`ZK-001` / `ZK-002` v0.8.10 hardened with in-circuit
+/// `batch_pow_bits` via patched `p3-recursion`: every stage clears >= 100 bits proven Johnson LDR
+/// AND >= 110 bits conjectured EVEN AFTER full `Batch1024` union bounds).
+pub const L1_BIN_LOG_BLOWUP: u32 = 4;
+pub const L1_BIN_NUM_QUERIES: u32 = 48;
+pub const L1_BIN_COMMIT_POW_BITS: u32 = 14;
+pub const L1_BIN_QUERY_POW_BITS: u32 = 18;
+pub const L1_BIN_BATCH_POW_BITS: u32 = 16;
+pub const L1_BIN_OOD_POW_BITS: u32 = 12;
+
+pub const L1_QUAT_LOG_BLOWUP: u32 = 3;
+pub const L1_QUAT_NUM_QUERIES: u32 = 72;
+pub const L1_QUAT_COMMIT_POW_BITS: u32 = 16;
+pub const L1_QUAT_QUERY_POW_BITS: u32 = 18;
+pub const L1_QUAT_BATCH_POW_BITS: u32 = 24;
+pub const L1_QUAT_OOD_POW_BITS: u32 = 14;
+
+pub const L2_QUAT_LOG_BLOWUP: u32 = 3;
+pub const L2_QUAT_NUM_QUERIES: u32 = 70;
+pub const L2_QUAT_COMMIT_POW_BITS: u32 = 16;
+pub const L2_QUAT_QUERY_POW_BITS: u32 = 18;
+pub const L2_QUAT_BATCH_POW_BITS: u32 = 21;
+pub const L2_QUAT_OOD_POW_BITS: u32 = 14;
+
 pub const L3_BIN_LOG_BLOWUP: u32 = 3;
-pub const L3_BIN_NUM_QUERIES: u32 = 46;
-pub const L3_BIN_COMMIT_POW_BITS: u32 = 10;
-pub const L3_BIN_QUERY_POW_BITS: u32 = 20;
+pub const L3_BIN_NUM_QUERIES: u32 = 68;
+pub const L3_BIN_COMMIT_POW_BITS: u32 = 16;
+pub const L3_BIN_QUERY_POW_BITS: u32 = 18;
+pub const L3_BIN_BATCH_POW_BITS: u32 = 19;
+pub const L3_BIN_OOD_POW_BITS: u32 = 14;
 
 /// Supported canonical recursive batch tree topologies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,7 +426,15 @@ pub fn compute_batch_statements_root(
     }
 }
 
-fn make_quat_cfg(lb: u32, q: u32, commit_pow: u32, pow: u32, fin: u32) -> QuatCfg {
+fn make_quat_cfg(
+    lb: u32,
+    q: u32,
+    commit_pow: u32,
+    pow: u32,
+    batch_pow: u32,
+    ood_pow: u32,
+    fin: u32,
+) -> QuatCfg {
     let desc = FriConfigV1::new(
         SuiteIdV1::KoalaBearD4Poseidon2QuaternaryFri,
         lb,
@@ -424,11 +447,21 @@ fn make_quat_cfg(lb: u32, q: u32, commit_pow: u32, pow: u32, fin: u32) -> QuatCf
         0,
         0,
         0,
-    );
+    )
+    .with_batch_pow_bits(batch_pow)
+    .with_ood_pow_bits(ood_pow);
     koala_bear_d4_poseidon2_quaternary(&desc, &VerifierLimits::default()).unwrap()
 }
 
-fn make_bin_cfg(lb: u32, q: u32, commit_pow: u32, pow: u32, fin: u32) -> BinCfg {
+fn make_bin_cfg(
+    lb: u32,
+    q: u32,
+    commit_pow: u32,
+    pow: u32,
+    batch_pow: u32,
+    ood_pow: u32,
+    fin: u32,
+) -> BinCfg {
     let desc = FriConfigV1::new(
         SuiteIdV1::KoalaBearD4Poseidon2BinaryFri,
         lb,
@@ -441,7 +474,9 @@ fn make_bin_cfg(lb: u32, q: u32, commit_pow: u32, pow: u32, fin: u32) -> BinCfg 
         0,
         0,
         0,
-    );
+    )
+    .with_batch_pow_bits(batch_pow)
+    .with_ood_pow_bits(ood_pow);
     koala_bear_d4_poseidon2_binary(&desc, &VerifierLimits::default()).unwrap()
 }
 
@@ -1319,7 +1354,7 @@ fn set_bin_priv(
         log_blowup: d.log_blowup() as usize,
         log_final_poly_len: d.log_final_poly_len() as usize,
         num_queries: d.num_queries() as usize,
-        batch_proof_of_work_bits: 0,
+        batch_proof_of_work_bits: d.batch_pow_bits() as usize,
         commit_proof_of_work_bits: d.commit_pow_bits() as usize,
         query_proof_of_work_bits: d.query_pow_bits() as usize,
         mmcs: ExtensionMmcs::new(cm_mmcs.clone()),
@@ -1341,7 +1376,11 @@ fn set_bin_priv(
         &LogUpGadget::new(),
     )
     .map_err(|e| anyhow::anyhow!("replay_batch_stark_transcript(bin): {e:?}"))?;
-    observe_opened_values::<BinCfg>(&mut challenger, &commitments_with_opening_points, 0);
+    observe_opened_values::<BinCfg>(
+        &mut challenger,
+        &commitments_with_opening_points,
+        d.batch_pow_bits() as usize,
+    );
     let claims: Vec<_> = commitments_with_opening_points
         .into_iter()
         .map(Into::into)
@@ -1385,7 +1424,7 @@ fn set_quat_priv(
         log_blowup: d.log_blowup() as usize,
         log_final_poly_len: d.log_final_poly_len() as usize,
         num_queries: d.num_queries() as usize,
-        batch_proof_of_work_bits: 0,
+        batch_proof_of_work_bits: d.batch_pow_bits() as usize,
         commit_proof_of_work_bits: d.commit_pow_bits() as usize,
         query_proof_of_work_bits: d.query_pow_bits() as usize,
         mmcs: ExtensionMmcs::new(cm_mmcs.clone()),
@@ -1407,7 +1446,11 @@ fn set_quat_priv(
         &LogUpGadget::new(),
     )
     .map_err(|e| anyhow::anyhow!("replay_batch_stark_transcript(quat): {e:?}"))?;
-    observe_opened_values::<QuatCfg>(&mut challenger, &commitments_with_opening_points, 0);
+    observe_opened_values::<QuatCfg>(
+        &mut challenger,
+        &commitments_with_opening_points,
+        d.batch_pow_bits() as usize,
+    );
     let claims: Vec<_> = commitments_with_opening_points
         .into_iter()
         .map(Into::into)
@@ -1458,7 +1501,11 @@ fn set_leaf_priv(
         &lp.opening_proof.0,
     )
     .map_err(|e| anyhow::anyhow!("merge hiding: {e:?}"))?;
-    observe_opened_values::<LeafCfg>(&mut challenger, &commitments_with_opening_points, 0);
+    observe_opened_values::<LeafCfg>(
+        &mut challenger,
+        &commitments_with_opening_points,
+        LEAF_BATCH_POW_BITS,
+    );
     let claims: Vec<_> = commitments_with_opening_points
         .iter()
         .cloned()
@@ -1501,7 +1548,8 @@ fn build_leaf_agg_circuit(
         LEAF_POW_BITS,
         LEAF_NUM_QUERIES,
         Poseidon2Config::KOALA_BEAR_D4_W16,
-    );
+    )
+    .with_batch_pow_bits(LEAF_BATCH_POW_BITS);
     let mut cb = CircuitBuilder::<Challenge>::new();
     cb.enable_poseidon2_perm::<KoalaBearD4Width16, _>(
         generate_poseidon2_trace::<Challenge, KoalaBearD4Width16>,
@@ -1591,6 +1639,8 @@ fn prepare_l1_bin(chain_id: u32, arity: usize, sample_leaf: &LeafProof) -> Resul
         L1_BIN_NUM_QUERIES,
         L1_BIN_COMMIT_POW_BITS,
         L1_BIN_QUERY_POW_BITS,
+        L1_BIN_BATCH_POW_BITS,
+        L1_BIN_OOD_POW_BITS,
         5,
     );
     let p2_w16_sh = Poseidon2Config::KOALA_BEAR_D4_W16.for_shared_challenger_table();
@@ -1639,6 +1689,8 @@ fn prepare_l1_quat(chain_id: u32, sample_leaf: &LeafProof) -> Result<PreparedL1Q
         L1_QUAT_NUM_QUERIES,
         L1_QUAT_COMMIT_POW_BITS,
         L1_QUAT_QUERY_POW_BITS,
+        L1_QUAT_BATCH_POW_BITS,
+        L1_QUAT_OOD_POW_BITS,
         5,
     );
     let p2_w16_sh = Poseidon2Config::KOALA_BEAR_D4_W16.for_shared_challenger_table();
@@ -1761,7 +1813,8 @@ fn build_quat_children_circuit(
         d.query_pow_bits() as usize,
         d.num_queries() as usize,
         Poseidon2Config::KOALA_BEAR_D4_W32,
-    );
+    )
+    .with_batch_pow_bits(d.batch_pow_bits() as usize);
     let mut cb = CircuitBuilder::<Challenge>::new();
     cb.enable_poseidon2_perm::<KoalaBearD4Width16, _>(
         generate_poseidon2_trace::<Challenge, KoalaBearD4Width16>,
@@ -1856,6 +1909,8 @@ fn prepare_l2_quat(
         L2_QUAT_NUM_QUERIES,
         L2_QUAT_COMMIT_POW_BITS,
         L2_QUAT_QUERY_POW_BITS,
+        L2_QUAT_BATCH_POW_BITS,
+        L2_QUAT_OOD_POW_BITS,
         5,
     );
     let p2_q_cfgs = vec![
@@ -1871,7 +1926,11 @@ fn prepare_l2_quat(
     ab.push(Box::new(RecomposeAirBuilder::<4>::new(1, true)));
     ab.push(Box::new(StatementAirBuilder::<4>::new(schema.clone())));
     let mut p = BatchStarkProver::new(cfg.clone())
-        .with_table_packing(TablePacking::new(2, 4).with_fri_params(2, 0).with_min_trace_height(64))
+        .with_table_packing(
+            TablePacking::new(2, 4)
+                .with_fri_params(L2_QUAT_LOG_BLOWUP as usize, 0)
+                .with_min_trace_height(64),
+        )
         .with_alu_variant(AirVariant::Optimized);
     for &c in &p2_q_cfgs {
         p.register_table_prover(Box::new(Poseidon2Prover::new(c, ConstraintProfile::RecursionOptimized)));
@@ -1924,6 +1983,8 @@ fn prepare_l3_bin(
         L3_BIN_NUM_QUERIES,
         L3_BIN_COMMIT_POW_BITS,
         L3_BIN_QUERY_POW_BITS,
+        L3_BIN_BATCH_POW_BITS,
+        L3_BIN_OOD_POW_BITS,
         5,
     );
     let p2_q_cfgs = vec![
@@ -1939,7 +2000,11 @@ fn prepare_l3_bin(
     ab.push(Box::new(RecomposeAirBuilder::<4>::new(1, true)));
     ab.push(Box::new(StatementAirBuilder::<4>::new(schema.clone())));
     let mut p = BatchStarkProver::new(cfg.clone())
-        .with_table_packing(TablePacking::new(2, 4).with_fri_params(3, 0).with_min_trace_height(64))
+        .with_table_packing(
+            TablePacking::new(2, 4)
+                .with_fri_params(L3_BIN_LOG_BLOWUP as usize, 0)
+                .with_min_trace_height(64),
+        )
         .with_alu_variant(AirVariant::Optimized);
     for &c in &p2_q_cfgs {
         p.register_table_prover(Box::new(Poseidon2Prover::new(c, ConstraintProfile::RecursionOptimized)));
@@ -1998,7 +2063,8 @@ fn prepare_outer_seal(
         d3.query_pow_bits() as usize,
         d3.num_queries() as usize,
         Poseidon2Config::KOALA_BEAR_D4_W16,
-    );
+    )
+    .with_batch_pow_bits(d3.batch_pow_bits() as usize);
     let mut cbo = CircuitBuilder::<Challenge>::new();
     cbo.enable_poseidon2_perm::<KoalaBearD4Width16, _>(
         generate_poseidon2_trace::<Challenge, KoalaBearD4Width16>,
@@ -2221,24 +2287,24 @@ fn get_or_build_stages(
 /// (`4134` mainnet, `4314` Maranaia testnet, `4080` devnet) so cold validators NEVER synthesize
 /// full multi-level recursion prover stages when validating or rejecting batch seal `verifier_id`s.
 ///
-/// Populated deterministically from `encode_koala_descriptor` for v0.8.7 hardened FRI parameters
+/// Populated deterministically from `encode_koala_descriptor` for v0.8.10 >100-bit proven Johnson LDR FRI parameters
 /// and verified byte-for-byte by `grok_zk002_cold_unknown_verifier_id_rejects_o1_without_building_prover_stages`.
 static EMBEDDED_CANONICAL_DESCRIPTORS: &[(u32, u32, &[u8])] = &[
     // Maranaia Testnet (chain_id = 4314)
-    (4314, 2, b"\x46\x54\x44\x45\x53\x43\x30\x31\xda\x21\x02\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\xd2\x02\x9f\x01\xee\x9d\x03\x06\x09\x08\x0f\x0e\x0e\x08\x03\x00\x80\x80\x01\x01\x01\x86\x47\x01\x02\x08\x05\x04\x4b\x06\xc7\x16\xdb\xb5\x86\x33\xe9\x88\x5f\x67\x31\xc9\x21\xff\x1b\x46\x87\xd8\xf6\x86\x03\x4d\xd4\x50\xf7\x2e\x39\xf4\xdb\x9e\xa5\x7b\xcf\xa5\xbb\x5e\xe4\x97\x31\x3b\xb3\xa6\x1f\x78\x54\x2a\xb5\x08\xdc\xe0\x77\x59\x69\x4d\xea\x10\xe1\x03\x83\x32\x11\x16\xde\xca\x76\x06\x0d\x1c\xb5\x2d\xef\x29\x53\xa0\xbc\x59\x89\xae\xc7\xac\xc8\x80\x37\x66\x16\xbd\xd2\xb5\x81\x39\x6e\xdf\x21\xf1\xce\xad\x71\xf7\xc5\xe9\x6a\xb3\xf6\xc5\x05\xe5\x74\x36\x96\xce\x58\xa9\xed\x2b\xf8\x7e\x5f\x39\x99\x04\x00\xc2\xf1\xad\x67\xac\x06\x01\x00\x06\x09\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0e\x01\x04\x0a\x0e\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
-    (4314, 16, b"\x46\x54\x44\x45\x53\x43\x30\x31\xda\x21\x10\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\xd8\x02\xa8\x01\xca\xbf\x03\x06\x09\x08\x0f\x0e\x0e\x08\x03\x00\x80\x80\x01\x01\x01\x8c\x47\x01\x02\x08\x05\x04\x90\x09\x77\x9b\xec\x43\x17\x28\x2e\x4b\xfb\xd2\xa8\x50\x29\xe2\x26\x93\xd8\x87\x39\x14\x5d\xfd\x5c\xf0\x20\x17\x03\xe4\xb8\xe8\xcb\x25\x51\x90\x67\xa7\x22\x82\x52\xda\x7d\x39\x97\x47\x13\x60\x0b\xd6\x40\x62\x5e\xda\x20\x55\x8b\x3f\xee\x40\xa0\xd0\x9b\x81\x73\x70\x6a\x08\xd0\x63\x1a\xe7\x41\x22\xe7\x4d\xae\xc2\xf5\x93\x89\x15\xfd\xcc\xd6\xee\xe4\xa8\xe0\x7c\xf1\x01\x32\xbe\xf6\xc2\x8f\x50\xd5\x6b\x8b\x81\x0e\x21\xb4\x91\xe7\x2b\x5a\xd6\x5d\xab\x92\x39\x59\x25\x94\x33\x7b\x90\xe5\x6f\xa4\x35\x79\x4d\xdd\x79\x06\x01\x00\x06\x09\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0e\x01\x04\x0a\x0e\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
-    (4314, 256, b"\x46\x54\x44\x45\x53\x43\x30\x31\xda\x21\x80\x02\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\x8a\x05\xa0\x01\xea\x9a\x05\x06\x0a\x08\x0f\x0f\x0e\x08\x03\x00\x80\x80\x02\x01\x01\xce\x79\x01\x02\x08\x05\x04\x1e\x1c\x8a\x1b\x78\x6d\x96\xe5\xc0\xe8\x96\x45\x87\x16\xb6\x82\xe5\x7e\x28\x9c\xe0\xf8\xd3\x73\x5e\x06\xac\x51\xd0\x6f\xd5\x9e\x89\x6e\x8e\x17\x9c\x27\x6d\xa7\x9f\x85\xca\x8b\x16\x63\x36\xac\x10\x8e\x55\x6a\xf3\xdc\x51\x0f\xc9\x59\xc6\x6c\xbe\xbb\xa5\x98\xe7\x7c\x5a\xb8\xa7\x90\x71\x48\x97\xc1\x8a\xcb\x4e\x50\x0e\x57\x13\x1f\x4a\x93\x85\x72\xc9\x63\xb3\xcd\x57\xf2\x24\x35\xd1\x79\x80\x25\x1b\x29\x33\x4c\xf4\x39\xbf\x39\x44\x94\x5f\x73\x04\x20\xea\xcf\xeb\x8e\xde\x74\x16\x5e\x67\x06\x51\x42\x57\xa4\x15\xae\x06\x01\x00\x06\x0a\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0f\x01\x04\x0a\x0e\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
-    (4314, 1024, b"\x46\x54\x44\x45\x53\x43\x30\x31\xda\x21\x80\x08\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\x8c\x05\xd4\x02\xd5\xc1\x0a\x06\x0a\x09\x10\x10\x0f\x08\x03\x00\x80\x80\x04\x01\x01\xb2\xf3\x01\x01\x02\x08\x05\x04\x42\x00\x16\x98\x5e\x13\x9d\x49\x6f\x9a\xb4\xe7\xc9\xbe\x03\x6a\xb8\xdb\xdc\x23\x2e\xa3\x2d\xab\x84\x3a\x65\x46\x3c\x4d\x3a\x62\x77\xe5\x18\x06\x5a\x5c\xc1\xcd\x66\x3f\x83\x65\xf7\xa4\x8a\x5b\x0d\xbe\xdf\x43\xf5\x02\x2b\xaa\xea\xe9\x69\x3d\x76\xb6\x54\x95\xc1\x44\x6c\x43\x2d\x7b\xe3\x2d\xac\x83\xe5\x9b\x58\xf2\x6d\x9f\xbc\x40\xef\x73\x5d\xd7\xb5\x8b\xc0\xe4\x32\xb0\x2c\xd4\xd5\x75\x70\xe8\x1d\xa4\x80\x5e\x06\x73\x37\x43\xb0\x9b\xac\x0c\x25\x8b\x95\x72\x89\x78\x4a\xa6\x63\x9b\x87\xc9\xb5\xbd\xa3\xdc\x93\x88\x06\x01\x00\x06\x0a\x01\x01\x02\x09\x01\x02\x21\x10\x01\x03\x18\x10\x01\x04\x0a\x0f\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
+    (4314, 2, b"\x46\x54\x44\x45\x53\x43\x30\x31\xda\x21\x02\x01\x02\x00\x00\x00\x00\x00\x80\x01\x02\x00\xd5\x02\xa1\x01\xbf\xbd\x03\x06\x09\x08\x0f\x0e\x0e\x07\x03\x00\x80\x80\x01\x01\x01\xb4\x49\x01\x02\x08\x05\x04\x3e\xfb\x3d\xf1\xbf\x08\xa3\xcf\xb2\x36\x31\xeb\x0d\x2d\xa4\xe9\x0f\x78\x8a\x82\xb9\xfb\x77\x1d\x30\xa3\x5c\xa6\x5c\xc1\xcb\xa1\xf5\x5c\x03\x83\xf9\xb6\xee\x0c\x32\xf6\x45\x87\x03\x0f\x49\x64\x44\x5d\x9b\x68\x66\xf7\x66\x04\x6a\x0a\x26\x64\x2d\x64\xc3\x84\xd0\xf1\xde\xe7\xa1\xee\xb7\x76\x03\x0b\xfd\xec\xa3\xac\x7e\x38\x60\x2c\xee\xc0\x6b\xb3\x1d\x32\x81\x64\xb9\x05\x69\xc5\x2e\x6d\x3f\x46\x34\xc6\x11\x42\x87\xfd\xce\x30\x56\x01\x4c\x1c\x95\x94\xef\x4c\x42\xe9\xa4\x63\xf2\x42\x10\x0d\xf0\xae\x60\x63\x94\x8d\x06\x01\x00\x06\x09\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0e\x01\x04\x0a\x0e\x01\x05\x09\x07\x06\x00\x01\x02\x03\x04\x05"),
+    (4314, 16, b"\x46\x54\x44\x45\x53\x43\x30\x31\xda\x21\x10\x01\x02\x00\x00\x00\x00\x00\x80\x01\x02\x00\xdc\x02\xaa\x01\xf7\xe0\x03\x06\x09\x08\x0f\x0e\x0e\x07\x03\x00\x80\x80\x01\x01\x01\xba\x49\x01\x02\x08\x05\x04\xda\xff\x80\x29\x01\x2e\xa5\x86\x39\xd6\x6a\xa4\x7d\xa6\x54\xb0\x98\xe1\x0b\x6f\xb6\x7e\x0f\xbf\xb0\x29\x23\x92\xec\xb6\x55\x16\x58\xb5\x2e\x43\xff\x67\x7d\xca\xa7\x03\x5a\xaa\x02\xd2\x03\xb9\x05\x24\x82\xdf\xb1\x21\x1c\x6a\x3f\x6b\xae\x15\x1a\xbf\x6d\x13\xbb\x2c\x69\xc0\x34\xff\x45\x9c\x63\xa9\x29\x0c\x8d\x43\x61\x04\xc5\x6b\xdf\xa1\xf1\xed\x1f\x18\x4d\x49\x14\x88\x3e\x56\x61\x44\x0d\x2a\xaa\x5c\xb5\xed\xb9\xfb\x6c\xc5\x40\x28\x29\xf9\x95\x4e\x52\x73\xba\xe9\x15\x5b\xef\xc4\xe3\xf7\xb2\x89\xe6\x2f\x7a\x05\x06\x01\x00\x06\x09\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0e\x01\x04\x0a\x0e\x01\x05\x09\x07\x06\x00\x01\x02\x03\x04\x05"),
+    (4314, 256, b"\x46\x54\x44\x45\x53\x43\x30\x31\xda\x21\x80\x02\x01\x02\x00\x00\x00\x00\x00\x80\x01\x02\x00\x8a\x05\xa2\x01\xcd\xa9\x07\x06\x0a\x08\x10\x0f\x0f\x07\x03\x00\x80\x80\x02\x01\x01\xab\xa5\x01\x01\x02\x08\x05\x04\x0e\x98\xe0\x8c\x86\xc1\xe4\x26\x36\x6b\x67\xb8\xa2\xfe\x24\xf5\x68\x6b\x18\x62\xf0\xe0\x07\x31\x5e\x82\xfb\x65\xdd\x5a\x03\x0f\x44\xe4\x58\xbc\x0d\x63\x52\xcd\xaf\x17\x57\xd4\x1a\x72\x93\xc0\xa3\xd1\x7b\x35\x89\x66\xab\x81\x06\x96\xaa\x70\x51\x7c\xb7\x8a\xfd\xca\x2a\xd7\xbb\xd7\x2e\xe7\x6e\xa5\x91\xb2\xc1\x83\x02\x43\x7f\x56\xd8\xa1\xba\x43\x8d\x14\x8b\x00\x2d\x62\x05\xb2\x16\x3f\xd7\x2d\x19\xb4\x29\xff\xb1\x9e\x9c\x49\x64\x77\xc7\xa3\x72\x9c\x43\x14\x22\xd4\x6b\xf9\x59\x85\xd2\xfe\x36\x09\x55\x54\x45\x84\x06\x01\x00\x06\x0a\x01\x01\x02\x08\x01\x02\x21\x10\x01\x03\x18\x0f\x01\x04\x0a\x0f\x01\x05\x09\x07\x06\x00\x01\x02\x03\x04\x05"),
+    (4314, 1024, b"\x46\x54\x44\x45\x53\x43\x30\x31\xda\x21\x80\x08\x01\x02\x00\x00\x00\x00\x00\x80\x01\x02\x00\x8c\x05\xd8\x02\xbd\xe3\x0e\x06\x0a\x09\x11\x10\x10\x07\x03\x00\x80\x80\x04\x01\x01\xec\xca\x02\x01\x02\x08\x05\x04\xea\xdf\x65\x5c\x95\x29\xd5\x5c\xde\x4e\x65\x16\x02\xbb\x29\xe1\x10\x4f\x7d\x81\x13\xbd\x40\xdd\xbd\x6a\x4a\xc0\xde\x13\xdb\x94\xa1\xf6\x6b\x75\x17\xf8\xbd\x03\x21\x1f\x19\x3f\xac\x09\xcc\xcd\x63\xa6\xbd\xfe\x14\xa0\xe3\x33\xfc\x54\x5c\x73\x6c\x37\xc2\x48\x0c\x9a\xc8\x79\xd4\x4f\xbe\x3d\xe3\xc2\x89\x4a\xa3\xb4\xd8\xc6\x4c\x67\x39\xac\x0d\x46\xf0\xfe\x2e\xc6\x7f\x48\x25\x2b\xe2\x0d\x1d\xe7\xd4\x31\xa4\x33\x98\x3f\xc1\x07\x12\x76\x8a\x84\x09\x7e\x24\x5f\xe8\x0c\x30\x1f\x83\x55\x03\xc1\x8f\x71\x9c\x81\x63\x63\x06\x01\x00\x06\x0a\x01\x01\x02\x09\x01\x02\x21\x11\x01\x03\x18\x10\x01\x04\x0a\x10\x01\x05\x09\x07\x06\x00\x01\x02\x03\x04\x05"),
     // Mainnet (chain_id = 4134)
-    (4134, 2, b"\x46\x54\x44\x45\x53\x43\x30\x31\xa6\x20\x02\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\xd2\x02\x9f\x01\xee\x9d\x03\x06\x09\x08\x0f\x0e\x0e\x08\x03\x00\x80\x80\x01\x01\x01\x86\x47\x01\x02\x08\x05\x04\xc5\xbf\xa2\x41\xb7\x94\x4a\xe4\xda\x62\x87\x45\x04\xf3\xb4\xbc\x8e\x98\x45\xa2\x2d\x58\x8c\x0e\xa1\x96\xdf\x94\x12\x6b\x74\x47\xd1\xba\x9a\x76\x72\x10\x77\x4d\x27\x5e\xba\x3d\xc6\x6a\xa2\x26\x64\xee\x72\xec\x26\xf9\x20\x35\x6b\x64\x7b\x83\x94\xbe\x05\x61\xbb\xbb\x8b\xbc\x3c\x15\x7e\x38\xbb\xaf\x24\x5d\xb5\xac\x65\x26\xe9\x16\x34\xb5\x15\x9e\xc5\xbf\x03\x6c\x29\xe3\x17\x2b\x22\x87\x3d\xfe\x5e\x45\xb9\x53\x9d\x85\xe9\x0f\x2a\x84\x44\x2e\x75\x25\xb0\xb4\x5d\xd3\x27\x5b\x8c\x72\x42\x30\x6c\xbc\x22\x6a\x80\x30\x06\x01\x00\x06\x09\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0e\x01\x04\x0a\x0e\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
-    (4134, 16, b"\x46\x54\x44\x45\x53\x43\x30\x31\xa6\x20\x10\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\xd8\x02\xa8\x01\xca\xbf\x03\x06\x09\x08\x0f\x0e\x0e\x08\x03\x00\x80\x80\x01\x01\x01\x8c\x47\x01\x02\x08\x05\x04\x40\x1b\x35\x53\xbe\x47\x87\x57\x37\xc4\x53\x10\x61\xd7\x83\xd3\xc8\x47\x05\x50\x02\x0c\xae\xe3\x29\x25\x14\xc9\xdb\x3e\x7e\xab\x51\x44\x51\x20\xb6\x57\xd9\x22\x5a\x81\x85\x92\x71\xcb\x50\x9a\xa7\xf8\x85\x77\x01\xa7\x9e\x3b\x4c\x01\x10\xe0\xd1\x27\xd5\x77\xe9\xb2\xf2\x64\xeb\xb1\xc3\x8e\x3c\x76\x69\x40\xc0\xd1\xba\x7d\x5d\x06\x12\x69\x28\x59\xde\x47\x9b\xd4\xf5\x69\x7a\xfa\xd3\xee\x71\x19\x5f\xb0\xe3\xfb\xd7\xaf\x3d\xd2\x4c\x4e\x3a\xe4\xeb\xb4\x1c\x43\xed\xfb\xac\xde\x9a\x0b\x2a\x9b\xba\xbe\xab\xac\x0a\xbd\x06\x01\x00\x06\x09\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0e\x01\x04\x0a\x0e\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
-    (4134, 256, b"\x46\x54\x44\x45\x53\x43\x30\x31\xa6\x20\x80\x02\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\x8a\x05\xa0\x01\xea\x9a\x05\x06\x0a\x08\x0f\x0f\x0e\x08\x03\x00\x80\x80\x02\x01\x01\xce\x79\x01\x02\x08\x05\x04\x6c\xd9\x8b\x73\xb3\x4e\xbf\x84\xfc\x3f\x9a\x84\x26\x9c\x05\x91\x76\x12\xaa\xa7\xd6\x46\xab\xf2\x67\xee\xe4\x28\x6d\x2b\x68\xf2\x24\xed\xc8\xa5\x27\xcf\x8c\x86\xba\x6c\xf0\x07\xc8\x94\x3f\xd6\xbd\xaa\xa0\xce\x3b\xfe\xed\x1a\x1f\x6e\x6a\xce\xb5\x52\x12\x8f\x90\x10\xcf\x20\x73\x8a\xde\xa2\x84\xc1\x2c\xd4\x5f\x8d\xa3\xaa\x84\xdc\x3c\xa8\x43\xe4\x3c\x8a\x35\xd9\x14\x83\xb9\x09\x37\xdd\xfb\x8e\x20\x74\x4a\x7f\xd2\xbd\xd7\x20\x13\x9f\x2a\xd9\xec\xf9\x43\xea\x4e\x58\x25\xec\x01\xb2\x30\x8b\xc9\xec\x62\x19\xfc\x34\x06\x01\x00\x06\x0a\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0f\x01\x04\x0a\x0e\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
-    (4134, 1024, b"\x46\x54\x44\x45\x53\x43\x30\x31\xa6\x20\x80\x08\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\x8c\x05\xd4\x02\xd5\xc1\x0a\x06\x0a\x09\x10\x10\x0f\x08\x03\x00\x80\x80\x04\x01\x01\xb2\xf3\x01\x01\x02\x08\x05\x04\x60\x60\x55\x85\x17\x8c\xc1\x96\xbc\x5a\x10\x1c\xcb\xb0\xb8\xef\x64\x8a\x64\x63\xf2\x3e\x8d\xa1\x1f\xd6\x49\x7f\x2e\x6b\x55\x85\x78\x43\x95\x6c\x42\xc9\x15\xbf\x7e\x5d\x91\x79\xc9\x54\x83\x02\xc9\x4d\x18\x7b\x64\x0f\xac\x75\x73\x67\xff\x22\x19\x79\x79\x22\x40\x82\xc4\xab\x8c\x69\xad\x2d\x10\x60\xfb\x9f\xca\x1c\x52\xa5\xce\xdd\xc1\xe9\xdc\xbc\xa3\x33\x88\x6f\xb2\xb1\x7f\xbb\xb5\xe4\xe9\x32\xca\xb1\x35\x4e\xbd\xff\xc1\xe7\xfc\x2d\x2f\x6f\xd0\x4b\xac\x05\x5d\x16\x02\x5b\xb3\x45\x38\x7a\xc6\xdc\x24\xd5\xf7\xee\x06\x01\x00\x06\x0a\x01\x01\x02\x09\x01\x02\x21\x10\x01\x03\x18\x10\x01\x04\x0a\x0f\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
+    (4134, 2, b"\x46\x54\x44\x45\x53\x43\x30\x31\xa6\x20\x02\x01\x02\x00\x00\x00\x00\x00\x80\x01\x02\x00\xd5\x02\xa1\x01\xbf\xbd\x03\x06\x09\x08\x0f\x0e\x0e\x07\x03\x00\x80\x80\x01\x01\x01\xb4\x49\x01\x02\x08\x05\x04\x9a\x46\xce\x74\xca\xd5\x15\x35\x94\xcc\x28\x9c\xb1\x9e\x83\x2d\x86\xc4\xed\xbe\x33\xb0\xfe\x2f\xb0\xb1\x1f\xbc\xd0\xb3\xe3\xa4\xff\x36\xce\xc7\xb3\x24\x6f\x23\x32\x71\xcc\x77\x36\x87\x60\x3e\xbf\xda\x74\x9e\x32\x83\x92\x61\x8c\x07\x8f\x08\xac\xae\x4d\xf8\x95\xea\x93\x1e\x35\x2a\x1a\xad\x37\x1b\x2d\x9d\x55\xc4\x2c\x24\x22\x78\xc2\x4a\xa0\x11\x8a\x33\x6e\x44\xa9\x98\x26\xa1\x81\xee\xc2\x1d\xca\x0d\xe6\x56\xb6\x03\xb7\x42\xc8\x3f\xe7\xbe\xcf\x58\x13\xbf\xf5\xcc\x01\xce\x20\x53\xf1\xee\x56\xdd\xc0\x21\x0d\xe4\x06\x01\x00\x06\x09\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0e\x01\x04\x0a\x0e\x01\x05\x09\x07\x06\x00\x01\x02\x03\x04\x05"),
+    (4134, 16, b"\x46\x54\x44\x45\x53\x43\x30\x31\xa6\x20\x10\x01\x02\x00\x00\x00\x00\x00\x80\x01\x02\x00\xdc\x02\xaa\x01\xf7\xe0\x03\x06\x09\x08\x0f\x0e\x0e\x07\x03\x00\x80\x80\x01\x01\x01\xba\x49\x01\x02\x08\x05\x04\x14\x90\x25\xb0\x2c\x4b\x68\x39\x75\x1c\x0b\xba\x04\x31\xb2\x98\xb2\x4e\xb5\x08\x7b\x66\x62\x90\xa4\xe2\x70\xae\x12\x0b\x67\x8a\xee\x94\x4e\xfe\x29\x6b\xba\x00\x13\x4f\xd3\x72\x9a\x4b\xba\xf9\xb6\x0f\x8c\x53\x87\x71\xd7\x11\x15\x23\x7e\x83\x34\xcd\x46\x55\x3c\x0c\xc3\xf2\x77\x68\x3b\x9f\x0d\x63\x4d\xeb\xce\x83\xfc\x1b\x28\xed\x79\x14\xb4\xbd\x39\xb6\x94\x54\x57\x01\xb3\x98\x9b\xf6\xa0\xb4\x64\xd5\x30\x3a\x5b\x0f\x4f\xb7\x9e\x9e\xdb\x04\x79\x7c\x6b\xd5\x68\x0e\x5b\x65\x65\x3b\xce\xec\x2d\xcc\xd2\xa0\x22\x56\x06\x01\x00\x06\x09\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0e\x01\x04\x0a\x0e\x01\x05\x09\x07\x06\x00\x01\x02\x03\x04\x05"),
+    (4134, 256, b"\x46\x54\x44\x45\x53\x43\x30\x31\xa6\x20\x80\x02\x01\x02\x00\x00\x00\x00\x00\x80\x01\x02\x00\x8a\x05\xa2\x01\xcd\xa9\x07\x06\x0a\x08\x10\x0f\x0f\x07\x03\x00\x80\x80\x02\x01\x01\xab\xa5\x01\x01\x02\x08\x05\x04\x61\x50\x60\xbe\xc1\xe1\xb0\x49\x76\x62\x5d\xdb\x15\x6c\xc1\xf4\x63\x36\x72\xbd\xfc\x21\x3c\x30\x6a\xd7\x5a\x01\xe3\xe9\xb3\xbf\x3f\x42\x78\x5f\x51\x91\xc6\x7b\xe4\xe4\x03\x14\xac\xd1\x39\xf4\xe3\x24\x51\xcf\x06\x29\x7b\x68\x4a\xe5\x57\x63\xcf\x28\x01\x0e\xd2\xab\x8a\xc1\x0c\x88\xea\xb6\x29\x9b\xc5\x39\x2c\xfb\xd5\x55\x19\x89\xcf\xa9\x7a\x13\x28\x68\xb3\x77\x7e\x00\x90\xea\x1a\x66\x50\x3c\x0c\x42\x79\xf6\xc7\x7e\xac\x2d\x0b\xa5\x44\xf9\x2e\x63\xcd\xbe\x7a\xad\x2b\xc6\xf2\xd6\xe3\x1a\xeb\xc6\x11\x3f\xd0\x4a\x06\x01\x00\x06\x0a\x01\x01\x02\x08\x01\x02\x21\x10\x01\x03\x18\x0f\x01\x04\x0a\x0f\x01\x05\x09\x07\x06\x00\x01\x02\x03\x04\x05"),
+    (4134, 1024, b"\x46\x54\x44\x45\x53\x43\x30\x31\xa6\x20\x80\x08\x01\x02\x00\x00\x00\x00\x00\x80\x01\x02\x00\x8c\x05\xd8\x02\xbd\xe3\x0e\x06\x0a\x09\x11\x10\x10\x07\x03\x00\x80\x80\x04\x01\x01\xec\xca\x02\x01\x02\x08\x05\x04\x4c\x9e\x5a\x85\x21\xdf\x15\x12\x88\xe1\xc5\x79\x29\xcc\x68\x71\x88\x84\x73\x99\xb9\xfb\x19\x05\x62\x9e\xfa\x68\x24\x78\xf2\x02\x82\x2f\xc3\x0b\x93\x06\x57\xbe\x67\xc5\x26\xbc\x4b\x3d\xeb\xb6\x09\xa2\x3e\x88\xe2\xf5\x0c\xfe\xf5\xef\x7e\x18\xe5\xdd\x6f\xc0\x8b\xa3\xfd\xb7\x31\x48\xa7\x55\x44\xdc\x66\x00\x5d\xeb\xee\x9a\x16\xd0\xca\xdf\xef\x74\xc2\x42\x33\xa8\xc7\xde\x6f\x57\x70\x04\x00\x6c\xcf\xab\xfa\xc9\x19\x1d\x20\x1b\xaa\xa2\xde\xd9\x21\xcd\x24\x7e\xae\xf0\x7c\x7d\xdd\x58\x5a\x06\xff\xf6\x83\x40\x1e\x34\x06\x01\x00\x06\x0a\x01\x01\x02\x09\x01\x02\x21\x11\x01\x03\x18\x10\x01\x04\x0a\x10\x01\x05\x09\x07\x06\x00\x01\x02\x03\x04\x05"),
     // Devnet (chain_id = 4080)
-    (4080, 2, b"\x46\x54\x44\x45\x53\x43\x30\x31\xf0\x1f\x02\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\xd2\x02\x9f\x01\xee\x9d\x03\x06\x09\x08\x0f\x0e\x0e\x08\x03\x00\x80\x80\x01\x01\x01\x86\x47\x01\x02\x08\x05\x04\x79\x1a\x3c\x39\x1a\x0e\xdb\xe8\x38\x39\xfc\x77\xe5\x8a\xfd\x8a\x17\xa7\x47\x09\xee\x09\x61\xe7\x31\x5f\xaa\x73\x99\xec\x96\x73\xb7\xde\x7d\x76\xa5\xa4\xf2\x26\xc5\x29\x1a\x07\x13\x89\x45\xdd\xd6\x1f\xb4\x31\x7e\xfc\x11\xbc\x32\x3d\x9a\xd6\x0e\xa1\x87\xfc\x85\x64\xff\x85\xb1\x2f\x96\x8d\x7b\xd7\x25\xf1\x1f\x2b\x02\x70\xd4\x73\xee\x63\x76\xc6\xe4\x02\x4c\xb6\xb5\x2f\x4d\xa4\xba\x7f\xca\x7c\xf6\xc3\x20\x43\x37\x9e\xf0\x9a\x1a\xc8\x3b\xec\x6d\xb2\xc2\x74\xa8\x56\xb0\xe7\xb2\x75\x96\x7a\x00\x87\x08\x3b\xc7\xf2\x06\x01\x00\x06\x09\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0e\x01\x04\x0a\x0e\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
-    (4080, 16, b"\x46\x54\x44\x45\x53\x43\x30\x31\xf0\x1f\x10\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\xd8\x02\xa8\x01\xca\xbf\x03\x06\x09\x08\x0f\x0e\x0e\x08\x03\x00\x80\x80\x01\x01\x01\x8c\x47\x01\x02\x08\x05\x04\xa9\x07\x2d\x9b\xf7\xb5\x0a\x2b\xe1\x7e\x57\x2b\x6a\x5e\xbe\xff\xc6\x85\x30\x5f\xeb\xc4\xa6\x81\xd0\xb4\xa0\x9c\x66\xd5\x2d\x28\x69\xba\x8b\x32\x0e\x94\xf8\x3b\xce\x95\x34\x88\xf4\xf8\xef\xdc\x04\xfe\xdf\x4d\x98\x31\x61\xab\x00\x45\xbf\x19\x70\x37\x28\x6f\x42\x3d\x2d\x09\x20\x15\x87\xc8\x86\x57\x3f\x15\x22\xd1\x45\xb5\x72\x93\x61\x0f\xb1\x2f\x7f\x1b\x3f\xf5\xc8\x43\x2a\x9a\xc3\xfe\xd2\x7f\x31\x46\x7e\xb6\x55\xf1\x2d\x06\x47\xe5\xba\x02\xf0\x73\xfc\x6c\xf8\x7a\x36\xc4\x0a\x39\xbd\xf3\x08\x72\x85\x2a\x4d\x50\x06\x01\x00\x06\x09\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0e\x01\x04\x0a\x0e\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
-    (4080, 256, b"\x46\x54\x44\x45\x53\x43\x30\x31\xf0\x1f\x80\x02\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\x8a\x05\xa0\x01\xea\x9a\x05\x06\x0a\x08\x0f\x0f\x0e\x08\x03\x00\x80\x80\x02\x01\x01\xce\x79\x01\x02\x08\x05\x04\xcd\xe1\x5c\x5a\x55\xe5\x30\xdc\x68\x5c\xce\x87\x6b\x75\x4c\x98\x70\x99\x08\x2d\x97\xc0\xf2\x49\x95\xaf\x02\x8b\xb9\x03\xbe\x54\x69\x4b\x76\x30\x3e\x57\x5b\x57\xdc\xbc\xa3\x19\xee\xfd\xfa\x19\x6b\x31\x35\x1c\x7c\xe9\x79\x96\x34\x27\xe0\x2d\x11\x05\x14\xde\x51\x2a\x8e\x98\xae\x87\x26\x38\xce\x65\xb3\xc3\x21\xee\x29\x09\x30\xe1\x79\x00\x0e\x03\x72\x6a\x12\x63\xbe\x56\x5a\x59\xff\x16\x2e\x43\x03\x85\x51\x3e\xf9\xc6\x82\x7c\x32\x90\x10\xb7\xdb\x6d\x21\x70\x9d\x90\x76\xf2\xda\x38\x4a\x09\xcf\x8f\x69\x48\xf9\x3a\x06\x01\x00\x06\x0a\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0f\x01\x04\x0a\x0e\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
-    (4080, 1024, b"\x46\x54\x44\x45\x53\x43\x30\x31\xf0\x1f\x80\x08\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\x8c\x05\xd4\x02\xd5\xc1\x0a\x06\x0a\x09\x10\x10\x0f\x08\x03\x00\x80\x80\x04\x01\x01\xb2\xf3\x01\x01\x02\x08\x05\x04\x93\x85\x7e\xc7\x33\x42\xfa\x76\x6b\xdc\x51\x80\x06\x49\x26\x7a\xed\xdb\x12\xd2\x4e\x27\x43\x43\x8b\x01\x41\xec\xc2\xc1\xe1\xe5\xb5\xdf\xa3\x06\xd0\xce\x72\x57\x42\x16\xfa\xbd\x4e\x0b\xca\xb7\x7a\x54\x43\x60\x89\xba\x28\xbd\x04\xf9\x48\xeb\xd0\x5f\x09\x17\x34\xa5\x41\x9d\x34\x09\xb2\x69\x05\xf3\x7b\x53\x82\xe2\x62\x03\x94\x51\xe0\xb9\x55\xfc\xac\x6a\x7b\x2e\x81\x58\x5a\x60\xb3\xd9\x16\xf1\xef\x77\xa2\x18\x67\x40\x98\xef\xb1\xb7\xa3\x4f\xf9\x37\x21\x62\xda\xe3\x36\x95\xff\x35\x6e\xac\x12\x16\xe0\x85\xc0\x3d\x06\x01\x00\x06\x0a\x01\x01\x02\x09\x01\x02\x21\x10\x01\x03\x18\x10\x01\x04\x0a\x0f\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
+    (4080, 2, b"\x46\x54\x44\x45\x53\x43\x30\x31\xf0\x1f\x02\x01\x02\x00\x00\x00\x00\x00\x80\x01\x02\x00\xd5\x02\xa1\x01\xbf\xbd\x03\x06\x09\x08\x0f\x0e\x0e\x07\x03\x00\x80\x80\x01\x01\x01\xb4\x49\x01\x02\x08\x05\x04\x8d\x98\x56\xf1\xe3\x29\xe6\xd6\x3d\xff\x51\xb3\xee\x97\x98\x4f\xbb\xb8\x87\x5b\xf5\xe6\xed\xc2\x0c\xe2\x41\xdd\x3d\x63\x0f\xd4\xd2\xe3\xdc\x92\xd6\x3e\x89\xf9\xfc\x30\xee\x4d\xfe\x0f\x4d\xa3\x8c\x76\x41\x6e\x37\xf8\x4d\x57\xc1\xcf\x4b\x02\x6a\x63\xbd\xc4\xd9\x04\x53\x61\x84\x7d\x51\x2f\xba\x54\x87\xc5\x08\x1a\x2e\x59\x4c\xa1\x8c\x7f\x55\xb2\xc5\x7e\xc8\x46\xac\xe9\x57\x8f\x2a\xc1\x78\xa5\x36\x6b\xc0\x9f\xd0\xc3\x04\xff\x79\xe2\x3b\x9f\x13\x1d\xe1\x50\x8e\x4f\x35\x05\x79\x74\xe3\x5e\x35\xc7\xf4\x8f\x14\x2e\x06\x01\x00\x06\x09\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0e\x01\x04\x0a\x0e\x01\x05\x09\x07\x06\x00\x01\x02\x03\x04\x05"),
+    (4080, 16, b"\x46\x54\x44\x45\x53\x43\x30\x31\xf0\x1f\x10\x01\x02\x00\x00\x00\x00\x00\x80\x01\x02\x00\xdc\x02\xaa\x01\xf7\xe0\x03\x06\x09\x08\x0f\x0e\x0e\x07\x03\x00\x80\x80\x01\x01\x01\xba\x49\x01\x02\x08\x05\x04\x98\x93\xc1\x59\x5e\x4d\xcf\x8d\x52\x19\x52\xc0\xbb\x5a\x7b\x82\xbd\x27\x4c\x9f\x3b\xa3\xf9\xec\xb9\xd6\xe2\x9e\x47\x0f\xed\x06\x67\x0a\xbd\xa5\xb4\xdf\x11\x67\x77\xd1\xd1\xe6\x9d\x7a\x63\x04\x4f\x10\xbe\x7e\x50\x29\x88\x8f\x9d\x32\xca\x60\xcf\x23\x99\xb0\x84\x24\x20\xbb\x4b\x35\x4b\x78\x67\x5e\x22\xc6\xee\xa7\x81\x01\xea\x58\x1c\x6d\xb4\x0b\x5a\x71\xed\x3a\x40\x3d\xb2\xe5\x99\x5a\x14\x6e\x30\x60\xf4\x34\xb1\xa0\x23\x7a\xd5\x9e\x05\x99\x9f\xf7\xc1\x27\x5c\xc7\xc5\xaa\xab\xcf\xf8\xc8\x59\xd9\xda\x01\x0a\x50\x06\x01\x00\x06\x09\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0e\x01\x04\x0a\x0e\x01\x05\x09\x07\x06\x00\x01\x02\x03\x04\x05"),
+    (4080, 256, b"\x46\x54\x44\x45\x53\x43\x30\x31\xf0\x1f\x80\x02\x01\x02\x00\x00\x00\x00\x00\x80\x01\x02\x00\x8a\x05\xa2\x01\xcd\xa9\x07\x06\x0a\x08\x10\x0f\x0f\x07\x03\x00\x80\x80\x02\x01\x01\xab\xa5\x01\x01\x02\x08\x05\x04\x3b\x3a\xe5\x5e\x63\x9e\xe7\x82\x52\x76\x7c\xdf\xcd\x90\x25\xa1\xc8\xcc\x19\x4c\x87\x9f\xdf\x46\xd5\xde\xd7\x01\x1d\xa4\xa5\x45\xd9\x97\xfe\x31\xdf\x37\xd3\x0d\xde\x48\xdd\x03\xe3\x77\xc7\xb8\xb8\x09\xfa\x05\xf1\x75\xa3\x7f\xc7\xe5\xbc\xa8\x02\x92\xe1\xf2\x04\xc2\x8b\x28\x02\x25\xa3\xa8\x03\xae\x80\xc5\x99\x7d\x31\xbd\x05\x1d\x42\xfc\x4c\xe6\x2f\x70\x20\x8d\x1e\xbe\xfb\x41\xcf\x62\xf1\x8b\xbe\x6d\xc4\x0e\x1d\xad\xd1\x5c\xdf\xeb\x7a\x96\xcd\x1b\x3d\x97\x31\xb0\x59\x64\x34\x6e\xe0\xb0\x01\x53\xbd\xa1\x2e\x73\x06\x01\x00\x06\x0a\x01\x01\x02\x08\x01\x02\x21\x10\x01\x03\x18\x0f\x01\x04\x0a\x0f\x01\x05\x09\x07\x06\x00\x01\x02\x03\x04\x05"),
+    (4080, 1024, b"\x46\x54\x44\x45\x53\x43\x30\x31\xf0\x1f\x80\x08\x01\x02\x00\x00\x00\x00\x00\x80\x01\x02\x00\x8c\x05\xd8\x02\xbd\xe3\x0e\x06\x0a\x09\x11\x10\x10\x07\x03\x00\x80\x80\x04\x01\x01\xec\xca\x02\x01\x02\x08\x05\x04\x84\xe6\x3b\xda\xc9\x33\xdb\xe7\x29\x06\xd5\xda\x44\xc5\xa8\xdb\x5f\x76\x5c\xc5\x73\x51\xe4\x02\x24\x8f\xf7\x78\x5d\x32\x81\xdf\x3b\xdd\xbd\xa6\xd4\x46\x6f\x52\x86\x35\x45\xbd\x1f\x3c\xa2\x19\x05\x9d\x83\x47\xf1\xd8\x75\xfa\x0f\x39\x9c\x8d\x68\xe5\xec\x17\x75\x65\x50\x89\xec\xf0\x63\x0b\x97\xca\xb4\x13\x1f\x46\x1a\x5a\xe9\xf2\x91\xb8\x41\x2a\xd3\x70\x13\xa6\xab\x6b\x7e\xac\x50\x82\x85\x92\x88\x86\xa8\xd2\xc3\xf3\xd1\xf0\xb5\x59\xf3\x45\x44\x7d\x48\x4b\xd0\x62\xb2\x4e\xf5\xef\xe5\xc8\x41\x5b\xe1\xda\x5f\x3a\x06\x01\x00\x06\x0a\x01\x01\x02\x09\x01\x02\x21\x11\x01\x03\x18\x10\x01\x04\x0a\x10\x01\x05\x09\x07\x06\x00\x01\x02\x03\x04\x05"),
 ];
 
 /// Returns the precomputed canonical `FTDESC01` verifier descriptor bytes in O(1) without
@@ -3244,7 +3310,7 @@ mod descriptor_audit_tests {
         ];
         assert!(run_leaf_traces(4314, &circ, &vis, &ops, &chunk_cm).is_err());
 
-        // 3. Verify L1_quat trace degree remains bounded (<= 17 under hardened LEAF_NUM_QUERIES = 20).
+        // 3. Verify L1_quat trace degree remains bounded (<= 18 under >100-bit proven LEAF_NUM_QUERIES = 52).
         let st1 = prepare_l1_quat(4314, &chunk[0].0).unwrap();
         let l1_max_deg = st1
             .verifier
@@ -3255,9 +3321,204 @@ mod descriptor_audit_tests {
             .max()
             .unwrap_or(0);
         assert!(
-            l1_max_deg <= 17,
-            "L1_quat max trace degree regressed beyond 17: {l1_max_deg}"
+            l1_max_deg <= 18,
+            "L1_quat max trace degree regressed beyond 18: {l1_max_deg}"
         );
+    }
+
+    #[test]
+    fn zk001_bad_batch_and_ood_pow_nonce_rejected_by_native_and_recursive_verifiers() {
+        let (pf0, p0) = make_bench_leaf_pair(0x61, false).unwrap();
+        let (pf1, p1) = make_bench_leaf_pair(0x62, true).unwrap();
+        let lp0 = decode_koala_leaf_proof(&pf0).unwrap();
+        let lp1 = decode_koala_leaf_proof(&pf1).unwrap();
+        let pvs0 = p0.to_felts();
+        let pvs1 = p1.to_felts();
+
+        let (leaf_cfg, h_mmcs, plain_mmcs, leaf_fri) = make_leaf_config([0u8; 32]);
+        let prep_vk = koala_leaf_preprocessed_vk();
+
+        // 1. Tampered leaf FRI batch_pow_witness MUST be rejected by BOTH native and L1 recursive verifiers!
+        let mut bad_batch_lp0 = decode_koala_leaf_proof(&pf0).unwrap();
+        bad_batch_lp0.opening_proof.1.batch_pow_witness += F::ONE;
+        assert!(
+            p3_uni_stark::verify_with_preprocessed(
+                &leaf_cfg,
+                &FortV05KoalaAir,
+                &bad_batch_lp0,
+                &pvs0,
+                Some(prep_vk),
+            )
+            .is_err(),
+            "native uni-stark verifier MUST reject tampered batch_pow_witness"
+        );
+        let bad_batch_bytes = super::super::prover::encode_koala_leaf_proof(&bad_batch_lp0).unwrap();
+        assert!(
+            super::super::prover::verify_koala_shielded_leaf(&bad_batch_bytes, &p0).is_err(),
+            "verify_koala_shielded_leaf MUST reject tampered batch_pow_witness"
+        );
+
+        // 2. Tampered leaf OOD ood_pow_witness MUST be rejected by BOTH native and L1 recursive verifiers!
+        let mut bad_ood_lp0 = decode_koala_leaf_proof(&pf0).unwrap();
+        bad_ood_lp0.ood_pow_witness += F::ONE;
+        assert!(
+            p3_uni_stark::verify_with_preprocessed(
+                &leaf_cfg,
+                &FortV05KoalaAir,
+                &bad_ood_lp0,
+                &pvs0,
+                Some(prep_vk),
+            )
+            .is_err(),
+            "native uni-stark verifier MUST reject tampered ood_pow_witness"
+        );
+        let bad_ood_bytes = super::super::prover::encode_koala_leaf_proof(&bad_ood_lp0).unwrap();
+        assert!(
+            super::super::prover::verify_koala_shielded_leaf(&bad_ood_bytes, &p0).is_err(),
+            "verify_koala_shielded_leaf MUST reject tampered ood_pow_witness"
+        );
+
+        // 3. Direct IN-CIRCUIT recursive verifier test (`L1_bin` verifying two `FortV05KoalaAir` leaves):
+        //    First confirm valid proofs satisfy the circuit, then inject ONLY the tampered
+        //    `batch_pow_witness` or `ood_pow_witness` directly into the circuit runner's public inputs
+        //    (keeping valid private MMCS hints so we test the circuit constraints themselves, not only
+        //    host-side transcript replay!).
+        let (circ, _schema, vis, ops) = build_leaf_agg_circuit(4314, 2, &lp0).unwrap();
+        let valid_chunk = [
+            (decode_koala_leaf_proof(&pf0).unwrap(), pvs0),
+            (decode_koala_leaf_proof(&pf1).unwrap(), pvs1),
+        ];
+        assert!(
+            run_leaf_traces(4314, &circ, &vis, &ops, &valid_chunk).is_ok(),
+            "valid leaves MUST satisfy L1 recursive verifier circuit"
+        );
+        assert!(
+            run_leaf_traces(
+                4314,
+                &circ,
+                &vis,
+                &ops,
+                &[
+                    (decode_koala_leaf_proof(&bad_batch_bytes).unwrap(), pvs0),
+                    (decode_koala_leaf_proof(&pf1).unwrap(), pvs1),
+                ]
+            )
+            .is_err(),
+            "L1 recursive host witness gen MUST reject tampered leaf batch_pow_witness"
+        );
+        assert!(
+            run_leaf_traces(
+                4314,
+                &circ,
+                &vis,
+                &ops,
+                &[
+                    (decode_koala_leaf_proof(&bad_ood_bytes).unwrap(), pvs0),
+                    (decode_koala_leaf_proof(&pf1).unwrap(), pvs1),
+                ]
+            )
+            .is_err(),
+            "L1 recursive host witness gen MUST reject tampered leaf ood_pow_witness"
+        );
+
+        let build_inv_privs = |chunk_pvs: &[[F; PUB_N]; 2]| {
+            let mut extra = Vec::new();
+            for pvs in chunk_pvs {
+                let mut inv = [Challenge::ZERO; 8];
+                let k = (0..8).find(|&k| pvs[8 + k] != pvs[16 + k]).unwrap();
+                inv[k] = Challenge::from((pvs[8 + k] - pvs[16 + k]).inverse());
+                extra.extend(inv);
+            }
+            for pvs in chunk_pvs {
+                let mut inv = [Challenge::ZERO; 8];
+                let k = (0..8).find(|&k| pvs[24 + k] != pvs[32 + k]).unwrap();
+                inv[k] = Challenge::from((pvs[24 + k] - pvs[32 + k]).inverse());
+                extra.extend(inv);
+            }
+            extra
+        };
+        let extra_privs = build_inv_privs(&[pvs0, pvs1]);
+
+        for (label, tampered_lp0) in [
+            ("in-circuit leaf batch_pow_witness", &bad_batch_lp0),
+            ("in-circuit leaf ood_pow_witness", &bad_ood_lp0),
+        ] {
+            let mut pis = Vec::new();
+            let mut privs = Vec::new();
+            let (pi0, pr0) = vis[0].pack_values(&pvs0, tampered_lp0, &Some(prep_vk.commitment.clone()));
+            let (pi1, pr1) = vis[1].pack_values(&pvs1, &lp1, &Some(prep_vk.commitment.clone()));
+            pis.extend(pi0);
+            pis.extend(pi1);
+            privs.extend(pr0);
+            privs.extend(pr1);
+            privs.extend(&extra_privs);
+
+            let mut runner = circ.runner();
+            runner.set_public_inputs(&pis).unwrap();
+            runner.set_private_inputs(&privs).unwrap();
+            // Supply the valid leaves' MMCS private hints so only the tampered PoW witness differs.
+            set_leaf_priv(&leaf_cfg, &h_mmcs, &plain_mmcs, &leaf_fri, &lp0, &pvs0, &mut runner, &ops[0])
+                .unwrap();
+            set_leaf_priv(&leaf_cfg, &h_mmcs, &plain_mmcs, &leaf_fri, &lp1, &pvs1, &mut runner, &ops[1])
+                .unwrap();
+            assert!(
+                runner.run().is_err(),
+                "{label} MUST fail in-circuit constraint satisfaction!"
+            );
+        }
+
+        // 4. Also test recursive batch-STARK verification (`Outer` verifying `L1_bin` BatchStarkProof):
+        //    tamper `L1_bin`'s `batch_pow_witness` and `ood_pow_witness` and verify BOTH native
+        //    `st1.verifier.verify` AND the outer recursive verifier circuit reject them!
+        let st1 = prepare_l1_bin(4314, 2, &lp0).unwrap();
+        let (mut pf_l1, stmt_l1) = prove_l1_bin(&st1, 4314, &valid_chunk).unwrap();
+        let sto = prepare_outer_seal(4314, 2, &st1.cfg, &st1.verifier, &pf_l1, &stmt_l1, 1, 2).unwrap();
+
+        let orig_batch_pow = pf_l1.proof.opening_proof.batch_pow_witness;
+        let orig_ood_pow = pf_l1.proof.ood_pow_witness;
+        let ctx_d = bytes32_to_koala_hashed(&[0x42; 32]);
+        let pay_d = bytes32_to_koala_hashed(&[0x77; 32]);
+        let tpis_l1 = st1.verifier.table_public_values(&stmt_l1).unwrap();
+
+        // First verify the untouched L1 proof passes both native and outer recursive runner!
+        assert!(st1.verifier.verify(&pf_l1, &stmt_l1).is_ok());
+
+        for (label, tamper_batch) in [
+            ("batch-STARK batch_pow_witness", true),
+            ("batch-STARK ood_pow_witness", false),
+        ] {
+            if tamper_batch {
+                pf_l1.proof.opening_proof.batch_pow_witness = orig_batch_pow + F::ONE;
+            } else {
+                pf_l1.proof.ood_pow_witness = orig_ood_pow + F::ONE;
+            }
+            assert!(
+                st1.verifier.verify(&pf_l1, &stmt_l1).is_err(),
+                "native batch-stark verifier MUST reject tampered {label}"
+            );
+            let mut pis = Vec::new();
+            let mut privs = Vec::new();
+            let (pi, pr) = sto.vis[0].pack_values(&tpis_l1, &pf_l1.proof, st1.verifier.common_data());
+            pis.extend(pi);
+            privs.extend(pr);
+            pis.extend(ctx_d.into_iter().map(Challenge::from));
+            pis.extend(pay_d.into_iter().map(Challenge::from));
+
+            // Restore valid proof solely to populate valid MMCS query paths into `runner`,
+            // while `pis` carries the tampered PoW witness!
+            pf_l1.proof.opening_proof.batch_pow_witness = orig_batch_pow;
+            pf_l1.proof.ood_pow_witness = orig_ood_pow;
+
+            let mut runner = sto.circ.runner();
+            runner.set_public_inputs(&pis).unwrap();
+            runner.set_private_inputs(&privs).unwrap();
+            set_bin_priv(&st1.cfg, &st1.verifier, &pf_l1, &stmt_l1, &mut runner, &sto.ops[0])
+                .unwrap();
+            assert!(
+                runner.run().is_err(),
+                "in-circuit outer verifier MUST reject tampered {label}!"
+            );
+        }
     }
 
     #[test]
@@ -3447,8 +3708,10 @@ mod descriptor_audit_tests {
             };
             let dummy_l1: Vec<_> = (0..16).map(|_| decode_one()).collect();
             let st1 = prepare_l1_quat(chain_id, &dummy_l1[0].0).unwrap();
+            let l1q_max_deg = st1.verifier.relation().trace_degree_bits().iter().copied().max().unwrap_or(0);
             let (pf1, stmt1) = prove_l1_quat(&st1, chain_id, &dummy_l1).unwrap();
             let st2 = prepare_l2_quat(&st1.cfg, &st1.verifier, &pf1, &stmt1).unwrap();
+            let l2q_max_deg = st2.verifier.relation().trace_degree_bits().iter().copied().max().unwrap_or(0);
             let l1_p_refs = vec![&pf1; 8];
             let l1_s_refs = vec![stmt1.as_slice(); 8];
             let (pf2, stmt2) =
@@ -3458,6 +3721,7 @@ mod descriptor_audit_tests {
                 (BatchTreeShape::Batch1024, 4usize, 2usize),
             ] {
                 let st3 = prepare_l3_bin(&st2.cfg, &st2.verifier, &pf2, &stmt2, l3_arity).unwrap();
+                let l3b_max_deg = st3.verifier.relation().trace_degree_bits().iter().copied().max().unwrap_or(0);
                 let l2_p_refs = vec![&pf2; l3_arity];
                 let l2_s_refs = vec![stmt2.as_slice(); l3_arity];
                 let (pf3, stmt3) =
@@ -3473,9 +3737,14 @@ mod descriptor_audit_tests {
                     st3.span,
                 )
                 .unwrap();
+                let out_max_deg = sto.verifier.relation().trace_degree_bits().iter().copied().max().unwrap_or(0);
                 let desc =
                     encode_koala_descriptor(chain_id, shape.batch_size() as u32, &sto.verifier)
                         .unwrap();
+                println!(
+                    "STAGE_DEGS chain={} batch={} l1_quat={} l2_quat={} l3_bin={} outer={}",
+                    chain_id, shape.batch_size(), l1q_max_deg, l2q_max_deg, l3b_max_deg, out_max_deg
+                );
                 println!(
                     "EMBED_DESC {} {} {} {}",
                     chain_id,
@@ -3489,6 +3758,7 @@ mod descriptor_audit_tests {
 
     #[test]
     fn zk002_p3_security_soundness_gate() {
+        use super::super::prover::LEAF_OOD_POW_BITS;
         use p3_air::symbolic::AirLayout;
         use p3_field::BasedVectorSpace;
         use p3_security::fri::FriRegime;
@@ -3506,10 +3776,10 @@ mod descriptor_audit_tests {
         let p2_hash_cr = 123usize;
         let blake3_hash_cr = 128usize;
 
-        // 1. FortV05KoalaAir (recursive leaf, HidingFriPcs, 4 random codewords)
+        // 1. FortV05KoalaAir (recursive leaf, HidingFriPcs, 4 random codewords, in-circuit batch_pow=20)
         //    In `Batch1024`, 1,024 leaves incur a `-log2(1024) = -10.0`-bit union bound.
-        //    (Single-proof: ~82.96b proven LDR / ~97.80b conjectured; post-Batch1024 union bound:
-        //    ~72.96b proven LDR / ~87.80b conjectured — capped by `batch_pow = 0` in `p3-recursion@3a69ba6`.)
+        //    Single-proof: ~110.44b proven LDR / ~121.80b conjectured;
+        //    post-Batch1024 union bound: ~100.44b proven LDR / ~111.80b conjectured!
         let leaf_regime = FriRegime {
             log_blowup: LEAF_LOG_BLOWUP,
             num_queries: LEAF_NUM_QUERIES,
@@ -3517,6 +3787,11 @@ mod descriptor_audit_tests {
             max_log_arity: 2,
             commit_pow_bits: LEAF_COMMIT_POW_BITS,
             query_pow_bits: LEAF_POW_BITS,
+        };
+        let leaf_grinding = GrindingSites {
+            batch_combination: LEAF_BATCH_POW_BITS,
+            out_of_domain: LEAF_OOD_POW_BITS,
+            ..GrindingSites::NONE
         };
         let (leaf_cfg, _, _, _) = make_leaf_config([0u8; 32]);
         let leaf_domain = p3_commit::Pcs::<Challenge, P2Challenger>::natural_domain_for_degree(
@@ -3539,7 +3814,7 @@ mod descriptor_audit_tests {
             p2_hash_cr,
             2,
             OpeningShape::hiding(4),
-            GrindingSites::NONE,
+            leaf_grinding,
         );
         let leaf_air_shape = StarkAirParams {
             num_constraints: leaf_params.num_constraints,
@@ -3580,17 +3855,17 @@ mod descriptor_audit_tests {
             leaf_params.num_batched_functions,
         );
         assert!(
-            leaf_proven.security_bits() >= 80.0,
-            "FortV05KoalaAir single-proof proven security {:.2} < 80 bits",
+            leaf_proven.security_bits() >= 110.0,
+            "FortV05KoalaAir single-proof proven security {:.2} < 110 bits",
             leaf_proven.security_bits()
         );
         assert!(
-            leaf_proven_u >= 72.0,
-            "FortV05KoalaAir Batch1024 union-bound proven security {:.2} < 72 bits",
+            leaf_proven_u >= 100.0,
+            "FortV05KoalaAir Batch1024 union-bound proven security {:.2} < 100 bits",
             leaf_proven_u
         );
         assert!(
-            leaf_conj.security_bits() >= 96.0 && leaf_conj_u >= 86.0,
+            leaf_conj.security_bits() >= 115.0 && leaf_conj_u >= 105.0,
             "FortV05KoalaAir conjectured security single={:.2}/union={:.2} below floor",
             leaf_conj.security_bits(),
             leaf_conj_u
@@ -3689,12 +3964,16 @@ mod descriptor_audit_tests {
                 },
                 16usize,
                 p2_hash_cr,
-                GrindingSites::NONE,
+                GrindingSites {
+                    batch_combination: L1_BIN_BATCH_POW_BITS as usize,
+                    out_of_domain: L1_BIN_OOD_POW_BITS as usize,
+                    ..GrindingSites::NONE
+                },
                 0.0f64,
-                80.0f64,
-                95.0f64,
-                80.0f64,
-                95.0f64,
+                100.0f64,
+                110.0f64,
+                100.0f64,
+                110.0f64,
             ),
             (
                 "L1_quat",
@@ -3706,14 +3985,18 @@ mod descriptor_audit_tests {
                     commit_pow_bits: L1_QUAT_COMMIT_POW_BITS as usize,
                     query_pow_bits: L1_QUAT_QUERY_POW_BITS as usize,
                 },
-                17usize,
+                18usize, // True compiled L1_quat max trace degree_bits (`STAGE_DEGS`)
                 p2_hash_cr,
-                GrindingSites::NONE,
+                GrindingSites {
+                    batch_combination: L1_QUAT_BATCH_POW_BITS as usize,
+                    out_of_domain: L1_QUAT_OOD_POW_BITS as usize,
+                    ..GrindingSites::NONE
+                },
                 6.0f64, // -log2(64 L1_quat proofs in Batch1024)
-                80.0f64,
-                95.0f64,
-                80.0f64,
-                90.0f64,
+                106.0f64,
+                115.0f64,
+                100.0f64,
+                109.0f64,
             ),
             (
                 "L2_quat",
@@ -3725,14 +4008,18 @@ mod descriptor_audit_tests {
                     commit_pow_bits: L2_QUAT_COMMIT_POW_BITS as usize,
                     query_pow_bits: L2_QUAT_QUERY_POW_BITS as usize,
                 },
-                17usize,
+                18usize, // True compiled L2_quat max trace degree_bits (`STAGE_DEGS`)
                 p2_hash_cr,
-                GrindingSites::NONE,
+                GrindingSites {
+                    batch_combination: L2_QUAT_BATCH_POW_BITS as usize,
+                    out_of_domain: L2_QUAT_OOD_POW_BITS as usize,
+                    ..GrindingSites::NONE
+                },
                 3.0f64, // -log2(8 L2_quat proofs in Batch1024)
-                80.0f64,
-                95.0f64,
-                81.0f64,
-                93.0f64,
+                103.0f64,
+                112.0f64,
+                100.0f64,
+                109.0f64,
             ),
             (
                 "L3_bin",
@@ -3744,17 +4031,21 @@ mod descriptor_audit_tests {
                     commit_pow_bits: L3_BIN_COMMIT_POW_BITS as usize,
                     query_pow_bits: L3_BIN_QUERY_POW_BITS as usize,
                 },
-                17usize,
+                18usize, // True compiled L3_bin(Batch1024) max trace degree_bits (`STAGE_DEGS`)
                 p2_hash_cr,
-                GrindingSites::NONE,
+                GrindingSites {
+                    batch_combination: L3_BIN_BATCH_POW_BITS as usize,
+                    out_of_domain: L3_BIN_OOD_POW_BITS as usize,
+                    ..GrindingSites::NONE
+                },
                 1.0f64, // -log2(2 L3_bin proofs in Batch1024)
-                80.0f64,
-                95.0f64,
-                82.0f64,
-                94.0f64,
+                101.0f64,
+                110.0f64,
+                100.0f64,
+                109.0f64,
             ),
             (
-                "OutConfig(BLAKE3,deg16)",
+                "OutConfig(BLAKE3,deg17)",
                 FriRegime {
                     log_blowup: OUTER_LOG_BLOWUP,
                     num_queries: OUTER_NUM_QUERIES,
@@ -3763,7 +4054,7 @@ mod descriptor_audit_tests {
                     commit_pow_bits: OUTER_COMMIT_POW_BITS,
                     query_pow_bits: OUTER_POW_BITS,
                 },
-                16usize, // Exact Batch1024 outer trace max degree_bits (`0x10` in embedded FTDESC01)
+                17usize, // True compiled Batch1024 outer trace max degree_bits (`0x11` in embedded FTDESC01)
                 blake3_hash_cr,
                 GrindingSites {
                     batch_combination: OUTER_BATCH_POW_BITS,
@@ -3772,10 +4063,10 @@ mod descriptor_audit_tests {
                     ..GrindingSites::NONE
                 },
                 0.0f64, // 1 outer seal per Batch1024
-                85.0f64,
-                112.0f64,
-                85.0f64,
-                112.0f64,
+                100.0f64,
+                110.0f64,
+                100.0f64,
+                110.0f64,
             ),
         ];
         let mut batch1024_min_proven = leaf_proven_u;
@@ -3839,7 +4130,7 @@ mod descriptor_audit_tests {
             batch1024_min_proven,
             batch1024_min_conj,
         );
-        assert!(batch1024_min_proven >= 72.0);
-        assert!(batch1024_min_conj >= 86.0);
+        assert!(batch1024_min_proven >= 100.0);
+        assert!(batch1024_min_conj >= 105.0);
     }
 }

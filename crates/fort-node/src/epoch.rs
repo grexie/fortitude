@@ -1075,20 +1075,20 @@ impl EpochEngine {
                 ctx_bytes.extend_from_slice(&epoch.to_le_bytes());
                 ctx_bytes.extend_from_slice(&liab.id);
 
-                // Resolve live spendable `forts2:` address (preferring stored address, then
-                // newly registered prover payout address or updated provider reward address).
+                // Resolve live spendable `forts3:` address (`FIP-118` ML-KEM-1024; preferring
+                // stored address, then newly registered prover payout or provider reward address).
                 let parse_reward_addr = |raw: &[u8]| -> Option<String> {
                     if raw.is_empty() {
                         return None;
                     }
                     if let Ok(s) = std::str::from_utf8(raw) {
-                        if s.starts_with("forts2:") || s.starts_with("forts1:") {
+                        if s.starts_with("forts3:") {
                             return Some(s.to_string());
                         }
                     }
                     serde_json::from_slice::<ShieldedPaymentAddress>(raw)
                         .ok()
-                        .and_then(|a| a.to_forts2().ok())
+                        .and_then(|a| a.to_forts3().ok())
                 };
                 let mut resolved_forts2 = parse_reward_addr(&liab.reward_payment_address);
                 if resolved_forts2.is_none() && liab.pillar == RewardPillar::ProofNetwork {

@@ -467,7 +467,7 @@ export const Layout: React.FC<LayoutProps> = ({
               <div className="rounded-lg border border-[#CFE7D9] bg-[#EEF7F2] p-3 text-[#157347] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#6EE7B7]">
                 <div className="font-semibold">Zero Key Exposure and Shielded Payouts</div>
                 <p className="mt-1 leading-relaxed">
-                  Your ML-KEM-768 viewing key and spend key stay strictly inside{" "}
+                  Your ML-KEM-1024 viewing key and spend key stay strictly inside{" "}
                   <strong>honeypot.grexie.com</strong> over an X25519 + AES-256-GCM encrypted
                   channel. Reputation votes, grant applications, and shielded vested claims are
                   signed directly inside Honeypot.

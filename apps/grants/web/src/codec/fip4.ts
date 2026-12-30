@@ -1,6 +1,6 @@
 /**
- * FIP-4 Deterministic Binary ABI Codec, KoalaBear `forts2:` Shielded Address Validator,
- * Bech32m `fort1...` Codec, and Exact Integer Per-Grant Vesting Calculator (`FIP-116`).
+ * FIP-4 Deterministic Binary ABI Codec, FIP-118 KoalaBear `forts3:` (ML-KEM-1024) Shielded Address
+ * Validator, Bech32m `fort1...` Codec, and Exact Integer Per-Grant Vesting Calculator (`FIP-116`).
  *
  * Verified 1-for-1 against `contracts/FortitudeGrantsDAO.for` and `forc selectors`.
  */
@@ -12,8 +12,11 @@ export const FORT_HRP = "fort";
 export const FORT_DECIMALS = 18;
 export const ONE_FORT = 10n ** 18n;
 export const KOALABEAR_PRIME = 2130706433n; // 2^31 - 2^24 + 1 (0x7f000001)
-export const VIEWING_EK_LEN = 1184;
-export const FORTS2_RAW_LEN = 32 + VIEWING_EK_LEN + 4; // 1,220 bytes
+export const KEM_ALG_ML_KEM_1024 = 0x02;
+export const VIEWING_EK_LEN = 1568; // ML-KEM-1024 encapsulation key (FIP-118)
+export const FORTS3_PUB_LEN = 1 + 32 + VIEWING_EK_LEN; // 1,601 bytes (kem_alg || spend_pk || viewing_ek)
+export const FORTS3_RAW_LEN = FORTS3_PUB_LEN + 4; // 1,605 bytes (+ 4-byte SHA3 checksum)
+export const SEALED_ENVELOPE_BYTES = 1813; // FIP-115 + FIP-118 ML-KEM-1024 sealed envelope
 export const BPS_DENOM = 10_000n;
 
 const te = new TextEncoder();
@@ -91,7 +94,7 @@ export const SPONSOR_ALLOWLISTED_DAO_SIGNATURES: readonly string[] = [
   "executeGovernanceParams()",
   "approveMilestone(u64)",
   "challengeMilestone(u64)",
-  "claimGrantVested(u64)",
+  "claimGrantVested(u64,uint128,bytes)",
   "voteRevokeGrant(u64,bool)",
   "bridgePool4ToL1(bytes32,bytes32)",
   "reclaimExpiredSponsorship(bytes32)",
@@ -268,13 +271,14 @@ export function isValidFortAddress(input: string): boolean {
   }
 }
 
-// --- KoalaBear `forts2:` Shielded Receiving Address Parser & Validator ---
+// --- FIP-118 KoalaBear `forts3:` (ML-KEM-1024) Shielded Receiving Address Parser & Validator ---
 
-export interface ParsedForts2Address {
+export interface ParsedForts3Address {
   raw: string;
+  kemAlg: number; // 0x02 = ML-KEM-1024
   spendPk: Uint8Array; // 32 bytes
   spendPkHex: string;
-  viewingEk: Uint8Array; // 1,184 bytes
+  viewingEk: Uint8Array; // 1,568 bytes (ML-KEM-1024)
   checksum: Uint8Array; // 4 bytes
   checksumHex: string;
   displayId: string; // fort1...
@@ -296,26 +300,36 @@ export function toBase64Url(bytes: Uint8Array): string {
 }
 
 /**
- * Strictly validates a Honeypot / Fortitude `forts2:...` canonical KoalaBear shielded receiving
- * address (`spend_pk[32] || viewing_ek[1184] || SHA3-256("fort:forts2:v1:" || pub)[0..4]`).
+ * Strictly validates a Honeypot / Fortitude `forts3:...` FIP-118 ML-KEM-1024 shielded receiving
+ * address (`0x02 || spend_pk[32] || viewing_ek[1568] || SHA3-256("fort:forts3:v1:" || pub)[0..4]`).
+ * Legacy `forts2:` (ML-KEM-768) and `forts1:` addresses are strictly rejected on Protocol V16.
  */
-export function parseAndValidateForts2(input: string): ParsedForts2Address {
+export function parseAndValidateForts3(input: string): ParsedForts3Address {
   const trimmed = input.trim();
-  if (!trimmed.startsWith("forts2:")) {
-    throw new Error("Shielded receiving address must start with forts2: (copy from Honeypot Receive)");
+  if (trimmed.startsWith("forts2:") || trimmed.startsWith("forts1:")) {
+    throw new Error(
+      "Legacy forts2:/forts1: addresses are rejected on Protocol V16. Copy your new FIP-118 ML-KEM-1024 forts3: address from Honeypot Receive."
+    );
   }
-  const payload = trimmed.slice("forts2:".length);
+  if (!trimmed.startsWith("forts3:")) {
+    throw new Error("Shielded receiving address must start with forts3: (copy from Honeypot Receive)");
+  }
+  const payload = trimmed.slice("forts3:".length);
   if (!/^[A-Za-z0-9_-]+$/.test(payload)) {
-    throw new Error("Invalid base64url characters in forts2: address");
+    throw new Error("Invalid base64url characters in forts3: address");
   }
   const raw = fromBase64Url(payload);
-  if (raw.length !== FORTS2_RAW_LEN) {
-    throw new Error(`Invalid forts2: decoded length (expected ${FORTS2_RAW_LEN} bytes, got ${raw.length})`);
+  if (raw.length !== FORTS3_RAW_LEN) {
+    throw new Error(`Invalid forts3: decoded length (expected ${FORTS3_RAW_LEN} bytes, got ${raw.length})`);
   }
 
-  const spendPk = raw.slice(0, 32);
-  const viewingEk = raw.slice(32, 32 + VIEWING_EK_LEN);
-  const checksum = raw.slice(32 + VIEWING_EK_LEN, FORTS2_RAW_LEN);
+  const kemAlg = raw[0];
+  if (kemAlg !== KEM_ALG_ML_KEM_1024) {
+    throw new Error(`Unsupported KEM algorithm ID 0x${kemAlg.toString(16)} in forts3: address (expected 0x02 ML-KEM-1024)`);
+  }
+  const spendPk = raw.slice(1, 33);
+  const viewingEk = raw.slice(33, 33 + VIEWING_EK_LEN);
+  const checksum = raw.slice(FORTS3_PUB_LEN, FORTS3_RAW_LEN);
 
   // Verify non-zero canonical KoalaBear u32 LE limbs (< 2^31 - 2^24 + 1)
   let nonZero = 0n;
@@ -327,20 +341,20 @@ export function parseAndValidateForts2(input: string): ParsedForts2Address {
       (BigInt(spendPk[off + 2]) << 16n) |
       (BigInt(spendPk[off + 3]) << 24n);
     if (v >= KOALABEAR_PRIME) {
-      throw new Error(`Non-canonical KoalaBear spend_pk limb ${limb} in forts2: address`);
+      throw new Error(`Non-canonical KoalaBear spend_pk limb ${limb} in forts3: address`);
     }
     nonZero |= v;
   }
   if (nonZero === 0n) {
-    throw new Error("Zero spend_pk in forts2: address");
+    throw new Error("Zero spend_pk in forts3: address");
   }
 
-  // Verify exact 4-byte domain-separated checksum
-  const pub = raw.slice(0, 32 + VIEWING_EK_LEN);
-  const expectedHash = sha3_256(concatBytes(te.encode("fort:forts2:v1:"), pub));
+  // Verify exact 4-byte domain-separated checksum binding KEM alg + spend_pk + viewing_ek
+  const pub = raw.slice(0, FORTS3_PUB_LEN);
+  const expectedHash = sha3_256(concatBytes(te.encode("fort:forts3:v1:"), pub));
   for (let i = 0; i < 4; i++) {
     if (checksum[i] !== expectedHash[i]) {
-      throw new Error("Invalid forts2: checksum (address corrupted or truncated)");
+      throw new Error("Invalid forts3: checksum (address corrupted or truncated)");
     }
   }
 
@@ -349,6 +363,7 @@ export function parseAndValidateForts2(input: string): ParsedForts2Address {
 
   return {
     raw: trimmed,
+    kemAlg,
     spendPk,
     spendPkHex: bytesToHex(spendPk, true),
     viewingEk,

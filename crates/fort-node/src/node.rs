@@ -4914,6 +4914,7 @@ impl FortNode {
                 let (_note, _seed, cm) =
                     Self::derive_bulk_genesis_account(chain_id, &bulk_seed, i, amount_per_account);
                 let enc = EncryptedNote {
+                    kem_alg: fort_crypto::KEM_ALG_ML_KEM_1024,
                     kem_ciphertext: Vec::new(),
                     ephemeral_tag: [cm[0], cm[1], cm[2], cm[3]],
                     ciphertext: Vec::new(),
@@ -9972,14 +9973,15 @@ mod v051_audit_tests {
         let zero_balance_user = ShieldedWallet::generate().unwrap();
         let user_tag = zero_balance_user.derive_caller_tag(&dao_addr, None);
         let user_pay = zero_balance_user.payment_address();
-        let forts2_str = user_pay.to_forts2().unwrap();
-        // Extract raw 4-byte checksum matching _validateForts2
-        let mut checksum_hash_in = Vec::with_capacity(15 + 32 + 1184);
-        checksum_hash_in.extend_from_slice(b"fort:forts2:v1:");
+        let forts3_str = user_pay.to_forts3().unwrap();
+        // Extract raw 4-byte checksum matching _setRecv (`fort:forts3:v1: || 0x02 || spend_pk || viewing_ek`)
+        let mut checksum_hash_in = Vec::with_capacity(15 + 1 + 32 + 1568);
+        checksum_hash_in.extend_from_slice(b"fort:forts3:v1:");
+        checksum_hash_in.push(fort_crypto::KEM_ALG_ML_KEM_1024);
         checksum_hash_in.extend_from_slice(&user_pay.spend_pk);
         checksum_hash_in.extend_from_slice(&user_pay.viewing_ek);
         let cksum = &fort_crypto::sha3_256(&checksum_hash_in)[0..4];
-        assert!(forts2_str.starts_with("forts2:"));
+        assert!(forts3_str.starts_with("forts3:"));
 
         let mut reg_payload = Vec::new();
         reg_payload.extend_from_slice(&fip4_selector(

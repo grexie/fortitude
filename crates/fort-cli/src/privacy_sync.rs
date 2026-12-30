@@ -13,7 +13,7 @@ use crate::cli_http::http_get_json;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use fort_crypto::{
     compute_value_commitment, random_bytes, randomize_shielded_outputs, randomize_spend_inputs,
-    seal_spendable_forts2_note, validate_stealth_pk_hash_distinct_from_spend_pk, Address,
+    validate_stealth_pk_hash_distinct_from_spend_pk, Address,
     EncryptedNote, NoteMerklePath, ShieldedNote, ShieldedPaymentAddress, ShieldedWallet,
     SpendWitness, StarkShieldedEngine,
 };
@@ -71,9 +71,10 @@ pub fn seal_note_for_recipient(
     Ok((note, enc))
 }
 
-/// Resolves `--to-address` from EITHER a canonical `forts2:` / `forts1:` payment address string
-/// OR a JSON file containing a `ShieldedPaymentAddress`, and seals a fresh spendable note
-/// (`PRIVACY-002`, `PQ-005`, `PQ-009`).
+/// Resolves `--to-address` from EITHER a canonical FIP-118 `forts3:` (`ML-KEM-1024`) payment
+/// address string OR a JSON file containing a `ShieldedPaymentAddress`, and seals a fresh spendable
+/// note (`FIP-118`, `PRIVACY-002`, `PQ-005`, `PQ-009`). Legacy `forts2:` / `forts1:` prefixes are
+/// rejected to enforce the single-KEM-per-epoch anonymity-set rule.
 pub fn seal_recipient_input(
     to_input: &str,
     chain_id: u64,
@@ -83,22 +84,16 @@ pub fn seal_recipient_input(
     use_v2: bool,
 ) -> Result<(ShieldedNote, EncryptedNote)> {
     let trimmed = to_input.trim();
-    if trimmed.starts_with("forts2:") {
-        if use_v2 {
-            let recipient = ShieldedPaymentAddress::from_forts2(trimmed)?;
-            return seal_note_for_recipient(&recipient, chain_id, value, asset_id, memo, true);
-        }
-        return seal_spendable_forts2_note(trimmed, value, asset_id, memo);
-    }
-    if trimmed.starts_with("forts1:") {
+    if trimmed.starts_with("forts3:") || trimmed.starts_with("forts2:") || trimmed.starts_with("forts1:") {
         let recipient = ShieldedPaymentAddress::from_shielded_str(trimmed)?;
         return seal_note_for_recipient(&recipient, chain_id, value, asset_id, memo, use_v2);
     }
     let path = Path::new(trimmed);
     let raw = std::fs::read(path)
-        .with_context(|| format!("failed to read recipient ShieldedPaymentAddress file '{trimmed}' (or pass a forts2:... address)"))?;
+        .with_context(|| format!("failed to read recipient ShieldedPaymentAddress file '{trimmed}' (or pass a forts3:... address)"))?;
     let recipient: ShieldedPaymentAddress = serde_json::from_slice(&raw)
         .with_context(|| format!("invalid ShieldedPaymentAddress JSON in '{trimmed}'"))?;
+    recipient.validate_active_v16_keys()?;
     seal_note_for_recipient(&recipient, chain_id, value, asset_id, memo, use_v2)
 }
 
@@ -661,7 +656,7 @@ mod tests {
 
         // Build and prove a real shielded tx using the locally computed Merkle path!
         let (out_recip, enc_recip) = seal_recipient_input(
-            &bob.payment_address().to_forts2().unwrap(),
+            &bob.payment_address().to_forts3().unwrap(),
             4314,
             100_000_000_000,
             NATIVE_FORT_ASSET_ID,
@@ -721,15 +716,15 @@ mod tests {
         assert_ne!(alias1.pubkey, alias2.pubkey);
         assert_ne!(alias1.pubkey, w_v2.identity_key.pubkey);
 
-        // PQ-009 + PRIVACY-002: seal_recipient_input with forts2: opens via open_note_compat on v2 & v1.
-        let forts2 = w_v2.payment_address().to_forts2().unwrap();
+        // PQ-009 + PRIVACY-002 + FIP-118: seal_recipient_input with forts3: opens via open_note_compat on v4 & v3.
+        let forts3 = w_v2.payment_address().to_forts3().unwrap();
         let (n_v2, e_v2) =
-            seal_recipient_input(&forts2, 4314, 12345, NATIVE_FORT_ASSET_ID, b"v2", true).unwrap();
+            seal_recipient_input(&forts3, 4314, 12345, NATIVE_FORT_ASSET_ID, b"v2", true).unwrap();
         assert_eq!(open_note_compat(&w_v2, 4314, &n_v2.commitment(), &e_v2), Some(n_v2.clone()));
         assert!(open_note_compat(&w_v2, 4134, &n_v2.commitment(), &e_v2).is_none());
 
         let (n_v1, e_v1) =
-            seal_recipient_input(&forts2, 4314, 67890, NATIVE_FORT_ASSET_ID, b"v1", false).unwrap();
+            seal_recipient_input(&forts3, 4314, 67890, NATIVE_FORT_ASSET_ID, b"v1", false).unwrap();
         assert_eq!(open_note_compat(&w_v2, 4314, &n_v1.commitment(), &e_v1), Some(n_v1));
 
         // PRIVACY-007: Output ordering is statistically randomized across 100 trials.

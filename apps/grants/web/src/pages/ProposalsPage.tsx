@@ -48,6 +48,7 @@ import {
 } from "../codec/fip4";
 import {
   encodeCastVoteCalldata,
+  encodeClaimGrantVestedCalldata,
   encodeRevokeGrantCalldata,
   encodeSimpleProposalActionCalldata,
   fetchProposalsRange,
@@ -61,7 +62,11 @@ import {
 } from "../components/ExternalLinkGuard";
 import { PoolBadge, StatusPill } from "../components/StatusPill";
 import { VestingChart } from "../components/VestingChart";
-import { HONEYPOT_ORIGIN, type HoneypotSession } from "../wallet/honeypot";
+import {
+  HONEYPOT_ORIGIN,
+  type HoneypotPayoutSlotSpec,
+  type HoneypotSession,
+} from "../wallet/honeypot";
 
 interface ProposalsPageProps {
   snapshot: DaoStateSnapshot;
@@ -70,7 +75,12 @@ interface ProposalsPageProps {
   myCallerTag: string | null;
   myParticipant: ParticipantRecord | null;
   onConnectWallet: () => void;
-  onExecuteTx: (label: string, dataHex: string, valueWei?: bigint) => Promise<string | null>;
+  onExecuteTx: (
+    label: string,
+    dataHex: string,
+    valueWei?: bigint,
+    payoutSlots?: HoneypotPayoutSlotSpec[]
+  ) => Promise<string | null>;
 }
 
 export const ProposalsPage: React.FC<ProposalsPageProps> = ({
@@ -322,12 +332,16 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
       myParticipant.callerTag.toLowerCase() === selected.recipient.toLowerCase()
   );
 
-  const runAction = async (label: string, dataHex: string) => {
+  const runAction = async (
+    label: string,
+    dataHex: string,
+    payoutSlots?: HoneypotPayoutSlotSpec[]
+  ) => {
     setTxError(null);
     setTxResult(null);
     setBusyAction(label);
     try {
-      const hash = await onExecuteTx(label, dataHex);
+      const hash = await onExecuteTx(label, dataHex, 0n, payoutSlots);
       if (hash) setTxResult({ label, hash });
     } catch (e: unknown) {
       setTxError(e instanceof Error ? e.message : "Transaction failed");
@@ -1159,19 +1173,21 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                               selected.claimableNow <= 0n ||
                               Boolean(busyAction)
                             }
-                            onClick={() =>
-                              runAction(
+                            onClick={() => {
+                              const claim = encodeClaimGrantVestedCalldata(
+                                selected.id,
+                                selected.claimableNow
+                              );
+                              void runAction(
                                 "Claim Vested Grant to Honeypot",
-                                encodeSimpleProposalActionCalldata(
-                                  "claimGrantVested(u64)",
-                                  selected.id
-                                )
-                              )
-                            }
+                                claim.dataHex,
+                                claim.payoutSlots
+                              );
+                            }}
                             className="fs-btn-emerald"
                             title={
                               isRecipient
-                                ? "Mint shielded FORT note directly to your Honeypot forts2: address"
+                                ? "Seal a confidential OS-CSPRNG ML-KEM-1024 shielded FORT output directly in Honeypot"
                                 : "Callable by the grant recipient wallet"
                             }
                           >

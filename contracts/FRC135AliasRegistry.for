@@ -30,7 +30,8 @@ contract FRC135AliasRegistry {
     uint8 public constant OWNER_CALLER_TAG = 1;
     uint8 public constant OWNER_MLDSA65_PKHASH = 2;
 
-    uint256 public constant FORTS2_PUBLIC_LEN = 1216; // 32B KoalaBear spend_pk + 1184B ML-KEM-768 viewing_ek
+    uint256 public constant FORTS3_PUBLIC_LEN = 1601; // 1B kem_alg (0x02) + 32B KoalaBear spend_pk + 1568B ML-KEM-1024 viewing_ek
+    uint8 public constant KEM_ALG_MLKEM1024 = 2;
     uint64 public constant KOALABEAR_PRIME = 2130706433; // 2^31 - 2^24 + 1 (0x7f000001)
     uint256 public constant MLDSA65_PK_LEN = 1952;
     uint256 public constant MLDSA65_SIG_LEN = 3309;
@@ -466,29 +467,30 @@ contract FRC135AliasRegistry {
         return interfaceId == 0x80ada41b || interfaceId == 0xfcee43e3;
     }
 
-    /// @dev Validates canonical 1,216-byte raw `forts2` public material + 4-byte SHA3 checksum:
-    ///      `spend_pk[0..32] || viewing_ek[32..1216]` and `SHA3-256("fort:forts2:v1:" || forts2Public)[0..4]`.
+    /// @dev Validates canonical 1,601-byte raw `forts3` public material + 4-byte SHA3 checksum (`FIP-118`):
+    ///      `kem_alg[0] (0x02) || spend_pk[1..33] || viewing_ek[33..1601]` and `SHA3-256("fort:forts3:v1:" || forts3Public)[0..4]`.
     ///      Uses big-endian `bytes4(h)` truncation (100% invariant to `FORLICA-001` uint256 endianness).
-    function _validateForts2(bytes memory forts2Public, bytes4 forts2Checksum) internal pure {
-        require(forts2Public.length == FORTS2_PUBLIC_LEN, "FRC135: forts2Public must be 1216 bytes");
+    function _validateForts2(bytes memory forts3Public, bytes4 forts3Checksum) internal pure {
+        require(forts3Public.length == FORTS3_PUBLIC_LEN, "FRC135: forts3Public must be 1601 bytes");
+        require(uint8(forts3Public[0]) == KEM_ALG_MLKEM1024, "FRC135: forts3 kem_alg must be 0x02 (ML-KEM-1024)");
 
         // Verify all 8 little-endian u32 limbs of spend_pk are canonical KoalaBear field elements
         // and that spend_pk is not all-zero.
         uint64 nonZeroOr = 0;
         for (uint256 limb = 0; limb < 8; limb = limb + 1) {
-            uint256 off = limb * 4;
-            uint64 v = uint64(uint8(forts2Public[off]))
-                | (uint64(uint8(forts2Public[off + 1])) << 8)
-                | (uint64(uint8(forts2Public[off + 2])) << 16)
-                | (uint64(uint8(forts2Public[off + 3])) << 24);
+            uint256 off = 1 + limb * 4;
+            uint64 v = uint64(uint8(forts3Public[off]))
+                | (uint64(uint8(forts3Public[off + 1])) << 8)
+                | (uint64(uint8(forts3Public[off + 2])) << 16)
+                | (uint64(uint8(forts3Public[off + 3])) << 24);
             require(v < KOALABEAR_PRIME, "FRC135: non-canonical KoalaBear spend_pk limb");
             nonZeroOr = nonZeroOr | v;
         }
         require(nonZeroOr != 0, "FRC135: zero spend_pk");
 
-        // Verify exact 4-byte forts2 checksum via canonical big-endian prefix truncation `bytes4(h)`.
-        bytes32 h = sha3(abi.encodePacked("fort:forts2:v1:", forts2Public));
-        require(bytes4(h) == forts2Checksum, "FRC135: invalid forts2 checksum");
+        // Verify exact 4-byte forts3 checksum via canonical big-endian prefix truncation `bytes4(h)`.
+        bytes32 h = sha3(abi.encodePacked("fort:forts3:v1:", forts3Public));
+        require(bytes4(h) == forts3Checksum, "FRC135: invalid forts3 checksum");
     }
 
     function _verifyAliasPkAuth(

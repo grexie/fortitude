@@ -6,9 +6,9 @@ use fort_crypto::{
     blake3_hash, compute_note_commitment, hash_bytes_to_koala_bytes32,
     koala_merkle_hash_bytes32_strict, peek_l2_proof_weight, sha3_256,
     validate_stealth_pk_hash_distinct_from_spend_pk, verify_fip103_sponsor_pop,
-    verify_host_stark_with_l2_and_context, verify_signature, Address, EncryptedNote,
-    PqFuelSchedule, ShieldedPaymentAddress, SigAlg, L2_STMT_MAGIC, L2_STMT_MAGIC_V2,
-    NATIVE_FORT_ASSET_ID,
+    verify_host_stark_with_l2_and_context, verify_signature, Address, EncryptedNote, KemAlg,
+    PqFuelSchedule, ShieldedPaymentAddress, SigAlg, KEM_ALG_ML_KEM_1024, L2_STMT_MAGIC,
+    L2_STMT_MAGIC_V2, ML_KEM_1024_EK_LEN, NATIVE_FORT_ASSET_ID,
 };
 use fort_state::{AccessScope, StateFuelSchedule, TxOverlay};
 use solid_core::{consume_host_fuel, HostExtension, WorkerState};
@@ -45,8 +45,8 @@ pub const MAX_STORAGE_VALUE_BYTES: usize = 65_536;
 pub const MAX_RETURN_DATA_BYTES: usize = 65_536;
 /// Hard per-call caps on host crypto primitives (`[S-01]`, `FIP-114` Level 1).
 pub const MAX_CRYPTO_INPUT_BYTES: usize = 65_536;
-/// Matches `MAX_OUTER_SEAL_BYTES = 256 KiB` plus small framing headroom (`[VM-H03]`, `[SPEC-H03]`).
-pub const MAX_STARK_PROOF_BYTES: usize = 256 * 1024 + 256;
+/// Matches `MAX_OUTER_SEAL_BYTES = 512 KiB` plus small framing headroom (`[VM-H03]`, `[SPEC-H03]`).
+pub const MAX_STARK_PROOF_BYTES: usize = 512 * 1024 + 256;
 pub const MAX_PUBKEY_BYTES: usize = 4_096;
 pub const MAX_SIG_BYTES: usize = 20_000;
 pub const MAX_MEMO_BYTES: usize = 64;
@@ -758,26 +758,51 @@ impl HostExtension for FortHostExtension {
                             "insufficient contract balance for shielded payout: requested {value}, remaining {remaining_budget}"
                         )),));
                     }
-                    // Derive deterministic FIPS 203 ML-KEM-768 seed & blinding strictly from consensus
-                    // inputs so every validator & block replay produces identical note_root (`[S-02]`).
-                    let mut kem_buf = Vec::with_capacity(88);
-                    kem_buf.extend_from_slice(b"fort:emit:kem:v1:");
+                    // PRIVACY-001 boundary: `emit-shielded-output` is the deterministic consensus-push
+                    // fallback (used strictly by immutable FIP-101 vesting contracts and legacy 1-arg
+                    // push callers); because validators must derive an identical `note_root` during
+                    // deterministic replay, KEM & blinding randomness cannot use node-local CSPRNG here.
+                    // Confidential contract payouts MUST use `custody.emitSealedOutput`
+                    // (`solid:chain-ctx/custody@0.1.0::emit-sealed-output`) where the caller seals the
+                    // 1,332-byte ML-KEM-768 envelope off-chain with OS CSPRNG entropy (`[S-02]`).
+                    let viewing_ek = if recipient_ek.len() == 1 + ML_KEM_1024_EK_LEN {
+                        if recipient_ek[0] != KEM_ALG_ML_KEM_1024 {
+                            return Ok((Err(format!(
+                                "FIP-118: emit-shielded-output kem_alg 0x{:02x} != active ML-KEM-1024 (0x02)",
+                                recipient_ek[0]
+                            )),));
+                        }
+                        recipient_ek[1..].to_vec()
+                    } else if recipient_ek.len() == ML_KEM_1024_EK_LEN {
+                        recipient_ek
+                    } else {
+                        return Ok((Err(format!(
+                            "FIP-118: invalid recipient viewing_ek length {} (expected 1569 tagged 0x02||ek or 1568 ML-KEM-1024 ek)",
+                            recipient_ek.len()
+                        )),));
+                    };
+
+                    let mut kem_buf = Vec::with_capacity(89);
+                    kem_buf.extend_from_slice(b"fort:emit:kem:v2:");
+                    kem_buf.push(KEM_ALG_ML_KEM_1024);
                     kem_buf.extend_from_slice(&tx_hash);
                     kem_buf.extend_from_slice(contract_addr.as_bytes());
                     kem_buf.extend_from_slice(&seq.to_le_bytes());
                     let kem_seed = sha3_256(&kem_buf);
 
-                    let mut blind_buf = Vec::with_capacity(90);
-                    blind_buf.extend_from_slice(b"fort:emit:blind:v1:");
+                    let mut blind_buf = Vec::with_capacity(91);
+                    blind_buf.extend_from_slice(b"fort:emit:blind:v2:");
+                    blind_buf.push(KEM_ALG_ML_KEM_1024);
                     blind_buf.extend_from_slice(&tx_hash);
                     blind_buf.extend_from_slice(contract_addr.as_bytes());
                     blind_buf.extend_from_slice(&seq.to_le_bytes());
                     let blinding = sha3_256(&blind_buf);
 
                     let recipient = ShieldedPaymentAddress {
+                        kem_alg: KemAlg::MlKem1024,
                         display_id: Address::ZERO,
                         spend_pk,
-                        viewing_ek: recipient_ek,
+                        viewing_ek,
                     };
                     let (note, enc) = match EncryptedNote::seal_deterministic(
                         &recipient,

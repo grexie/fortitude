@@ -37,7 +37,7 @@ FROM ${RUNTIME_BASE_IMAGE}
 ARG FORT_GIT_SHA=unknown
 ARG SOLID_WASM_GIT_SHA=unknown
 LABEL org.opencontainers.image.title="Fortitude ECS Fargate Node" \
-      org.opencontainers.image.version="0.8.9" \
+      org.opencontainers.image.version="0.8.10" \
       org.opencontainers.image.revision="${FORT_GIT_SHA}" \
       com.fortitude.solid-wasm.revision="${SOLID_WASM_GIT_SHA}"
 
@@ -50,9 +50,10 @@ COPY --from=builder /src/fort/target/release/fort /usr/local/bin/fort
 COPY --from=builder /src/fort/target/release/forc /usr/local/bin/forc
 COPY --from=builder /src/fort/examples/fir1-token/target/wasm32-wasip2/release/fir1_token.wasm /etc/fortitude/fir1_token.wasm
 COPY --from=builder /src/fort/deploy/historical-certs/chain-4080 /etc/fortitude/historical-certs
+COPY --from=builder /src/fort/deploy/genesis/maranaia-v0.8.10.json /etc/fortitude/genesis/maranaia-v0.8.10.json
 RUN mkdir -p /data && chown 65532:65532 /data && \
-    chmod 755 /etc/fortitude /etc/fortitude/historical-certs && \
-    chmod 644 /etc/fortitude/fir1_token.wasm /etc/fortitude/historical-certs/*.json
+    chmod 755 /etc/fortitude /etc/fortitude/historical-certs /etc/fortitude/genesis && \
+    chmod 644 /etc/fortitude/fir1_token.wasm /etc/fortitude/historical-certs/*.json /etc/fortitude/genesis/*.json
 
 USER 65532:65532
 EXPOSE 8545 9090 9665 9100

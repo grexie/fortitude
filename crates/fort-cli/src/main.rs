@@ -359,6 +359,15 @@ enum Commands {
         /// Optional mode-0600 file containing bearer auth token for `--remote-signer-url` (`Grok NETWORK-004`).
         #[arg(long, env = "FORT_REMOTE_SIGNER_TOKEN_FILE")]
         remote_signer_token_file: Option<PathBuf>,
+        /// Optional PEM file of private CA certificate(s) for verifying `--remote-signer-url` TLS (`NETWORK-005`).
+        #[arg(long, env = "FORT_REMOTE_SIGNER_CA_CERT")]
+        remote_signer_ca_cert: Option<PathBuf>,
+        /// Optional mTLS client certificate chain PEM file for `--remote-signer-url` (`NETWORK-005`).
+        #[arg(long, env = "FORT_REMOTE_SIGNER_CLIENT_CERT")]
+        remote_signer_client_cert: Option<PathBuf>,
+        /// Optional mTLS client private key PEM file for `--remote-signer-url` (`NETWORK-005`).
+        #[arg(long, env = "FORT_REMOTE_SIGNER_CLIENT_KEY")]
+        remote_signer_client_key: Option<PathBuf>,
         /// Gate public RPC on a recent pinned quorum poll and full history.
         #[arg(long, env = "FORT_REQUIRE_QUORUM_READINESS", default_value_t = false)]
         require_quorum_readiness: bool,
@@ -1359,7 +1368,11 @@ fn derive_proposer_shielded_wallet(seed32: &[u8; 32], legacy_v1: bool) -> Result
 }
 
 /// Resolves the node `genesis_hash` from an optional `--genesis-file` `GenesisDocument` JSON
-/// (`Grok CONSENSUS-006`), preserving backwards-compatible `default_genesis_hash(chain_id)` when omitted.
+/// (`Grok CONSENSUS-006`).
+///
+/// Mainnet (`chain_id == 4134`) FAILS CLOSED unless an explicit `--genesis-file` is supplied with
+/// a non-zero `genesis_nonce`, non-empty `initial_validators`, positive `vesting_genesis_ms`, and a
+/// resulting canonical hash distinct from legacy `default_genesis_hash(4134 | 4314 | 4080)`.
 fn resolve_node_genesis_hash(
     chain_id: u64,
     genesis_file: Option<&std::path::Path>,
@@ -1374,8 +1387,33 @@ fn resolve_node_genesis_hash(
             "CONSENSUS-006: --genesis-file chain_id {} does not match --chain-id {chain_id}",
             doc.chain_id
         );
+        anyhow::ensure!(
+            doc.genesis_nonce != [0u8; 32],
+            "CONSENSUS-006: --genesis-file genesis_nonce MUST be non-zero"
+        );
+        if chain_id == 4134 {
+            anyhow::ensure!(
+                !doc.initial_validators.is_empty(),
+                "CONSENSUS-006: Mainnet 4134 --genesis-file requires non-empty initial_validators"
+            );
+            anyhow::ensure!(
+                doc.vesting_genesis_ms > 0,
+                "CONSENSUS-006: Mainnet 4134 --genesis-file requires vesting_genesis_ms > 0"
+            );
+        }
         let gh = doc.canonical_hash();
+        anyhow::ensure!(
+            gh != default_genesis_hash(4134)
+                && gh != default_genesis_hash(4314)
+                && gh != default_genesis_hash(4080),
+            "CONSENSUS-006: GenesisDocument hash collides with legacy default_genesis_hash"
+        );
         return Ok((gh, Some(doc)));
+    }
+    if chain_id == 4134 {
+        anyhow::bail!(
+            "CONSENSUS-006: Mainnet (chain_id=4134) requires explicit --genesis-file / FORT_GENESIS_FILE with a unique non-zero genesis_nonce (refusing legacy default_genesis_hash)"
+        );
     }
     Ok((default_genesis_hash(chain_id), None))
 }
@@ -1575,8 +1613,8 @@ async fn async_main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&wallet)?);
             }
             println!("Payment Display ID: {}", pay_addr.display_id.to_bech32m());
-            if let Ok(forts2) = pay_addr.to_forts2() {
-                println!("Shielded Address (forts2): {forts2}");
+            if let Ok(forts3) = pay_addr.to_forts3() {
+                println!("Shielded Address (forts3): {forts3}");
             }
         }
 
@@ -2081,6 +2119,9 @@ async fn async_main() -> Result<()> {
             validator_seed_file,
             remote_signer_url,
             remote_signer_token_file,
+            remote_signer_ca_cert,
+            remote_signer_client_cert,
+            remote_signer_client_key,
             require_quorum_readiness,
             allow_fresh_faucet_journal,
             trusted_proxy_cidrs,
@@ -2434,9 +2475,28 @@ async fn async_main() -> Result<()> {
                             .ok()
                             .filter(|s| !s.trim().is_empty()),
                     };
-                    let rs = fort_node::RemoteHttpSigner::connect(
-                        fort_node::RemoteSignerConfig::new(url, token),
-                    )?;
+                    let mut rs_cfg = fort_node::RemoteSignerConfig::new(url, token);
+                    if let Some(ca_path) = remote_signer_ca_cert.as_deref() {
+                        rs_cfg = rs_cfg.with_ca_cert_pem(
+                            fort_node::RemoteSignerConfig::load_pem_file(ca_path)?,
+                        );
+                    }
+                    match (
+                        remote_signer_client_cert.as_deref(),
+                        remote_signer_client_key.as_deref(),
+                    ) {
+                        (Some(cert_path), Some(key_path)) => {
+                            rs_cfg = rs_cfg.with_client_identity_pem(
+                                fort_node::RemoteSignerConfig::load_pem_file(cert_path)?,
+                                fort_node::RemoteSignerConfig::load_pem_file(key_path)?,
+                            );
+                        }
+                        (None, None) => {}
+                        _ => anyhow::bail!(
+                            "NETWORK-005: mTLS requires BOTH --remote-signer-client-cert and --remote-signer-client-key"
+                        ),
+                    }
+                    let rs = fort_node::RemoteHttpSigner::connect(rs_cfg)?;
                     tracing::info!(
                         validator = %fort_crypto::ValidatorSigner::address(&rs).to_bech32m(),
                         url,
@@ -4628,7 +4688,7 @@ async fn async_main() -> Result<()> {
                 let wallet = ShieldedWallet::generate()?;
                 let addr = wallet.payment_address();
                 addr.validate_koala_spend_pk()?;
-                let forts2 = addr.to_forts2()?;
+                let forts3 = addr.to_forts3()?;
                 let secret_path = secrets_dir.join(format!("{role_name}.wallet.json"));
                 let secret_json = Zeroizing::new(serde_json::to_string_pretty(&wallet)?);
                 write_secret_file(&secret_path, &secret_json).await?;
@@ -4636,15 +4696,15 @@ async fn async_main() -> Result<()> {
                 let restored_raw = Zeroizing::new(std::fs::read_to_string(&secret_path)?);
                 let restored: ShieldedWallet = serde_json::from_str(&restored_raw)?;
                 anyhow::ensure!(
-                    restored.payment_address().to_forts2()? == forts2,
+                    restored.payment_address().to_forts3()? == forts3,
                     "ceremony self-restore mismatch for {role_name}"
                 );
                 pins.push(KoalaTreasuryPin {
                     allocation_fort: cap,
-                    address_sha3_256: hex::encode(fort_crypto::sha3_256(forts2.as_bytes())),
+                    address_sha3_256: hex::encode(fort_crypto::sha3_256(forts3.as_bytes())),
                     display_id: addr.display_id.to_bech32m(),
                     spend_pk: hex::encode(addr.spend_pk),
-                    address: forts2,
+                    address: forts3,
                 });
             }
             let manifest = KoalaTreasuryManifest {
@@ -6731,10 +6791,10 @@ mod tests {
         );
 
         let recip = ShieldedWallet::generate().unwrap();
-        let forts2 = recip.payment_address().to_forts2().unwrap();
-        // Default outbound (use_v2=false) MUST be openable by legacy v1-only ShieldedWallet::try_open_note!
+        let forts3 = recip.payment_address().to_forts3().unwrap();
+        // Default outbound (use_v2=false) MUST be openable by standard ShieldedWallet::try_open_note!
         let (n_default, e_default) =
-            seal_recipient_input(&forts2, 4314, 55_000, NATIVE_FORT_ASSET_ID, b"compat", false)
+            seal_recipient_input(&forts3, 4314, 55_000, NATIVE_FORT_ASSET_ID, b"compat", false)
                 .unwrap();
         assert_eq!(
             recip.try_open_note(&n_default.commitment(), &e_default),
@@ -6746,7 +6806,7 @@ mod tests {
         );
         // Explicit --note-v2 (use_v2=true) opens via open_note_compat on matching chain_id!
         let (n_v2, e_v2) =
-            seal_recipient_input(&forts2, 4314, 77_000, NATIVE_FORT_ASSET_ID, b"v2", true)
+            seal_recipient_input(&forts3, 4314, 77_000, NATIVE_FORT_ASSET_ID, b"v2", true)
                 .unwrap();
         assert_eq!(
             open_note_compat(&recip, 4314, &n_v2.commitment(), &e_v2),
@@ -6789,8 +6849,31 @@ mod tests {
         assert_ne!(h1, h_default);
         assert_eq!(loaded1.unwrap().initial_validators, vec![kp.address()]);
 
-        // Chain ID mismatch MUST fail closed.
+        // Chain ID mismatch and Mainnet without explicit --genesis-file MUST fail closed.
         assert!(resolve_node_genesis_hash(4134, Some(&p1)).is_err());
+        assert!(
+            resolve_node_genesis_hash(4134, None).is_err(),
+            "CONSENSUS-006: Mainnet 4134 MUST refuse legacy default_genesis_hash without --genesis-file"
+        );
+        // Zero genesis_nonce MUST fail closed.
+        let zero_doc = fort_node::types::GenesisDocument::new(
+            4314,
+            [0u8; 32],
+            vec![kp.address()],
+            16,
+            1_798_484_400_000,
+            [0x11u8; 32],
+        );
+        let p_zero = dir.join("genesis_zero.json");
+        std::fs::write(&p_zero, serde_json::to_string_pretty(&zero_doc).unwrap()).unwrap();
+        assert!(resolve_node_genesis_hash(4314, Some(&p_zero)).is_err());
+
+        // Committed Maranaia v0.8.10 GenesisDocument MUST resolve to a unique non-legacy genesis_hash!
+        let v0810_genesis = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/genesis/maranaia-v0.8.10.json");
+        let (h_v0810, doc_v0810) = resolve_node_genesis_hash(4314, Some(&v0810_genesis)).unwrap();
+        assert_ne!(h_v0810, default_genesis_hash(4314));
+        assert_eq!(doc_v0810.unwrap().initial_validators.len(), 4);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

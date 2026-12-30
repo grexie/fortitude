@@ -19,7 +19,7 @@ import {
 } from "../api/types";
 import {
   formatFort,
-  parseAndValidateForts2,
+  parseAndValidateForts3,
   parseFortToWei,
   shortHex,
 } from "../codec/fip4";
@@ -58,7 +58,7 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
   // Open Participant Registration state
   const [handle, setHandle] = useState(myParticipant?.handle || "");
   const [profileUri, setProfileUri] = useState(myParticipant?.profileUri || "");
-  const [forts2Input, setForts2Input] = useState("");
+  const [forts3Input, setForts3Input] = useState("");
 
   // Grexie Initial Grant Authority Console state
   const [repTarget, setRepTarget] = useState("");
@@ -76,17 +76,17 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
   const [txResult, setTxResult] = useState<{ label: string; hash: string } | null>(null);
   const [txError, setTxError] = useState<string | null>(null);
 
-  const forts2Check = useMemo(() => {
-    if (!forts2Input.trim()) return null;
+  const forts3Check = useMemo(() => {
+    if (!forts3Input.trim()) return null;
     try {
-      return { ok: true as const, parsed: parseAndValidateForts2(forts2Input) };
+      return { ok: true as const, parsed: parseAndValidateForts3(forts3Input) };
     } catch (e: unknown) {
       return {
         ok: false as const,
-        error: e instanceof Error ? e.message : "Invalid forts2: address",
+        error: e instanceof Error ? e.message : "Invalid forts3: address",
       };
     }
-  }, [forts2Input]);
+  }, [forts3Input]);
 
   const runTx = async (label: string, dataHex: string, valueWei = 0n) => {
     setTxError(null);
@@ -114,7 +114,7 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
       const data = encodeRegisterParticipantCalldata({
         handle,
         profileUri,
-        forts2Address: forts2Input,
+        forts3Address: forts3Input,
       });
       await runTx("Register Participant Profile", data);
     } catch (e: unknown) {
@@ -158,7 +158,7 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
         </h1>
         <p className="mt-0.5 text-[12.5px] text-[#71717A] dark:text-[#8B949E]">
           Anyone can register a profile with a validated Honeypot{" "}
-          <code className="font-mono">forts2:</code> receiving address. Voting power is governed by
+          <code className="font-mono">forts3:</code> receiving address. Voting power is governed by
           non-transferable, time-decaying, Sybil split-invariant reputation (
           <code className="font-mono">R_val ≤ 1.0×</code>), bootstrapped on Maranaia by{" "}
           <strong className="text-[#111113] dark:text-[#EAECEF]">
@@ -210,7 +210,7 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
               rel="noreferrer"
               className="fs-link inline-flex items-center gap-1 text-[12px] font-medium"
             >
-              Copy forts2: from Honeypot <ExternalLink className="h-3 w-3" />
+              Copy forts3: from Honeypot <ExternalLink className="h-3 w-3" />
             </a>
           </div>
 
@@ -240,36 +240,36 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
 
             <div>
               <label className="fs-label mb-1 block">
-                Honeypot Shielded Receiving Address (<code className="font-mono">forts2:...</code>)
+                Honeypot Shielded Receiving Address (<code className="font-mono">forts3:...</code>)
               </label>
               <textarea
                 rows={3}
-                value={forts2Input}
-                onChange={(e) => setForts2Input(e.target.value)}
-                placeholder="forts2:... (1,634-character KoalaBear checksummed shielded address copied from Honeypot)"
+                value={forts3Input}
+                onChange={(e) => setForts3Input(e.target.value)}
+                placeholder="forts3:... (2,147-character FIP-118 ML-KEM-1024 checksummed shielded address copied from Honeypot)"
                 className="fs-input font-mono text-[11.5px]"
                 required
               />
-              {forts2Check && (
+              {forts3Check && (
                 <div
                   className={`mt-1.5 flex items-center gap-1.5 text-[12px] font-medium ${
-                    forts2Check.ok
+                    forts3Check.ok
                       ? "text-[#198754] dark:text-[#56D39A]"
                       : "text-[#DC3545] dark:text-[#F87171]"
                   }`}
                 >
-                  {forts2Check.ok ? (
+                  {forts3Check.ok ? (
                     <>
                       <ShieldCheck className="h-3.5 w-3.5" />
-                      Valid KoalaBear forts2: address, Display ID:{" "}
+                      Valid FIP-118 ML-KEM-1024 forts3: address, Display ID:{" "}
                       <code className="font-mono">
-                        {shortHex(forts2Check.parsed.displayId, 14, 8)}
+                        {shortHex(forts3Check.parsed.displayId, 14, 8)}
                       </code>
                     </>
                   ) : (
                     <>
                       <AlertTriangle className="h-3.5 w-3.5" />
-                      {forts2Check.error}
+                      {forts3Check.error}
                     </>
                   )}
                 </div>
@@ -284,7 +284,7 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
               </span>
               <button
                 type="submit"
-                disabled={!walletSession || !forts2Check?.ok || Boolean(busy)}
+                disabled={!walletSession || !forts3Check?.ok || Boolean(busy)}
                 className="fs-btn-primary"
               >
                 <KeyRound className="h-3.5 w-3.5" />

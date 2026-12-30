@@ -1,8 +1,8 @@
 {
-  "version": "0.8.9",
+  "version": "0.8.10",
   "active_network": {
     "chain_id": 4314,
-    "genesis_hash": "79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd",
+    "genesis_hash": "d3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad",
     "network_name": "Maranaia",
     "network_slug": "testnet-maranaia",
     "active_protocol_version": 16,
@@ -32,11 +32,11 @@
     "allow_weighted_bft_committee": true,
     "min_protocol_version_once_v13_achieved": 13,
     "shielded_verifier": "plonky3-koalabear-poseidon2-v3",
-    "koala_leaf_verifier_id": "7924d1dd9c557ba286e8f7e4ad155d9b2ccba19a9e8dc1d798b2f42b83d162af",
-    "koala_batch1024_seal_verifier_id": "124a4948a34fe9f5df6e62eb897eb1b00cce73a7b7ceb7532cb4d41a996293dd",
-    "koala_compact2_seal_verifier_id": "706a7fa3b23adf8d64402ad90f0fe9c940a10b009e49011097d5ffedde0f9fbc",
-    "fort_zk_wasm_sha256": "bc71ac6d9cccfc0d164343a2e22147599f7ed914cbef0d213f78a166ec65961b",
-    "fort_zk_wasm_bytes": 2015090,
+    "koala_leaf_verifier_id": "4e1c8d81a1e2bca57c292b146f56ec4e57e3454b49bf7832f3e13890057aa728",
+    "koala_batch1024_seal_verifier_id": "69855021a0f58cffeaa7842c7f27d7a98c2ec6346621a6cae65b4407b35d895e",
+    "koala_compact2_seal_verifier_id": "c8d55e971a2d8261d1be673ffabdb5719284a767cb93c375b6c1e13cc982c3af",
+    "fort_zk_wasm_sha256": "8062dff48cc7103a81b7cae26366ebaa282ceb16edab8b21a7a80395481cb417",
+    "fort_zk_wasm_bytes": 2016399,
     "v14_genesis_activated_at_height": 1,
     "fip114_level2_active": true,
     "fip114_l2_descriptor_bytes": 556,
@@ -119,12 +119,12 @@
       "clone_block_height": 84,
       "clone_tx": "b82d6e80d4d365efb152f0d006a51dcf1c825af0665f7ad0bffd63a03a963897"
     },
-    "note": "Live Maranaia Testnet (Chain 4314) v0.8.9 deployment (Protocol V16 Chained HotStuff BFT, handoff FORT-4314-v0.8.9-R1). Enforces hardened FRI security parameters (>=80 bits proven Johnson LDR / 96-98 bits conjectured single-leaf; >=72 bits proven / >=86 bits conjectured 1024-leaf batch floor under p3-security: q=20, query_pow=20, commit_pow=12, standalone batch_pow=18/ood_pow=12 >=95b proven / >=112b conjectured, outer q=28/commit_pow=12/batch_pow=18/ood_pow=12/lookup_pow=12), fip114_l2_max_proof_bytes=262144, FTL2ST02/FTL2PF02 automatic (chain_id, this.address) domain binding, 11-layer Stacked DRG + Feistel Expander KoalaSdrSealAir (FTSEAL03, >=176 samples), host-backed TxOverlay-checkpointed tload/tstore, hedged FIPS 204/205 signing, all 11 SystemTxAction epoch transitions, 5-pool 40M DAO v2 monetary policy (15M/6M/7M/2M DAO + 10M Grexie) with transparent FORT101V DAO vesting auto-claim, FORT103F PoP / FORT103R reclamation & Mode B0 creator init, FIP-117 Native Deferred Execution (V15 + V16 inline gasLimit cap, 60-slot overflow spill, non-refundable horizon/occupancy surcharges, sponsored/nested-defer restrictions & deferred receipts/logs), mandatory fort:bft:vote:v3: and genesis-bound DoubleProposal/SystemTx, and updated standard interface IDs (IFRC134Settlement_v2 0xb198c790, IFRC4634_v2 0xd01e70db, IFRC2634ScopedPermit 0x797eaa0c, IFRC2634Revocable 0x32342f83). v0.9.0 is reserved for independent external security audits, remediations, and Chain 4134 dress rehearsal ahead of v1.0.0 Mainnet Genesis.",
-    "koala_storage_seal_verifier_id": "7740045cec27204712e4de9dabcf8c8e7c81aa9811d1faabe00aee9bfec30b9b",
-    "koala_sdr_seal_verifier_id": "c7db61b1753c3855f345bde15ddd5865a14d8ebec64d4292629e704386d8c2ce",
+    "note": "Live Maranaia Testnet (Chain 4314) v0.8.10 deployment (Protocol V16 Chained HotStuff BFT, handoff FORT-4314-v0.8.10-R1). Enforces >100-bit PROVEN Johnson LDR FRI soundness across every stage via in-circuit batch_pow_bits + ood_pow_bits verification in pinned grexie/Plonky3-recursion@d5d42e78ed8715b857f55ef7e4143c9bbba70cd7 (110.44 bits proven LDR / 115.01 bits conjectured single-leaf; 100.44 bits proven LDR / 105.01 bits conjectured 1,024-leaf batch floor under p3-security), FIP-118 cryptographic agility with single-KEM ML-KEM-1024 shielded notes (forts3:, kem_alg=0x02, 1,568B CT, 1,813B FIP-115 sealed envelopes, KEM-bound v3/v4 AEAD), Block-0 automatic 1M FORT Grexie Treasury initial tranche release, fip114_l2_max_proof_bytes=262144, FTL2ST02/FTL2PF02 automatic (chain_id, this.address) domain binding, 11-layer Stacked DRG + Feistel Expander KoalaSdrSealAir (FTSEAL03, >=176 samples), host-backed TxOverlay-checkpointed tload/tstore, hedged FIPS 204/205 signing, all 11 SystemTxAction epoch transitions, 5-pool 40M DAO v2 monetary policy (15M/6M/7M/2M DAO + 10M Grexie) with transparent FORT101V DAO vesting auto-claim, FORT103F PoP / FORT103R reclamation & Mode B0 creator init, FIP-117 Native Deferred Execution, mandatory fort:bft:vote:v3: and genesis-bound DoubleProposal/SystemTx, and updated standard interface IDs. v0.9.0 is reserved for independent external security audits, remediations, and Chain 4134 dress rehearsal ahead of v1.0.0 Mainnet Genesis.",
+    "koala_storage_seal_verifier_id": "b0573a2d35ca24178e6884787dddc943a8344b471452204dbb1ab43aa4262321",
+    "koala_sdr_seal_verifier_id": "2f6bff20ec8b277aab9b24f061a1f0d538c2410d9b67a773ccf7e0f1580b5af4",
     "live_grants_dao": {
       "address": "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h",
-      "authority_tag": "ac544e65ad76ed6d448cb6112521c543225e42681e61152924964a27f738d847"
+      "authority_tag": "39a81709cb75a268b8fd282e9135b814657c1a797672483130e9ef31e8595e7a"
     }
   },
   "v6_chain_4080_vectors": {

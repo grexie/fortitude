@@ -102,7 +102,7 @@ fn ip_bucket_key(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Collapses IPv4 to `/24` and IPv6 to `/48` for inbound follower subnet diversity (`Grok NETWORK-002`).
+/// Collapses IPv4 to `/24` and IPv6 to `/48` for follower subnet diversity (`Grok NETWORK-002`).
 fn subnet_bucket_key(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
@@ -118,6 +118,60 @@ fn subnet_bucket_key(ip: IpAddr) -> IpAddr {
             }
         }
     }
+}
+
+/// Collapses IPv4 to `/16` and IPv6 to `/32` for coarse ASN/prefix eclipse resistance (`Grok NETWORK-002`).
+fn slash16_bucket_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            IpAddr::V4(std::net::Ipv4Addr::new(o[0], o[1], 0, 0))
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                IpAddr::V6(v6)
+            } else {
+                let s = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], 0, 0, 0, 0, 0, 0))
+            }
+        }
+    }
+}
+
+const MAX_INBOUND_PER_SUBNET_24: usize = 2;
+const MAX_INBOUND_PER_SLASH16: usize = 4;
+const MAX_OUTBOUND_PER_SUBNET_24: usize = 2;
+const MAX_OUTBOUND_PER_SLASH16: usize = 4;
+
+/// Checks strict `/24` (`/48` IPv6) AND `/16` (`/32` IPv6) peer diversity caps for public follower
+/// connections (`Grok NETWORK-002`), returning `Err(...)` when admitting `candidate_ip` would exceed
+/// either fine or coarse prefix bounds.
+fn check_subnet_diversity_caps(
+    existing_ips: impl IntoIterator<Item = IpAddr>,
+    candidate_ip: IpAddr,
+    max_per_24: usize,
+    max_per_16: usize,
+    direction: &str,
+) -> Result<()> {
+    let sub24 = subnet_bucket_key(candidate_ip);
+    let sub16 = slash16_bucket_key(candidate_ip);
+    let mut count24 = 0usize;
+    let mut count16 = 0usize;
+    for ip in existing_ips {
+        if subnet_bucket_key(ip) == sub24 {
+            count24 += 1;
+        }
+        if slash16_bucket_key(ip) == sub16 {
+            count16 += 1;
+        }
+    }
+    if count24 >= max_per_24 {
+        bail!("P2P {direction} /24(/48) subnet diversity cap ({max_per_24}) reached for {sub24}");
+    }
+    if count16 >= max_per_16 {
+        bail!("P2P {direction} /16(/32) prefix diversity cap ({max_per_16}) reached for {sub16}");
+    }
+    Ok(())
 }
 
 /// Typed P2P decode error distinguishing local resource shedding and forward-compatible
@@ -1628,21 +1682,20 @@ async fn handle_inbound_conn(
                             bail!("P2P inbound PublicFollower cap ({inbound_cap}/{cap}) reached (outbound slots reserved)");
                         }
                     }
-                    // Grok NETWORK-002: Tight `/24` (IPv4) / `/48` (IPv6) inbound subnet diversity cap (= 4)
-                    // on untrusted public inbound followers to resist single-subnet eclipse attacks!
-                    let sub_key = subnet_bucket_key(remote_addr.ip());
-                    const MAX_INBOUND_PER_SUBNET: usize = 4;
-                    let max_per_subnet = inner.config.max_per_ip.min(MAX_INBOUND_PER_SUBNET).max(1);
-                    let subnet_count = peers
-                        .values()
-                        .filter(|p| {
-                            p.plane == PeerPlane::PublicFollower
-                                && subnet_bucket_key(p.remote_addr.ip()) == sub_key
-                        })
-                        .count();
-                    if subnet_count >= max_per_subnet {
-                        bail!("P2P inbound subnet diversity cap ({max_per_subnet}) reached for {sub_key}");
-                    }
+                    // Grok NETWORK-002: Enforce strict `/24` (IPv4) / `/48` (IPv6) AND `/16` (IPv4) / `/32` (IPv6)
+                    // inbound subnet diversity caps on untrusted public inbound followers to resist eclipse attacks!
+                    let max_per_24 = inner.config.max_per_ip.min(MAX_INBOUND_PER_SUBNET_24).max(1);
+                    let max_per_16 = inner.config.max_per_ip.min(MAX_INBOUND_PER_SLASH16).max(max_per_24);
+                    check_subnet_diversity_caps(
+                        peers
+                            .values()
+                            .filter(|p| p.plane == PeerPlane::PublicFollower && !p.is_initiator)
+                            .map(|p| p.remote_addr.ip()),
+                        remote_addr.ip(),
+                        max_per_24,
+                        max_per_16,
+                        "inbound",
+                    )?;
                 }
             }
         }
@@ -1746,19 +1799,21 @@ async fn dial_outbound_peer(
     if inner.is_ip_banned(ip_key) {
         bail!("outbound target IP {} is temporarily banned", remote_addr.ip());
     }
-    // Grok NETWORK-002: Enforce `/24` (IPv4) / `/48` (IPv6) outbound subnet diversity for
-    // non-loopback non-static discovered peers so PEX eclipse cannot concentrate outbound slots!
+    // Grok NETWORK-002: Enforce strict `/24` (IPv4) / `/48` (IPv6) AND `/16` (IPv4) / `/32` (IPv6)
+    // outbound subnet diversity for non-loopback non-static discovered peers so PEX eclipse cannot
+    // concentrate outbound slots inside one subnet or hosting prefix!
     if !ip_key.is_loopback() && !inner.is_static_peer_ip(ip_key) {
-        const MAX_OUTBOUND_PER_SUBNET: usize = 4;
-        let sub_key = subnet_bucket_key(remote_addr.ip());
         let peers = inner.peers.read().unwrap();
-        let out_sub = peers
-            .values()
-            .filter(|p| p.is_initiator && subnet_bucket_key(p.remote_addr.ip()) == sub_key)
-            .count();
-        if out_sub >= MAX_OUTBOUND_PER_SUBNET {
-            bail!("P2P outbound subnet diversity cap ({MAX_OUTBOUND_PER_SUBNET}) reached for {sub_key}");
-        }
+        check_subnet_diversity_caps(
+            peers
+                .values()
+                .filter(|p| p.is_initiator)
+                .map(|p| p.remote_addr.ip()),
+            remote_addr.ip(),
+            MAX_OUTBOUND_PER_SUBNET_24,
+            MAX_OUTBOUND_PER_SLASH16,
+            "outbound",
+        )?;
     }
     // [B-H05] Enforce `ip_counts` on outbound connections as well as inbound!
     {
@@ -4955,13 +5010,15 @@ mod tests {
                 output_commitments: vec![[nonce_byte.wrapping_add(1); 32], [nonce_byte.wrapping_add(2); 32]],
                 encrypted_notes: vec![
                     fort_crypto::EncryptedNote {
-                        kem_ciphertext: vec![0xAA; 1088],
+                        kem_alg: fort_crypto::KEM_ALG_ML_KEM_1024,
+                        kem_ciphertext: vec![0xAA; 1568],
                         ephemeral_tag: [1, 2, 3, 4],
                         ciphertext: vec![0xBB; 144],
                         mac: [0xCC; 32],
                     },
                     fort_crypto::EncryptedNote {
-                        kem_ciphertext: vec![0xDD; 1088],
+                        kem_alg: fort_crypto::KEM_ALG_ML_KEM_1024,
+                        kem_ciphertext: vec![0xDD; 1568],
                         ephemeral_tag: [5, 6, 7, 8],
                         ciphertext: vec![0xEE; 144],
                         mac: [0xFF; 32],
@@ -5118,5 +5175,72 @@ mod tests {
             }
             other => panic!("expected BftCompactSealedProposal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn network002_enforces_strict_slash24_and_slash16_peer_diversity() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        // 1. IPv4 /24 cap (= 2) blocks 3rd peer in same /24
+        let same_24 = [
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+        ];
+        assert!(check_subnet_diversity_caps(
+            same_24,
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)),
+            MAX_INBOUND_PER_SUBNET_24,
+            MAX_INBOUND_PER_SLASH16,
+            "inbound",
+        )
+        .is_err());
+
+        // 2. IPv4 /16 cap (= 4) allows 2+2 across two /24s in the same /16, then blocks the 5th in a 3rd /24!
+        let same_16 = [
+            IpAddr::V4(Ipv4Addr::new(198, 51, 1, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 1, 11)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 2, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 2, 11)),
+        ];
+        assert!(check_subnet_diversity_caps(
+            same_16,
+            IpAddr::V4(Ipv4Addr::new(198, 51, 3, 10)),
+            MAX_OUTBOUND_PER_SUBNET_24,
+            MAX_OUTBOUND_PER_SLASH16,
+            "outbound",
+        )
+        .is_err());
+        // Different /16 succeeds cleanly
+        assert!(check_subnet_diversity_caps(
+            same_16,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+            MAX_OUTBOUND_PER_SUBNET_24,
+            MAX_OUTBOUND_PER_SLASH16,
+            "outbound",
+        )
+        .is_ok());
+
+        // 3. IPv6 /48 cap (= 2) and /32 cap (= 4)
+        let same_v6_32 = [
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 1, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 1, 0, 0, 0, 0, 2)),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 2, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 2, 0, 0, 0, 0, 2)),
+        ];
+        assert!(check_subnet_diversity_caps(
+            same_v6_32,
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 3, 0, 0, 0, 0, 1)),
+            MAX_INBOUND_PER_SUBNET_24,
+            MAX_INBOUND_PER_SLASH16,
+            "inbound",
+        )
+        .is_err());
+        assert!(check_subnet_diversity_caps(
+            same_v6_32,
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db9, 1, 0, 0, 0, 0, 1)),
+            MAX_INBOUND_PER_SUBNET_24,
+            MAX_INBOUND_PER_SLASH16,
+            "inbound",
+        )
+        .is_ok());
     }
 }

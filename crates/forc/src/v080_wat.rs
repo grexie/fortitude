@@ -519,7 +519,7 @@ pub fn emit_v13_host_wrappers(
             r#"  (func $host_custody_emit_sealed_output (param $val128 i32) (param $env i32) (result i32)
     (local $ret i32) (local $base i32) (local $out i32)
     (if (global.get $reverted) (then (return (call $b32_zero))))
-    (if (i32.ne (i32.load (local.get $env)) (i32.const 1332))
+    (if (i32.ne (i32.load (local.get $env)) (i32.const 1813))
       (then
         (call $set_revert (i32.const {err_p}) (i32.const {err_l}))
         (return (call $b32_zero))))
@@ -529,8 +529,8 @@ pub fn emit_v13_host_wrappers(
       (local.get $val128) (i32.const 16)
       (local.get $base) (i32.const 32)
       (i32.add (local.get $base) (i32.const 32)) (i32.const 32)
-      (i32.add (local.get $base) (i32.const 64)) (i32.const 1088)
-      (i32.add (local.get $base) (i32.const 1152)) (i32.const 180)
+      (i32.add (local.get $base) (i32.const 64)) (i32.const 1569)
+      (i32.add (local.get $base) (i32.const 1633)) (i32.const 180)
       (local.get $ret))
     (if (i32.eqz (i32.load8_u (local.get $ret)))
       (then

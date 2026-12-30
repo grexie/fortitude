@@ -24,6 +24,13 @@ const SESSION_STORAGE_KEY = "fortitude_grants:honeypot_session:v1";
 
 export const GRANTS_WC_METHODS = ["fort_signTransaction", "fort_signMessage"];
 
+export interface HoneypotPayoutSlotSpec {
+  byte_offset: number;
+  encoding: "fip115_sealed";
+  amount_base_units: string;
+  memo?: string;
+}
+
 export interface HoneypotSession {
   sessionTopic: string;
   sessionKeyHex: string;
@@ -472,6 +479,7 @@ export class HoneypotGrantsWallet {
     gasLimit?: number;
     sponsored?: boolean;
     sponsorUrl?: string;
+    payoutSlots?: HoneypotPayoutSlotSpec[];
   }): Promise<string> {
     if (!this.session) {
       throw new Error("Connect your Honeypot wallet before submitting transactions.");
@@ -491,6 +499,9 @@ export class HoneypotGrantsWallet {
       if (args.sponsored && args.sponsorUrl) {
         txObj.sponsored = true;
         txObj.sponsor_url = args.sponsorUrl;
+      }
+      if (args.payoutSlots && args.payoutSlots.length > 0) {
+        txObj.payout_slots = args.payoutSlots;
       }
       await this.publish(sess.sessionTopic, sess.sessionKeyHex, {
         type: "wc_session_request",

@@ -2444,7 +2444,7 @@ impl<'a> Codegen<'a> {
             );
         }
         let err_sealed_env = if self.uses_custody_emit_sealed {
-            Some(self.intern_str("custody: sealedEnvelope must be 1332 bytes"))
+            Some(self.intern_str("custody: sealedEnvelope must be 1813 bytes"))
         } else {
             None
         };
@@ -7334,7 +7334,7 @@ impl<'a> Codegen<'a> {
             for (i, p) in pub_params.iter().enumerate() {
                 if f.sig.is_shielded && i + 1 == pub_params.len() && p.name == "zkProof" && p.ty == Type::Bytes {
                     // FIP-114 Level 2 trailing `zkProof` uses a 4-byte u32 LE length prefix
-                    // (supports >64 KiB KoalaBear STARK proofs up to MAX_STARK_PROOF_BYTES = 262,400 B).
+                    // (supports >64 KiB KoalaBear STARK proofs up to MAX_STARK_PROOF_BYTES = 524,544 B).
                     self.emit_decode_l2_proof_param(&mut w, 33024 + i * 8, err_trunc)?;
                 } else {
                     self.emit_decode_param(&mut w, &p.ty, 33024 + i * 8, err_trunc, err_bool)?;

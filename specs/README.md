@@ -1,35 +1,35 @@
 # Fortitude Standards — FIPs & FRCs
 
 **Fortitude Improvement Proposals (FIPs)** specify core protocol, VM, consensus, monetary policy, Proof-of-Storage, fee market, and account standards (analogous to Ethereum EIPs).  
-**Fortitude Requests for Comment (FRCs)** specify application-level smart contract interfaces and token standards (analogous to Ethereum ERCs), authored in **[Forlica (`.for`)](./FORLICA.md)** and compiled by **`forc >= 0.8.9`** using canonical integer types (`uint256`, `uint128`, exact non-power-of-2 integer widths, big-endian `bytes32`/`tag32`) without floating-point opcodes.
+**Fortitude Requests for Comment (FRCs)** specify application-level smart contract interfaces and token standards (analogous to Ethereum ERCs), authored in **[Forlica (`.for`)](./FORLICA.md)** and compiled by **`forc >= 0.8.10`** using canonical integer types (`uint256`, `uint128`, exact non-power-of-2 integer widths, big-endian `bytes32`/`tag32`) without floating-point opcodes.
 
 Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte method selector** derived from its canonical signature string via NIST FIPS 202 **SHA3-256** (`SHA3-256(signature)[0..4]`), defined in [FIP-4](./FIP-4.md).
 
 > **RFC-2119 & Implementation-Status Discipline (`DOCS-015`):** Throughout `specs/`, `MUST`, `MUST NOT`, `REQUIRED`, `SHOULD`, and `MAY` are interpreted per RFC 2119. Each specification distinguishes three activation tiers:
-> 1. **Active on Testnet (`Chain 4314`):** Enforced in live Maranaia `v0.8.9` (Protocol V16) consensus/VM execution.
-> 2. **Wired in `v0.8.9` (Pending Activation / `v0.9.0` Audit):** Implemented in `fort` `v0.8.9` code, gated behind epoch/chain activation or external audit review prior to `v1.0.0` Mainnet (`Chain 4134`).
+> 1. **Active on Testnet (`Chain 4314`):** Enforced in live Maranaia `v0.8.10` (Protocol V16) consensus/VM execution.
+> 2. **Wired in `v0.8.10` (Pending Activation / `v0.9.0` Audit):** Implemented in `fort` `v0.8.10` code, gated behind epoch/chain activation or external audit review prior to `v1.0.0` Mainnet (`Chain 4134`).
 > 3. **Mainnet `v1.0.0` Target / Archived:** Planned for `v1.0.0` Mainnet activation or formally superseded.
 
 ## Language & Compiler
-- **[Forlica & `forc` Specification](./FORLICA.md)** — Solidity-style deterministic integer-only smart contract language (`.for`) compiling via **`forc >= 0.8.9`** to Fortitude WASI Preview 2 `.wasm`/`.solid` components (`FIP-117` native `defer(...)` with V16 inline `gasLimit` cap, host-backed `tload`/`tstore`, `custody.emitSealedOutput`, big-endian `bytes32`/`tag32`, exact non-power-of-2 widths, `FTL2ST02` automatic `(chain_id, this.address)` domain binding, and contract-name-independent canonical `verifier_id`).
+- **[Forlica & `forc` Specification](./FORLICA.md)** — Solidity-style deterministic integer-only smart contract language (`.for`) compiling via **`forc >= 0.8.10`** to Fortitude WASI Preview 2 `.wasm`/`.solid` components (`FIP-117` native `defer(...)` & `timer`, host-backed `tload`/`tstore`, `custody.emitSealedOutput` `1,813`B `FIP-118` envelopes, `noteset`, `external shielded`, big-endian `bytes32`/`tag32`, exact non-power-of-2 widths, `FTL2ST02` automatic `(chain_id, this.address)` domain binding, and contract-name-independent canonical `verifier_id`).
 
-## Core Protocol Standards (FIPs — `v0.8.9` / Protocol V16 BFT)
+## Core Protocol Standards (FIPs — `v0.8.10` / Protocol V16 BFT)
 
-| Spec | Title | Ethereum Analog | Implementation Status (`v0.8.9`) |
+| Spec | Title | Ethereum Analog | Implementation Status (`v0.8.10`) |
 |---|---|---|---|
 | [FIP-1](./FIP-1.md) | FIP & FRC Process, Lifecycle, and Storage-Weighted Governance | EIP-1 | Active |
-| [FIP-4](./FIP-4.md) | Deterministic Binary ABI (`uint256`, exact non-power-of-2 widths, `FIP-114` L2 `FTL2PF02` up to `256 KiB`), Reserved Creator-Only `0x00000000` `init` Opcode & `FORTCLN1` Cloning | Solidity ABI | Active on Testnet (`v0.8.9`) |
+| [FIP-4](./FIP-4.md) | Deterministic Binary ABI (`uint256`, exact non-power-of-2 widths, `FIP-114` L2 `FTL2PF02` up to `256 KiB`), Reserved Creator-Only `0x00000000` `init` Opcode & `FORTCLN1` Cloning | Solidity ABI | Active on Testnet (`v0.8.10`) |
 | [FIP-155](./FIP-155.md) | Replay-Protected Chain ID Binding (`fort:tx:body:v3:` public historical, `v2:` shielded, `v5:` sponsored) | EIP-155 | Active on Testnet |
 | [FIP-1559](./FIP-1559.md) | Local Fee Markets, Per-Contract Base Fee Burn & Priority Tips (V1–V10; reconciled with `FIP-100` in V11–V16) | EIP-1559 | Active on Testnet (Reconciled w/ `FIP-100`) |
-| [FIP-1967](./FIP-1967.md) | Standard Upgradeable Proxy Slots, Deterministic `delegate-call` Execution & UUPS/Transparent Stdlib | EIP-1967 | Active on Testnet (`v0.5.0`–`v0.8.9`) |
+| [FIP-1967](./FIP-1967.md) | Standard Upgradeable Proxy Slots, Deterministic `delegate-call` Execution & UUPS/Transparent Stdlib | EIP-1967 | Active on Testnet (`v0.5.0`–`v0.8.10`) |
 | [FIP-2930](./FIP-2930.md) | Explicit State Access Lists (`read_set` / `write_set`) for Parallel Waves | EIP-2930 | Active on Testnet |
-| [FIP-4337](./FIP-4337.md) | Native Post-Quantum Account Abstraction & WebAuthn PRF Wallets (`AAAccount.for` & `EntryPoint.for` `userop:v2`, scoped session keys, sealed withdrawal) | EIP-4337 | Active Reference (`v0.8.9`) |
+| [FIP-4337](./FIP-4337.md) | Native Post-Quantum Account Abstraction & WebAuthn PRF Wallets (`AAAccount.for` & `EntryPoint.for` `userop:v2`, scoped session keys, sealed withdrawal) | EIP-4337 | Active Reference (`v0.8.10`) |
 
-## Economics, Governance, Custody, Deferred Execution & Proof-of-Storage (`FIP-100`–`FIP-117` & `FRC-134`/`FRC-135`)
+## Economics, Governance, Custody, Deferred Execution & Cryptographic Agility (`FIP-100`–`FIP-118` & `FRC-134`/`FRC-135`)
 
-> **Implementation Posture (`v0.8.9` / Protocol V16):** `FIP-100`–`FIP-117` and `FRC-134`/`FRC-135` are feature-frozen in **`v0.8.9` (Protocol V16)** with finalized internal security remediations applied (canonical 5-pool `40M` DAO v2 schedule `15M/6M/7M/2M` + `10M` Grexie in [FIP-101-treasuries.json](./FIP-101-treasuries.json), transparent `FORT101V` DAO vesting auto-claim, `FIP-103` Mode B0 + `FORT103F` PoP / `FORT103R`, `FIP-104` `v1`/`v2`/`v3` `supply_root`, `FIP-106` 11-layer DRG + Feistel Expander `KoalaSdrSealAir` `FTSEAL03`, `FIP-114` `FTL2ST02`, `FIP-115` `v2` Mode B ctx + `stealth_pk_hash` invariant, `FIP-117` V15+V16 deferred execution hardening, mandatory `fort:bft:vote:v3:` & genesis-bound `DoubleProposal`/`SystemTx`, and all 11 `SystemTxAction` epoch transitions wired in `execute_system_tx`, atop public open-source [`grexie/solid`](https://github.com/grexie/solid)). Storage-proof credits, penalties, mainnet emissions, and storage-weighted committee activation remain observation-only on Maranaia `Chain 4314` ahead of **`v0.9.0`** independent third-party audits and **`v1.0.0`** Mainnet (`Chain 4134`).
+> **Implementation Posture (`v0.8.10` / Protocol V16):** `FIP-100`–`FIP-118` and `FRC-134`/`FRC-135` are feature-frozen in **`v0.8.10` (Protocol V16)** with finalized cryptographic hardening applied: **`>100`-bit proven Johnson LDR FRI soundness** across all recursive stages via in-circuit `batch_pow_bits` + `ood_pow_bits` verification (`110.44`b proven / `115.01`b conjectured single-leaf; `100.44`b proven / `105.01`b conjectured `1,024`-leaf batch floor), **`FIP-118` single-KEM `ML-KEM-1024` (`forts3:`)** with KEM-bound `v3`/`v4` AEAD & `1,813`B `FIP-115` envelopes, Block-0 automatic `1M` Grexie Treasury release, canonical 5-pool `40M` DAO v2 schedule (`15M/6M/7M/2M` + `10M` Grexie) in [FIP-101-treasuries.json](./FIP-101-treasuries.json) with transparent `FORT101V` auto-claim, `FIP-103` Mode B0 + `FORT103F`/`FORT103R`, `FIP-104` `supply_root`, `FIP-106` `KoalaSdrSealAir` (`FTSEAL03`), `FIP-114` `FTL2ST02`, `FIP-117` deferred execution, and mandatory `fort:bft:vote:v3:` atop public open-source [`grexie/solid`](https://github.com/grexie/solid). Storage-proof credits, penalties, mainnet emissions, and storage-weighted committee activation remain observation-only on Maranaia `Chain 4314` ahead of **`v0.9.0`** independent third-party audits and **`v1.0.0`** Mainnet (`Chain 4134`).
 
-| Spec | Title | Implementation Status (`v0.8.9`) |
+| Spec | Title | Implementation Status (`v0.8.10`) |
 |---|---|---|
 | [FIP-100](./FIP-100.md) | Monetary policy (`60%` Rewards / `30%` Grants DAO `15M/6M/7M/2M` / `10%` Grexie, `100M` cap) and fixed FORT resource fees | Active on Testnet (`fixed-fort-v1`) / Mainnet Policy Complete |
 | [FIP-101](./FIP-101.md) | Genesis allocations, multi-horizon vesting (`20`-yr DAO `15M/6M/7M/2M` w/ `FORT101V` auto-claim / `10`-yr Grexie) and 5-pool custody separation | Wired in `v0.8.9` (`vesting_genesis_dao_v2`) / Mainnet `v1.0.0` |
@@ -45,10 +45,11 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 | [FIP-111](./FIP-111.md) | Storage Faults, Recovery, Equivocation Exclusion & Automatic Reassignment | Wired in `v0.8.9` / Equivocation Exclusion Active |
 | [FIP-112](./FIP-112.md) | Storage & Proof-Network Monetary Emissions (`60M FORT` 20+ Year Declining Halvings) | Wired in `v0.8.9` / Mainnet `v1.0.0` |
 | [FIP-113](./FIP-113.md) | Decentralised Snapshot (`FORTSS02`/`01`), Proof of Retrievability (`PoR`) & Binary History Recovery (`FORTAR02`/`FORTDL02`) | Sync Active on Testnet / PoR Wired in `v0.8.9` |
-| [FIP-114](./FIP-114.md) | Programmable Shielded Contracts & Forlica ZK Primitives (L1–L3, `FTL2ST02`/`FTL2PF02`, `256 KiB` cap, `p3-security` `>= 80`b proven / `96–98`b conj single-leaf; `>= 72`b proven / `>= 86`b conj `1,024`-leaf batch floor) | Active on Testnet (`v0.8.9`) |
-| [FIP-115](./FIP-115.md) | General Shielded Contract Custody & Exclusive Reservation Buckets (Mode A & Mode B `v2`, mandatory `stealth_pk_hash`, `FORT103F` precompile exception) | Active on Testnet (`v0.8.9`) |
-| [FIP-116](./FIP-116.md) | Fortitude Grants DAO, Ring-Fenced 20-Year Vesting Treasury (`30M FORT`: `15M/6M/7M/2M`), `FORT101V` Auto-Claim, Pool 4 `FORT103F`/`FORT103R` Bridge & Governance (`v0.8.9` visible ballots vs `v1.0.0` commit-reveal target) | `v0.8.9` Reference Active / `v1.0.0` Target Features Documented |
-| [FIP-117](./FIP-117.md) | Native Deferred Execution (`defer(timestamp, gasLimit?) if (guard?) { ... }`, `solid:chain-ctx/deferred@0.1.0`, reserved 1s consensus slots, V16 inline `gasLimit` cap, overflow spill, non-refundable surcharges, deferred receipts/logs & defer-context-only opcodes) | Active on Testnet (`v0.8.9`, Protocol V16) |
+| [FIP-114](./FIP-114.md) | Programmable Shielded Contracts & Forlica ZK Primitives (L1–L3, `FTL2ST02`/`FTL2PF02`, `256 KiB` L2 / `512 KiB` outer seal cap, `p3-security` `110.44`b proven / `115.01`b conj single-leaf; `100.44`b proven / `105.01`b conj `1,024`-leaf batch floor via in-circuit `batch_pow` + `ood_pow`) | Active on Testnet (`v0.8.10`) |
+| [FIP-115](./FIP-115.md) | General Shielded Contract Custody & Exclusive Reservation Buckets (Mode A & Mode B `v2`, mandatory `stealth_pk_hash`, `custody.emitSealedOutput` active in DAO, `FORT103F` precompile exception) | Active on Testnet (`v0.8.10`) |
+| [FIP-116](./FIP-116.md) | Fortitude Grants DAO, Ring-Fenced 20-Year Vesting Treasury (`30M FORT`: `15M/6M/7M/2M`), `FORT101V` Auto-Claim, Confidential `custody.emitSealedOutput` Grant Claims (`PRIVACY-001`), Pool 4 `FORT103F`/`FORT103R` Bridge & Governance (`v0.8.10` visible ballots vs `v1.0.0` commit-reveal target) | `v0.8.10` Reference Active / `v1.0.0` Target Features Documented |
+| [FIP-117](./FIP-117.md) | Native Deferred Execution (`defer(timestamp, gasLimit?) if (guard?) { ... }`, `solid:chain-ctx/deferred@0.1.0`, reserved 1s consensus slots, V16 inline `gasLimit` cap, overflow spill, non-refundable surcharges, deferred receipts/logs & defer-context-only opcodes) | Active on Testnet (`v0.8.10`, Protocol V16) |
+| [FIP-118](./FIP-118.md) | Cryptographic Agility, `ML-KEM-1024` (`forts3:`) & Post-Quantum Upgrade Policy (Single-KEM-Per-Epoch Anonymity-Set Rule, KEM-bound `EncryptedNote` `v3`/`v4` & `1,813`-byte `FIP-115` envelopes, `verifier_id` & hash migration, finality-certificate checkpoint sync) | Active on Testnet (`v0.8.10`, Protocol V16) / Mainnet `4134` Baseline |
 
 ## Private Shielded ZK Contract Standards (`FIP-114` Level 2 — Zero Wallet Addresses Exposed)
 

@@ -1,5 +1,5 @@
 {
-  "compiler": "forc 0.8.9",
+  "compiler": "forc 0.8.10",
   "contract": "FortitudeGrantsDAO",
   "interface_ids": [
     [
@@ -827,12 +827,20 @@
     {
       "kind": "function",
       "name": "claimGrantVested",
-      "signature": "claimGrantVested(u64)",
-      "selector": "0xe5484703",
+      "signature": "claimGrantVested(u64,uint128,bytes)",
+      "selector": "0xe1903aa4",
       "inputs": [
         {
           "name": "id",
           "type": "u64"
+        },
+        {
+          "name": "amount",
+          "type": "uint128"
+        },
+        {
+          "name": "sealedEnvelope",
+          "type": "bytes"
         }
       ],
       "outputs": [

@@ -19,8 +19,12 @@ pub const MAX_BUCKETS_PER_CONTRACT: u32 = 4_096;
 pub const MIN_BUCKET_AMOUNT: u128 = 1_000_000_000_000;
 /// Maximum authenticated ciphertext payload inside a caller-sealed `SealedNoteEnvelope`.
 pub const MAX_SEALED_AEAD_BYTES: usize = 512;
-/// Exact FIPS 203 ML-KEM-768 ciphertext byte length.
+/// Exact FIPS 203 ML-KEM-768 ciphertext byte length (legacy V8–V15).
 pub const ML_KEM_768_CT_BYTES: usize = 1_088;
+/// Exact FIPS 203 ML-KEM-1024 ciphertext byte length (active Protocol V16+ / FIP-118).
+pub const ML_KEM_1024_CT_BYTES: usize = 1_568;
+/// Canonical FIP-115 / FIP-118 KEM-tagged ciphertext slice (`kem_alg(1 = 0x02) || kem_ct(1568) = 1569` bytes).
+pub const SEALED_KEM_HEADER_CT_BYTES: usize = 1 + ML_KEM_1024_CT_BYTES;
 
 /// Deterministic fuel weights for `solid:chain-ctx/custody@0.1.0` host operations (`FIP-115` §3.2).
 pub const FUEL_CUSTODY_READ: u64 = 2_000;
@@ -37,7 +41,7 @@ pub const FUEL_CUSTODY_NOTE_READ: u64 = 2_000;
 pub const FUEL_CUSTODY_NOTE_ACCEPT: u64 = 5_000;
 pub const FUEL_CUSTODY_TRANSFORM_BASE: u64 = 75_000;
 pub const FUEL_CUSTODY_TRANSFORM_PER_KIB: u64 = 500;
-pub const MAX_CUSTODY_PROOF_BYTES: usize = 131_072;
+pub const MAX_CUSTODY_PROOF_BYTES: usize = 262_144;
 
 /// Canonical `FIP-2930` access-list key for a Mode B `CustodyNote` (`v0.8.0`, Protocol V13).
 pub fn custody_note_state_key(contract: &Address, note_cm: &[u8; 32]) -> [u8; 32] {

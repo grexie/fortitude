@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 
-/// Maximum serialized body size for a single shielded tx (`~58 KiB` typical; `256 KiB` hard cap).
-pub const MAX_PROVER_TX_BODY_BYTES: usize = 256 * 1024;
+/// Maximum serialized JSON body size for a single shielded tx (`~380 KiB` JSON for v0.8.10 >100b FRI + ML-KEM-1024; `1 MiB` hard cap).
+pub const MAX_PROVER_TX_BODY_BYTES: usize = 1024 * 1024;
 /// Default maximum concurrent TCP connections to the prover HTTP daemon.
 pub const DEFAULT_PROVER_MAX_CONNECTIONS: usize = 128;
 /// Default maximum concurrent recursive folding jobs (prevents CPU/RAM OOM).

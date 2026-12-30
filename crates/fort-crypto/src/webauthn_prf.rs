@@ -18,10 +18,10 @@ pub const WEBAUTHN_PRF_SALT_V1: &[u8] = b"fortitude:webauthn:prf:v1";
 pub const WEBAUTHN_PRF_SALT_V2_DOMAIN: &[u8] = b"fortitude:webauthn:prf:salt:v2:";
 
 const DERIV_IDENTITY_DOMAIN: &[u8] = b"fort:wallet:mldsa65:v1:";
-const DERIV_VIEWING_DOMAIN: &[u8] = b"fort:wallet:mlkem768:v1:";
+const DERIV_VIEWING_DOMAIN: &[u8] = b"fort:wallet:mlkem1024:v1:";
 const DERIV_SPEND_DOMAIN: &[u8] = b"fort:wallet:spend:v1:";
 const DERIV_IDENTITY_DOMAIN_V2: &[u8] = b"fort:wallet:mldsa65:v2:";
-const DERIV_VIEWING_DOMAIN_V2: &[u8] = b"fort:wallet:mlkem768:v2:";
+const DERIV_VIEWING_DOMAIN_V2: &[u8] = b"fort:wallet:mlkem1024:v2:";
 const DERIV_SPEND_DOMAIN_V2: &[u8] = b"fort:wallet:spend:v2:";
 
 /// Computes a per-RP, per-chain, per-user 32-byte WebAuthn PRF evaluation salt (`PQ-010`)
@@ -168,9 +168,9 @@ mod tests {
             hex::encode(w1.identity_key.address().0),
             "bcc1940712d2179ca86bdc1831bf37ad862df93b39eda4fdf3fb68b25943c265"
         );
-        // Derived shielded payment address must be valid canonical KoalaBear forts2:
-        let f2 = w0.payment_address().to_forts2().unwrap();
-        assert!(f2.starts_with("forts2:") && f2.len() == 1634);
+        // Derived shielded payment address must be valid canonical FIP-118 ML-KEM-1024 forts3:
+        let f3 = w0.payment_address().to_forts3().unwrap();
+        assert!(f3.starts_with("forts3:") && f3.len() == 2147);
         assert_ne!(w0.spend_key, w1.spend_key);
         assert_ne!(
             w0.viewing_key.encapsulation_key,

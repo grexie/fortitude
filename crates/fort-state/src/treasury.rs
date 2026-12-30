@@ -195,7 +195,7 @@ impl MainnetTreasury {
             Self::GrexieTreasury => (
                 pins.grexie_treasury,
                 10_000_000,
-                "fa6ac04af6b0615190926da2f476bcbbca01f23ff48c102518f0e58c3f1cd16b",
+                "535ab3f37381e9e7b6e9a9ebf19af5610c66eaae35eea4cc10617d578db6a99a",
             ),
             Self::EcosystemGrants => (
                 pins.ecosystem_grants,
@@ -219,14 +219,27 @@ impl MainnetTreasury {
                 && hex::encode(sha3_256(pin.address.as_bytes())) == digest,
             "wrong FIP-101 recipient"
         );
-        let address = ShieldedPaymentAddress::from_forts2(&pin.address)?;
-        address.validate_koala_spend_pk()?;
-        ensure!(
-            address.to_forts2()? == pin.address
-                && address.display_id.to_bech32m() == pin.display_id
-                && hex::encode(address.spend_pk) == pin.spend_pk,
-            "inconsistent FIP-101 public keys"
-        );
+        let address = if self == Self::GrexieTreasury {
+            let a = ShieldedPaymentAddress::from_forts3(&pin.address)?;
+            a.validate_active_v16_keys()?;
+            ensure!(
+                a.to_forts3()? == pin.address
+                    && a.display_id.to_bech32m() == pin.display_id
+                    && hex::encode(a.spend_pk) == pin.spend_pk,
+                "inconsistent FIP-101 forts3 public keys"
+            );
+            a
+        } else {
+            let a = ShieldedPaymentAddress::from_forts2(&pin.address)?;
+            a.validate_koala_spend_pk()?;
+            ensure!(
+                a.to_forts2()? == pin.address
+                    && a.display_id.to_bech32m() == pin.display_id
+                    && hex::encode(a.spend_pk) == pin.spend_pk,
+                "inconsistent FIP-101 public keys"
+            );
+            a
+        };
         Ok(address)
     }
 }
@@ -279,13 +292,12 @@ fn validate_fip101_dao_v2_structure(m: &Fip101DaoV2Manifest) -> Result<()> {
     );
     let lg = &m.legacy_pre_dao_v07_recipients.grexie_treasury;
     ensure!(
-        !lg.retired_for_mainnet_genesis
+        lg.retired_for_mainnet_genesis
             && lg.historical_allocation_fort == g.allocation_fort
-            && lg.address == g.address
-            && lg.display_id == g.display_id
-            && lg.address_sha3_256 == g.address_sha3_256
-            && lg.spend_pk == g.spend_pk,
-        "FIP-101 pools.grexie_treasury must match legacy_pre_dao_v07_recipients.grexie_treasury"
+            && lg.address.starts_with("forts2:")
+            && lg.address_sha3_256
+                == "fa6ac04af6b0615190926da2f476bcbbca01f23ff48c102518f0e58c3f1cd16b",
+        "legacy pre-FIP-118 grexie_treasury entry must carry retired_for_mainnet_genesis = true and historical forts2 pin"
     );
     ensure!(
         m.legacy_pre_dao_v07_recipients
@@ -339,8 +351,8 @@ mod tests {
         bad_v2.pools.sponsored_transactions.allocation_fort -= 1;
         assert!(role.resolve_v2(&bad_v2).is_err());
         let mut bad_v2_mismatch = v2_manifest();
-        bad_v2_mismatch.legacy_pre_dao_v07_recipients.grexie_treasury.display_id =
-            bad_v2_mismatch.legacy_pre_dao_v07_recipients.security_research.display_id.clone();
+        bad_v2_mismatch.legacy_pre_dao_v07_recipients.grexie_treasury.address_sha3_256 =
+            bad_v2_mismatch.legacy_pre_dao_v07_recipients.security_research.address_sha3_256.clone();
         assert!(role.resolve_v2(&bad_v2_mismatch).is_err());
     }
 
@@ -487,11 +499,11 @@ mod tests {
             .expect("maranaia default authority tag");
         assert_eq!(
             hex::encode(mainnet_auth),
-            "3262b727f46de60095b6a8408ac30d41134fe869aec877612d24e42357747854"
+            "46ce390a28846455b902784411ac03421d4f4844d28bd131540b963b99056d41"
         );
         assert_eq!(
             hex::encode(maranaia_auth),
-            "ac544e65ad76ed6d448cb6112521c543225e42681e61152924964a27f738d847"
+            "39a81709cb75a268b8fd282e9135b814657c1a797672483130e9ef31e8595e7a"
         );
         assert_ne!(mainnet_auth, maranaia_auth);
         assert!(default_grants_dao_authority_tag_for_chain(4080).is_none());
@@ -510,23 +522,23 @@ pub const MAINNET_CHAIN_ID: u64 = 4134;
 pub const MARANAIA_CHAIN_ID: u64 = 4314;
 
 /// Default initial `FortitudeGrantsDAO` `grantAuthority` `tag32` for Mainnet (`Chain 4134`):
-/// Grexie Development (`fort-fip101-grexie-treasury`) scoped to `dao_treasury_address_for_chain(4134)`
+/// Grexie Development (`fort-fip101-grexie-treasury-mlkem1024`) scoped to `dao_treasury_address_for_chain(4134)`
 /// (`fort1sngsy2vfvywy290mjtsdcps6nmatn96hjk8rasw3lj8gfw75vngsxdwlcg`).
 pub const DEFAULT_MAINNET_GRANTS_DAO_AUTHORITY_TAG: [u8; 32] = [
-    0x32, 0x62, 0xb7, 0x27, 0xf4, 0x6d, 0xe6, 0x00,
-    0x95, 0xb6, 0xa8, 0x40, 0x8a, 0xc3, 0x0d, 0x41,
-    0x13, 0x4f, 0xe8, 0x69, 0xae, 0xc8, 0x77, 0x61,
-    0x2d, 0x24, 0xe4, 0x23, 0x57, 0x74, 0x78, 0x54,
+    0x46, 0xce, 0x39, 0x0a, 0x28, 0x84, 0x64, 0x55,
+    0xb9, 0x02, 0x78, 0x44, 0x11, 0xac, 0x03, 0x42,
+    0x1d, 0x4f, 0x48, 0x44, 0xd2, 0x8b, 0xd1, 0x31,
+    0x54, 0x0b, 0x96, 0x3b, 0x99, 0x05, 0x6d, 0x41,
 ];
 
 /// Default initial `FortitudeGrantsDAO` `grantAuthority` `tag32` for Maranaia Testnet (`Chain 4314`):
-/// Grexie Development (`fort-fip101-grexie-treasury`) scoped to `dao_treasury_address_for_chain(4314)`
+/// Grexie Development (`fort-fip101-grexie-treasury-mlkem1024`) scoped to `dao_treasury_address_for_chain(4314)`
 /// (`fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h`).
 pub const DEFAULT_MARANAIA_GRANTS_DAO_AUTHORITY_TAG: [u8; 32] = [
-    0xac, 0x54, 0x4e, 0x65, 0xad, 0x76, 0xed, 0x6d,
-    0x44, 0x8c, 0xb6, 0x11, 0x25, 0x21, 0xc5, 0x43,
-    0x22, 0x5e, 0x42, 0x68, 0x1e, 0x61, 0x15, 0x29,
-    0x24, 0x96, 0x4a, 0x27, 0xf7, 0x38, 0xd8, 0x47,
+    0x39, 0xa8, 0x17, 0x09, 0xcb, 0x75, 0xa2, 0x68,
+    0xb8, 0xfd, 0x28, 0x2e, 0x91, 0x35, 0xb8, 0x14,
+    0x65, 0x7c, 0x1a, 0x79, 0x76, 0x72, 0x48, 0x31,
+    0x30, 0xe9, 0xef, 0x31, 0xe8, 0x59, 0x5e, 0x7a,
 ];
 
 /// Returns the default Grexie Development bootstrap `grantAuthority` `tag32` for monetary-policy chains.
@@ -646,8 +658,8 @@ pub fn vesting_genesis_dao_v2(
         "wrong genesis vesting component"
     );
     grexie_recipient
-        .validate_koala_spend_pk()
-        .context("grexie_treasury recipient must have canonical KoalaBear spend_pk")?;
+        .validate_active_v16_keys()
+        .context("grexie_treasury recipient must be canonical FIP-118 ML-KEM-1024 forts3: address")?;
     ensure!(dao_contract != fort_crypto::Address::ZERO, "zero DAO treasury contract address");
 
     let mut batch = crate::StateWriteBatch::default();
@@ -659,8 +671,9 @@ pub fn vesting_genesis_dao_v2(
             let mut c = vec![0u8];
             c.extend_from_slice(&genesis_ms.to_le_bytes());
             c.extend_from_slice(&grexie_recipient.spend_pk);
+            c.push(grexie_recipient.kem_alg.to_byte());
             c.extend_from_slice(&grexie_recipient.viewing_ek);
-            ensure!(c.len() == 1225, "invalid grexie treasury config length");
+            ensure!(c.len() == 1610, "invalid grexie treasury config length");
 
             // Automatically release Role 0's 10% (1,000,000 FORT) genesis tranche directly into
             // the genesis shielded note tree for `grexie_recipient` so Mainnet (4134) has zero
@@ -930,24 +943,39 @@ fn verify_legacy_koala_manifest_struct(
             pin.allocation_fort
         );
         ensure!(
-            pin.address.starts_with("forts2:"),
-            "FIP-101 role {role_name} must use checksummed KoalaBear forts2: address"
+            pin.address.starts_with("forts3:") || pin.address.starts_with("forts2:"),
+            "FIP-101 role {role_name} must use checksummed KoalaBear forts3: (or legacy forts2:) address"
         );
         let computed_digest = hex::encode(sha3_256(pin.address.as_bytes()));
         ensure!(
             pin.address_sha3_256 == computed_digest,
             "FIP-101 role {role_name} address_sha3_256 mismatch"
         );
-        let addr = ShieldedPaymentAddress::from_forts2(&pin.address)
-            .with_context(|| format!("invalid forts2: address for role {role_name}"))?;
-        addr.validate_koala_spend_pk()
-            .with_context(|| format!("non-canonical KoalaBear spend_pk for role {role_name}"))?;
-        ensure!(
-            addr.to_forts2()? == pin.address
-                && addr.display_id.to_bech32m() == pin.display_id
-                && hex::encode(addr.spend_pk) == pin.spend_pk,
-            "FIP-101 role {role_name} public key / display_id mismatch"
-        );
+        let addr = if pin.address.starts_with("forts3:") {
+            let a = ShieldedPaymentAddress::from_forts3(&pin.address)
+                .with_context(|| format!("invalid forts3: address for role {role_name}"))?;
+            a.validate_active_v16_keys()
+                .with_context(|| format!("non-canonical FIP-118 forts3 key for role {role_name}"))?;
+            ensure!(
+                a.to_forts3()? == pin.address
+                    && a.display_id.to_bech32m() == pin.display_id
+                    && hex::encode(a.spend_pk) == pin.spend_pk,
+                "FIP-101 role {role_name} public key / display_id mismatch"
+            );
+            a
+        } else {
+            let a = ShieldedPaymentAddress::from_forts2(&pin.address)
+                .with_context(|| format!("invalid forts2: address for role {role_name}"))?;
+            a.validate_koala_spend_pk()
+                .with_context(|| format!("non-canonical KoalaBear spend_pk for role {role_name}"))?;
+            ensure!(
+                a.to_forts2()? == pin.address
+                    && a.display_id.to_bech32m() == pin.display_id
+                    && hex::encode(a.spend_pk) == pin.spend_pk,
+                "FIP-101 role {role_name} public key / display_id mismatch"
+            );
+            a
+        };
         ensure!(
             seen_spk.insert(addr.spend_pk),
             "FIP-101 duplicate spend_pk across treasury roles ({role_name})"

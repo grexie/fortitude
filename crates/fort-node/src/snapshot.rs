@@ -509,6 +509,7 @@ pub fn encode_fortss02_snapshot(mut snapshot: FullStateSnapshot) -> Result<Vec<u
     for rec in notes {
         out.extend_from_slice(&rec.leaf_index.to_le_bytes());
         out.extend_from_slice(&rec.commitment);
+        out.push(rec.encrypted_note.kem_alg);
         out.extend_from_slice(&rec.encrypted_note.ephemeral_tag);
         out.extend_from_slice(&rec.encrypted_note.mac);
         push_u32_bytes(&mut out, &rec.encrypted_note.kem_ciphertext)?;
@@ -550,6 +551,7 @@ pub fn encode_fortss02_snapshot(mut snapshot: FullStateSnapshot) -> Result<Vec<u
             for rec in ep.notes {
                 out.extend_from_slice(&rec.leaf_index.to_le_bytes());
                 out.extend_from_slice(&rec.commitment);
+                out.push(rec.encrypted_note.kem_alg);
                 out.extend_from_slice(&rec.encrypted_note.ephemeral_tag);
                 out.extend_from_slice(&rec.encrypted_note.mac);
                 push_u32_bytes(&mut out, &rec.encrypted_note.kem_ciphertext)?;
@@ -583,6 +585,7 @@ pub fn decode_fortss02_snapshot(raw: &[u8]) -> Result<FullStateSnapshot> {
     for _ in 0..notes_len {
         let leaf_index = read_u64_le(raw, &mut off)?;
         let commitment = read_fixed::<32>(raw, &mut off)?;
+        let kem_alg = read_fixed::<1>(raw, &mut off)?[0];
         let ephemeral_tag = read_fixed::<4>(raw, &mut off)?;
         let mac = read_fixed::<32>(raw, &mut off)?;
         let kem_ciphertext = read_u32_bytes(raw, &mut off)?;
@@ -591,6 +594,7 @@ pub fn decode_fortss02_snapshot(raw: &[u8]) -> Result<FullStateSnapshot> {
             leaf_index,
             commitment,
             encrypted_note: fort_crypto::EncryptedNote {
+                kem_alg,
                 kem_ciphertext,
                 ephemeral_tag,
                 ciphertext,
@@ -650,6 +654,7 @@ pub fn decode_fortss02_snapshot(raw: &[u8]) -> Result<FullStateSnapshot> {
             for _ in 0..ep_notes_len {
                 let leaf_index = read_u64_le(raw, &mut off)?;
                 let commitment = read_fixed::<32>(raw, &mut off)?;
+                let kem_alg = read_fixed::<1>(raw, &mut off)?[0];
                 let ephemeral_tag = read_fixed::<4>(raw, &mut off)?;
                 let mac = read_fixed::<32>(raw, &mut off)?;
                 let kem_ciphertext = read_u32_bytes(raw, &mut off)?;
@@ -658,6 +663,7 @@ pub fn decode_fortss02_snapshot(raw: &[u8]) -> Result<FullStateSnapshot> {
                     leaf_index,
                     commitment,
                     encrypted_note: fort_crypto::EncryptedNote {
+                        kem_alg,
                         kem_ciphertext,
                         ephemeral_tag,
                         ciphertext,
@@ -2057,7 +2063,8 @@ mod tests {
                 leaf_index: i,
                 commitment: [((i & 0xff) as u8); 32],
                 encrypted_note: fort_crypto::EncryptedNote {
-                    kem_ciphertext: vec![0x5Au8; 1088],
+                    kem_alg: fort_crypto::KEM_ALG_ML_KEM_1024,
+                    kem_ciphertext: vec![0x5Au8; 1568],
                     ephemeral_tag: [1, 2, 3, 4],
                     ciphertext: vec![0xA5u8; 144],
                     mac: [0x99u8; 32],

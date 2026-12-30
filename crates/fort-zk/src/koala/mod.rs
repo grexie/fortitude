@@ -88,7 +88,8 @@ pub use prover::{
     decode_koala_leaf_proof, encode_koala_leaf_proof, koala_leaf_preprocessed_vk,
     koala_leaf_verifier_id, make_leaf_config, make_standalone_stark_config,
     prove_koala_shielded_leaf, verify_koala_shielded_leaf, ChaCha12Rng, LeafCfg, LeafProof,
-    KOALA_LEAF_MAGIC, LEAF_COMMIT_POW_BITS, LEAF_LOG_BLOWUP, LEAF_NUM_QUERIES, LEAF_POW_BITS,
+    KOALA_LEAF_MAGIC, LEAF_BATCH_POW_BITS, LEAF_COMMIT_POW_BITS, LEAF_LOG_BLOWUP, LEAF_NUM_QUERIES,
+    LEAF_OOD_POW_BITS, LEAF_POW_BITS,
     MAX_KOALA_LEAF_BYTES, STANDALONE_BATCH_POW_BITS, STANDALONE_OOD_POW_BITS,
 };
 

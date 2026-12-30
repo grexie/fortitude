@@ -1584,8 +1584,9 @@ async fn fip116_grants_dao_auto_claims_vesting_transparently_without_manual_rele
     reg_pl.extend_from_slice(&pay_addr.spend_pk);
     reg_pl.extend_from_slice(&(pay_addr.viewing_ek.len() as u16).to_le_bytes());
     reg_pl.extend_from_slice(&pay_addr.viewing_ek);
-    let mut cksum_pre = Vec::with_capacity(15 + 32 + pay_addr.viewing_ek.len());
-    cksum_pre.extend_from_slice(b"fort:forts2:v1:");
+    let mut cksum_pre = Vec::with_capacity(15 + 1 + 32 + pay_addr.viewing_ek.len());
+    cksum_pre.extend_from_slice(b"fort:forts3:v1:");
+    cksum_pre.push(pay_addr.kem_alg as u8);
     cksum_pre.extend_from_slice(&pay_addr.spend_pk);
     cksum_pre.extend_from_slice(&pay_addr.viewing_ek);
     let cksum = sha3_256(&cksum_pre);
@@ -1803,4 +1804,70 @@ async fn fip101_mainnet_block0_auto_releases_grexie_treasury_initial_tranche_wit
     assert_eq!(opened.value, ROLE0_INITIAL_RELEASE_FORT);
     assert_eq!(opened.asset_id, NATIVE_FORT_ASSET_ID);
     assert!(opened.memo.starts_with(b"fip101:genesis:grexie_treasury"));
+}
+
+#[tokio::test]
+async fn v0810_maranaia_genesis_doc_and_verifier_ids() {
+    let val_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let mut cfg = NodeConfig::devnet_default().unwrap();
+    cfg.chain_id = MARANAIA_CHAIN_ID;
+    cfg.validator_key = val_kp.clone();
+    cfg.trusted_validators = vec![val_kp.address()];
+    cfg.protocol_schedule = ProtocolSchedule::v16_089_genesis();
+
+    let provider = Arc::new(MemoryStateProvider::new());
+    let vm = FortVm::with_v16_defaults().unwrap();
+    let node = FortNode::new(cfg, provider, vm);
+
+    let authority_tag =
+        fort_state::treasury::default_grants_dao_authority_tag_for_chain(MARANAIA_CHAIN_ID)
+            .unwrap();
+    let (_dao_addr, _v_addrs, roots) = node
+        .install_monetary_policy_genesis(
+            DEFAULT_MARANAIA_VESTING_GENESIS_MS,
+            VESTING_WASM,
+            GRANTS_DAO_WASM,
+            authority_tag,
+        )
+        .await
+        .unwrap();
+
+    let genesis_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/genesis/maranaia-v0.8.10.json");
+    let raw = std::fs::read_to_string(&genesis_path).unwrap();
+    let doc: fort_node::types::GenesisDocument = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        doc.allocations_root, roots.state_root,
+        "deploy/genesis/maranaia-v0.8.10.json allocations_root must match deterministic genesis state_root"
+    );
+    assert_eq!(
+        hex::encode(doc.canonical_hash()),
+        "d3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad"
+    );
+    assert_eq!(
+        hex::encode(fort_crypto::koala_leaf_verifier_id()),
+        "4e1c8d81a1e2bca57c292b146f56ec4e57e3454b49bf7832f3e13890057aa728"
+    );
+    assert_eq!(
+        hex::encode(
+            fort_crypto::embedded_koala_verifier_id(4314, fort_crypto::BatchTreeShape::Batch1024)
+                .unwrap()
+        ),
+        "69855021a0f58cffeaa7842c7f27d7a98c2ec6346621a6cae65b4407b35d895e"
+    );
+    assert_eq!(
+        hex::encode(
+            fort_crypto::embedded_koala_verifier_id(4314, fort_crypto::BatchTreeShape::Compact2)
+                .unwrap()
+        ),
+        "c8d55e971a2d8261d1be673ffabdb5719284a767cb93c375b6c1e13cc982c3af"
+    );
+    assert_eq!(
+        hex::encode(fort_crypto::koala_storage_seal_verifier_id()),
+        "b0573a2d35ca24178e6884787dddc943a8344b471452204dbb1ab43aa4262321"
+    );
+    assert_eq!(
+        hex::encode(fort_crypto::koala_sdr_seal_verifier_id()),
+        "2f6bff20ec8b277aab9b24f061a1f0d538c2410d9b67a773ccf7e0f1580b5af4"
+    );
 }

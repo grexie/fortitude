@@ -2442,8 +2442,8 @@ mod tests {
 
     #[test]
     fn vm_c01_h03_semaphore_reserves_delegate_depth_and_stark_cap_matches_outer_seal() {
-        assert_eq!(MAX_STARK_PROOF_BYTES, 256 * 1024 + 256);
-        assert!(MAX_STARK_PROOF_BYTES >= 165_501);
+        assert_eq!(MAX_STARK_PROOF_BYTES, 512 * 1024 + 256);
+        assert!(MAX_STARK_PROOF_BYTES >= 278_520);
         let vm = FortVm::with_v8_defaults().unwrap();
         assert_eq!(vm.state_fuel().emit_note_cost, 40_000);
         // Top-level semaphore permits are capped so every concurrent top-level call

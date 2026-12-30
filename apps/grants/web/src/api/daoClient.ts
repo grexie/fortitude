@@ -20,9 +20,10 @@ import {
   encodeU64Le,
   encodeU8,
   encodeU128Le,
+  SEALED_ENVELOPE_BYTES,
   fip4Selector,
   hexToBytes,
-  parseAndValidateForts2,
+  parseAndValidateForts3,
   sha3Hex,
 } from "../codec/fip4";
 import {
@@ -308,9 +309,9 @@ export function encodeRegisterParticipantCalldata(args: {
   handle: string;
   profileUri: string;
   fort1DisplayAddress?: string;
-  forts2Address: string;
+  forts3Address: string;
 }): string {
-  const parsed = parseAndValidateForts2(args.forts2Address);
+  const parsed = parseAndValidateForts3(args.forts3Address);
   const zeroDisplay = new Uint8Array(32);
   const payload = concatBytes(
     fip4Selector("registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)"),
@@ -386,8 +387,8 @@ export function encodeBridgePool4ToL1Calldata(
   );
 }
 
-export function encodeUpdateReceivingAddressCalldata(forts2Address: string): string {
-  const parsed = parseAndValidateForts2(forts2Address);
+export function encodeUpdateReceivingAddressCalldata(forts3Address: string): string {
+  const parsed = parseAndValidateForts3(forts3Address);
   const payload = concatBytes(
     fip4Selector("updateReceivingAddress(bytes32,bytes,bytes4)"),
     parsed.spendPk,
@@ -453,11 +454,53 @@ export function encodeSimpleProposalActionCalldata(
     | "finalizeAndAward(u64)"
     | "authorityAwardGrant(u64)"
     | "approveMilestone(u64)"
-    | "challengeMilestone(u64)"
-    | "claimGrantVested(u64)",
+    | "challengeMilestone(u64)",
   proposalId: number
 ): string {
   return bytesToHex(concatBytes(fip4Selector(sig), encodeU64Le(proposalId)), true);
+}
+
+/**
+ * Encodes `claimGrantVested(u64,uint128,bytes)` (`PRIVACY-001` / `FIP-115` / `FIP-118`) with a
+ * 1,813-byte zero placeholder at byte offset 30 (`selector[4] || id[8] || amount[16] || u16_len(1813)[2]`)
+ * paired with a Honeypot `fip115_sealed` `payout_slots` descriptor so Honeypot seals a fresh
+ * OS-CSPRNG ML-KEM-1024 shielded output note directly to the connected wallet before signing.
+ */
+export function encodeClaimGrantVestedCalldata(
+  proposalId: number,
+  amountWei: bigint
+): {
+  dataHex: string;
+  payoutSlots: [
+    {
+      byte_offset: number;
+      encoding: "fip115_sealed";
+      amount_base_units: string;
+      memo: string;
+    },
+  ];
+} {
+  if (amountWei <= 0n || amountWei >= 1n << 128n) {
+    throw new Error("Claim amount must be a positive uint128 value");
+  }
+  const placeholderEnvelope = new Uint8Array(SEALED_ENVELOPE_BYTES);
+  const payload = concatBytes(
+    fip4Selector("claimGrantVested(u64,uint128,bytes)"),
+    encodeU64Le(proposalId),
+    encodeU128Le(amountWei),
+    encodeBytes(placeholderEnvelope)
+  );
+  return {
+    dataHex: bytesToHex(payload, true),
+    payoutSlots: [
+      {
+        byte_offset: 4 + 8 + 16 + 2,
+        encoding: "fip115_sealed",
+        amount_base_units: amountWei.toString(),
+        memo: `FIP-116 Grant #${proposalId}`,
+      },
+    ],
+  };
 }
 
 export function encodeSetReputationCalldata(args: {

@@ -491,7 +491,7 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
                     </strong>{" "}
                     is vested and ready for community grant applications (unclaimed vesting is
                     pulled automatically whenever a proposal is processed).
-                    Connect Honeypot, register your <code className="font-mono">forts2:</code>{" "}
+                    Connect Honeypot, register your <code className="font-mono">forts3:</code>{" "}
                     profile, and submit Proposal #1.
                   </p>
                   <div className="mt-4 flex flex-wrap justify-center gap-2">

@@ -27,8 +27,8 @@ use std::sync::Arc;
 
 /// Hard size cap on registered `FTDESC01` verifier descriptors (4 KiB, matching `fort-zk`).
 pub const MAX_DESCRIPTOR_BYTES: usize = 4 * 1024;
-/// Hard size cap on outer `KoalaBatchSeal.seal_bytes` (256 KiB, matching `fort-zk`).
-pub const MAX_OUTER_SEAL_BYTES: usize = 256 * 1024;
+/// Hard size cap on outer `KoalaBatchSeal.seal_bytes` (512 KiB, matching `fort-zk`).
+pub const MAX_OUTER_SEAL_BYTES: usize = 512 * 1024;
 /// Default day-one active `KoalaBatchSeal` cap for Protocol V14 (`4 × Batch1024 = 4,096` txs/block).
 pub const MAX_BATCH_SEALS_PER_BLOCK: usize = 4;
 /// Hard Protocol V14 consensus ceiling for elastic capacity tiers (`4 / 8 / 16 / 32 / 64`;
@@ -348,8 +348,8 @@ impl ProverNetworkEngine {
     ) -> Result<StateWriteBatch> {
         ensure!(prover_payout != [0u8; 32], "prover_payout must be non-zero");
         let parsed = ShieldedPaymentAddress::from_shielded_str(forts2_address)?;
-        parsed.validate_public_keys()?;
-        let canonical = parsed.to_forts2()?;
+        parsed.validate_active_v16_keys()?;
+        let canonical = parsed.to_forts3()?;
         let mut batch = StateWriteBatch::default();
         batch.storage.insert(
             (self.reg_addr, Self::key(b"payout_addr:", &prover_payout)),

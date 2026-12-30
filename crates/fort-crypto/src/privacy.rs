@@ -18,7 +18,8 @@
 use crate::address::Address;
 use crate::fuel::PqFuelSchedule;
 use crate::pq::{
-    random_bytes, sha3_256, shake256_xof, ExpandedKemDecapsulator, KemKeypair, PqKeypair, SigAlg,
+    random_bytes, sha3_256, shake256_xof, ExpandedKemDecapsulator, KemAlg, KemKeypair, PqKeypair,
+    SigAlg, ACTIVE_KEM_ALG, KEM_ALG_ML_KEM_1024, ML_KEM_1024_CT_LEN, ML_KEM_768_CT_LEN,
 };
 use anyhow::{anyhow, bail, ensure, Result};
 use fort_zk::koala::{
@@ -48,10 +49,18 @@ pub const NATIVE_FORT_ASSET_ID: [u8; 32] = [0u8; 32];
 /// and 2-in/2-out sends have identical on-chain shape and cannot be fingerprinted.
 pub const CANONICAL_MIN_OUTPUTS: usize = 2;
 pub const CANONICAL_SHIELDED_INPUTS: usize = 2;
-/// Canonical ML-KEM-768 ciphertext size in bytes (NIST FIPS 203).
-pub const ML_KEM_768_CIPHERTEXT_LEN: usize = 1088;
+/// Canonical ML-KEM-768 ciphertext size in bytes (NIST FIPS 203, legacy V8–V15).
+pub const ML_KEM_768_CIPHERTEXT_LEN: usize = ML_KEM_768_CT_LEN;
+/// Canonical ML-KEM-1024 ciphertext size in bytes (NIST FIPS 203, active Protocol V16+ / FIP-118).
+pub const ML_KEM_1024_CIPHERTEXT_LEN: usize = ML_KEM_1024_CT_LEN;
+/// Active Protocol V16+ KEM ciphertext size in bytes (`ML-KEM-1024`, `FIP-118` §3).
+pub const ACTIVE_KEM_CIPHERTEXT_LEN: usize = ML_KEM_1024_CIPHERTEXT_LEN;
 /// Fixed plaintext note payload size: value(16) + asset_id(32) + blinding(32) + memo(64) = 144 bytes.
 pub const FIXED_NOTE_PLAINTEXT_LEN: usize = 16 + 32 + 32 + 64;
+/// Canonical FIP-115 / FIP-118 caller-sealed output envelope size (`1,813` bytes):
+/// `stealth_pk_hash(32) || blinding(32) || kem_alg(1 = 0x02) || kem_ct(1568) || ephemeral_tag(4) || mac(32) || ct(144)`.
+pub const CUSTODY_SEALED_ENVELOPE_LEN: usize =
+    32 + 32 + 1 + ML_KEM_1024_CIPHERTEXT_LEN + 4 + 32 + FIXED_NOTE_PLAINTEXT_LEN;
 /// Shielded proof wire version for Fortitude v0.5.1 KoalaBear + Poseidon2 Plonky3 FRI ZK-STARK.
 pub const SHIELDED_STARK_PROOF_VERSION: u8 = 3;
 /// Shielded proof wire version for `FIP-103` Mode B0 zero-note authenticated `caller_tag`
@@ -59,6 +68,7 @@ pub const SHIELDED_STARK_PROOF_VERSION: u8 = 3;
 pub const SHIELDED_CALLER_TAG_PROOF_VERSION: u8 = 4;
 
 const ENC_NOTE_SINGLE_DOMAIN: &[u8] = b"fort:enc-note:v1:";
+const ENC_NOTE_SINGLE_DOMAIN_V2: &[u8] = b"fort:enc-note:v2:";
 const ENC_NOTES_HASH_DOMAIN: &[u8] = b"fort:enc-notes:v1:";
 const ETAG_DOMAIN: &[u8] = b"fort:etag:v1:";
 const ENC_KEY_DOMAIN: &[u8] = b"fort:enc:v1:";
@@ -66,12 +76,26 @@ const MAC_DOMAIN: &[u8] = b"fort:mac:v1:";
 const ENC_KEY_DOMAIN_V2: &[u8] = b"fort:enc:v2:";
 const MAC_DOMAIN_V2: &[u8] = b"fort:mac:v2:";
 const ETAG_DOMAIN_V2: &[u8] = b"fort:etag:v2:";
+const ENC_KEY_DOMAIN_V3: &[u8] = b"fort:enc:v3:";
+const MAC_DOMAIN_V3: &[u8] = b"fort:mac:v3:";
+const ETAG_DOMAIN_V3: &[u8] = b"fort:etag:v3:";
+const ENC_KEY_DOMAIN_V4: &[u8] = b"fort:enc:v4:";
+const MAC_DOMAIN_V4: &[u8] = b"fort:mac:v4:";
+const ETAG_DOMAIN_V4: &[u8] = b"fort:etag:v4:";
 const KDF_SUBKEY_DOMAIN_V2: &[u8] = b"fort:kdf:subkey:v2:";
 const WALLET_SPEND_KDF_LABEL: &[u8] = b"shielded-wallet:spend-key";
-const WALLET_VIEWING_KDF_LABEL: &[u8] = b"shielded-wallet:mlkem768-viewing";
+const WALLET_VIEWING_KDF_LABEL: &[u8] = b"shielded-wallet:mlkem1024-viewing";
 const WALLET_IDENTITY_KDF_LABEL: &[u8] = b"shielded-wallet:mldsa65-identity";
 const FRC135_ALIAS_KEY_DOMAIN: &[u8] = b"fort:frc135:alias-owner:v1:";
 const PROOF_CHALLENGE_DOMAIN: &[u8] = b"fort:zk:fs:v2:";
+
+fn default_payment_kem_alg() -> KemAlg {
+    ACTIVE_KEM_ALG
+}
+
+fn default_note_kem_alg_byte() -> u8 {
+    ACTIVE_KEM_ALG.to_byte()
+}
 
 /// Domain-separated SHAKE256 subkey derivation helper (`PQ-010`).
 ///
@@ -104,16 +128,19 @@ pub fn derive_subkey_seed(
 }
 
 /// Public payment coordinates for receiving shielded FORT without exposing an on-chain balance.
-/// Senders use `(spend_pk, viewing_ek)` to derive a fresh one-time stealth note cryptographically
-/// bound to the recipient's spending authority (`spend_key`).
+/// Senders use `(kem_alg, spend_pk, viewing_ek)` to derive a fresh one-time stealth note
+/// cryptographically bound to the recipient's spending authority (`spend_key`) and KEM ID (`FIP-118`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShieldedPaymentAddress {
-    /// Human-readable Bech32m identifier derived from `(spend_pk || viewing_ek)` (never placed on-chain!).
+    /// Explicit FIP-118 KEM algorithm ID (`KemAlg::MlKem1024` for `forts3:`; legacy `MlKem768` for `forts2:`/`forts1:`).
+    #[serde(default = "default_payment_kem_alg")]
+    pub kem_alg: KemAlg,
+    /// Human-readable Bech32m identifier derived from `canonical_public_payload()` (never placed on-chain!).
     pub display_id: Address,
     /// Public spending commitment `P2Sponge(DOM_SPEND_PK, spend_key)` bound into stealth notes.
     #[serde(with = "crate::hex_serde::bytes32")]
     pub spend_pk: [u8; 32],
-    /// ML-KEM-768 encapsulation key used by senders to seal private notes.
+    /// FIPS 203 ML-KEM encapsulation key (`1,568 B` ML-KEM-1024 for `forts3:`, `1,184 B` legacy).
     #[serde(with = "crate::hex_serde::bytes")]
     pub viewing_ek: Vec<u8>,
 }
@@ -171,19 +198,22 @@ impl ShieldedWallet {
         })
     }
 
-    /// Legacy v1 deterministic wallet derivation from a 32-byte master seed.
-    ///
-    /// Preserved strictly for Grexie Vault Go cross-vector parity and historical recovery.
-    /// New code and faucets SHOULD use [`Self::from_master_seed_v2`] or
-    /// [`Self::from_master_seed_domain_separated`] (`PQ-010`) for explicit per-subkey KDF labels.
+    /// Deterministic wallet derivation from a 32-byte master seed using the active Protocol V16 KEM
+    /// (`KemAlg::MlKem1024`, `FIP-118`).
     pub fn from_master_seed(master: &[u8; 32]) -> Result<Self> {
+        Self::from_master_seed_with_kem(master, ACTIVE_KEM_ALG)
+    }
+
+    /// Deterministic wallet derivation from a 32-byte master seed for an explicit [`KemAlg`]
+    /// (retained for historical legacy `forts2:` cross-vector verification alongside `forts3:`).
+    pub fn from_master_seed_with_kem(master: &[u8; 32], kem_alg: KemAlg) -> Result<Self> {
         // `[ZK-09]` Reject all-zero master seed to prevent accidental zero-entropy wallets.
         if master.iter().all(|&b| b == 0) {
             bail!("master seed cannot be all-zero");
         }
         let expanded = Zeroizing::new(shake256_xof(master, 32 + 64 + 32));
         let spend_key: [u8; 32] = expanded[0..32].try_into().unwrap();
-        let viewing_key = KemKeypair::from_seed(&expanded[32..96])?;
+        let viewing_key = KemKeypair::from_seed_with_alg(kem_alg, &expanded[32..96])?;
         let identity_key = PqKeypair::from_seed(SigAlg::MlDsa65, &expanded[96..128])?;
         Ok(Self {
             spend_key,
@@ -245,14 +275,16 @@ impl ShieldedWallet {
 
     pub fn payment_address(&self) -> ShieldedPaymentAddress {
         let spend_pk = self.spend_pk();
-        let mut combined = Vec::with_capacity(32 + self.viewing_key.encapsulation_key.len());
-        combined.extend_from_slice(&spend_pk);
-        combined.extend_from_slice(&self.viewing_key.encapsulation_key);
-        ShieldedPaymentAddress {
-            display_id: Address::from_pubkey(&combined),
+        let kem_alg = self.viewing_key.alg;
+        let mut tmp = ShieldedPaymentAddress {
+            kem_alg,
+            display_id: Address::ZERO,
             spend_pk,
             viewing_ek: self.viewing_key.encapsulation_key.clone(),
-        }
+        };
+        let public = tmp.canonical_public_payload();
+        tmp.display_id = Address::from_pubkey(&public);
+        tmp
     }
 
     /// Computes a STARK-provable anonymous 32-byte `caller_tag` for a contract invocation.
@@ -591,31 +623,138 @@ fn compute_note_mac_v2(
     sha3_256(&buf)
 }
 
-/// Fixed-size, post-quantum encrypted note envelope stored on-chain.
+fn derive_ephemeral_tag_v3(kem_alg: u8, shared_secret: &[u8; 32], kem_ct: &[u8]) -> [u8; 4] {
+    let mut buf = Zeroizing::new(Vec::with_capacity(ETAG_DOMAIN_V3.len() + 1 + 32 + kem_ct.len()));
+    buf.extend_from_slice(ETAG_DOMAIN_V3);
+    buf.push(kem_alg);
+    buf.extend_from_slice(shared_secret);
+    buf.extend_from_slice(kem_ct);
+    let h = sha3_256(&buf);
+    [h[0], h[1], h[2], h[3]]
+}
+
+fn derive_keystream_v3(
+    kem_alg: u8,
+    shared_secret: &[u8; 32],
+    kem_ct: &[u8],
+    len: usize,
+) -> Zeroizing<Vec<u8>> {
+    let mut buf = Zeroizing::new(Vec::with_capacity(ENC_KEY_DOMAIN_V3.len() + 1 + 32 + kem_ct.len()));
+    buf.extend_from_slice(ENC_KEY_DOMAIN_V3);
+    buf.push(kem_alg);
+    buf.extend_from_slice(shared_secret);
+    buf.extend_from_slice(kem_ct);
+    Zeroizing::new(shake256_xof(&buf, len))
+}
+
+fn compute_note_mac_v3(
+    kem_alg: u8,
+    shared_secret: &[u8; 32],
+    kem_ct: &[u8],
+    ciphertext: &[u8],
+) -> [u8; 32] {
+    let mut buf = Zeroizing::new(Vec::with_capacity(
+        MAC_DOMAIN_V3.len() + 1 + 32 + kem_ct.len() + ciphertext.len(),
+    ));
+    buf.extend_from_slice(MAC_DOMAIN_V3);
+    buf.push(kem_alg);
+    buf.extend_from_slice(shared_secret);
+    buf.extend_from_slice(kem_ct);
+    buf.extend_from_slice(ciphertext);
+    sha3_256(&buf)
+}
+
+fn derive_ephemeral_tag_v4(
+    kem_alg: u8,
+    shared_secret: &[u8; 32],
+    chain_id: u64,
+    note_commitment: &[u8; 32],
+    kem_ct: &[u8],
+) -> [u8; 4] {
+    let mut buf = Zeroizing::new(Vec::with_capacity(
+        ETAG_DOMAIN_V4.len() + 1 + 32 + 8 + 32 + kem_ct.len(),
+    ));
+    buf.extend_from_slice(ETAG_DOMAIN_V4);
+    buf.push(kem_alg);
+    buf.extend_from_slice(shared_secret);
+    buf.extend_from_slice(&chain_id.to_le_bytes());
+    buf.extend_from_slice(note_commitment);
+    buf.extend_from_slice(kem_ct);
+    let h = sha3_256(&buf);
+    [h[0], h[1], h[2], h[3]]
+}
+
+fn derive_keystream_v4(
+    kem_alg: u8,
+    shared_secret: &[u8; 32],
+    chain_id: u64,
+    note_commitment: &[u8; 32],
+    kem_ct: &[u8],
+    len: usize,
+) -> Zeroizing<Vec<u8>> {
+    let mut buf = Zeroizing::new(Vec::with_capacity(
+        ENC_KEY_DOMAIN_V4.len() + 1 + 32 + 8 + 32 + kem_ct.len(),
+    ));
+    buf.extend_from_slice(ENC_KEY_DOMAIN_V4);
+    buf.push(kem_alg);
+    buf.extend_from_slice(shared_secret);
+    buf.extend_from_slice(&chain_id.to_le_bytes());
+    buf.extend_from_slice(note_commitment);
+    buf.extend_from_slice(kem_ct);
+    Zeroizing::new(shake256_xof(&buf, len))
+}
+
+fn compute_note_mac_v4(
+    kem_alg: u8,
+    shared_secret: &[u8; 32],
+    chain_id: u64,
+    note_commitment: &[u8; 32],
+    kem_ct: &[u8],
+    ciphertext: &[u8],
+) -> [u8; 32] {
+    let mut buf = Zeroizing::new(Vec::with_capacity(
+        MAC_DOMAIN_V4.len() + 1 + 32 + 8 + 32 + kem_ct.len() + ciphertext.len(),
+    ));
+    buf.extend_from_slice(MAC_DOMAIN_V4);
+    buf.push(kem_alg);
+    buf.extend_from_slice(shared_secret);
+    buf.extend_from_slice(&chain_id.to_le_bytes());
+    buf.extend_from_slice(note_commitment);
+    buf.extend_from_slice(kem_ct);
+    buf.extend_from_slice(ciphertext);
+    sha3_256(&buf)
+}
+
+/// Fixed-size, post-quantum encrypted note envelope stored on-chain (`FIP-118` §5).
 ///
 /// Contains ZERO recipient address, ZERO static view tag, and ZERO plaintext amount.
-/// Every `EncryptedNote` has identical byte length (`1088` + `4` + `144` + `32`), so
-/// transactions to different recipients or with different memos cannot be correlated.
+/// Carries an explicit `kem_alg` header byte (`0x02` = ML-KEM-1024 on Protocol V16+) bound into
+/// `canonical_hash()`, keystream KDF, ephemeral tag, and authentication MAC. Every active-epoch
+/// `EncryptedNote` has identical byte length (`1 + 1568 + 4 + 144 + 32`), preserving a single
+/// undivided anonymity set per epoch (`FIP-118` §3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedNote {
-    /// Fresh ML-KEM-768 ciphertext (1,088 bytes).
+    /// Explicit FIP-118 KEM algorithm header ID (`0x02` = ML-KEM-1024 on V16+; `0x01` = legacy ML-KEM-768).
+    #[serde(default = "default_note_kem_alg_byte")]
+    pub kem_alg: u8,
+    /// Fresh FIPS 203 ML-KEM ciphertext (`1,568` bytes for ML-KEM-1024; `1,088` bytes legacy).
     #[serde(with = "crate::hex_serde::bytes")]
     pub kem_ciphertext: Vec<u8>,
-    /// Per-transaction uniformly random 4-byte tag derived from the fresh shared secret.
+    /// Per-transaction uniformly random 4-byte tag derived from `(kem_alg, shared_secret, kem_ct[, chain_id, cm])`.
     #[serde(with = "crate::hex_serde::bytes4")]
     pub ephemeral_tag: [u8; 4],
     /// Fixed 144-byte SHAKE256-CTR ciphertext of `(value_le || asset_id || blinding || memo_64)`.
     #[serde(with = "crate::hex_serde::bytes")]
     pub ciphertext: Vec<u8>,
-    /// 32-byte SHA3-256 authentication tag over `(shared_secret || kem_ciphertext || ciphertext)`.
+    /// 32-byte SHA3-256 authentication tag binding `kem_alg`, `shared_secret`, `kem_ciphertext`, and `ciphertext`.
     #[serde(with = "crate::hex_serde::bytes32")]
     pub mac: [u8; 32],
 }
 
 impl EncryptedNote {
-    /// Seals a new shielded note for `recipient` using a fresh ML-KEM-768 encapsulation
-    /// cryptographically bound to `recipient.spend_pk` (strictly requires canonical KoalaBear `spend_pk`
-    /// and `memo.len() <= 64`, `ZK-H01`).
+    /// Seals a new shielded note for `recipient` using a fresh FIPS 203 ML-KEM encapsulation
+    /// under `recipient.kem_alg` (`ML-KEM-1024` for `forts3:` on Protocol V16+), binding `kem_alg`
+    /// and `kem_ciphertext` into keystream, ephemeral tag, and MAC (`FIP-118`, `ZK-H01`).
     pub fn seal(
         recipient: &ShieldedPaymentAddress,
         value: u128,
@@ -630,7 +769,8 @@ impl EncryptedNote {
                 memo.len()
             );
         }
-        let (kem_ciphertext, shared_secret) = KemKeypair::encapsulate(&recipient.viewing_ek)?;
+        let (kem_ciphertext, shared_secret) =
+            KemKeypair::encapsulate_with_alg(recipient.kem_alg, &recipient.viewing_ek)?;
         let shared_secret = Zeroizing::new(shared_secret);
         let blinding = Zeroizing::new(random_bytes::<32>()?);
         Self::seal_with_shared_secret(
@@ -644,13 +784,35 @@ impl EncryptedNote {
         )
     }
 
-    /// Validates exact canonical `EncryptedNote` wire sizes (`1,088 B` ML-KEM-768 ciphertext +
-    /// `144 B` encrypted note payload) (`ZK-001`, `MONETARY-014`).
+    /// Validates exact canonical `EncryptedNote` wire sizes for the active Protocol V16 epoch
+    /// (`kem_alg == 0x02` `ML-KEM-1024`, `1,568 B` CT, `144 B` payload) per the `FIP-118` §3
+    /// Single-KEM-Per-Epoch Anonymity-Set Rule (`ZK-001`, `MONETARY-014`).
     pub fn validate_canonical_wire_sizes(&self) -> Result<()> {
+        self.validate_canonical_wire_sizes_for_alg(ACTIVE_KEM_ALG)
+    }
+
+    /// Validates exact canonical `EncryptedNote` wire sizes for the sole active KEM permitted at
+    /// `protocol_version` (`FIP-118` §3: `ML-KEM-1024` for `V16+`, legacy `ML-KEM-768` for `< V16`).
+    pub fn validate_canonical_wire_sizes_for_protocol(&self, protocol_version: u32) -> Result<()> {
+        self.validate_canonical_wire_sizes_for_alg(KemAlg::active_for_protocol(protocol_version))
+    }
+
+    /// Validates exact `kem_alg` header byte and exact ciphertext/payload byte lengths for `expected_alg`.
+    pub fn validate_canonical_wire_sizes_for_alg(&self, expected_alg: KemAlg) -> Result<()> {
         ensure!(
-            self.kem_ciphertext.len() == ML_KEM_768_CIPHERTEXT_LEN,
-            "EncryptedNote kem_ciphertext length {} != canonical {ML_KEM_768_CIPHERTEXT_LEN}",
-            self.kem_ciphertext.len()
+            self.kem_alg == expected_alg.to_byte(),
+            "FIP-118: EncryptedNote kem_alg 0x{:02x} != active epoch KEM {} (0x{:02x})",
+            self.kem_alg,
+            expected_alg.as_str(),
+            expected_alg.to_byte()
+        );
+        let expected_ct_len = expected_alg.ct_len();
+        ensure!(
+            self.kem_ciphertext.len() == expected_ct_len,
+            "EncryptedNote kem_ciphertext length {} != canonical {} for {}",
+            self.kem_ciphertext.len(),
+            expected_ct_len,
+            expected_alg.as_str()
         );
         ensure!(
             self.ciphertext.len() == FIXED_NOTE_PLAINTEXT_LEN,
@@ -660,9 +822,8 @@ impl EncryptedNote {
         Ok(())
     }
 
-    /// Seals a new shielded note using the `v2` AEAD (`PQ-009`) binding `chain_id`,
-    /// `note_commitment`, and `kem_ciphertext` into BOTH the keystream and authentication MAC
-    /// so cross-chain or cross-note reuse can never leak `pt1 XOR pt2`.
+    /// Seals a new shielded note binding `kem_alg`, `chain_id`, `note_commitment`, and
+    /// `kem_ciphertext` into BOTH the keystream and authentication MAC (`PQ-009`, `FIP-118`).
     pub fn seal_v2(
         recipient: &ShieldedPaymentAddress,
         chain_id: u64,
@@ -678,7 +839,8 @@ impl EncryptedNote {
                 memo.len()
             );
         }
-        let (kem_ciphertext, shared_secret) = KemKeypair::encapsulate(&recipient.viewing_ek)?;
+        let (kem_ciphertext, shared_secret) =
+            KemKeypair::encapsulate_with_alg(recipient.kem_alg, &recipient.viewing_ek)?;
         let shared_secret = Zeroizing::new(shared_secret);
         let blinding = Zeroizing::new(random_bytes::<32>()?);
         let stealth_pk_hash =
@@ -703,29 +865,60 @@ impl EncryptedNote {
         plaintext.extend_from_slice(&*blinding);
         plaintext.extend_from_slice(&*padded_memo);
 
-        let keystream = derive_keystream_v2(
-            &shared_secret,
-            chain_id,
-            &note_cm,
-            &kem_ciphertext,
-            FIXED_NOTE_PLAINTEXT_LEN,
-        );
-        let ciphertext: Vec<u8> = plaintext
-            .iter()
-            .zip(keystream.iter())
-            .map(|(p, k)| p ^ k)
-            .collect();
-        let ephemeral_tag = derive_ephemeral_tag_v2(&shared_secret, chain_id, &note_cm);
-        let mac = compute_note_mac_v2(
-            &shared_secret,
-            chain_id,
-            &note_cm,
-            &kem_ciphertext,
-            &ciphertext,
-        );
+        let kem_alg_byte = recipient.kem_alg.to_byte();
+        let (keystream, ephemeral_tag, mac, ciphertext) = match recipient.kem_alg {
+            KemAlg::MlKem1024 => {
+                let ks = derive_keystream_v4(
+                    kem_alg_byte,
+                    &shared_secret,
+                    chain_id,
+                    &note_cm,
+                    &kem_ciphertext,
+                    FIXED_NOTE_PLAINTEXT_LEN,
+                );
+                let ct: Vec<u8> = plaintext.iter().zip(ks.iter()).map(|(p, k)| p ^ k).collect();
+                let etag = derive_ephemeral_tag_v4(
+                    kem_alg_byte,
+                    &shared_secret,
+                    chain_id,
+                    &note_cm,
+                    &kem_ciphertext,
+                );
+                let mac = compute_note_mac_v4(
+                    kem_alg_byte,
+                    &shared_secret,
+                    chain_id,
+                    &note_cm,
+                    &kem_ciphertext,
+                    &ct,
+                );
+                (ks, etag, mac, ct)
+            }
+            KemAlg::MlKem768 => {
+                let ks = derive_keystream_v2(
+                    &shared_secret,
+                    chain_id,
+                    &note_cm,
+                    &kem_ciphertext,
+                    FIXED_NOTE_PLAINTEXT_LEN,
+                );
+                let ct: Vec<u8> = plaintext.iter().zip(ks.iter()).map(|(p, k)| p ^ k).collect();
+                let etag = derive_ephemeral_tag_v2(&shared_secret, chain_id, &note_cm);
+                let mac = compute_note_mac_v2(
+                    &shared_secret,
+                    chain_id,
+                    &note_cm,
+                    &kem_ciphertext,
+                    &ct,
+                );
+                (ks, etag, mac, ct)
+            }
+        };
+        drop(keystream);
         Ok((
             note,
             Self {
+                kem_alg: kem_alg_byte,
                 kem_ciphertext,
                 ephemeral_tag,
                 ciphertext,
@@ -734,7 +927,7 @@ impl EncryptedNote {
         ))
     }
 
-    /// Decrypts a `v2` chain- and commitment-bound `EncryptedNote` (`PQ-009`).
+    /// Decrypts a chain- and commitment-bound `EncryptedNote` (`v4` for ML-KEM-1024, `v2` for legacy ML-KEM-768).
     pub fn try_open_v2(
         &self,
         viewing_key: &KemKeypair,
@@ -742,14 +935,20 @@ impl EncryptedNote {
         chain_id: u64,
         expected_commitment: &[u8; 32],
     ) -> Option<ShieldedNote> {
-        if self.validate_canonical_wire_sizes().is_err() {
+        if self.validate_canonical_wire_sizes_for_alg(viewing_key.alg).is_err() {
             return None;
         }
         let shared_secret = Zeroizing::new(viewing_key.decapsulate(&self.kem_ciphertext).ok()?);
-        self.try_open_v2_with_shared_secret(&shared_secret, spend_pk, chain_id, expected_commitment)
+        self.try_open_v2_with_shared_secret(
+            viewing_key.alg,
+            &shared_secret,
+            spend_pk,
+            chain_id,
+            expected_commitment,
+        )
     }
 
-    /// High-throughput `v2` decryption using a pre-expanded `ExpandedKemDecapsulator` (`PQ-009`).
+    /// High-throughput `v4`/`v2` decryption using a pre-expanded `ExpandedKemDecapsulator` (`PQ-009`, `FIP-118`).
     pub fn try_open_v2_with_decapsulator(
         &self,
         decapsulator: &ExpandedKemDecapsulator,
@@ -757,14 +956,22 @@ impl EncryptedNote {
         chain_id: u64,
         expected_commitment: &[u8; 32],
     ) -> Option<ShieldedNote> {
-        if self.validate_canonical_wire_sizes().is_err() {
+        let alg = decapsulator.alg();
+        if self.validate_canonical_wire_sizes_for_alg(alg).is_err() {
             return None;
         }
         let shared_secret = Zeroizing::new(decapsulator.decapsulate(&self.kem_ciphertext).ok()?);
-        self.try_open_v2_with_shared_secret(&shared_secret, spend_pk, chain_id, expected_commitment)
+        self.try_open_v2_with_shared_secret(
+            alg,
+            &shared_secret,
+            spend_pk,
+            chain_id,
+            expected_commitment,
+        )
     }
 
-    /// Dual-mode decryption reusing a single ML-KEM-768 decapsulation: tries `v2` first, then `v1` (`PQ-009`).
+    /// Dual-mode decryption reusing a single ML-KEM decapsulation: tries chain-bound (`v4`/`v2`)
+    /// first, then standard (`v3`/`v1`), strictly requiring `self.kem_alg == decapsulator.alg()`.
     pub fn try_open_compat_with_decapsulator(
         &self,
         decapsulator: &ExpandedKemDecapsulator,
@@ -772,47 +979,91 @@ impl EncryptedNote {
         chain_id: u64,
         expected_commitment: &[u8; 32],
     ) -> Option<ShieldedNote> {
-        let shared_secret = Zeroizing::new(decapsulator.decapsulate(&self.kem_ciphertext).ok()?);
-        if self.validate_canonical_wire_sizes().is_ok() {
-            if let Some(n) = self.try_open_v2_with_shared_secret(
-                &shared_secret,
-                spend_pk,
-                chain_id,
-                expected_commitment,
-            ) {
-                return Some(n);
-            }
+        let alg = decapsulator.alg();
+        if self.validate_canonical_wire_sizes_for_alg(alg).is_err() {
+            return None;
         }
-        self.try_open_with_shared_secret(&shared_secret, spend_pk, expected_commitment)
+        let shared_secret = Zeroizing::new(decapsulator.decapsulate(&self.kem_ciphertext).ok()?);
+        if let Some(n) = self.try_open_v2_with_shared_secret(
+            alg,
+            &shared_secret,
+            spend_pk,
+            chain_id,
+            expected_commitment,
+        ) {
+            return Some(n);
+        }
+        self.try_open_with_shared_secret(alg, &shared_secret, spend_pk, expected_commitment)
     }
 
     fn try_open_v2_with_shared_secret(
         &self,
+        alg: KemAlg,
         shared_secret: &[u8; 32],
         spend_pk: &[u8; 32],
         chain_id: u64,
         expected_commitment: &[u8; 32],
     ) -> Option<ShieldedNote> {
-        let tag_ok = derive_ephemeral_tag_v2(shared_secret, chain_id, expected_commitment)
-            .ct_eq(&self.ephemeral_tag);
-        let mac_ok = compute_note_mac_v2(
-            shared_secret,
-            chain_id,
-            expected_commitment,
-            &self.kem_ciphertext,
-            &self.ciphertext,
-        )
-        .ct_eq(&self.mac);
-        if !bool::from(tag_ok & mac_ok) {
+        if self.kem_alg != alg.to_byte() || self.ciphertext.len() != FIXED_NOTE_PLAINTEXT_LEN {
             return None;
         }
-        let keystream = derive_keystream_v2(
-            shared_secret,
-            chain_id,
-            expected_commitment,
-            &self.kem_ciphertext,
-            FIXED_NOTE_PLAINTEXT_LEN,
-        );
+        let (tag_ok, mac_ok, keystream) = match alg {
+            KemAlg::MlKem1024 => {
+                let tag_ok = derive_ephemeral_tag_v4(
+                    self.kem_alg,
+                    shared_secret,
+                    chain_id,
+                    expected_commitment,
+                    &self.kem_ciphertext,
+                )
+                .ct_eq(&self.ephemeral_tag);
+                let mac_ok = compute_note_mac_v4(
+                    self.kem_alg,
+                    shared_secret,
+                    chain_id,
+                    expected_commitment,
+                    &self.kem_ciphertext,
+                    &self.ciphertext,
+                )
+                .ct_eq(&self.mac);
+                if !bool::from(tag_ok & mac_ok) {
+                    return None;
+                }
+                let ks = derive_keystream_v4(
+                    self.kem_alg,
+                    shared_secret,
+                    chain_id,
+                    expected_commitment,
+                    &self.kem_ciphertext,
+                    FIXED_NOTE_PLAINTEXT_LEN,
+                );
+                (tag_ok, mac_ok, ks)
+            }
+            KemAlg::MlKem768 => {
+                let tag_ok = derive_ephemeral_tag_v2(shared_secret, chain_id, expected_commitment)
+                    .ct_eq(&self.ephemeral_tag);
+                let mac_ok = compute_note_mac_v2(
+                    shared_secret,
+                    chain_id,
+                    expected_commitment,
+                    &self.kem_ciphertext,
+                    &self.ciphertext,
+                )
+                .ct_eq(&self.mac);
+                if !bool::from(tag_ok & mac_ok) {
+                    return None;
+                }
+                let ks = derive_keystream_v2(
+                    shared_secret,
+                    chain_id,
+                    expected_commitment,
+                    &self.kem_ciphertext,
+                    FIXED_NOTE_PLAINTEXT_LEN,
+                );
+                (tag_ok, mac_ok, ks)
+            }
+        };
+        let _ = (tag_ok, mac_ok);
         let plaintext = Zeroizing::new(
             self.ciphertext
                 .iter()
@@ -842,15 +1093,8 @@ impl EncryptedNote {
     }
 
     /// Deterministically seals a shielded note from explicit consensus-derived `(kem_seed, blinding)`
-    /// using FIPS 203 deterministic ML-KEM-768 encapsulation (`[S-02]`), guaranteeing bit-for-bit
+    /// using FIPS 203 deterministic ML-KEM encapsulation (`[S-02]`, `FIP-118`), guaranteeing bit-for-bit
     /// identical `note_commitment`, `encrypted_note`, and `note_root` across all validators & replays.
-    ///
-    /// # Security Warning (`PRIVACY-002`)
-    /// Because ML-KEM-768 encapsulation is deterministic from `kem_seed`, ANY observer who knows the
-    /// public inputs that derived `(kem_seed, blinding)` and the recipient's `forts2:` address can
-    /// re-run this function and test ciphertext equality. **Deterministic payouts are public-amount
-    /// and public-recipient** — never use this for confidential transfers; use CSPRNG [`Self::seal`]
-    /// or [`Self::seal_v2`] (off-chain `emit-sealed-output`) whenever confidentiality is required!
     pub fn seal_deterministic(
         recipient: &ShieldedPaymentAddress,
         value: u128,
@@ -867,8 +1111,11 @@ impl EncryptedNote {
                 memo.len()
             );
         }
-        let (kem_ciphertext, shared_secret) =
-            KemKeypair::encapsulate_deterministic(&recipient.viewing_ek, kem_seed)?;
+        let (kem_ciphertext, shared_secret) = KemKeypair::encapsulate_deterministic_with_alg(
+            recipient.kem_alg,
+            &recipient.viewing_ek,
+            kem_seed,
+        )?;
         let shared_secret = Zeroizing::new(shared_secret);
         let blinding = Zeroizing::new(blinding);
         Self::seal_with_shared_secret(
@@ -905,14 +1152,36 @@ impl EncryptedNote {
         plaintext.extend_from_slice(&*padded_memo);
         debug_assert_eq!(plaintext.len(), FIXED_NOTE_PLAINTEXT_LEN);
 
-        let keystream = derive_keystream(&shared_secret, FIXED_NOTE_PLAINTEXT_LEN);
-        let ciphertext: Vec<u8> = plaintext
-            .iter()
-            .zip(keystream.iter())
-            .map(|(p, k)| p ^ k)
-            .collect();
-        let ephemeral_tag = derive_ephemeral_tag(&shared_secret);
-        let mac = compute_note_mac(&shared_secret, &kem_ciphertext, &ciphertext);
+        let kem_alg_byte = recipient.kem_alg.to_byte();
+        let (ciphertext, ephemeral_tag, mac) = match recipient.kem_alg {
+            KemAlg::MlKem1024 => {
+                let keystream = derive_keystream_v3(
+                    kem_alg_byte,
+                    &shared_secret,
+                    &kem_ciphertext,
+                    FIXED_NOTE_PLAINTEXT_LEN,
+                );
+                let ct: Vec<u8> = plaintext
+                    .iter()
+                    .zip(keystream.iter())
+                    .map(|(p, k)| p ^ k)
+                    .collect();
+                let etag = derive_ephemeral_tag_v3(kem_alg_byte, &shared_secret, &kem_ciphertext);
+                let mac = compute_note_mac_v3(kem_alg_byte, &shared_secret, &kem_ciphertext, &ct);
+                (ct, etag, mac)
+            }
+            KemAlg::MlKem768 => {
+                let keystream = derive_keystream(&shared_secret, FIXED_NOTE_PLAINTEXT_LEN);
+                let ct: Vec<u8> = plaintext
+                    .iter()
+                    .zip(keystream.iter())
+                    .map(|(p, k)| p ^ k)
+                    .collect();
+                let etag = derive_ephemeral_tag(&shared_secret);
+                let mac = compute_note_mac(&shared_secret, &kem_ciphertext, &ct);
+                (ct, etag, mac)
+            }
+        };
 
         let note = ShieldedNote {
             value,
@@ -926,6 +1195,7 @@ impl EncryptedNote {
         Ok((
             note,
             Self {
+                kem_alg: kem_alg_byte,
                 kem_ciphertext,
                 ephemeral_tag,
                 ciphertext,
@@ -935,12 +1205,13 @@ impl EncryptedNote {
     }
 
     /// Creates an indistinguishable zero-value decoy/padding note encrypted to a fresh throwaway
-    /// ML-KEM-768 key so transaction output arity never leaks recipient count.
+    /// active Protocol V16 `ML-KEM-1024` key so transaction output arity never leaks recipient count.
     pub fn seal_decoy() -> Result<(ShieldedNote, Self)> {
         let throwaway = KemKeypair::generate()?;
         let dummy_sk = Zeroizing::new(random_bytes::<32>()?);
         let dummy_spend_pk = derive_spend_pk(&dummy_sk);
         let dummy_addr = ShieldedPaymentAddress {
+            kem_alg: throwaway.alg,
             display_id: Address::ZERO,
             spend_pk: dummy_spend_pk,
             viewing_ek: throwaway.encapsulation_key.clone(),
@@ -948,8 +1219,30 @@ impl EncryptedNote {
         Self::seal(&dummy_addr, 0, NATIVE_FORT_ASSET_ID, &[])
     }
 
-    /// Computes a canonical binary digest over a single encrypted note envelope (prevents relayer malleability).
+    /// Computes a canonical binary digest over a single encrypted note envelope (prevents relayer
+    /// malleability and KEM algorithm-ID stripping/downgrade, `FIP-118` §5).
     pub fn canonical_hash(&self) -> [u8; 32] {
+        if self.kem_alg >= KEM_ALG_ML_KEM_1024 {
+            let mut buf = Vec::with_capacity(
+                ENC_NOTE_SINGLE_DOMAIN_V2.len()
+                    + 1
+                    + 4
+                    + self.kem_ciphertext.len()
+                    + 4
+                    + 4
+                    + self.ciphertext.len()
+                    + 32,
+            );
+            buf.extend_from_slice(ENC_NOTE_SINGLE_DOMAIN_V2);
+            buf.push(self.kem_alg);
+            buf.extend_from_slice(&(self.kem_ciphertext.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&self.kem_ciphertext);
+            buf.extend_from_slice(&self.ephemeral_tag);
+            buf.extend_from_slice(&(self.ciphertext.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&self.ciphertext);
+            buf.extend_from_slice(&self.mac);
+            return sha3_256(&buf);
+        }
         let mut buf = Vec::with_capacity(
             ENC_NOTE_SINGLE_DOMAIN.len()
                 + 4
@@ -976,8 +1269,11 @@ impl EncryptedNote {
         spend_pk: &[u8; 32],
         expected_commitment: &[u8; 32],
     ) -> Option<ShieldedNote> {
+        if self.validate_canonical_wire_sizes_for_alg(viewing_key.alg).is_err() {
+            return None;
+        }
         let shared_secret = Zeroizing::new(viewing_key.decapsulate(&self.kem_ciphertext).ok()?);
-        self.try_open_with_shared_secret(&shared_secret, spend_pk, expected_commitment)
+        self.try_open_with_shared_secret(viewing_key.alg, &shared_secret, spend_pk, expected_commitment)
     }
 
     /// High-throughput decryption using a pre-expanded `ExpandedKemDecapsulator` (`[P-05]`).
@@ -987,28 +1283,55 @@ impl EncryptedNote {
         spend_pk: &[u8; 32],
         expected_commitment: &[u8; 32],
     ) -> Option<ShieldedNote> {
+        let alg = decapsulator.alg();
+        if self.validate_canonical_wire_sizes_for_alg(alg).is_err() {
+            return None;
+        }
         let shared_secret = Zeroizing::new(decapsulator.decapsulate(&self.kem_ciphertext).ok()?);
-        self.try_open_with_shared_secret(&shared_secret, spend_pk, expected_commitment)
+        self.try_open_with_shared_secret(alg, &shared_secret, spend_pk, expected_commitment)
     }
 
     fn try_open_with_shared_secret(
         &self,
+        alg: KemAlg,
         shared_secret: &[u8; 32],
         spend_pk: &[u8; 32],
         expected_commitment: &[u8; 32],
     ) -> Option<ShieldedNote> {
-        if self.ciphertext.len() != FIXED_NOTE_PLAINTEXT_LEN {
+        if self.kem_alg != alg.to_byte() || self.ciphertext.len() != FIXED_NOTE_PLAINTEXT_LEN {
             return None;
         }
-        // Evaluate BOTH tag and MAC in constant time before branching to prevent timing side channels.
-        let tag_ok = derive_ephemeral_tag(shared_secret).ct_eq(&self.ephemeral_tag);
-        let mac_ok = compute_note_mac(shared_secret, &self.kem_ciphertext, &self.ciphertext)
-            .ct_eq(&self.mac);
-        if !bool::from(tag_ok & mac_ok) {
-            return None;
-        }
-
-        let keystream = derive_keystream(shared_secret, FIXED_NOTE_PLAINTEXT_LEN);
+        let keystream = match alg {
+            KemAlg::MlKem1024 => {
+                let tag_ok = derive_ephemeral_tag_v3(self.kem_alg, shared_secret, &self.kem_ciphertext)
+                    .ct_eq(&self.ephemeral_tag);
+                let mac_ok = compute_note_mac_v3(
+                    self.kem_alg,
+                    shared_secret,
+                    &self.kem_ciphertext,
+                    &self.ciphertext,
+                )
+                .ct_eq(&self.mac);
+                if !bool::from(tag_ok & mac_ok) {
+                    return None;
+                }
+                derive_keystream_v3(
+                    self.kem_alg,
+                    shared_secret,
+                    &self.kem_ciphertext,
+                    FIXED_NOTE_PLAINTEXT_LEN,
+                )
+            }
+            KemAlg::MlKem768 => {
+                let tag_ok = derive_ephemeral_tag(shared_secret).ct_eq(&self.ephemeral_tag);
+                let mac_ok = compute_note_mac(shared_secret, &self.kem_ciphertext, &self.ciphertext)
+                    .ct_eq(&self.mac);
+                if !bool::from(tag_ok & mac_ok) {
+                    return None;
+                }
+                derive_keystream(shared_secret, FIXED_NOTE_PLAINTEXT_LEN)
+            }
+        };
         let plaintext = Zeroizing::new(
             self.ciphertext
                 .iter()
@@ -1614,30 +1937,24 @@ pub fn validate_stealth_pk_hash_distinct_from_spend_pk(
     Ok(())
 }
 
-/// Parses a canonical `forts2:` shielded payment address and seals a fresh CSPRNG-randomized,
-/// wallet-discoverable, spendable stealth note (`PRIVACY-002`, `PQ-005`).
-pub fn seal_spendable_forts2_note(
-    forts2_address: &str,
+/// Parses a canonical FIP-118 `forts3:` (`ML-KEM-1024`) shielded payment address and seals a
+/// fresh CSPRNG-randomized, wallet-discoverable, spendable stealth note (`FIP-118`, `PRIVACY-002`, `PQ-005`).
+pub fn seal_spendable_forts3_note(
+    forts3_address: &str,
     value: u128,
     asset_id: [u8; 32],
     memo: &[u8],
 ) -> Result<(ShieldedNote, EncryptedNote)> {
-    let recipient = ShieldedPaymentAddress::from_forts2(forts2_address)?;
+    let recipient = ShieldedPaymentAddress::from_forts3(forts3_address)?;
     let (note, enc) = EncryptedNote::seal(&recipient, value, asset_id, memo)?;
     validate_stealth_pk_hash_distinct_from_spend_pk(&note.stealth_pk_hash, &recipient.spend_pk)?;
     Ok((note, enc))
 }
 
-/// Parses a canonical `forts2:` shielded payout address and deterministically seals a spendable
-/// consensus reward note (e.g., `RewardPillar::ProofNetwork` or epoch reward settlement) with BOTH
-/// a valid stealth commitment AND a discoverable `EncryptedNote` (`PRIVACY-002`).
-///
-/// # Note
-/// Like [`EncryptedNote::seal_deterministic`], consensus reward settlement is deterministic across
-/// validators (public-amount, public-recipient), but guarantees every matured reward note is
-/// discoverable via `ShieldedWallet::try_open_note` and spendable via `StarkShieldedEngine::prove`.
-pub fn seal_spendable_forts2_reward_note(
-    forts2_address: &str,
+/// Parses a canonical FIP-118 `forts3:` (`ML-KEM-1024`) payout address and deterministically seals
+/// a spendable consensus reward note (`FIP-118`, `PRIVACY-002`).
+pub fn seal_spendable_forts3_reward_note(
+    forts3_address: &str,
     value: u128,
     reward_context: &[u8],
 ) -> Result<(ShieldedNote, EncryptedNote)> {
@@ -1645,16 +1962,18 @@ pub fn seal_spendable_forts2_reward_note(
         !reward_context.is_empty(),
         "PRIVACY-002: reward_context must not be empty"
     );
-    let recipient = ShieldedPaymentAddress::from_forts2(forts2_address)?;
-    let mut kem_in = Vec::with_capacity(32 + reward_context.len() + recipient.viewing_ek.len());
-    kem_in.extend_from_slice(b"fort:reward:kem:v2:");
+    let recipient = ShieldedPaymentAddress::from_forts3(forts3_address)?;
+    let mut kem_in = Vec::with_capacity(32 + reward_context.len() + 1 + 32 + recipient.viewing_ek.len());
+    kem_in.extend_from_slice(b"fort:reward:kem:v3:");
+    kem_in.push(recipient.kem_alg.to_byte());
     kem_in.extend_from_slice(reward_context);
     kem_in.extend_from_slice(&recipient.spend_pk);
     kem_in.extend_from_slice(&recipient.viewing_ek);
     let kem_seed = sha3_256(&kem_in);
 
-    let mut blind_in = Vec::with_capacity(32 + reward_context.len() + 32);
-    blind_in.extend_from_slice(b"fort:reward:blind:v2:");
+    let mut blind_in = Vec::with_capacity(32 + reward_context.len() + 33);
+    blind_in.extend_from_slice(b"fort:reward:blind:v3:");
+    blind_in.push(recipient.kem_alg.to_byte());
     blind_in.extend_from_slice(reward_context);
     blind_in.extend_from_slice(&recipient.spend_pk);
     let blinding = sha3_256(&blind_in);
@@ -1663,12 +1982,32 @@ pub fn seal_spendable_forts2_reward_note(
         &recipient,
         value,
         NATIVE_FORT_ASSET_ID,
-        b"fort:reward:v2",
+        b"fort:reward:v3",
         &kem_seed,
         blinding,
     )?;
     validate_stealth_pk_hash_distinct_from_spend_pk(&note.stealth_pk_hash, &recipient.spend_pk)?;
     Ok((note, enc))
+}
+
+/// Strictly parses a `forts3:` shielded payment address on Protocol V16 (`FIP-118`) and seals a note.
+/// Legacy `forts2:` addresses are rejected to enforce the single-KEM-per-epoch anonymity-set rule.
+pub fn seal_spendable_forts2_note(
+    address: &str,
+    value: u128,
+    asset_id: [u8; 32],
+    memo: &[u8],
+) -> Result<(ShieldedNote, EncryptedNote)> {
+    seal_spendable_forts3_note(address, value, asset_id, memo)
+}
+
+/// Strictly parses a `forts3:` shielded payout address on Protocol V16 (`FIP-118`) and seals a reward note.
+pub fn seal_spendable_forts2_reward_note(
+    address: &str,
+    value: u128,
+    reward_context: &[u8],
+) -> Result<(ShieldedNote, EncryptedNote)> {
+    seal_spendable_forts3_reward_note(address, value, reward_context)
 }
 
 /// Uniformly randomly permutes a 2-element pair `[a, b]` using the OS CSPRNG (`PRIVACY-007`),
@@ -1842,23 +2181,33 @@ mod v087_remediation_tests {
     }
 
     #[test]
-    fn privacy002_and_pq005_spendable_forts2_reward_notes_are_discoverable_and_reject_raw_spend_pk() {
+    fn privacy002_and_pq005_spendable_forts3_reward_notes_are_discoverable_and_reject_downgrade() {
         let prover = ShieldedWallet::generate().unwrap();
-        let forts2 = prover.payment_address().to_forts2().unwrap();
+        let forts3 = prover.payment_address().to_forts3().unwrap();
 
         // Spendable reward note for ProofNetwork settlement is discoverable by wallet!
         let (note, enc) =
-            seal_spendable_forts2_reward_note(&forts2, 5_000_000_000, b"epoch:42:pillar:prover")
+            seal_spendable_forts3_reward_note(&forts3, 5_000_000_000, b"epoch:42:pillar:prover")
                 .unwrap();
+        assert_eq!(enc.kem_alg, KEM_ALG_ML_KEM_1024);
+        assert_eq!(enc.kem_ciphertext.len(), ML_KEM_1024_CIPHERTEXT_LEN);
         assert_ne!(note.stealth_pk_hash, prover.spend_pk());
         let opened = prover
             .try_open_note(&note.commitment(), &enc)
             .expect("wallet MUST discover and open ProofNetwork reward note");
         assert_eq!(opened, note);
 
-        // CSPRNG spendable forts2 note is also discoverable!
+        // FIP-118: tampering kem_alg header byte (0x02 -> 0x01) MUST invalidate wire validation,
+        // canonical_hash, AND decryption (zero downgrade or cross-KEM reinterpretation)!
+        let mut downgraded = enc.clone();
+        downgraded.kem_alg = crate::KEM_ALG_ML_KEM_768;
+        assert!(downgraded.validate_canonical_wire_sizes().is_err());
+        assert_ne!(downgraded.canonical_hash(), enc.canonical_hash());
+        assert!(prover.try_open_note(&note.commitment(), &downgraded).is_none());
+
+        // CSPRNG spendable forts3 note is also discoverable!
         let (n2, e2) =
-            seal_spendable_forts2_note(&forts2, 999, NATIVE_FORT_ASSET_ID, b"hello").unwrap();
+            seal_spendable_forts3_note(&forts3, 999, NATIVE_FORT_ASSET_ID, b"hello").unwrap();
         assert_eq!(prover.try_open_note(&n2.commitment(), &e2), Some(n2));
 
         // PQ-005: Raw spend_pk as stealth_pk_hash MUST be rejected!

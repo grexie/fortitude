@@ -55,7 +55,7 @@ pub const CUSTODY_PUB_N: usize = 100;
 /// Canonical wire magic for `FIP-115` Mode B `CustodyTransformAir` proofs.
 pub const CUSTODY_PROOF_MAGIC: &[u8; 8] = b"FTCSTY01";
 /// Maximum allowed serialized `FTCSTY01` proof size (192 KiB ceiling for hardened `q = 20` FRI).
-pub const MAX_CUSTODY_TRANSFORM_PROOF_BYTES: usize = 196_608;
+pub const MAX_CUSTODY_TRANSFORM_PROOF_BYTES: usize = 262_144;
 /// Protocol V15+ (`ZK-005`) chain- and genesis-bound Mode B custody transform context domain.
 pub const CUSTODY_CONTEXT_DOMAIN_V2: &[u8] = b"fort:fip115:modeb:ctx:v2:";
 

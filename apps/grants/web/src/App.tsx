@@ -27,7 +27,11 @@ import { ApplyPage } from "./pages/ApplyPage";
 import { SponsoredPage } from "./pages/SponsoredPage";
 import { ReputationPage } from "./pages/ReputationPage";
 import { McpWalletAuthPage } from "./pages/McpWalletAuthPage";
-import { honeypotWallet, type HoneypotSession } from "./wallet/honeypot";
+import {
+  honeypotWallet,
+  type HoneypotPayoutSlotSpec,
+  type HoneypotSession,
+} from "./wallet/honeypot";
 
 export const App: React.FC = () => {
   const [chainId, setChainId] = useState<NetworkId>(4314);
@@ -313,7 +317,8 @@ export const App: React.FC = () => {
   const handleExecuteTx = async (
     _label: string,
     dataHex: string,
-    attachedValueWei = 0n
+    attachedValueWei = 0n,
+    payoutSlots?: HoneypotPayoutSlotSpec[]
   ): Promise<string | null> => {
     if (!walletSession) {
       throw new Error("Connect your Honeypot wallet first.");
@@ -348,6 +353,7 @@ export const App: React.FC = () => {
       gasLimit: canSponsor ? Math.min(2_000_000, sponsorMaxGas) : 2_000_000,
       sponsored: canSponsor,
       sponsorUrl: canSponsor ? sponsorStatus?.sign_url : undefined,
+      payoutSlots,
     });
     window.setTimeout(() => void reloadState(), 1800);
     return txHash;

@@ -44,6 +44,7 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
 fn dummy_note(seed: u64) -> ([u8; 32], EncryptedNote) {
     let cm = sha3_256(&[b"note-cm:".as_slice(), &seed.to_le_bytes()].concat());
     let enc = EncryptedNote {
+        kem_alg: fort_crypto::KEM_ALG_ML_KEM_1024,
         ephemeral_tag: (seed as u32).to_le_bytes(),
         kem_ciphertext: vec![(seed & 0xff) as u8; 64],
         ciphertext: vec![((seed >> 8) & 0xff) as u8; 144],

@@ -146,11 +146,11 @@ impl FaucetRequest {
             "FORT_SHIELDED" | "SHIELDED" | "FORT" => {
                 let address = match (self.shielded_address, self.address, self.owner_tag_hex) {
                     (Some(a), None, None) => a,
-                    (None, Some(a), None) => ShieldedPaymentAddress::from_shielded_str(&a)
-                        .map_err(|_| Invalid("Expected a valid forts2: or forts1: shielded payment address"))?,
+                    (None, Some(a), None) => ShieldedPaymentAddress::from_forts3(&a)
+                        .map_err(|_| Invalid("Expected a valid FIP-118 ML-KEM-1024 forts3: shielded payment address (legacy forts2:/forts1: addresses are rejected on Protocol V16+)"))?,
                     _ => return Err(Invalid("Provide exactly one shielded FORT recipient").into()),
                 };
-                address.validate_public_keys().map_err(|_| Invalid("invalid shielded_address"))?;
+                address.validate_active_v16_keys().map_err(|_| Invalid("invalid FIP-118 ML-KEM-1024 shielded_address"))?;
                 Ok(Recipient::Native(address))
             }
             "FRC20" | "TFRC20" | "FIR1" | "TFIR1" => {
@@ -741,24 +741,24 @@ fn token_drip_is_an_exact_transfer_with_no_mint() {
 }
 
 #[test]
-fn faucet_accepts_checksummed_forts2_and_forts1_addresses() {
+fn faucet_accepts_checksummed_forts3_and_rejects_legacy_forts2_and_forts1() {
     let wallet = ShieldedWallet::from_master_seed(&[42u8; 32]).unwrap();
     let pay_addr = wallet.payment_address();
-    let forts2 = pay_addr.to_forts2().unwrap();
-    assert!(forts2.starts_with("forts2:"));
-    let req2 = FaucetRequest {
+    let forts3 = pay_addr.to_forts3().unwrap();
+    assert!(forts3.starts_with("forts3:"));
+    let req3 = FaucetRequest {
         asset: "FORT_SHIELDED".into(),
-        address: Some(forts2.clone()),
+        address: Some(forts3.clone()),
         owner_tag_hex: None,
         shielded_address: None,
     };
-    match req2.recipient().unwrap() {
+    match req3.recipient().unwrap() {
         Recipient::Native(parsed) => assert_eq!(parsed, pay_addr),
         _ => panic!("expected native recipient"),
     }
 
-    // Corrupted forts2 checksum must be rejected
-    let mut bad = forts2.into_bytes();
+    // Corrupted forts3 checksum must be rejected
+    let mut bad = forts3.into_bytes();
     let last = bad.len() - 1;
     bad[last] = if bad[last] == b'A' { b'B' } else { b'A' };
     let bad_req = FaucetRequest {
@@ -769,16 +769,18 @@ fn faucet_accepts_checksummed_forts2_and_forts1_addresses() {
     };
     assert!(bad_req.recipient().is_err());
 
-    // Legacy forts1 still works for valid KoalaBear payment addresses
-    let forts1 = pay_addr.to_forts1().unwrap();
-    let req1 = FaucetRequest {
-        asset: "FORT_SHIELDED".into(),
-        address: Some(forts1),
-        owner_tag_hex: None,
-        shielded_address: None,
-    };
-    match req1.recipient().unwrap() {
-        Recipient::Native(parsed) => assert_eq!(parsed, pay_addr),
-        _ => panic!("expected native recipient"),
+    // Legacy forts2 / forts1 ML-KEM-768 addresses MUST be rejected under FIP-118!
+    let legacy_wallet =
+        ShieldedWallet::from_master_seed_with_kem(&[42u8; 32], fort_crypto::KemAlg::MlKem768)
+            .unwrap();
+    let legacy_addr = legacy_wallet.payment_address();
+    for legacy in [legacy_addr.to_forts2().unwrap(), legacy_addr.to_forts1().unwrap()] {
+        let req_old = FaucetRequest {
+            asset: "FORT_SHIELDED".into(),
+            address: Some(legacy),
+            owner_tag_hex: None,
+            shielded_address: None,
+        };
+        assert!(req_old.recipient().is_err());
     }
 }

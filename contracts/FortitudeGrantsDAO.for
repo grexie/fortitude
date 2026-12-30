@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma forlica ^0.8.0;
 
-/// @title FIP-116: Fortitude Grants DAO v0.8.7 — Hardened Governance, Rolling Caps,
-///        Multi-Reviewer Milestones, ML-DSA-65 Display PoP & Pool 4 L1 FORT103F Bridge
-/// @notice On-chain `castVote` uses visible ballots and `claimGrantVested(uint64)` uses
-///         deterministic 1-arg `shielded.emitNote` push payouts during Maranaia/v0.8.7; full
-///         FIP-114 L2 commit-reveal voting and `custody.emitSealedOutput` envelopes activate in v1.0.0.
+/// @title FIP-116: Fortitude Grants DAO v0.8.10 — Hardened Governance, Rolling Caps,
+///        Multi-Reviewer Milestones, ML-DSA-65 Display PoP, Confidential Caller-Sealed Payouts
+///        & Pool 4 L1 FORT103F Bridge
+/// @notice Grant claims (`claimGrantVested(uint64,bytes)`) disburse strictly via confidential
+///         off-chain OS-CSPRNG caller-sealed `custody.emitSealedOutput` envelopes (`PRIVACY-001` /
+///         `FIP-115` / `PQ-005`), eliminating deterministic on-chain KEM seeds completely.
 contract FortitudeGrantsDAO {
     uint8 private constant POOL_SPONSORED = 4;
     uint8 private constant ST_VOTE = 1;
@@ -597,26 +598,32 @@ contract FortitudeGrantsDAO {
         return vs <= clm ? 0 : (vs - clm);
     }
 
-    function claimGrantVested(uint64 id) external returns (uint128) {
+    /// @notice Confidential grant payout (`PRIVACY-001` / `FIP-115` / `FIP-118` / `PQ-005`).
+    ///         The grantee seals a fresh 1,813-byte FIP-118 ML-KEM-1024 output note off-chain for an exact
+    ///         `amount <= claimableGrant(id)` using OS CSPRNG randomness and a one-time
+    ///         `stealth_pk_hash` (`custody.emitSealedOutput`), guaranteeing the AEAD plaintext value
+    ///         matches the on-chain note commitment even while linear vesting advances across blocks.
+    function claimGrantVested(uint64 id, uint128 amount, bytes memory sealedEnvelope) external returns (uint128) {
         uint64 c = _prC[id];
         uint8 p = uint8(c & 7);
         tag32 rec = _prApp[id];
         _r(((c >> 3) & 7) == ST_AWARD && p >= 1 && p != POOL_SPONSORED && msg.sender == rec);
+        _r(sealedEnvelope.length == 1813);
         uint64 rd = _msS[id] >> 16;
         if (rd > 0 && block.timestamp >= rd) c = _finMs(id, c);
         uint128 d = claimableGrant(id);
-        _r(d > 0 && _pVek[rec].length == 1184);
+        _r(amount > 0 && amount <= d);
 
-        uint128 nc = _prClm[id] + d;
+        uint128 nc = _prClm[id] + amount;
         _prClm[id] = nc;
-        _escrow = _escrow - d;
-        _pClm(p, d);
+        _escrow = _escrow - amount;
+        _pClm(p, amount);
         if (nc == _prReq[id]) {
             _prC[id] = _setSt(c, ST_DONE);
             _relSlot(id);
         }
-        shielded.emitNote(_pVek[rec], _pSpk[rec], d, "FIP-116 Grant");
-        return d;
+        custody.emitSealedOutput(amount, sealedEnvelope);
+        return amount;
     }
 
     function revokeGrant(uint64 id, bool fs) external { _rba(); _rev(id, fs); }
@@ -860,13 +867,13 @@ contract FortitudeGrantsDAO {
     }
 
     function _setRecv(tag32 m, bytes32 s, bytes memory v, bytes4 c) internal {
-        _r(v.length == 1184 && s != bytes32(0));
+        _r(v.length == 1568 && s != bytes32(0));
         bytes memory sb = abi.encodePacked(s);
         for (uint64 i = 0; i < 32; i = i + 4) {
             uint32 le = uint32(uint8(sb[i])) | (uint32(uint8(sb[i + 1])) << 8) | (uint32(uint8(sb[i + 2])) << 16) | (uint32(uint8(sb[i + 3])) << 24);
             _r(le < 2130706433);
         }
-        _r(bytes4(sha3(abi.encodePacked("fort:forts2:v1:", s, v))) == c);
+        _r(bytes4(sha3(abi.encodePacked("fort:forts3:v1:", bytes1(0x02), s, v))) == c);
     
         tag32 ow = _spkOwner[s];
         _r((_spkFl[s] & 3) == 0 && (ow == bytes32(0) || ow == m));

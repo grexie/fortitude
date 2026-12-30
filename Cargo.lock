@@ -870,7 +870,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "forc"
-version = "0.8.9"
+version = "0.8.10"
 dependencies = [
  "anyhow",
  "bytes",
@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "fort-acceptance-tests"
-version = "0.8.9"
+version = "0.8.10"
 dependencies = [
  "anyhow",
  "bytes",
@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "fort-cli"
-version = "0.8.9"
+version = "0.8.10"
 dependencies = [
  "anyhow",
  "bytes",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "fort-crypto"
-version = "0.8.9"
+version = "0.8.10"
 dependencies = [
  "anyhow",
  "base64",
@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "fort-node"
-version = "0.8.9"
+version = "0.8.10"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "fort-state"
-version = "0.8.9"
+version = "0.8.10"
 dependencies = [
  "anyhow",
  "fort-crypto",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "fort-vm"
-version = "0.8.9"
+version = "0.8.10"
 dependencies = [
  "anyhow",
  "fort-crypto",
@@ -1058,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "fort-zk"
-version = "0.8.9"
+version = "0.8.10"
 dependencies = [
  "anyhow",
  "hex",
@@ -2117,7 +2117,7 @@ dependencies = [
 [[package]]
 name = "p3-circuit"
 version = "0.1.0"
-source = "git+https://github.com/Plonky3/Plonky3-recursion.git?rev=3a69ba61f713c8400b14eb3d8f0e52caa13512c7#3a69ba61f713c8400b14eb3d8f0e52caa13512c7"
+source = "git+https://github.com/grexie/Plonky3-recursion.git?rev=d5d42e78ed8715b857f55ef7e4143c9bbba70cd7#d5d42e78ed8715b857f55ef7e4143c9bbba70cd7"
 dependencies = [
  "hashbrown 0.17.2",
  "itertools 0.15.0",
@@ -2148,7 +2148,7 @@ dependencies = [
 [[package]]
 name = "p3-circuit-prover"
 version = "0.1.0"
-source = "git+https://github.com/Plonky3/Plonky3-recursion.git?rev=3a69ba61f713c8400b14eb3d8f0e52caa13512c7#3a69ba61f713c8400b14eb3d8f0e52caa13512c7"
+source = "git+https://github.com/grexie/Plonky3-recursion.git?rev=d5d42e78ed8715b857f55ef7e4143c9bbba70cd7#d5d42e78ed8715b857f55ef7e4143c9bbba70cd7"
 dependencies = [
  "hashbrown 0.17.2",
  "p3-air",
@@ -2464,7 +2464,7 @@ dependencies = [
 [[package]]
 name = "p3-poseidon-circuit-cols"
 version = "0.1.0"
-source = "git+https://github.com/Plonky3/Plonky3-recursion.git?rev=3a69ba61f713c8400b14eb3d8f0e52caa13512c7#3a69ba61f713c8400b14eb3d8f0e52caa13512c7"
+source = "git+https://github.com/grexie/Plonky3-recursion.git?rev=d5d42e78ed8715b857f55ef7e4143c9bbba70cd7#d5d42e78ed8715b857f55ef7e4143c9bbba70cd7"
 
 [[package]]
 name = "p3-poseidon1"
@@ -2497,7 +2497,7 @@ dependencies = [
 [[package]]
 name = "p3-poseidon1-circuit-air"
 version = "0.1.0"
-source = "git+https://github.com/Plonky3/Plonky3-recursion.git?rev=3a69ba61f713c8400b14eb3d8f0e52caa13512c7#3a69ba61f713c8400b14eb3d8f0e52caa13512c7"
+source = "git+https://github.com/grexie/Plonky3-recursion.git?rev=d5d42e78ed8715b857f55ef7e4143c9bbba70cd7#d5d42e78ed8715b857f55ef7e4143c9bbba70cd7"
 dependencies = [
  "p3-air",
  "p3-baby-bear",
@@ -2549,7 +2549,7 @@ dependencies = [
 [[package]]
 name = "p3-poseidon2-circuit-air"
 version = "0.1.0"
-source = "git+https://github.com/Plonky3/Plonky3-recursion.git?rev=3a69ba61f713c8400b14eb3d8f0e52caa13512c7#3a69ba61f713c8400b14eb3d8f0e52caa13512c7"
+source = "git+https://github.com/grexie/Plonky3-recursion.git?rev=d5d42e78ed8715b857f55ef7e4143c9bbba70cd7#d5d42e78ed8715b857f55ef7e4143c9bbba70cd7"
 dependencies = [
  "p3-air",
  "p3-baby-bear",
@@ -2572,7 +2572,7 @@ dependencies = [
 [[package]]
 name = "p3-recursion"
 version = "0.1.0"
-source = "git+https://github.com/Plonky3/Plonky3-recursion.git?rev=3a69ba61f713c8400b14eb3d8f0e52caa13512c7#3a69ba61f713c8400b14eb3d8f0e52caa13512c7"
+source = "git+https://github.com/grexie/Plonky3-recursion.git?rev=d5d42e78ed8715b857f55ef7e4143c9bbba70cd7#d5d42e78ed8715b857f55ef7e4143c9bbba70cd7"
 dependencies = [
  "blake3",
  "hashbrown 0.17.2",
