@@ -582,9 +582,9 @@ pub fn ensure_genesis_liquid_mint_allowed(chain_id: u64) -> Result<()> {
 /// Deterministic chain-scoped `FIP-101` immutable genesis vesting contract address for role `index` (`0..=4`):
 /// - `0`: `grexie_treasury` (`10M`, 10-year linear)
 /// - `1`: `ecosystem_grants` (`15M`, 20-year linear -> Fortitude Grants DAO Pool 1)
-/// - `2`: `community_adoption` (`5M`, 20-year linear -> Fortitude Grants DAO Pool 2)
-/// - `3`: `security_research` (`5M`, 20-year linear -> Fortitude Grants DAO Pool 3)
-/// - `4`: `sponsored_transactions` (`5M`, 20-year linear -> Fortitude Grants DAO Pool 4)
+/// - `2`: `community_adoption` (`6M`, 20-year linear -> Fortitude Grants DAO Pool 2)
+/// - `3`: `security_research` (`7M`, 20-year linear -> Fortitude Grants DAO Pool 3)
+/// - `4`: `sponsored_transactions` (`2M`, 20-year linear -> Fortitude Grants DAO Pool 4)
 pub fn vesting_contract_address_for_chain(chain_id: u64, index: u8) -> fort_crypto::Address {
     let prefix = format!("fort:{chain_id}:fip101:vesting:v1:");
     fort_crypto::Address(sha3_256(&[prefix.as_bytes(), &[index]].concat()))
@@ -631,11 +631,11 @@ pub fn vesting_genesis(
 
 /// Updated `FIP-101` / `FIP-116` 5-contract multi-horizon genesis batch for **Mainnet (`4134`)**
 /// and **Maranaia Testnet (`4314`)**:
-/// - `0`: Grexie Development Treasury (`10M`, **10-year** linear vesting -> pinned Grexie `forts2:`)
+/// - `0`: Grexie Development Treasury (`10M`, **10-year** linear vesting -> pinned Grexie `forts3:`)
 /// - `1`: Ecosystem Development (`15M`, **20-year** linear vesting -> Fortitude Grants DAO Pool `1`)
-/// - `2`: Community Adoption (`5M`, **20-year** linear vesting -> Fortitude Grants DAO Pool `2`)
-/// - `3`: Security Audits, Research & Bug Bounties (`5M`, **20-year** linear vesting -> DAO Pool `3`)
-/// - `4`: Sponsored Transaction Pool (`5M`, **20-year** linear vesting -> DAO Pool `4`)
+/// - `2`: Community Adoption (`6M`, **20-year** linear vesting -> Fortitude Grants DAO Pool `2`)
+/// - `3`: Security Audits, Research & Bug Bounties (`7M`, **20-year** linear vesting -> DAO Pool `3`)
+/// - `4`: Sponsored Transaction Pool (`2M`, **20-year** linear vesting -> DAO Pool `4`)
 pub fn vesting_genesis_dao_v2(
     chain_id: u64,
     genesis_ms: u64,
@@ -761,7 +761,7 @@ pub fn vesting_genesis_dao_v2(
 
 /// Mainnet (`4134`) / Maranaia (`4314`) canonical 5-contract genesis batch with an auditable
 /// Block-0 bootstrap `FORT103F` sponsor budget carved strictly out of Role 4 Pool 4's initial
-/// `500,000 FORT` release (`MONETARY-006`).
+/// `200,000 FORT` release (`MONETARY-006`).
 ///
 /// Resolves the Mainnet Block-1 gas bootstrap deadlock with ZERO unauthorized premine:
 /// `sum(vesting_balances) + bootstrap_sponsor.remaining_budget == 40,000,000 FORT` and Role 4's
@@ -839,6 +839,7 @@ pub fn vesting_genesis_dao_v2_with_bootstrap_sponsor(
         bootstrap_sponsor_id,
         Some(crate::SponsorBudgetMeta {
             funder_contract: Some(dao_contract),
+            last_funder_contract: None,
             admin_tag: None,
             target_contract,
             expires_at_ms,

@@ -1,6 +1,6 @@
 use fort_crypto::{
-    compute_value_commitment, random_bytes, Address, BatchTreeShape, EncryptedNote, PqKeypair,
-    ShieldedWallet, SigAlg, SpendWitness, StarkShieldedEngine, NATIVE_FORT_ASSET_ID,
+    compute_value_commitment, random_bytes, Address, BatchTreeShape, EncryptedNote, KemAlg,
+    PqKeypair, ShieldedWallet, SigAlg, SpendWitness, StarkShieldedEngine, NATIVE_FORT_ASSET_ID,
 };
 use fort_node::{
     compute_batch_seals_root, default_genesis_hash, BftVote, BftVoteType, FortNode, NodeConfig,
@@ -26,14 +26,14 @@ fn make_shielded_transfer(
     let send_amt: u128 = 1_000_000_000_000_000;
     let (spend_note, master_seed, _) =
         FortNode::derive_bulk_genesis_account(chain_id, &bulk_seed, idx, amount_per_account);
-    let w = ShieldedWallet::from_master_seed(&master_seed).unwrap();
+    let w = ShieldedWallet::from_master_seed_with_kem(&master_seed, KemAlg::MlKem768).unwrap();
     let (_, dst_seed, _) = FortNode::derive_bulk_genesis_account(
         chain_id,
         &bulk_seed,
         (idx + 1) % total_accounts,
         amount_per_account,
     );
-    let dst_w = ShieldedWallet::from_master_seed(&dst_seed).unwrap();
+    let dst_w = ShieldedWallet::from_master_seed_with_kem(&dst_seed, KemAlg::MlKem768).unwrap();
     let (out_recip, enc_recip) = EncryptedNote::seal(
         &dst_w.payment_address(),
         send_amt,
@@ -72,8 +72,11 @@ fn make_shielded_transfer(
             fee_sponsor: None,
         }),
     };
-    let pub_inputs = body.shielded_public_inputs(genesis_hash).unwrap();
-    let proof = StarkShieldedEngine::prove(
+    let proto_ver = fort_node::upgrade::PROTOCOL_VERSION_V14_083;
+    let pub_inputs = body
+        .shielded_public_inputs_for_protocol(genesis_hash, proto_ver)
+        .unwrap();
+    let proof = StarkShieldedEngine::prove_for_protocol(
         &w,
         &[SpendWitness::real(spend_note, mp), dummy_sw],
         &[out_recip, out_change],
@@ -81,6 +84,7 @@ fn make_shielded_transfer(
         &val_blinding,
         Some(tag_salt),
         &pub_inputs,
+        proto_ver,
     )
     .unwrap();
     TxEnvelope {
@@ -120,7 +124,9 @@ async fn v14_multi_batch_bft_end_to_end_rewards_and_adversarial_checks() {
         cfg.protocol_schedule = ProtocolSchedule::v14_083_genesis();
         cfg.trusted_validators = roster.clone();
         cfg.validator_key = kp.clone();
-        let prop_wallet = ShieldedWallet::from_master_seed(&[0xA0 + i as u8; 32]).unwrap();
+        let prop_wallet =
+            ShieldedWallet::from_master_seed_with_kem(&[0xA0 + i as u8; 32], KemAlg::MlKem768)
+                .unwrap();
         cfg.proposer_shielded_address = Some(prop_wallet.payment_address());
         let db_path = tmp.join(format!("val-{i}.sqlite"));
         let provider: Arc<dyn StateProvider> = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
@@ -200,8 +206,9 @@ async fn v14_multi_batch_bft_end_to_end_rewards_and_adversarial_checks() {
         shape: BatchTreeShape::Compact2,
         prover_payout: payout_b,
     });
-    let sb_a = worker_a.seal_mempool_txs(&envs_b0).unwrap();
-    let sb_b = worker_b.seal_mempool_txs(&envs_b1).unwrap();
+    let proto_ver = fort_node::upgrade::PROTOCOL_VERSION_V14_083;
+    let sb_a = worker_a.seal_mempool_txs_for_protocol(&envs_b0, proto_ver).unwrap();
+    let sb_b = worker_b.seal_mempool_txs_for_protocol(&envs_b1, proto_ver).unwrap();
 
     // Regression check: `SealedBatch` MUST round-trip cleanly through binary `postcard` (no `skip_serializing_if` corruption!)
     let sb_wire = postcard::to_allocvec(&sb_a).expect("postcard encode SealedBatch");

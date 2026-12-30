@@ -239,10 +239,42 @@ async fn epic5_frc721_frc1155_frc4626_live_vm_execution() {
         .expect("transferFrom721");
     let mut owner_q = Vec::from(fip4_selector("ownerOf(uint256)"));
     owner_q.extend_from_slice(&u256_le(42));
-    let owner_res = exec_call(&provider, &vm, addr721, p721.code_hash, &p721.component_bytes, alice, 6, owner_q)
+    let owner_res = exec_call(&provider, &vm, addr721, p721.code_hash, &p721.component_bytes, alice, 6, owner_q.clone())
         .await
         .expect("ownerOf");
     assert_eq!(owner_res, bob);
+
+    // `[FRC-009]` safeTransferFrom(bob, charlie_eoa, 42, "") succeeds WITHOUT calling onFRC721Received
+    let mut safe_empty = Vec::from(fip4_selector("safeTransferFrom(tag32,tag32,uint256,bytes)"));
+    safe_empty.extend_from_slice(&bob);
+    safe_empty.extend_from_slice(&charlie);
+    safe_empty.extend_from_slice(&u256_le(42));
+    push_bytes(&mut safe_empty, &[]);
+    assert_eq!(
+        exec_call(&provider, &vm, addr721, p721.code_hash, &p721.component_bytes, bob, 7, safe_empty)
+            .await
+            .expect("safeTransferFrom with empty data to EOA"),
+        vec![1u8]
+    );
+    assert_eq!(
+        exec_call(&provider, &vm, addr721, p721.code_hash, &p721.component_bytes, charlie, 7, owner_q)
+            .await
+            .expect("ownerOf after safeTransferFrom"),
+        charlie
+    );
+
+    // Non-empty data triggers onFRC721Received callback and reverts when target is an EOA (no code)
+    let mut safe_nonempty = Vec::from(fip4_selector("safeTransferFrom(tag32,tag32,uint256,bytes)"));
+    safe_nonempty.extend_from_slice(&charlie);
+    safe_nonempty.extend_from_slice(&bob);
+    safe_nonempty.extend_from_slice(&u256_le(42));
+    push_bytes(&mut safe_nonempty, b"cb");
+    assert!(
+        exec_call(&provider, &vm, addr721, p721.code_hash, &p721.component_bytes, charlie, 8, safe_nonempty)
+            .await
+            .is_err(),
+        "safeTransferFrom with non-empty data to EOA must fail callback"
+    );
 
     // supportsInterface(0x7e275a3a) == true
     let mut sup = Vec::from(fip4_selector("supportsInterface(bytes4)"));
@@ -367,7 +399,7 @@ async fn epic5_frc721_frc1155_frc4626_live_vm_execution() {
 
 #[tokio::test]
 async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
-    let vm = FortVm::with_v8_defaults().unwrap();
+    let vm = FortVm::with_v13_defaults().unwrap();
     let provider = Arc::new(MemoryStateProvider::new());
     let admin = [0xA1u8; 32];
     let session = [0xB2u8; 32];
@@ -446,12 +478,22 @@ async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
     exec_call(&provider, &vm, proxy_addr, p_proxy.code_hash, &p_proxy.component_bytes, admin, 16, frz)
         .await
         .expect("freezeImplementation");
+    let mut prop_frozen = Vec::from(fip4_selector("proposeUpgrade(bytes32,u64)"));
+    prop_frozen.extend_from_slice(uups_addr.as_bytes());
+    prop_frozen.extend_from_slice(&5u64.to_le_bytes());
+    assert!(
+        exec_call(&provider, &vm, proxy_addr, p_proxy.code_hash, &p_proxy.component_bytes, admin, 17, prop_frozen)
+            .await
+            .is_err(),
+        "frozen UUPS must reject proposeUpgrade()"
+    );
     let mut up2 = Vec::from(fip4_selector("upgradeTo(bytes32)"));
     up2.extend_from_slice(uups_addr.as_bytes());
     assert!(
         exec_call(&provider, &vm, proxy_addr, p_proxy.code_hash, &p_proxy.component_bytes, admin, 17, up2)
             .await
-            .is_err()
+            .is_err(),
+        "removed instant upgradeTo() must not exist (FRC-008)"
     );
 
     // [AUDIT-H03] Initializable: non-deployer cannot brick uninitialized contract via disableInitializers()
@@ -467,14 +509,11 @@ async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
         .expect("init Initializable deployer");
     let dis = Vec::from(fip4_selector("disableInitializers()"));
     assert!(
-        exec_call(&provider, &vm, init_addr, p_init.code_hash, &p_init.component_bytes, session, 18, dis.clone())
+        exec_call(&provider, &vm, init_addr, p_init.code_hash, &p_init.component_bytes, session, 18, dis)
             .await
             .is_err(),
         "non-deployer must not call disableInitializers()"
     );
-    exec_call(&provider, &vm, init_addr, p_init.code_hash, &p_init.component_bytes, admin, 18, dis)
-        .await
-        .expect("deployer disableInitializers");
     let mut init_after = Vec::from(fip4_selector("initialize(tag32)"));
     init_after.extend_from_slice(&admin);
     assert!(

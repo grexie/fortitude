@@ -2,7 +2,7 @@
 //!
 //! Ensures every validator, follower, and historical block replay resolves the exact same gas caps,
 //! fee floor, and verifier ruleset BEFORE processing a block, gated on BOTH height AND deduplicated
-//! distinct-validator 2/3 supermajority signaling (`unique_signers * 3 >= validator_set_size * 2`).
+//! distinct-validator >2/3 supermajority signaling (`unique_signers * 3 > validator_set_size * 2`).
 
 use crate::types::{BlockHeader, MAX_TX_GAS};
 use fort_crypto::{sha3_256, verify_signature, Address, PqKeypair, SigAlg};
@@ -64,6 +64,15 @@ pub const PROTOCOL_VERSION_V15_088: u32 = 15;
 /// - Reject FIP-117 deferred scheduling inside FIP-103 sponsored txs & root-only custody nested defer (`MONETARY-008`)
 /// - FIP-117 bounded forward slot-overflow spill & non-refundable horizon/occupancy surcharges (`CONSENSUS-010`)
 pub const PROTOCOL_VERSION_V16_089: u32 = 16;
+/// Protocol Version 17 (`v0.9.0`, Ecosystem Hardening):
+/// - `DEFERRED-001` Option 1: 100% burn of unused `prepaid_fort` on wallet/sponsor-funded timers;
+///   custody refund strictly on nested timers funded from contract custody (`funded_from_custody`)
+/// - `DEFERRED-002`: subtract `deferred_surcharge_fuel` from EIP-3529 slot-clear rebates
+/// - `ZK-001` / `ZK-003`: regenerated V17 `FTDESC01` descriptors with LogUp PoW bits
+/// - `ZK-002` / `ZK-004`: unified binary Poseidon2-16 PoRep/PoSt `comm_r` & exact PoRep chunk bounds
+/// - `STORAGE-001` / `STORAGE-006`: post-challenge epoch beacon & v2 `kem_alg`-bound note hashing
+/// - `PQ-010` / `CONSENSUS-008`: v2 `EncryptedNote::canonical_hash` & scaled `min_beacon_reveals`
+pub const PROTOCOL_VERSION_V17_090: u32 = 17;
 /// Hardcoded earliest protocol version permitted once Protocol V13 has been achieved (`v0.8.0`).
 /// Historical pre-V13 blocks still replay under V1–V12, but once a chain reaches Protocol V13
 /// downgrading below V13 is unconditionally prohibited under any circumstances.
@@ -428,6 +437,12 @@ impl ProtocolParams {
         self.protocol_version >= PROTOCOL_VERSION_V16_089
     }
 
+    /// True when V17 (`v0.9.0`) hardening rules are active (`DEFERRED-001` Option 1,
+    /// `DEFERRED-002`, V17 `FTDESC01`, unified PoRep/PoSt `comm_r`, `STORAGE-001/006`, `PQ-010`).
+    pub fn enable_v17_hardening(&self) -> bool {
+        self.protocol_version >= PROTOCOL_VERSION_V17_090
+    }
+
     /// Canonical SHA3-256 consensus profile digest bound into `fort:bft:vote:v3:` votes (`FIP-109`, `DOCS-001`).
     pub fn consensus_profile_digest(&self) -> [u8; 32] {
         let mut buf = Vec::with_capacity(96);
@@ -697,6 +712,13 @@ impl ProtocolParams {
     pub fn v16_089_hardened() -> Self {
         let mut p = Self::v15_088_deferred();
         p.protocol_version = PROTOCOL_VERSION_V16_089;
+        p
+    }
+
+    /// Fortitude v0.9.0 Protocol V17 parameters activating ecosystem-wide v0.9.0 hardening.
+    pub fn v17_090_hardened() -> Self {
+        let mut p = Self::v16_089_hardened();
+        p.protocol_version = PROTOCOL_VERSION_V17_090;
         p
     }
 }
@@ -1035,6 +1057,14 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.9.0-hardening".into(),
+                    activation_height: 550,
+                    params: ProtocolParams::v17_090_hardened(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
@@ -1103,6 +1133,14 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.9.0-hardening".into(),
+                    activation_height: 70,
+                    params: ProtocolParams::v17_090_hardened(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
@@ -1142,6 +1180,14 @@ impl ProtocolSchedule {
                     name: "fortitude-v0.8.9-audit-hardening".into(),
                     activation_height: 4,
                     params: ProtocolParams::v16_089_hardened(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
+                UpgradeActivation {
+                    name: "fortitude-v0.9.0-hardening".into(),
+                    activation_height: 5,
+                    params: ProtocolParams::v17_090_hardened(),
                     quorum_num: 2,
                     quorum_den: 3,
                     require_signaling: true,
@@ -1190,13 +1236,21 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.9.0-hardening".into(),
+                    activation_height: 1,
+                    params: ProtocolParams::v17_090_hardened(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
     }
 
     /// Direct Protocol V15 (`v0.8.8`, `FIP-117` Native Deferred Execution) schedule active from height 1,
-    /// with signaling-gated forward upgrade path to Protocol V16 (`v0.8.9`, `CONSENSUS-008`).
+    /// with signaling-gated forward upgrade path to Protocol V16 (`v0.8.9`) and V17 (`v0.9.0`).
     pub fn v15_088_genesis() -> Self {
         let params = ProtocolParams::v15_088_deferred();
         Self {
@@ -1218,18 +1272,55 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.9.0-hardening".into(),
+                    activation_height: 1,
+                    params: ProtocolParams::v17_090_hardened(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
     }
 
-    /// Direct Protocol V16 (`v0.8.9`, Audit Hardening) schedule active from height 1.
+    /// Direct Protocol V16 (`v0.8.9`, Audit Hardening) schedule active from height 1,
+    /// with signaling-gated forward upgrade path to Protocol V17 (`v0.9.0`, `activation_height: 1`
+    /// so Maranaia `4314` upgrades in-place after 16-block grace).
     pub fn v16_089_genesis() -> Self {
         let params = ProtocolParams::v16_089_hardened();
         Self {
             base: params.clone(),
+            upgrades: vec![
+                UpgradeActivation {
+                    name: "fortitude-v0.8.9-audit-hardening-genesis".into(),
+                    activation_height: 1,
+                    params,
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: false,
+                },
+                UpgradeActivation {
+                    name: "fortitude-v0.9.0-hardening".into(),
+                    activation_height: 1,
+                    params: ProtocolParams::v17_090_hardened(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
+            ],
+            local_upgrade_signal: None,
+        }
+    }
+
+    /// Direct Protocol V17 (`v0.9.0`, Hardened) schedule active from height 1.
+    pub fn v17_090_genesis() -> Self {
+        let params = ProtocolParams::v17_090_hardened();
+        Self {
+            base: params.clone(),
             upgrades: vec![UpgradeActivation {
-                name: "fortitude-v0.8.9-audit-hardening-genesis".into(),
+                name: "fortitude-v0.9.0-hardening-genesis".into(),
                 activation_height: 1,
                 params,
                 quorum_num: 2,
@@ -1879,5 +1970,173 @@ mod deployment_limits {
         assert!(err.to_string().contains("protocol downgrade rejected"));
         hdr.protocol_version = 13;
         assert!(sched.validate_header_version(&hdr, &activated).is_ok());
+    }
+
+    #[tokio::test]
+    async fn v16_to_v17_signaling_upgrade_16_block_grace_and_full_replay() {
+        use super::{
+            ProtocolParams, ProtocolSchedule, PROTOCOL_VERSION_V16_089, PROTOCOL_VERSION_V17_090,
+            UPGRADE_ACTIVATION_GRACE_BLOCKS_TESTNET,
+        };
+        use crate::bft::{deterministic_proposer, BftVote, BftVoteType, QuorumCertificate};
+        use crate::node::{FortNode, NodeConfig};
+        use fort_crypto::{PqKeypair, SigAlg};
+        use fort_state::MemoryStateProvider;
+        use fort_vm::FortVm;
+        use std::sync::Arc;
+
+        // Verify schedule constants and helper predicates across all genesis constructors.
+        assert!(ProtocolParams::v17_090_hardened().enable_v17_hardening());
+        assert!(!ProtocolParams::v16_089_hardened().enable_v17_hardening());
+        assert_eq!(
+            ProtocolSchedule::v17_090_genesis()
+                .params_for_height(1)
+                .protocol_version,
+            PROTOCOL_VERSION_V17_090
+        );
+        for sched in [
+            ProtocolSchedule::v8_050_genesis(),
+            ProtocolSchedule::v10_bft_genesis(),
+            ProtocolSchedule::v13_080_genesis(),
+            ProtocolSchedule::v14_083_genesis(),
+            ProtocolSchedule::v15_088_genesis(),
+            ProtocolSchedule::v16_089_genesis(),
+        ] {
+            let v17_act = sched
+                .upgrades
+                .iter()
+                .find(|u| u.params.protocol_version == PROTOCOL_VERSION_V17_090)
+                .expect("every schedule constructor must include V17 UpgradeActivation");
+            assert_eq!(v17_act.name, "fortitude-v0.9.0-hardening");
+            assert!(v17_act.require_signaling);
+            assert_eq!(v17_act.quorum_num, 2);
+            assert_eq!(v17_act.quorum_den, 3);
+        }
+        let v16_sched = ProtocolSchedule::v16_089_genesis();
+        let v16_v17_act = v16_sched
+            .upgrades
+            .iter()
+            .find(|u| u.params.protocol_version == PROTOCOL_VERSION_V17_090)
+            .unwrap();
+        assert_eq!(
+            v16_v17_act.activation_height, 1,
+            "v16_089_genesis MUST schedule V17 at activation_height: 1 so Maranaia 4314 upgrades in-place"
+        );
+
+        // Run a 4-validator Chain 4314 network starting on v16_089_genesis with local_upgrade_signal = Some(17).
+        let kps: Vec<PqKeypair> = (0..4)
+            .map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap())
+            .collect();
+        let mut roster: Vec<fort_crypto::Address> = kps.iter().map(|k| k.address()).collect();
+        roster.sort();
+
+        let make_val_node = |kp: PqKeypair| {
+            let mut cfg = NodeConfig::devnet_default().unwrap();
+            cfg.chain_id = crate::FINAL_TESTNET_CHAIN_ID; // 4314 -> 16-block grace!
+            cfg.validator_key = kp;
+            cfg.trusted_validators = roster.clone();
+            let mut sched = ProtocolSchedule::v16_089_genesis();
+            sched.local_upgrade_signal = Some(PROTOCOL_VERSION_V17_090);
+            cfg.protocol_schedule = sched;
+            FortNode::new(
+                cfg,
+                Arc::new(MemoryStateProvider::new()),
+                FortVm::with_v13_defaults().unwrap(),
+            )
+        };
+        let nodes: Vec<FortNode> = kps.iter().cloned().map(make_val_node).collect();
+
+        // Produce blocks 1..=25:
+        // - Distinct proposers signal V17 on blocks 1..=4; at block 3 (3/4 > 2/3), V17 schedules at
+        //   effective_h = 4 + 16 = 20 (`UPGRADE_ACTIVATION_GRACE_BLOCKS_TESTNET = 16`).
+        // - Blocks 1..=19 MUST remain Protocol V16.
+        // - Blocks 20..=25 MUST activate Protocol V17!
+        let mut prev_qc_hash = None;
+        let mut recorded_blocks = Vec::new();
+        for h in 1..=25u64 {
+            let proposer_addr = deterministic_proposer(&roster, h, 0).unwrap();
+            let prop_idx = kps.iter().position(|k| k.address() == proposer_addr).unwrap();
+            let staged = nodes[prop_idx]
+                .build_block_proposal(0, 1_700_000_000_000 + h * 1000, prev_qc_hash, vec![])
+                .await
+                .unwrap();
+            let proto = staged.active_protocol_version;
+            if h < 4 + UPGRADE_ACTIVATION_GRACE_BLOCKS_TESTNET {
+                assert_eq!(proto, PROTOCOL_VERSION_V16_089, "height {h} must stay V16 during grace");
+            } else {
+                assert_eq!(proto, PROTOCOL_VERSION_V17_090, "height {h} must activate V17 after 16-block grace");
+            }
+            let params = nodes[prop_idx].active_protocol_params(h);
+            let prof = params.consensus_profile_digest();
+            let sel = nodes[prop_idx].selected_weighted_committee();
+            let croot = if !sel.seats.is_empty() {
+                crate::committee::compute_weighted_committee_root(&sel.seats)
+            } else {
+                let committee = nodes[prop_idx].active_committee();
+                crate::bft::compute_committee_root(&committee)
+            };
+            let bh = staged.block.header.block_hash();
+            let mut votes = Vec::new();
+            for kp in &kps[..3] {
+                let signer = fort_crypto::LocalKeypairSigner::new(kp.clone());
+                votes.push(
+                    BftVote::sign_with_signer(
+                        crate::FINAL_TESTNET_CHAIN_ID,
+                        nodes[0].genesis_hash(),
+                        proto,
+                        Some(croot),
+                        Some(prof),
+                        h,
+                        0,
+                        BftVoteType::Commit,
+                        bh,
+                        staged.block.header.timestamp_ms,
+                        staged.roots,
+                        staged.manifest_hash,
+                        None,
+                        &signer,
+                    )
+                    .unwrap(),
+                );
+            }
+            let commit_qc = QuorumCertificate::from_votes(&votes).unwrap();
+            prev_qc_hash = Some(commit_qc.statement_hash());
+            let mut finalized_blk = staged.block.clone();
+            finalized_blk.bft_qc = Some(commit_qc.clone());
+            for n in &nodes {
+                n.apply_verified_block(finalized_blk.clone()).await.unwrap();
+            }
+            recorded_blocks.push(finalized_blk);
+        }
+
+        // Full block-1-to-tip replay on a fresh follower node must match state_root at every height.
+        let mut replay_cfg = NodeConfig::devnet_default().unwrap();
+        replay_cfg.chain_id = crate::FINAL_TESTNET_CHAIN_ID;
+        replay_cfg.trusted_validators = roster.clone();
+        replay_cfg.protocol_schedule = ProtocolSchedule::v16_089_genesis();
+        let replay_node = FortNode::new(
+            replay_cfg,
+            Arc::new(MemoryStateProvider::new()),
+            FortVm::with_v13_defaults().unwrap(),
+        );
+        for blk in &recorded_blocks {
+            replay_node.apply_verified_block(blk.clone()).await.unwrap();
+            let h = blk.header.height;
+            let blk_hdr = nodes[0].get_block(h).unwrap().header;
+            assert_eq!(
+                replay_node.state_roots().unwrap(),
+                fort_state::StateRoots {
+                    state_root: blk_hdr.state_root,
+                    accounts_root: blk_hdr.accounts_root,
+                    note_root: blk_hdr.note_root,
+                    nullifier_root: blk_hdr.nullifier_root,
+                },
+                "replay state_roots mismatch at height {h}"
+            );
+        }
+        assert_eq!(
+            replay_node.active_protocol_params(25).protocol_version,
+            PROTOCOL_VERSION_V17_090
+        );
     }
 }

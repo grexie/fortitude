@@ -152,6 +152,8 @@ export function clearDiscussionToken(address: string | undefined | null): Promis
   return fetch("/api/comments/auth/logout", {
     method: "POST",
     credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
   })
     .then(() => undefined)
     .catch(() => undefined);

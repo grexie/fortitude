@@ -20,9 +20,11 @@ use crate::custody::{
     validate_custody_notes_snapshot_invariants, validate_custody_snapshot_invariants,
 };
 use crate::provider::{
-    decode_encrypted_note_sql_value, encode_encrypted_note_storage, hash_encrypted_note,
-    stream_sqlite_epoch_digest, write_chunked_epoch_levels, FullStateSnapshot, MemoryStateInner,
-    SqliteStateProvider, StateRoots, MAX_HOT_NULLIFIERS, MAX_RETAINED_NOTE_ROOTS,
+    decode_encrypted_note_sql_value, encode_encrypted_note_storage,
+    hash_encrypted_note_for_protocol, stream_sqlite_epoch_digest_for_protocol,
+    validate_encrypted_note_kem_wire, write_chunked_epoch_levels, FullStateSnapshot,
+    MemoryStateInner, SqliteStateProvider, StateRoots, MAX_HOT_NULLIFIERS,
+    MAX_RETAINED_NOTE_ROOTS,
 };
 use crate::trie::{
     smt_key_hash, smt_value_hash, NoteCommitmentTree, ShieldedNoteRecord, NOTE_TREE_DEPTH,
@@ -57,6 +59,7 @@ const CHUNK_TAG_ACTIVE_NOTES: u8 = 1;
 const CHUNK_TAG_NULLIFIERS: u8 = 2;
 const CHUNK_TAG_HISTORICAL_EPOCH_NOTES: u8 = 3;
 const CHUNK_TAG_DEFERRED_EXECUTIONS: u8 = 4;
+const CHUNK_TAG_DEFERRED_EXECUTIONS_V2: u8 = 5;
 
 /// Identifies the semantic payload stored in each content-addressed `FORTSS02` chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -360,9 +363,10 @@ pub fn verify_manifest_quorum_weighted(
     manifest.validate_structure()?;
     let excluded: HashSet<Address> = excluded_validators.iter().copied().collect();
     let mut active_members: BTreeMap<Address, (&[u8], u128)> = BTreeMap::new();
+    let mut seen_members: HashSet<Address> = HashSet::with_capacity(committee.len());
     let mut total_weight = 0u128;
     for m in committee {
-        if excluded.contains(&m.address) || m.weight == 0 {
+        if m.weight == 0 {
             continue;
         }
         ensure!(
@@ -370,18 +374,20 @@ pub fn verify_manifest_quorum_weighted(
             "STORAGE-010: committee member {} pubkey does not derive its address",
             m.address.to_bech32m()
         );
-        if active_members
-            .insert(m.address, (m.pubkey.as_slice(), m.weight))
-            .is_some()
-        {
-            bail!(
-                "STORAGE-010: duplicate active committee member {}",
-                m.address.to_bech32m()
-            );
-        }
+        ensure!(
+            seen_members.insert(m.address),
+            "STORAGE-010: duplicate active committee member {}",
+            m.address.to_bech32m()
+        );
+        // `STORAGE-002`: Sum ALL non-zero-weight committee seats (including excluded validators) into
+        // `total_weight` so excluding >1/3 of validators can NEVER shrink the >2/3 quorum denominator!
         total_weight = total_weight
             .checked_add(m.weight)
             .ok_or_else(|| anyhow::anyhow!("committee total_weight overflow"))?;
+        if excluded.contains(&m.address) {
+            continue;
+        }
+        active_members.insert(m.address, (m.pubkey.as_slice(), m.weight));
     }
     ensure!(
         total_weight > 0,
@@ -579,15 +585,15 @@ fn encode_deferred_chunk(
     chunk_seq: u32,
     entries: &[&crate::DeferredExecution],
 ) -> Result<Vec<u8>> {
-    // Fixed binary layout per entry (133 + params.len() bytes, zero hex expansion, zero serde ambiguity):
+    // Fixed binary layout per entry (135 + params.len() bytes, zero hex expansion, zero serde ambiguity):
     // target_slot(8) || seq(8) || defer_id(32) || scheduled_timestamp_ms(8) || effective_contract(32)
     // || has_guard(1) || guard_opcode(4) || body_opcode(4) || gas_limit(8) || prepaid_fort(16)
-    // || scheduled_height(8) || params_len(4) || parameters(params_len)
+    // || scheduled_height(8) || funded_from_custody(1) || v17_entry(1) || params_len(4) || parameters(params_len)
     let count = u32::try_from(entries.len())?;
     let total_params: usize = entries.iter().map(|e| e.parameters.len()).sum();
-    let mut out = Vec::with_capacity(17 + entries.len() * 133 + total_params);
+    let mut out = Vec::with_capacity(17 + entries.len() * 135 + total_params);
     out.extend_from_slice(FORTSS02_STREAM_MAGIC);
-    out.push(CHUNK_TAG_DEFERRED_EXECUTIONS);
+    out.push(CHUNK_TAG_DEFERRED_EXECUTIONS_V2);
     out.extend_from_slice(&chunk_seq.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());
     for entry in entries {
@@ -616,6 +622,8 @@ fn encode_deferred_chunk(
         out.extend_from_slice(&entry.gas_limit.to_le_bytes());
         out.extend_from_slice(&entry.prepaid_fort.to_le_bytes());
         out.extend_from_slice(&entry.scheduled_height.to_le_bytes());
+        out.push(u8::from(entry.funded_from_custody));
+        out.push(u8::from(entry.v17_entry));
         let params_len = u32::try_from(entry.parameters.len())?;
         out.extend_from_slice(&params_len.to_le_bytes());
         out.extend_from_slice(&entry.parameters);
@@ -634,13 +642,20 @@ fn decode_deferred_chunk(
     expected_count: u32,
 ) -> Result<Vec<crate::DeferredExecution>> {
     const HDR_LEN: usize = 8 + 1 + 4 + 4;
-    const ENTRY_FIXED_LEN: usize = 8 + 8 + 32 + 8 + 32 + 1 + 4 + 4 + 8 + 16 + 8 + 4;
+    const ENTRY_FIXED_V1_LEN: usize = 8 + 8 + 32 + 8 + 32 + 1 + 4 + 4 + 8 + 16 + 8 + 4;
+    const ENTRY_FIXED_V2_LEN: usize = ENTRY_FIXED_V1_LEN + 2;
     ensure!(
         bytes.len() >= HDR_LEN
             && &bytes[..8] == FORTSS02_STREAM_MAGIC
-            && bytes[8] == CHUNK_TAG_DEFERRED_EXECUTIONS,
+            && (bytes[8] == CHUNK_TAG_DEFERRED_EXECUTIONS || bytes[8] == CHUNK_TAG_DEFERRED_EXECUTIONS_V2),
         "invalid FORTSS02 deferred executions chunk header"
     );
+    let is_v2 = bytes[8] == CHUNK_TAG_DEFERRED_EXECUTIONS_V2;
+    let entry_fixed_len = if is_v2 {
+        ENTRY_FIXED_V2_LEN
+    } else {
+        ENTRY_FIXED_V1_LEN
+    };
     let chunk_seq = u32::from_le_bytes(bytes[9..13].try_into().unwrap());
     let count = u32::from_le_bytes(bytes[13..17].try_into().unwrap());
     ensure!(
@@ -651,7 +666,7 @@ fn decode_deferred_chunk(
     let mut out = Vec::with_capacity((count as usize).min(4096));
     for i in 0..count {
         ensure!(
-            off + ENTRY_FIXED_LEN <= bytes.len(),
+            off + entry_fixed_len <= bytes.len(),
             "truncated FORTSS02 deferred execution fixed header at {i}"
         );
         let target_slot = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
@@ -688,6 +703,24 @@ fn decode_deferred_chunk(
         off += 16;
         let scheduled_height = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
         off += 8;
+        let (funded_from_custody, v17_entry) = if is_v2 {
+            let f_flag = bytes[off];
+            let v_flag = bytes[off + 1];
+            off += 2;
+            let f = match f_flag {
+                0 => false,
+                1 => true,
+                other => bail!("invalid FORTSS02 funded_from_custody flag {other} at {i}"),
+            };
+            let v = match v_flag {
+                0 => false,
+                1 => true,
+                other => bail!("invalid FORTSS02 v17_entry flag {other} at {i}"),
+            };
+            (f, v)
+        } else {
+            (false, false)
+        };
         let params_len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
         off += 4;
         ensure!(
@@ -712,6 +745,8 @@ fn decode_deferred_chunk(
             gas_limit,
             prepaid_fort,
             scheduled_height,
+            funded_from_custody,
+            v17_entry,
         });
     }
     ensure!(
@@ -756,6 +791,7 @@ fn decode_notes_chunk(
     expected_epoch: u64,
     expected_start: u64,
     expected_count: u32,
+    enforce_kem_wire: bool,
 ) -> Result<Vec<ShieldedNoteRecord>> {
     const HDR_LEN: usize = 8 + 1 + 8 + 8 + 4;
     ensure!(
@@ -787,6 +823,10 @@ fn decode_notes_chunk(
         );
         let encrypted_note: EncryptedNote = postcard::from_bytes(&bytes[off..off + enc_len])
             .with_context(|| format!("corrupt FORTSS02 encrypted note at {i}"))?;
+        if enforce_kem_wire {
+            validate_encrypted_note_kem_wire(&encrypted_note)
+                .with_context(|| format!("invalid FORTSS02 encrypted note KEM framing at {i}"))?;
+        }
         off += enc_len;
         ensure!(
             leaf_index == expected_start + u64::from(i),
@@ -913,6 +953,7 @@ impl SqliteStateProvider {
         let _snap_guard = self.snapshot_barrier.read().unwrap();
         let guard = self.cache.inner.read().unwrap();
         let height = guard.meta.height;
+        let active_protocol_version = guard.meta.active_protocol_version;
         let block_hash = guard.meta.last_block_hash;
         let roots = guard.roots;
         let state_manifest_hash = guard.compute_manifest_hash_in_place();
@@ -1080,7 +1121,12 @@ impl SqliteStateProvider {
                         Some(v) => v.try_into().map_err(|_| {
                             anyhow::anyhow!("corrupt historical epoch_digest")
                         })?,
-                        None => stream_sqlite_epoch_digest(&conn, ep, &root)?,
+                        None => stream_sqlite_epoch_digest_for_protocol(
+                            &conn,
+                            ep,
+                            &root,
+                            active_protocol_version,
+                        )?,
                     };
                     ep_rows.push((ep, root, leaf_count, epoch_digest));
                 }
@@ -1480,6 +1526,7 @@ impl SqliteStateProvider {
                     manifest.note_tree_epoch,
                     start_index,
                     count,
+                    next_inner.meta.active_protocol_version >= 17,
                 )?;
                 for rec in recs {
                     ensure!(
@@ -1582,6 +1629,7 @@ impl SqliteStateProvider {
                         ep,
                         start_index,
                         count,
+                        shell.meta.active_protocol_version >= 17,
                     )?;
                     for rec in recs {
                         ensure!(
@@ -1591,7 +1639,10 @@ impl SqliteStateProvider {
                         );
                         digest_hasher.update(rec.leaf_index.to_le_bytes());
                         digest_hasher.update(rec.commitment);
-                        digest_hasher.update(hash_encrypted_note(&rec.encrypted_note));
+                        digest_hasher.update(hash_encrypted_note_for_protocol(
+                            &rec.encrypted_note,
+                            shell.meta.active_protocol_version,
+                        ));
                         ep_leaves.push(rec.commitment);
                     }
                     let path = stage.write_chunk(&format!("hist_{ep}_{idx}.bin"), &raw)?;
@@ -1804,6 +1855,7 @@ impl SqliteStateProvider {
                             ep,
                             *start_index,
                             *count,
+                            shell.meta.active_protocol_version >= 17,
                         )?;
                         for rec in recs {
                             ep_leaves.push(rec.commitment);
@@ -2029,5 +2081,70 @@ impl SqliteStateProvider {
         }
         drop(stage);
         Ok(computed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::StateRoots;
+    use fort_crypto::PqKeypair;
+
+    #[test]
+    fn storage_002_weighted_quorum_includes_excluded_validators_in_total_weight() {
+        let mut committee = Vec::new();
+        let mut kps = Vec::new();
+        for _ in 0..5 {
+            let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+            let addr = kp.address();
+            committee.push(WeightedCommitteeMember {
+                address: addr,
+                pubkey: kp.pubkey.clone(),
+                weight: 100,
+            });
+            kps.push((addr, kp));
+        }
+        let manifest = StreamingSnapshotManifest {
+            version: FORTSS02_STREAM_VERSION,
+            chain_id: 4314,
+            height: 10,
+            block_hash: [0x11; 32],
+            roots: StateRoots::default(),
+            state_manifest_hash: [0x22; 32],
+            note_tree_epoch: 0,
+            active_note_count: 0,
+            nullifier_count: 0,
+            historical_epochs: Vec::new(),
+            chunks: vec![SnapshotChunkDescriptor {
+                kind: SnapshotChunkKind::BaseShell,
+                byte_len: 10,
+                sha3_256: [0x33; 32],
+            }],
+        };
+        let digest = manifest.signing_digest();
+        let excluded = vec![kps[4].0];
+        // 3 out of 5 non-excluded weights = 300/500 = 60% (< 2/3 of full 500!). Must FAIL even with 1 excluded.
+        let three_atts: Vec<ManifestAttestation> = kps[0..3]
+            .iter()
+            .map(|(addr, kp)| ManifestAttestation {
+                validator: *addr,
+                signature: kp.sign(&digest).unwrap(),
+            })
+            .collect();
+        assert!(
+            verify_manifest_quorum_weighted(&manifest, &three_atts, &committee, &excluded).is_err(),
+            "STORAGE-002: 3/5 committee weight must NOT pass quorum when 1/5 validator is excluded"
+        );
+        // 4 out of 5 = 400/500 = 80% (> 2/3 of 500). Must PASS.
+        let four_atts: Vec<ManifestAttestation> = kps[0..4]
+            .iter()
+            .map(|(addr, kp)| ManifestAttestation {
+                validator: *addr,
+                signature: kp.sign(&digest).unwrap(),
+            })
+            .collect();
+        let weight =
+            verify_manifest_quorum_weighted(&manifest, &four_atts, &committee, &excluded).unwrap();
+        assert_eq!(weight, 400);
     }
 }

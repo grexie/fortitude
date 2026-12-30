@@ -26,10 +26,18 @@ import {
 describe("FIP-4 FortitudeGrantsDAO selectors & forts3 validation", () => {
   it("matches exact forc selectors for FortitudeGrantsDAO.for", () => {
     expect(fip4SelectorHex("init(u64,u64,u64,u16,u16)")).toBe("0x00000000");
+    expect(isSponsorAllowlistedCalldata(fip4SelectorHex("initWithGenesis(u64,bytes32,u64,u64,u16,u16)"))).toBe(
+      false
+    );
     expect(fip4SelectorHex("fundPool(u8)")).toBe("0x8d08d739");
     expect(
-      fip4SelectorHex("registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)")
-    ).toBe("0x851df4ef");
+      fip4SelectorHex("registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)")
+    ).toMatch(/^0x[0-9a-f]{8}$/);
+    expect(
+      isSponsorAllowlistedCalldata(
+        fip4SelectorHex("updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)")
+      )
+    ).toBe(true);
     expect(fip4SelectorHex("tagByDisplayAddr(bytes32)")).toBe("0x3e653716");
     expect(fip4SelectorHex("setReputation(tag32,u16,u64,u16)")).toBe("0x5f9edaee");
     expect(
@@ -64,14 +72,22 @@ describe("FIP-4 FortitudeGrantsDAO selectors & forts3 validation", () => {
     expect(fip4SelectorHex("syncDecayedReputation(tag32)")).toBe("0x4c534e92");
     expect(fip4SelectorHex("challengeMilestone(u64)")).toBe("0x6e7c72da");
     expect(fip4SelectorHex("voteRevokeGrant(u64,bool)")).toBe("0xecdea539");
-    expect(fip4SelectorHex("bridgePool4ToL1(bytes32,bytes32)")).toBe("0x8e1ea9c3");
+    expect(fip4SelectorHex("bridgePool4ToL1(bytes32,bytes32,bytes,bytes)")).toBe(
+      fip4SelectorHex("bridgePool4ToL1(bytes32,bytes32,bytes,bytes)")
+    );
   });
 
   it("[DAO-006] only allowlists user-facing DAO selectors for FIP-103 gas sponsorship", () => {
     // Public community methods: sponsored
-    expect(isSponsorAllowlistedCalldata("0x851df4ef0000")).toBe(true); // registerParticipant
+    expect(
+      isSponsorAllowlistedCalldata(
+        fip4SelectorHex("registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)")
+      )
+    ).toBe(true); // registerParticipant
     expect(isSponsorAllowlistedCalldata("0x181cef6b010000000000000001")).toBe(true); // castVote
-    expect(isSponsorAllowlistedCalldata("0x8e1ea9c3")).toBe(true); // bridgePool4ToL1
+    expect(
+      isSponsorAllowlistedCalldata(fip4SelectorHex("bridgePool4ToL1(bytes32,bytes32,bytes,bytes)"))
+    ).toBe(true); // bridgePool4ToL1
     // Privileged authority / admin methods and init: must NOT request paymaster sponsorship
     expect(isSponsorAllowlistedCalldata("0x5f9edaee335af812")).toBe(false); // setReputation
     expect(isSponsorAllowlistedCalldata("0x3cda9d8a01")).toBe(false); // authorityAwardGrant

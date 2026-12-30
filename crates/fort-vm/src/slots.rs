@@ -164,20 +164,25 @@ fn call<'a>(store: &'a mut Store<'_>) -> wasmtime::Result<&'a mut ContractCallSt
         .get_extension_mut::<ContractCallState>()
         .ok_or_else(|| wasmtime::Error::new(HostTrapError::new(HostTrapCode::HostError, "missing call frame")))
 }
-fn read_slot(store: &mut Store<'_>, key: Word, write: bool) -> wasmtime::Result<(Word, Word)> {
+fn read_slot_with_prepaid(
+    store: &mut Store<'_>,
+    key: Word,
+    write: bool,
+    prepaid_fuel: &mut u64,
+) -> wasmtime::Result<(Word, Word)> {
     let contract = call(store)?.overlay.contract();
     let slot_key = (contract, key);
     let cold = !journal(store)?.original.contains_key(&slot_key);
-    consume_host_fuel(
-        store,
-        if cold {
-            COLD
-        } else if write {
-            0
-        } else {
-            WARM
-        },
-    )?;
+    let read_cost = if cold {
+        COLD
+    } else if write {
+        0
+    } else {
+        WARM
+    };
+    let used_prepaid = read_cost.min(*prepaid_fuel);
+    *prepaid_fuel -= used_prepaid;
+    consume_host_fuel(store, read_cost - used_prepaid)?;
     let overlay = &call(store)?.overlay;
     if write {
         if overlay.is_read_only() {
@@ -224,7 +229,18 @@ fn read_slot(store: &mut Store<'_>, key: Word, write: bool) -> wasmtime::Result<
     Ok((original, current))
 }
 
-fn write_slot(store: &mut Store<'_>, key: Word, new: Word) -> wasmtime::Result<()> {
+#[allow(dead_code)]
+fn read_slot(store: &mut Store<'_>, key: Word, write: bool) -> wasmtime::Result<(Word, Word)> {
+    let mut zero = 0;
+    read_slot_with_prepaid(store, key, write, &mut zero)
+}
+
+fn write_slot_with_prepaid(
+    store: &mut Store<'_>,
+    key: Word,
+    new: Word,
+    prepaid_fuel: &mut u64,
+) -> wasmtime::Result<()> {
     consume_host_fuel(store, 0)?;
     if call(store)?.overlay.is_read_only() {
         return Err(wasmtime::Error::new(HostTrapError::read_only_write()));
@@ -232,9 +248,11 @@ fn write_slot(store: &mut Store<'_>, key: Word, new: Word) -> wasmtime::Result<(
     if store.get_fuel()? <= 2300 {
         return consume_host_fuel(store, 2301);
     }
-    let (original, current) = read_slot(store, key, true)?;
+    let (original, current) = read_slot_with_prepaid(store, key, true, prepaid_fuel)?;
     let (charge, refund) = transition(original, current, new);
-    consume_host_fuel(store, charge)?;
+    let used_prepaid = charge.min(*prepaid_fuel);
+    *prepaid_fuel -= used_prepaid;
+    consume_host_fuel(store, charge - used_prepaid)?;
     if new == current {
         return Ok(());
     }
@@ -254,6 +272,12 @@ fn write_slot(store: &mut Store<'_>, key: Word, new: Word) -> wasmtime::Result<(
     })?;
     journal(store)?.credits += refund;
     Ok(())
+}
+
+#[allow(dead_code)]
+fn write_slot(store: &mut Store<'_>, key: Word, new: Word) -> wasmtime::Result<()> {
+    let mut zero = 0;
+    write_slot_with_prepaid(store, key, new, &mut zero)
 }
 
 fn byte_length(head: Word) -> wasmtime::Result<usize> {
@@ -336,29 +360,35 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
     slots.func_wrap(
         "mapping-slot",
         |mut store, (key, parent): (Vec<u8>, Vec<u8>)| -> wasmtime::Result<(Vec<u8>,)> {
-            consume_host_fuel(&mut store, 42)?;
+            let copy = crate::host::host_copy_fuel(key.len().saturating_add(parent.len()));
+            consume_host_fuel(&mut store, 42u64.max(copy))?;
             Ok((mapping_slot(word(key)?, word(parent)?).to_vec(),))
         },
     )?;
     slots.func_wrap(
         "load",
         |mut store, (key,): (Vec<u8>,)| -> wasmtime::Result<(Vec<u8>,)> {
-            let (_, current) = read_slot(&mut store, word(key)?, false)?;
+            let mut prepaid = crate::host::host_copy_fuel(key.len());
+            consume_host_fuel(&mut store, prepaid)?;
+            let (_, current) = read_slot_with_prepaid(&mut store, word(key)?, false, &mut prepaid)?;
             Ok((current.to_vec(),))
         },
     )?;
     slots.func_wrap(
         "store",
         |mut store, (key, value): (Vec<u8>, Vec<u8>)| -> wasmtime::Result<()> {
+            let mut prepaid = crate::host::host_copy_fuel(key.len().saturating_add(value.len()));
+            consume_host_fuel(&mut store, prepaid)?;
             let key = word(key)?;
             let new = word(value)?;
-            write_slot(&mut store, key, new)
+            write_slot_with_prepaid(&mut store, key, new, &mut prepaid)
         },
     )?;
     slots.func_wrap(
         "tload",
         |mut store, (key,): (Vec<u8>,)| -> wasmtime::Result<(Vec<u8>,)> {
-            consume_host_fuel(&mut store, WARM)?;
+            let copy = crate::host::host_copy_fuel(key.len());
+            consume_host_fuel(&mut store, WARM.max(copy))?;
             let key = word(key)?;
             let contract = call(&mut store)?.overlay.contract();
             let val = journal(&mut store)?
@@ -372,7 +402,8 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
     slots.func_wrap(
         "tstore",
         |mut store, (key, value): (Vec<u8>, Vec<u8>)| -> wasmtime::Result<()> {
-            consume_host_fuel(&mut store, WARM)?;
+            let copy = crate::host::host_copy_fuel(key.len().saturating_add(value.len()));
+            consume_host_fuel(&mut store, WARM.max(copy))?;
             let contract = {
                 let c = call(&mut store)?;
                 if c.overlay.is_read_only() {
@@ -405,8 +436,10 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
     slots.func_wrap(
         "load-bytes",
         |mut store, (key,): (Vec<u8>,)| -> wasmtime::Result<(Vec<u8>,)> {
+            let mut prepaid = crate::host::host_copy_fuel(key.len());
+            consume_host_fuel(&mut store, prepaid)?;
             let key = word(key)?;
-            let (_, head) = read_slot(&mut store, key, false)?;
+            let (_, head) = read_slot_with_prepaid(&mut store, key, false, &mut prepaid)?;
             let len = byte_length(head)?;
             if len <= 31 {
                 return Ok((head[..len].to_vec(),));
@@ -414,7 +447,7 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             let mut data = Vec::with_capacity(len);
             let mut at = data_base(&mut store, key)?;
             while data.len() < len {
-                let (_, chunk) = read_slot(&mut store, at, false)?;
+                let (_, chunk) = read_slot_with_prepaid(&mut store, at, false, &mut prepaid)?;
                 data.extend_from_slice(&chunk[..32.min(len - data.len())]);
                 increment(&mut at);
             }
@@ -424,6 +457,8 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
     slots.func_wrap(
         "store-bytes",
         |mut store, (key, data): (Vec<u8>, Vec<u8>)| -> wasmtime::Result<()> {
+            let mut prepaid = crate::host::host_copy_fuel(key.len().saturating_add(data.len()));
+            consume_host_fuel(&mut store, prepaid)?;
             let key = word(key)?;
             let n = data.len();
             if n > u16::MAX as usize {
@@ -444,7 +479,7 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             }
             // Pass `write = true` so warming/checking the head slot does not double-charge
             // `WARM` (100 gas) before `write_slot` immediately writes it (`[VM-L01]`).
-            let old = byte_length(read_slot(&mut store, key, true)?.1)?;
+            let old = byte_length(read_slot_with_prepaid(&mut store, key, true, &mut prepaid)?.1)?;
             let mut head = ZERO;
             if n <= 31 {
                 head[..n].copy_from_slice(&data);
@@ -452,7 +487,7 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             } else {
                 head[28..].copy_from_slice(&(2 * n as u32 + 1).to_be_bytes());
             }
-            write_slot(&mut store, key, head)?;
+            write_slot_with_prepaid(&mut store, key, head, &mut prepaid)?;
             // Zero trailing bytes and release every obsolete long-data word.
             if old.max(n) >= 32 {
                 let mut at = data_base(&mut store, key)?;
@@ -462,7 +497,7 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
                         let count = 32.min(n - i);
                         chunk[..count].copy_from_slice(&data[i..i + count]);
                     }
-                    write_slot(&mut store, at, chunk)?;
+                    write_slot_with_prepaid(&mut store, at, chunk, &mut prepaid)?;
                     increment(&mut at);
                 }
             }

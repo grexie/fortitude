@@ -102,9 +102,18 @@ fn prove_shielded(
         )
         .unwrap()
     } else {
-        EncryptedNote::seal_decoy().unwrap()
+        let decoy_w = ShieldedWallet::from_master_seed_with_kem(
+            &[0xD1; 32],
+            fort_crypto::KemAlg::MlKem768,
+        )
+        .unwrap();
+        EncryptedNote::seal(&decoy_w.payment_address(), 0, NATIVE_FORT_ASSET_ID, &[]).unwrap()
     };
-    let (out1, enc1) = EncryptedNote::seal_decoy().unwrap();
+    let decoy_w1 =
+        ShieldedWallet::from_master_seed_with_kem(&[0xD2; 32], fort_crypto::KemAlg::MlKem768)
+            .unwrap();
+    let (out1, enc1) =
+        EncryptedNote::seal(&decoy_w1.payment_address(), 0, NATIVE_FORT_ASSET_ID, &[]).unwrap();
     let (dummy_spend, nf1) = wallet.dummy_spend().unwrap();
     let val_blind = random_bytes::<32>().unwrap();
     let val_cm = compute_value_commitment(attached, &val_blind);
@@ -134,9 +143,9 @@ fn prove_shielded(
         }),
     };
     let pub_in: ShieldedPublicInputs = body
-        .shielded_public_inputs(node.genesis_hash())
+        .shielded_public_inputs_for_protocol(node.genesis_hash(), 12)
         .expect("public inputs");
-    let proof = StarkShieldedEngine::prove(
+    let proof = StarkShieldedEngine::prove_for_protocol(
         wallet,
         &[SpendWitness::real(in_note, path), dummy_spend],
         &[out0, out1],
@@ -144,6 +153,7 @@ fn prove_shielded(
         &val_blind,
         None,
         &pub_in,
+        12,
     )
     .expect("prove KoalaBear STARK");
     TxEnvelope {
@@ -175,8 +185,12 @@ async fn v071_v12_reserved_init_opcode_creator_gate_clone_deploy_and_h1_prefligh
     assert_eq!(node.effective_base_fee_for(None), 1_000_000);
     let mut ts_ms = 1_798_300_000_000u64;
 
-    let alice = ShieldedWallet::generate().unwrap();
-    let bob = ShieldedWallet::generate().unwrap();
+    let alice =
+        ShieldedWallet::from_master_seed_with_kem(&[0xA1; 32], fort_crypto::KemAlg::MlKem768)
+            .unwrap();
+    let bob =
+        ShieldedWallet::from_master_seed_with_kem(&[0xB1; 32], fort_crypto::KemAlg::MlKem768)
+            .unwrap();
     let (a0, al0, _) = node
         .mint_genesis_shielded_note(&alice.payment_address(), 10_000_000_000_000_000, b"a0")
         .unwrap();

@@ -8,14 +8,20 @@
 //! - **Legacy Modules (`air`, `hash`, `prover`, `storage_seal`):** Retained for `FIP-106` `PoRep`
 //!   `StorageSealAir` and legacy Goldilocks `v0.4.x` address compatibility.
 
+#[cfg(feature = "legacy-winterfell")]
 pub mod air;
+#[cfg(feature = "legacy-winterfell")]
 pub mod hash;
 pub mod koala;
+#[cfg(feature = "legacy-winterfell")]
 pub mod prover;
+#[cfg(feature = "legacy-winterfell")]
 pub mod storage_seal;
 pub mod wasm_api;
 
+#[cfg(feature = "legacy-winterfell")]
 pub use air::{ShieldedStarkPublicInputs, ShieldedTxAir, TRACE_LEN, TRACE_WIDTH};
+#[cfg(feature = "legacy-winterfell")]
 #[allow(deprecated)]
 pub use storage_seal::{
     compute_storage_merkle_root, compute_storage_seal_sample, digest32_to_u32_limbs,
@@ -26,6 +32,11 @@ pub use storage_seal::{
     MAX_SEAL_INDEX_DRAWS, MAX_STORAGE_MERKLE_DEPTH, MAX_STORAGE_SEAL_PROOF_BYTES,
     STORAGE_SEAL_SAMPLES,
 };
+/// Depth of the global shielded note commitment Merkle tree (`2^20 = 1,048,576` notes).
+/// Exported unconditionally so `fort-state` does not depend on the deprecated `legacy-winterfell` feature.
+pub const SHIELDED_TREE_DEPTH: usize = 20;
+
+#[cfg(feature = "legacy-winterfell")]
 pub use hash::{
     asset_id_to_felts, bytes32_to_felts_hashed, bytes32_to_felts_strict,
     compute_note_commitment_bytes, compute_note_commitment_felts, compute_nullifier_bytes,
@@ -34,8 +45,9 @@ pub use hash::{
     derive_stealth_pk_hash_bytes, derive_stealth_pk_hash_felts, derive_stealth_tweak_felts,
     empty_note_tree_root_bytes, empty_subtree_hashes, felts_to_bytes32, hash_bytes_to_felts,
     limbs_to_u128, merkle_hash_bytes32, merkle_hash_felts, rp_hash_8, tag_salt_to_felts,
-    target_contract_to_felts, u128_to_limbs, Felt4, GOLDILOCKS_MODULUS, SHIELDED_TREE_DEPTH,
+    target_contract_to_felts, u128_to_limbs, Felt4, GOLDILOCKS_MODULUS,
 };
+#[cfg(feature = "legacy-winterfell")]
 #[allow(deprecated)]
 pub use prover::{
     build_shielded_trace, compute_merkle_root_felts, default_proof_options,
@@ -44,7 +56,7 @@ pub use prover::{
 };
 pub use wasm_api::{exec_hash_op_json, exec_prove_json, WasmHashOp, WasmProveRequest};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-winterfell"))]
 #[allow(deprecated)]
 mod tests {
     use super::*;

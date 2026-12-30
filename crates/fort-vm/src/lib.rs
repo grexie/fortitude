@@ -464,6 +464,8 @@ pub struct FortVm {
     v13_l3_composability: bool,
     v15_features: bool,
     v16_features: bool,
+    v17_features: bool,
+    protocol_version: u32,
     chain_id: u64,
     genesis_hash: [u8; 32],
     max_bytecode_bytes: usize,
@@ -547,6 +549,8 @@ impl FortVm {
             v13_l3_composability: false,
             v15_features: false,
             v16_features: false,
+            v17_features: false,
+            protocol_version: 0,
             chain_id: 4314,
             genesis_hash: [0u8; 32],
             max_bytecode_bytes,
@@ -605,6 +609,11 @@ impl FortVm {
         Ok(Self::with_defaults()?.for_protocol(16))
     }
 
+    /// Convenience constructor with Protocol V17 (`v0.9.0`: audit remediation hardening) enabled.
+    pub fn with_v17_defaults() -> Result<Self> {
+        Ok(Self::with_defaults()?.for_protocol(17))
+    }
+
     /// Configures the consensus `chain_id` exposed to `verify-stark` (`ZK-010`), `chain-id()`,
     /// Mode B `CustodyTransformAir` v2 (`ZK-005`), and `FORT103F` PoP verification (`MONETARY-008`).
     pub fn with_chain_id(mut self, chain_id: u64) -> Self {
@@ -638,6 +647,8 @@ impl FortVm {
         vm.v13_l3_composability = version >= 13;
         vm.v15_features = version >= 15;
         vm.v16_features = version >= 16;
+        vm.v17_features = version >= 17;
+        vm.protocol_version = version;
         vm
     }
 
@@ -649,6 +660,16 @@ impl FortVm {
     /// Returns `true` when Protocol V16 (`v0.8.9` audit hardening) is active.
     pub fn v16_features(&self) -> bool {
         self.v16_features
+    }
+
+    /// Returns `true` when Protocol V17 (`v0.9.0` audit remediation hardening) is active.
+    pub fn v17_features(&self) -> bool {
+        self.v17_features
+    }
+
+    /// Returns the consensus protocol version configured on this `FortVm` view (`0` for unversioned default).
+    pub fn protocol_version(&self) -> u32 {
+        self.protocol_version
     }
 
     pub fn chain_id(&self) -> u64 {
@@ -940,6 +961,8 @@ impl FortVm {
             v13_l3_composability: self.v13_l3_composability,
             v15_features: self.v15_features,
             v16_features: self.v16_features,
+            v17_features: self.v17_features,
+            protocol_version: self.protocol_version,
             chain_id: self.chain_id,
             genesis_hash: self.genesis_hash,
             is_init_frame,
@@ -1117,6 +1140,8 @@ impl FortVm {
             v13_l3_composability: self.v13_l3_composability,
             v15_features: self.v15_features,
             v16_features: self.v16_features,
+            v17_features: self.v17_features,
+            protocol_version: self.protocol_version,
             chain_id: self.chain_id,
             genesis_hash: self.genesis_hash,
             is_init_frame: false,
@@ -1290,6 +1315,8 @@ impl FortVm {
                     v13_l3_composability: self.v13_l3_composability,
                     v15_features: self.v15_features,
             v16_features: self.v16_features,
+                    v17_features: self.v17_features,
+                    protocol_version: self.protocol_version,
                     chain_id: self.chain_id,
                     genesis_hash: self.genesis_hash,
                     is_init_frame: true,
@@ -1449,6 +1476,7 @@ impl FortVm {
             .with_fip115_active(self.v11_fip115)
             .with_deferred_context(self.chain_id, ctx.tx_hash, ctx.block_height)
             .with_v16_deferred_hardening(self.v16_features)
+            .with_v17_deferred_hardening(self.v17_features)
             .with_sponsored_tx(is_sponsored_tx)
             .with_seen_note_commitments(own_output_commitments);
 
@@ -1468,6 +1496,8 @@ impl FortVm {
                     v13_l3_composability: self.v13_l3_composability,
                     v15_features: self.v15_features,
             v16_features: self.v16_features,
+                    v17_features: self.v17_features,
+                    protocol_version: self.protocol_version,
                     chain_id: self.chain_id,
                     genesis_hash: self.genesis_hash,
                     is_init_frame: payload.len() >= 4 && payload[..4] == fort_crypto::INIT_SELECTOR,
@@ -1603,13 +1633,21 @@ impl FortVm {
                     ));
                 }
                 let commit = overlay.into_write_batch_with_custody();
-                // FIP-117-01: Exclude wallet-escrowed deferred fuel from EIP-3529 refund base so
-                // storage clears can NEVER multiply refund caps via dummy defers or dip below prepaid escrow!
+                // FIP-117-01 & DEFERRED-002: Exclude wallet-escrowed deferred fuel (and V17+ surcharge
+                // overhead fuel) from EIP-3529 refund base so storage clears can NEVER subsidize or
+                // dip below prepaid escrow!
                 let deferred_prepaid_fuel = u64::try_from(
                     commit.deferred_wallet_prepaid_fort / fort_state::DEFERRED_FEE_PER_FUEL,
                 )
                 .unwrap_or(u64::MAX);
-                let execution_fuel = fuel_consumed.saturating_sub(deferred_prepaid_fuel);
+                let surcharge_fuel = if self.v17_features {
+                    commit.deferred_surcharge_fuel
+                } else {
+                    0
+                };
+                let execution_fuel = fuel_consumed
+                    .saturating_sub(deferred_prepaid_fuel)
+                    .saturating_sub(surcharge_fuel);
                 let refund = store
                     .data()
                     .get_extension::<slots::Journal>()
@@ -1749,6 +1787,8 @@ impl FortVm {
             v13_l3_composability: self.v13_l3_composability,
             v15_features: self.v15_features,
             v16_features: self.v16_features,
+            v17_features: self.v17_features,
+            protocol_version: self.protocol_version,
             chain_id: self.chain_id,
             genesis_hash: self.genesis_hash,
             is_init_frame: false,
@@ -1967,7 +2007,9 @@ impl FortVm {
                         v12_clone_init: self.v12_clone_init,
                         v13_l3_composability: self.v13_l3_composability,
                         v15_features: self.v15_features,
-            v16_features: self.v16_features,
+                        v16_features: self.v16_features,
+                        v17_features: self.v17_features,
+                        protocol_version: self.protocol_version,
                         chain_id: self.chain_id,
                         genesis_hash: self.genesis_hash,
                         is_init_frame: false,
@@ -2108,7 +2150,8 @@ impl FortVm {
         .with_fip115_context(0, true)
         .with_fip115_active(self.v11_fip115)
         .with_deferred_context(self.chain_id, entry.defer_id, block_height)
-        .with_v16_deferred_hardening(self.v16_features);
+        .with_v16_deferred_hardening(self.v16_features)
+        .with_v17_deferred_hardening(self.v17_features);
 
         let vm_clone = self.clone();
         let storage_mode = cached.storage_mode;
@@ -2126,6 +2169,8 @@ impl FortVm {
                     v13_l3_composability: self.v13_l3_composability,
                     v15_features: self.v15_features,
             v16_features: self.v16_features,
+                    v17_features: self.v17_features,
+                    protocol_version: self.protocol_version,
                     chain_id: self.chain_id,
                     genesis_hash: self.genesis_hash,
                     is_init_frame: false,
@@ -2221,14 +2266,6 @@ impl FortVm {
                         total_used,
                     ));
                 }
-                let refund = b_store
-                    .data()
-                    .get_extension::<slots::Journal>()
-                    .map_or(0, |j| j.refund(body_fuel_raw));
-                let body_fuel_net = body_fuel_raw.saturating_sub(refund);
-                let total_used = guard_fuel_used
-                    .saturating_add(body_fuel_net)
-                    .min(entry.gas_limit);
                 let events = b_store
                     .data_mut()
                     .get_extension_mut::<slots::Journal>()
@@ -2248,6 +2285,19 @@ impl FortVm {
                     ),
                 );
                 let commit = overlay.into_write_batch_with_custody();
+                let refund_base = if self.v17_features {
+                    body_fuel_raw.saturating_sub(commit.deferred_surcharge_fuel)
+                } else {
+                    body_fuel_raw
+                };
+                let refund = b_store
+                    .data()
+                    .get_extension::<slots::Journal>()
+                    .map_or(0, |j| j.refund(refund_base));
+                let body_fuel_net = body_fuel_raw.saturating_sub(refund);
+                let total_used = guard_fuel_used
+                    .saturating_add(body_fuel_net)
+                    .min(entry.gas_limit);
                 Ok(DeferredVmResult {
                     guard_executed,
                     guard_passed,

@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+legacy-winterfell = ["fort-zk/legacy-winterfell"]
+
 [dependencies]
 base64 = "0.22"
 anyhow.workspace = true

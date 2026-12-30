@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Fortitude v0.8.x — Maranaia Global Chaos Test II Controller.
+Fortitude v0.9.0 — Maranaia Global Chaos Test II Controller.
 
 Restart-safe, checkpoint-persisted 4-hour global adversarial orchestrator:
 - Persists atomic durable checkpoint (`state.py`) with wall-clock start/deadline timestamps,
@@ -384,7 +384,7 @@ def run_adversarial_suite(store: CheckpointStore, topology: dict, healthy_rpcs: 
     record_adv(store, "double-spend", bool(ds.get("second_double_spend_rejected") or not ds.get("ok")), {"rpc": rpc, "res": ds})
 
     # 3. Oversized JSON-RPC batch & fort_getLogs span DoS rejection
-    batch_payload = [{"jsonrpc": "2.0", "id": i, "method": "eth_blockNumber", "params": []} for i in range(24)]
+    batch_payload = [{"jsonrpc": "2.0", "id": i, "method": "fort_blockNumber", "params": []} for i in range(24)]
     c1, _ = http_json(f"{rpc}/rpc", method="POST", payload=batch_payload)
     if c1 in (400, 413, 429):
         store.state["adversarial_counters"]["rpc_flood_rejected"] += 1
@@ -748,7 +748,7 @@ dnf install -y docker >/dev/null 2>&1 || yum install -y docker >/dev/null 2>&1
 systemctl enable --now docker
 mkdir -p /opt/fort/data && chown -R 65532:65532 /opt/fort/data
 docker pull {topology['image']}
-docker run -d --name fort-cold --restart always --network host -v /opt/fort/data:/data -e RUST_LOG=info {topology['image']} node \\
+docker run -d --name fort-cold --restart always --network host -v /opt/fort/data:/data -e FORT_PROTOCOL_V17=true -e RUST_LOG=info {topology['image']} node \\
   --role rpc --consensus bft --chain-id {chain_id} --bind 0.0.0.0:8545 --sync-bind 0.0.0.0:9090 --p2p-bind 0.0.0.0:9665 \\
   --p2p-peers "{topology.get('validator_peers_csv', '')}" --p2p-max-validator-peers 4 --metrics-bind 0.0.0.0:9100 --db /data/fort.db --slot-ms 1000 \\
   --trusted-validators "{topology.get('trusted_validators_csv', '')}" --min-quorum 7 --rpc-requests-per-second 120 --serve-history false

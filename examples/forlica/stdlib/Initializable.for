@@ -22,18 +22,29 @@ contract Initializable is IInitializable {
     constructor() {
         require(msg.sender != tag32(0), "Initializable: zero deployer");
         deployer = msg.sender;
+        initializersDisabled = true;
+        initializedVersion = 18446744073709551615;
     }
 
     function isInitialized() external view returns (bool) {
         return initializedVersion > 0;
     }
 
-    /// @notice One-time initializer (MUST be invoked atomically via proxy constructor `initData`).
+    /// @notice One-time initializer (MUST be invoked atomically via proxy constructor `initData`,
+    ///         or by the proxy admin stored in `FIP1967_ADMIN_SLOT`).
     function initialize(tag32 initialOwner) external returns (bool) {
         require(msg.sender != tag32(0), "Initializable: zero caller");
         require(!initializersDisabled, "Initializable: disabled");
         require(initializedVersion == 0, "Initializable: already initialized");
         require(initialOwner != tag32(0), "Initializable: zero owner");
+        bytes32 adminSlot = sload(FIP1967_ADMIN_SLOT);
+        bytes32 initDeployer = sload(sha3("fort:proxy:init-deployer:v1:"));
+        require(
+            adminSlot != bytes32(0)
+                && (bytes32(msg.sender) == adminSlot
+                    || (initDeployer != bytes32(0) && bytes32(msg.sender) == initDeployer)),
+            "Initializable: only proxy admin"
+        );
         initializedVersion = 1;
         owner = initialOwner;
         emit Initialized(1);

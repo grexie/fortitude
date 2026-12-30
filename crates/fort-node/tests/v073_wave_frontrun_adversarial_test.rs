@@ -16,7 +16,8 @@
 //! 6. Deterministic wave-vs-sequential equivalence on conflicting writes in live Wasm (`counter-contract`).
 
 use fort_crypto::{
-    compute_value_commitment, random_bytes, Address, EncryptedNote, PqKeypair, ShieldedProof,
+    compute_value_commitment, random_bytes, Address, EncryptedNote, KemAlg, PqKeypair,
+    ShieldedProof,
     ShieldedPublicInputs, ShieldedWallet, SigAlg, SpendWitness, StarkShieldedEngine, INIT_SELECTOR,
     NATIVE_FORT_ASSET_ID,
 };
@@ -147,8 +148,13 @@ fn prove_shielded_transfer(
             fee_sponsor: None,
         }),
     };
-    let pub_in: ShieldedPublicInputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
-    let proof = StarkShieldedEngine::prove(
+    let proto = node
+        .active_protocol_params(node.latest_height() + 1)
+        .protocol_version;
+    let pub_in: ShieldedPublicInputs = body
+        .shielded_public_inputs_for_protocol(node.genesis_hash(), proto)
+        .unwrap();
+    let proof = StarkShieldedEngine::prove_for_protocol(
         wallet,
         &[SpendWitness::real(in_note, path), dummy_spend],
         &[out0, out1],
@@ -156,6 +162,7 @@ fn prove_shielded_transfer(
         &val_blind,
         None,
         &pub_in,
+        proto,
     )
     .unwrap();
     TxEnvelope {
@@ -185,7 +192,14 @@ fn prove_shielded_contract_call(
     let (out0, enc0) =
         EncryptedNote::seal(&wallet.payment_address(), change, NATIVE_FORT_ASSET_ID, b"chg")
             .unwrap();
-    let (decoy, enc1) = EncryptedNote::seal_decoy().unwrap();
+    let (decoy, enc1) = match wallet.payment_address().kem_alg {
+        KemAlg::MlKem768 => {
+            let dw =
+                ShieldedWallet::from_master_seed_with_kem(&[0xDD; 32], KemAlg::MlKem768).unwrap();
+            EncryptedNote::seal(&dw.payment_address(), 0, NATIVE_FORT_ASSET_ID, b"decoy").unwrap()
+        }
+        KemAlg::MlKem1024 => EncryptedNote::seal_decoy().unwrap(),
+    };
     let (dummy_spend, nf1) = wallet.dummy_spend().unwrap();
     let val_blind = random_bytes::<32>().unwrap();
     let val_cm = compute_value_commitment(attached, &val_blind);
@@ -212,8 +226,13 @@ fn prove_shielded_contract_call(
             fee_sponsor: None,
         }),
     };
-    let pub_in: ShieldedPublicInputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
-    let proof = StarkShieldedEngine::prove(
+    let proto = node
+        .active_protocol_params(node.latest_height() + 1)
+        .protocol_version;
+    let pub_in: ShieldedPublicInputs = body
+        .shielded_public_inputs_for_protocol(node.genesis_hash(), proto)
+        .unwrap();
+    let proof = StarkShieldedEngine::prove_for_protocol(
         wallet,
         &[SpendWitness::real(in_note, path), dummy_spend],
         &[out0, decoy],
@@ -221,6 +240,7 @@ fn prove_shielded_contract_call(
         &val_blind,
         None,
         &pub_in,
+        proto,
     )
     .unwrap();
     TxEnvelope {
@@ -411,9 +431,9 @@ async fn wave_frontrun_02_fip100_zero_cost_gas_limit_shrinkage_blocked() {
     let transfer_base = fixed_base_fee(Operation::ShieldedTransfer).unwrap();
 
     // Mint 3 spendable shielded notes for Alice (honest), Eve (zero-tip gas_limit shrinker), and Bob (tipper).
-    let alice = ShieldedWallet::generate().unwrap();
-    let eve = ShieldedWallet::generate().unwrap();
-    let bob = ShieldedWallet::generate().unwrap();
+    let alice = ShieldedWallet::from_master_seed_with_kem(&[0xA1; 32], KemAlg::MlKem768).unwrap();
+    let eve = ShieldedWallet::from_master_seed_with_kem(&[0xE1; 32], KemAlg::MlKem768).unwrap();
+    let bob = ShieldedWallet::from_master_seed_with_kem(&[0xB1; 32], KemAlg::MlKem768).unwrap();
     let (n0, e0) = EncryptedNote::seal(
         &alice.payment_address(),
         5_000_000_000_000,
@@ -526,8 +546,8 @@ async fn wave_frontrun_03_lying_access_list_custody_race_and_serial_equivalence(
     let custody_prep = vm.prepare_contract_onchain(&custody_wasm).unwrap();
     let custody_addr = Address([0xC5; 32]);
 
-    let alice = ShieldedWallet::generate().unwrap();
-    let eve = ShieldedWallet::generate().unwrap();
+    let alice = ShieldedWallet::from_master_seed_with_kem(&[0xA2; 32], KemAlg::MlKem768).unwrap();
+    let eve = ShieldedWallet::from_master_seed_with_kem(&[0xE2; 32], KemAlg::MlKem768).unwrap();
     let mut setup = StateWriteBatch::default();
     setup
         .code

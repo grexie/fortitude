@@ -82,9 +82,9 @@ export function fip4SelectorHex(signature: string): string {
  * as standard wallet-funded transactions.
  */
 export const SPONSOR_ALLOWLISTED_DAO_SIGNATURES: readonly string[] = [
-  "registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)",
+  "registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)",
   "linkDisplayAddress(bytes32,bytes,bytes)",
-  "updateReceivingAddress(bytes32,bytes,bytes4)",
+  "updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)",
   "syncDecayedReputation(tag32)",
   "submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)",
   "castVote(u64,u8)",
@@ -96,7 +96,7 @@ export const SPONSOR_ALLOWLISTED_DAO_SIGNATURES: readonly string[] = [
   "challengeMilestone(u64)",
   "claimGrantVested(u64,uint128,bytes)",
   "voteRevokeGrant(u64,bool)",
-  "bridgePool4ToL1(bytes32,bytes32)",
+  "bridgePool4ToL1(bytes32,bytes32,bytes,bytes)",
   "reclaimExpiredSponsorship(bytes32)",
 ];
 
@@ -124,6 +124,16 @@ export function encodeU16Le(v: number | bigint): Uint8Array {
   const n = Number(BigInt(v) & 0xffffn);
   b[0] = n & 0xff;
   b[1] = (n >> 8) & 0xff;
+  return b;
+}
+
+export function encodeU32Le(v: number | bigint): Uint8Array {
+  const n = Number(BigInt(v) & 0xffffffffn);
+  const b = new Uint8Array(4);
+  b[0] = n & 0xff;
+  b[1] = (n >> 8) & 0xff;
+  b[2] = (n >> 16) & 0xff;
+  b[3] = (n >> 24) & 0xff;
   return b;
 }
 

@@ -35,7 +35,7 @@ FROM ${RUNTIME_BASE_IMAGE}
 ARG FORT_GIT_SHA=unknown
 ARG SOLID_GIT_SHA=unknown
 LABEL org.opencontainers.image.title="Fortitude Node & Forlica Compiler" \
-      org.opencontainers.image.version="0.8.11" \
+      org.opencontainers.image.version="0.9.0" \
       org.opencontainers.image.revision="${FORT_GIT_SHA}" \
       com.fortitude.solid.revision="${SOLID_GIT_SHA}"
 
@@ -48,7 +48,8 @@ RUN apt-get update && \
 COPY --from=builder /src/fort/target/release/fort /usr/local/bin/fort
 COPY --from=builder /src/fort/target/release/forc /usr/local/bin/forc
 COPY --from=builder /src/fort/deploy/genesis/maranaia-v0.8.10.json /etc/fortitude/genesis/maranaia-v0.8.10.json
-RUN chmod 644 /etc/fortitude/genesis/maranaia-v0.8.10.json
+RUN echo "0830e04474f014f9ab18707a68437f0cf46c794791b57abba6a48f5d09f0c652  /etc/fortitude/genesis/maranaia-v0.8.10.json" | sha256sum -c - && \
+    chmod 644 /etc/fortitude/genesis/maranaia-v0.8.10.json
 
 USER 65532:65532
 VOLUME ["/data"]

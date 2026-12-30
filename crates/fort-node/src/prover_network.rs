@@ -13,10 +13,11 @@ use crate::economics::{VerifiedSealWork, PROVER_FEE_PER_WEIGHT};
 use crate::types::{TxBody, TxEnvelope, TxKind, TxWitness};
 use anyhow::{bail, ensure, Result};
 use fort_crypto::{
-    aggregate_koala_batch, compute_batch_statements_root, decode_koala_descriptor,
-    descriptor_verifier_id, koala_digest_to_bytes32, resolve_canonical_koala_descriptor_cold,
-    seal_spendable_forts2_reward_note, sha3_256, verify_koala_batch_seal, Address, BatchTreeShape,
-    KoalaBatchSeal, KoalaPublic, PqFuelSchedule, ShieldedPaymentAddress,
+    aggregate_koala_batch_for_protocol, compute_batch_statements_root, decode_koala_descriptor,
+    descriptor_verifier_id, koala_digest_to_bytes32,
+    resolve_canonical_koala_descriptor_cold_for_protocol, seal_spendable_forts2_reward_note,
+    sha3_256, verify_koala_batch_seal_for_protocol, Address, BatchTreeShape, KoalaBatchSeal,
+    KoalaPublic, PqFuelSchedule, ShieldedPaymentAddress,
 };
 use fort_state::{StateProvider, StateWriteBatch};
 use rayon::prelude::*;
@@ -143,6 +144,15 @@ pub fn extract_shielded_koala_publics(
     txs: &[TxBody],
     genesis_hash: [u8; 32],
 ) -> Result<Vec<KoalaPublic>> {
+    extract_shielded_koala_publics_for_protocol(txs, genesis_hash, 17)
+}
+
+/// Protocol-version-aware variant of [`extract_shielded_koala_publics`] (`G2.1` / `PQ-010`).
+pub fn extract_shielded_koala_publics_for_protocol(
+    txs: &[TxBody],
+    genesis_hash: [u8; 32],
+    protocol_version: u32,
+) -> Result<Vec<KoalaPublic>> {
     let pq_fuel = PqFuelSchedule::default();
     let mut pubs = Vec::new();
     for (i, body) in txs.iter().enumerate() {
@@ -159,11 +169,29 @@ pub fn extract_shielded_koala_publics(
                 !(s.deploy_salt.is_some() && s.target_contract.is_some()),
                 "ZK-001: batch-sealed shielded tx[{i}] cannot set both deploy_salt and target_contract"
             );
-            if let Some(spi) = body.shielded_public_inputs(genesis_hash) {
-                spi.validate_sealed_batch_tx_invariants(&s.encrypted_notes, &pq_fuel)
-                    .map_err(|e| {
-                        anyhow::anyhow!("ZK-001: batch-sealed shielded tx[{i}] invalid: {e}")
-                    })?;
+            if let Some(spi) = body.shielded_public_inputs_for_protocol(genesis_hash, protocol_version)
+            {
+                fort_crypto::validate_sealed_batch_tx_fields(
+                    &s.nullifiers,
+                    &s.output_commitments,
+                    &s.encrypted_notes,
+                    spi.fee,
+                    spi.gas_limit,
+                    spi.disclosed_value,
+                    spi.has_mode_b_deposit,
+                    &pq_fuel,
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!("ZK-001: batch-sealed shielded tx[{i}] invalid: {e}")
+                })?;
+                ensure!(
+                    spi.encrypted_notes_hash
+                        == fort_crypto::hash_encrypted_notes_for_protocol(
+                            &s.encrypted_notes,
+                            protocol_version,
+                        ),
+                    "ZK-001/PQ-010: SealedBatch tx[{i}] encrypted_notes_hash mismatch"
+                );
                 let kp = spi.to_koala_inputs()?;
                 pubs.push(kp);
             }
@@ -397,8 +425,16 @@ impl ProverNetworkEngine {
     }
 
     /// Stages a spendable shielded payout claim of accumulated user-funded `prover_fee` escrow
-    /// (`MONETARY-004`, `PRIVACY-002`), emitting a spendable `forts2:` note into `batch.new_notes`
-    /// and debiting `escrow:<prover_payout>` to `0`.
+    /// (`MONETARY-004`, `PRIVACY-002`, `PRIVACY-003`), emitting a spendable `forts3:` note into
+    /// `batch.new_notes` and debiting `escrow:<prover_payout>` to `0`.
+    ///
+    /// # Privacy Boundary (`PRIVACY-003` — Transparent Coinbase / Consensus-Push Note)
+    /// Because every validator MUST independently derive the exact same `note_commitment` and
+    /// `EncryptedNote` when replaying `stage_claim_prover_escrow`, `seal_spendable_forts2_reward_note`
+    /// derives KEM & blinding deterministically from `(claim_height, prover_payout)` with an empty
+    /// memo (sensitive user memos are strictly forbidden here). Prover operators requiring recipient
+    /// confidentiality MUST auto-churn claimed reward notes via `seal_koala_for_payment_address`
+    /// (which uses fresh OS CSPRNG entropy) prior to downstream spending.
     pub fn stage_claim_prover_escrow(
         &self,
         prover_payout: [u8; 32],
@@ -441,8 +477,34 @@ impl ProverNetworkEngine {
 
     /// Resolves a verified `FTDESC01` descriptor from on-chain registry state or, when
     /// `allow_canonical_builtin` is enabled (Protocol V14+), via `Grok ZK-002` cold O(1) lookup
-    /// (`resolve_canonical_koala_descriptor_cold`) rejecting unknown `verifier_id`s immediately
-    /// without building prover stages!
+    /// parameterized by `protocol_version`.
+    pub fn resolve_descriptor_for_protocol(
+        &self,
+        chain_id: u32,
+        shape: BatchTreeShape,
+        verifier_id: &[u8; 32],
+        allow_canonical_builtin: bool,
+        protocol_version: u32,
+    ) -> Result<Vec<u8>> {
+        if let Some(desc_bytes) = self.get_descriptor(verifier_id)? {
+            return Ok(desc_bytes);
+        }
+        if allow_canonical_builtin {
+            return resolve_canonical_koala_descriptor_cold_for_protocol(
+                chain_id,
+                shape,
+                verifier_id,
+                protocol_version,
+            );
+        }
+        bail!(
+            "unregistered batch_seal verifier_id {}",
+            hex::encode(verifier_id)
+        );
+    }
+
+    /// Resolves a verified `FTDESC01` descriptor from on-chain registry state or canonical builtin
+    /// (supporting both V17 and historical V16 `FTDESC01` verifier IDs for cold replay).
     pub fn resolve_descriptor(
         &self,
         chain_id: u32,
@@ -454,7 +516,20 @@ impl ProverNetworkEngine {
             return Ok(desc_bytes);
         }
         if allow_canonical_builtin {
-            return resolve_canonical_koala_descriptor_cold(chain_id, shape, verifier_id);
+            if let Ok(desc) = resolve_canonical_koala_descriptor_cold_for_protocol(
+                chain_id,
+                shape,
+                verifier_id,
+                17,
+            ) {
+                return Ok(desc);
+            }
+            return resolve_canonical_koala_descriptor_cold_for_protocol(
+                chain_id,
+                shape,
+                verifier_id,
+                16,
+            );
         }
         bail!(
             "unregistered batch_seal verifier_id {}",
@@ -463,7 +538,7 @@ impl ProverNetworkEngine {
     }
 
     /// Verifies `1..=MAX_BATCH_SEALS_PER_BLOCK` attached `KoalaBatchSeal`s cold in parallel via
-    /// Rayon against the block's leading shielded transactions.
+    /// Rayon against the block's leading shielded transactions under V17 protocol semantics (`G2.1`).
     ///
     /// Returns `(verified_seals: Vec<([u8; 32], u64)>, covered_shielded_count: usize)`.
     /// Any shielded transaction at ordinal `< covered_shielded_count` is cryptographically verified
@@ -480,7 +555,34 @@ impl ProverNetworkEngine {
         allow_multi_batch_seal: bool,
         max_batch_seals: usize,
     ) -> Result<(Vec<([u8; 32], u64)>, usize)> {
-        let (res, covered, _) = self.verify_block_seals_with_cache_detailed(
+        self.verify_block_seals_for_protocol(
+            chain_id,
+            genesis_hash,
+            height,
+            parent_hash,
+            txs,
+            seals,
+            allow_multi_batch_seal,
+            max_batch_seals,
+            crate::upgrade::PROTOCOL_VERSION_V17_090,
+        )
+    }
+
+    /// Protocol-version-aware variant of [`ProverNetworkEngine::verify_block_seals`] (`G2.1` / `PQ-010`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_block_seals_for_protocol(
+        &self,
+        chain_id: u64,
+        genesis_hash: [u8; 32],
+        height: u64,
+        parent_hash: [u8; 32],
+        txs: &[TxBody],
+        seals: &[&KoalaBatchSeal],
+        allow_multi_batch_seal: bool,
+        max_batch_seals: usize,
+        protocol_version: u32,
+    ) -> Result<(Vec<([u8; 32], u64)>, usize)> {
+        let (res, covered, _) = self.verify_block_seals_with_cache_detailed_for_protocol(
             chain_id,
             genesis_hash,
             height,
@@ -490,6 +592,7 @@ impl ProverNetworkEngine {
             allow_multi_batch_seal,
             max_batch_seals,
             None,
+            protocol_version,
         )?;
         Ok((res, covered))
     }
@@ -507,6 +610,36 @@ impl ProverNetworkEngine {
         max_batch_seals: usize,
         preverified_cache: Option<&std::collections::HashMap<[u8; 32], Arc<SealedBatch>>>,
     ) -> Result<(Vec<([u8; 32], u64)>, usize, bool)> {
+        self.verify_block_seals_with_cache_detailed_for_protocol(
+            chain_id,
+            genesis_hash,
+            height,
+            parent_hash,
+            txs,
+            seals,
+            allow_multi_batch_seal,
+            max_batch_seals,
+            preverified_cache,
+            crate::upgrade::PROTOCOL_VERSION_V17_090,
+        )
+    }
+
+    /// Protocol-version-aware variant of [`ProverNetworkEngine::verify_block_seals_with_cache_detailed`]
+    /// (`G2.1` / `PQ-010`). Strictly rejects legacy `< 17` seals when `protocol_version >= 17`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_block_seals_with_cache_detailed_for_protocol(
+        &self,
+        chain_id: u64,
+        genesis_hash: [u8; 32],
+        height: u64,
+        parent_hash: [u8; 32],
+        txs: &[TxBody],
+        seals: &[&KoalaBatchSeal],
+        allow_multi_batch_seal: bool,
+        max_batch_seals: usize,
+        preverified_cache: Option<&std::collections::HashMap<[u8; 32], Arc<SealedBatch>>>,
+        protocol_version: u32,
+    ) -> Result<(Vec<([u8; 32], u64)>, usize, bool)> {
         if seals.is_empty() {
             return Ok((Vec::new(), 0, true));
         }
@@ -516,13 +649,14 @@ impl ProverNetworkEngine {
                 "multiple batch_seals ({}) require Protocol V14+",
                 seals.len()
             );
-            let (bid, w) = self.verify_block_seal(
+            let (bid, w) = self.verify_block_seal_for_protocol(
                 chain_id,
                 genesis_hash,
                 height,
                 parent_hash,
                 txs,
                 seals[0],
+                protocol_version,
             )?;
             return Ok((vec![(bid, w)], w as usize, false));
         }
@@ -549,9 +683,8 @@ impl ProverNetworkEngine {
             txs.len()
         );
         // `[CRIT-01]` + `ZK-001`: All batch-sealed transactions MUST form a contiguous all-shielded
-        // prefix `txs[0..total_covered]` satisfying `validate_sealed_batch_tx_invariants` BEFORE
-        // accepting even cached seals!
-        let pq_fuel = PqFuelSchedule::default();
+        // prefix `txs[0..total_covered]` satisfying `validate_sealed_batch_tx_invariants_for_protocol`
+        // BEFORE accepting even cached seals!
         for (i, body) in txs[..total_covered].iter().enumerate() {
             let TxKind::Shielded(ref s) = body.kind else {
                 bail!(
@@ -566,11 +699,6 @@ impl ProverNetworkEngine {
                 s.target_contract != Some(Address::ZERO),
                 "batch-sealed tx[{i}] cannot use Address::ZERO target_contract"
             );
-            let spi = body
-                .shielded_public_inputs(genesis_hash)
-                .ok_or_else(|| anyhow::anyhow!("missing shielded public inputs for tx[{i}]"))?;
-            spi.validate_sealed_batch_tx_invariants(&s.encrypted_notes, &pq_fuel)
-                .map_err(|e| anyhow::anyhow!("ZK-001: batch-sealed tx[{i}] invalid: {e}"))?;
         }
 
         let mut seen_batch_ids = HashSet::with_capacity(seals.len());
@@ -579,8 +707,14 @@ impl ProverNetworkEngine {
         // cache hits and cold-verified misses ALWAYS preserve exact deterministic `seals` order!
         let mut ordered_results: Vec<Option<([u8; 32], u64)>> = vec![None; seals.len()];
         let mut all_cache_hits = true;
-        let mut work_items: Vec<(usize, usize, usize, BatchTreeShape, [u8; 32], Vec<u8>, &KoalaBatchSeal)> =
-            Vec::new();
+        let mut work_items: Vec<(
+            usize,
+            BatchTreeShape,
+            [u8; 32],
+            Vec<u8>,
+            &KoalaBatchSeal,
+            Vec<KoalaPublic>,
+        )> = Vec::new();
         let mut offset = 0usize;
         for (idx, seal) in seals.iter().enumerate() {
             ensure!(
@@ -612,6 +746,23 @@ impl ProverNetworkEngine {
                 "duplicate batch_seal[{idx}] replay rejected"
             );
             let len = seal.batch_size as usize;
+            let slice_pubs = extract_shielded_koala_publics_for_protocol(
+                &txs[offset..offset + len],
+                genesis_hash,
+                protocol_version,
+            )?;
+            ensure!(
+                slice_pubs.len() == len,
+                "batch_seal[{idx}] batch_size {len} != extracted shielded count {}",
+                slice_pubs.len()
+            );
+            let desc_bytes = self.resolve_descriptor_for_protocol(
+                chain_id_u32,
+                shape,
+                &seal.verifier_id,
+                true,
+                protocol_version,
+            )?;
             if seal.context_hash == mempool_ctx {
                 if let Some(cached) = preverified_cache.and_then(|c| c.get(&batch_id)) {
                     if cached.seal == **seal && cached.txs.as_slice() == &txs[offset..offset + len] {
@@ -622,36 +773,29 @@ impl ProverNetworkEngine {
                 }
             }
             all_cache_hits = false;
-            let desc_bytes =
-                self.resolve_descriptor(chain_id_u32, shape, &seal.verifier_id, true)?;
-            work_items.push((idx, offset, offset + len, shape, batch_id, desc_bytes, *seal));
+            work_items.push((idx, shape, batch_id, desc_bytes, *seal, slice_pubs));
             offset += len;
         }
 
         if !work_items.is_empty() {
-            let pubs = extract_shielded_koala_publics(&txs[..total_covered], genesis_hash)?;
-            ensure!(
-                pubs.len() == total_covered,
-                "batch_seals total batch_size {total_covered} != extracted shielded prefix {}",
-                pubs.len()
-            );
-
             // Parallel cold verification across all non-cached outer seals.
             let verified: Vec<(usize, ([u8; 32], u64))> = work_items
                 .into_par_iter()
-                .map(|(orig_idx, start, end, shape, batch_id, desc_bytes, seal)| {
-                    let slice = &pubs[start..end];
+                .map(|(orig_idx, shape, batch_id, desc_bytes, seal, slice_pubs)| {
                     let expected_stmt_root = koala_digest_to_bytes32(
-                        &compute_batch_statements_root(seal.chain_id, shape, slice)?,
+                        &compute_batch_statements_root(seal.chain_id, shape, &slice_pubs)?,
                     );
                     ensure!(
                         seal.statements_root == expected_stmt_root,
-                        "batch_seal[{orig_idx}] statements_root does not match block shielded transactions {start}..{end}"
+                        "batch_seal[{orig_idx}] statements_root does not match block shielded transactions"
                     );
-                    verify_koala_batch_seal(&desc_bytes, seal).map_err(|e| {
-                        anyhow::anyhow!("cold KoalaBatchSeal[{orig_idx}] verification failed: {e}")
-                    })?;
-                    Ok((orig_idx, (batch_id, slice.len() as u64)))
+                    verify_koala_batch_seal_for_protocol(&desc_bytes, seal, protocol_version)
+                        .map_err(|e| {
+                            anyhow::anyhow!(
+                                "cold KoalaBatchSeal[{orig_idx}] verification failed: {e}"
+                            )
+                        })?;
+                    Ok((orig_idx, (batch_id, slice_pubs.len() as u64)))
                 })
                 .collect::<Result<Vec<_>>>()?;
 
@@ -667,12 +811,29 @@ impl ProverNetworkEngine {
         Ok((final_results, total_covered, all_cache_hits))
     }
 
-    /// Cold-verifies a standalone mempool `SealedBatch` on RPC/P2P admission before enqueueing.
+    /// Cold-verifies a standalone mempool `SealedBatch` on RPC/P2P admission under V17 semantics.
     pub fn verify_mempool_sealed_batch(
         &self,
         chain_id: u64,
         genesis_hash: [u8; 32],
         batch: &SealedBatch,
+    ) -> Result<([u8; 32], u64)> {
+        self.verify_mempool_sealed_batch_for_protocol(
+            chain_id,
+            genesis_hash,
+            batch,
+            crate::upgrade::PROTOCOL_VERSION_V17_090,
+        )
+    }
+
+    /// Protocol-version-aware variant of [`ProverNetworkEngine::verify_mempool_sealed_batch`]
+    /// (`G2.1` / `PQ-010`). Strictly rejects legacy `< 17` seals when `protocol_version >= 17`.
+    pub fn verify_mempool_sealed_batch_for_protocol(
+        &self,
+        chain_id: u64,
+        genesis_hash: [u8; 32],
+        batch: &SealedBatch,
+        protocol_version: u32,
     ) -> Result<([u8; 32], u64)> {
         ensure!(
             chain_id < KOALABEAR_MODULUS_U64,
@@ -711,8 +872,18 @@ impl ProverNetworkEngine {
         if self.is_batch_seen(&batch_id)? || self.is_statements_root_seen(&seal.statements_root)? {
             bail!("duplicate sealed batch replay rejected");
         }
-        let desc_bytes = self.resolve_descriptor(chain_id_u32, shape, &seal.verifier_id, true)?;
-        let pubs = extract_shielded_koala_publics(&batch.txs, genesis_hash)?;
+        let desc_bytes = self.resolve_descriptor_for_protocol(
+            chain_id_u32,
+            shape,
+            &seal.verifier_id,
+            true,
+            protocol_version,
+        )?;
+        let pubs = extract_shielded_koala_publics_for_protocol(
+            &batch.txs,
+            genesis_hash,
+            protocol_version,
+        )?;
         ensure!(
             pubs.len() == batch.txs.len(),
             "sealed batch contains non-shielded transactions"
@@ -726,7 +897,7 @@ impl ProverNetworkEngine {
             seal.statements_root == expected_stmt_root,
             "sealed batch statements_root mismatch"
         );
-        verify_koala_batch_seal(&desc_bytes, seal)
+        verify_koala_batch_seal_for_protocol(&desc_bytes, seal, protocol_version)
             .map_err(|e| anyhow::anyhow!("cold mempool KoalaBatchSeal verification failed: {e}"))?;
         Ok((batch_id, pubs.len() as u64))
     }
@@ -882,6 +1053,28 @@ impl ProverNetworkEngine {
         txs: &[TxBody],
         seal: &KoalaBatchSeal,
     ) -> Result<([u8; 32], u64)> {
+        self.verify_block_seal_for_protocol(
+            chain_id,
+            genesis_hash,
+            height,
+            parent_hash,
+            txs,
+            seal,
+            crate::upgrade::PROTOCOL_VERSION_V17_090,
+        )
+    }
+
+    /// Protocol-version-aware variant of [`ProverNetworkEngine::verify_block_seal`] (`G2.1` / `PQ-010`).
+    pub fn verify_block_seal_for_protocol(
+        &self,
+        chain_id: u64,
+        genesis_hash: [u8; 32],
+        height: u64,
+        parent_hash: [u8; 32],
+        txs: &[TxBody],
+        seal: &KoalaBatchSeal,
+        protocol_version: u32,
+    ) -> Result<([u8; 32], u64)> {
         ensure!(
             chain_id < KOALABEAR_MODULUS_U64,
             "chain_id {chain_id} exceeds KoalaBear prime modulus"
@@ -914,14 +1107,15 @@ impl ProverNetworkEngine {
         if self.is_batch_seen(&batch_id)? || self.is_statements_root_seen(&seal.statements_root)? {
             bail!("duplicate batch_seal replay rejected");
         }
-        let Some(desc_bytes) = self.get_descriptor(&seal.verifier_id)? else {
-            bail!(
-                "unregistered batch_seal verifier_id {}",
-                hex::encode(seal.verifier_id)
-            );
-        };
+        let desc_bytes = self.resolve_descriptor_for_protocol(
+            chain_id_u32,
+            shape,
+            &seal.verifier_id,
+            false,
+            protocol_version,
+        )?;
 
-        let pubs = extract_shielded_koala_publics(txs, genesis_hash)?;
+        let pubs = extract_shielded_koala_publics_for_protocol(txs, genesis_hash, protocol_version)?;
         ensure!(
             !pubs.is_empty(),
             "batch_seal attached to block with zero shielded transactions"
@@ -940,7 +1134,7 @@ impl ProverNetworkEngine {
             "batch_seal statements_root does not match block shielded transactions"
         );
 
-        verify_koala_batch_seal(&desc_bytes, seal)
+        verify_koala_batch_seal_for_protocol(&desc_bytes, seal, protocol_version)
             .map_err(|e| anyhow::anyhow!("cold KoalaBatchSeal verification failed: {e}"))?;
 
         Ok((batch_id, pubs.len() as u64))
@@ -1222,13 +1416,31 @@ impl ProverWorker {
     }
 
     /// Aggregates a batch of `(TxBody, TxWitness)` shielded transactions for block `(height, parent_hash)`
-    /// into `(descriptor_bytes, KoalaBatchSeal)`.
+    /// into `(descriptor_bytes, KoalaBatchSeal)` under current V17 protocol parameters.
     pub fn seal_block_txs(
         &self,
         height: u64,
         parent_hash: [u8; 32],
         txs: &[TxBody],
         witnesses: &[TxWitness],
+    ) -> Result<(Vec<u8>, KoalaBatchSeal)> {
+        self.seal_block_txs_for_protocol(
+            height,
+            parent_hash,
+            txs,
+            witnesses,
+            crate::upgrade::PROTOCOL_VERSION_V17_090,
+        )
+    }
+
+    /// Protocol-version-aware variant of [`ProverWorker::seal_block_txs`] (`G2.1`).
+    pub fn seal_block_txs_for_protocol(
+        &self,
+        height: u64,
+        parent_hash: [u8; 32],
+        txs: &[TxBody],
+        witnesses: &[TxWitness],
+        protocol_version: u32,
     ) -> Result<(Vec<u8>, KoalaBatchSeal)> {
         ensure!(txs.len() == witnesses.len(), "txs/witnesses length mismatch");
         ensure!(
@@ -1243,7 +1455,7 @@ impl ProverWorker {
         for (body, wit) in txs.iter().zip(witnesses.iter()) {
             if let (TxKind::Shielded(_), TxWitness::Shielded(proof)) = (&body.kind, wit) {
                 let spi = body
-                    .shielded_public_inputs(self.config.genesis_hash)
+                    .shielded_public_inputs_for_protocol(self.config.genesis_hash, protocol_version)
                     .ok_or_else(|| anyhow::anyhow!("missing shielded public inputs"))?;
                 let kp = spi.to_koala_inputs()?;
                 leaf_proofs.push(proof.stark_proof.as_slice());
@@ -1267,19 +1479,30 @@ impl ProverWorker {
             .into_iter()
             .zip(pubs.iter())
             .collect();
-        let (seal, desc_bytes) = aggregate_koala_batch(
+        let (seal, desc_bytes) = aggregate_koala_batch_for_protocol(
             chain_id_u32,
             self.config.shape,
             &leaf_refs,
             ctx,
             self.config.prover_payout,
+            protocol_version,
         )?;
         Ok((desc_bytes, seal))
     }
 
     /// Aggregates `shape.batch_size()` mempool shielded `TxEnvelope`s into a decoupled Protocol V14+
-    /// `SealedBatch` (`Vec<TxBody>` + compact outer `KoalaBatchSeal`, stripping ~54 KiB leaf proofs).
+    /// `SealedBatch` (`Vec<TxBody>` + compact outer `KoalaBatchSeal`, stripping ~54 KiB leaf proofs)
+    /// under current V17 protocol parameters.
     pub fn seal_mempool_txs(&self, envs: &[TxEnvelope]) -> Result<SealedBatch> {
+        self.seal_mempool_txs_for_protocol(envs, crate::upgrade::PROTOCOL_VERSION_V17_090)
+    }
+
+    /// Protocol-version-aware variant of [`ProverWorker::seal_mempool_txs`] (`G2.1` / `PQ-010`).
+    pub fn seal_mempool_txs_for_protocol(
+        &self,
+        envs: &[TxEnvelope],
+        protocol_version: u32,
+    ) -> Result<SealedBatch> {
         ensure!(
             self.config.chain_id < KOALABEAR_MODULUS_U64,
             "ProverWorker chain_id {} exceeds KoalaBear prime modulus",
@@ -1294,7 +1517,7 @@ impl ProverWorker {
             if let (TxKind::Shielded(_), TxWitness::Shielded(proof)) = (&env.body.kind, &env.witness) {
                 let spi = env
                     .body
-                    .shielded_public_inputs(self.config.genesis_hash)
+                    .shielded_public_inputs_for_protocol(self.config.genesis_hash, protocol_version)
                     .ok_or_else(|| anyhow::anyhow!("missing shielded public inputs"))?;
                 let kp = spi.to_koala_inputs()?;
                 txs.push(env.body.clone());
@@ -1311,13 +1534,38 @@ impl ProverWorker {
         );
         let ctx = compute_mempool_seal_context(self.config.chain_id, &self.config.genesis_hash);
         let leaf_refs: Vec<(&[u8], &KoalaPublic)> = leaf_proofs.into_iter().zip(pubs.iter()).collect();
-        let (seal, _desc_bytes) = aggregate_koala_batch(
+        let (seal, _desc_bytes) = aggregate_koala_batch_for_protocol(
             chain_id_u32,
             self.config.shape,
             &leaf_refs,
             ctx,
             self.config.prover_payout,
+            protocol_version,
         )?;
         Ok(SealedBatch { txs, seal })
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use fort_crypto::{EncryptedNote, ShieldedWallet};
+
+    #[test]
+    fn privacy_003_user_seal_uses_csprng_not_deterministic_public_seeds() {
+        let w = ShieldedWallet::from_master_seed(&[0x11; 32]).unwrap();
+        let addr = w.payment_address();
+        let (n1, e1) =
+            EncryptedNote::seal(&addr, 1_000, fort_crypto::NATIVE_FORT_ASSET_ID, b"hi").unwrap();
+        let (n2, e2) =
+            EncryptedNote::seal(&addr, 1_000, fort_crypto::NATIVE_FORT_ASSET_ID, b"hi").unwrap();
+        assert_ne!(
+            n1.commitment(),
+            n2.commitment(),
+            "PRIVACY-003: user EncryptedNote::seal must use CSPRNG blinding"
+        );
+        assert_ne!(
+            e1.kem_ciphertext, e2.kem_ciphertext,
+            "PRIVACY-003: user EncryptedNote::seal must use CSPRNG KEM encapsulation"
+        );
     }
 }

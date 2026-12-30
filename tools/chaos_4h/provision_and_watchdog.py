@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Fortitude v0.8.x — Maranaia Global Chaos Test II Provisioner, AWS Watchdog & Verified Teardown.
+Fortitude v0.9.0 — Maranaia Global Chaos Test II Provisioner, AWS Watchdog & Verified Teardown.
 
 Subcommands:
   --action estimate        Calculate exact 4.5-hour AWS compute, storage, IPv4 & transfer budget.
@@ -60,8 +60,9 @@ ALL_REGIONS = [BOT_REGION] + GLOBAL_REGIONS
 DEFAULT_CHAIN_ID = 431402
 DEFAULT_BULK_ACCOUNTS = 250_000
 DEFAULT_AMOUNT_ATOMIC = 10_000_000_000_000_000_000  # 10 FORT
-S3_BUCKET = "testnet-maranaia"
-S3_PREFIX = "chaos-4h-logs"
+S3_BUCKET = os.environ.get("CHAOS_S3_BUCKET", "fortitude-chaos-logs")
+S3_PREFIX = os.environ.get("CHAOS_S3_PREFIX", "chaos-4h-logs")
+DEFAULT_IMAGE = os.environ.get("CHAOS_IMAGE", "ghcr.io/grexie/fortitude:v0.9.0")
 
 
 def aws(args: List[str], region: Optional[str] = None, timeout: int = 60) -> str:
@@ -172,45 +173,100 @@ def ensure_region_sg(region: str, run_id: str, ingress_cidr: str) -> str:
     return sg_id
 
 
+def store_secret(secret_name: str, secret_value: str, run_id: str, region: str = BOT_REGION) -> str:
+    """Store sensitive seed material in AWS Secrets Manager (never in EC2 UserData)."""
+    tags = json.dumps([
+        {"Key": "Project", "Value": "fortitude-chaos-2"},
+        {"Key": "ChaosRunId", "Value": run_id},
+    ])
+    try:
+        res = aws_json([
+            "secretsmanager", "create-secret",
+            "--name", secret_name,
+            "--secret-string", secret_value,
+            "--tags", tags,
+        ], region=region)
+        return res["ARN"]
+    except RuntimeError:
+        res = aws_json([
+            "secretsmanager", "put-secret-value",
+            "--secret-id", secret_name,
+            "--secret-string", secret_value,
+        ], region=region)
+        return res["ARN"]
+
+
+def delete_run_secrets(run_id: str, region: str = BOT_REGION) -> List[str]:
+    deleted: List[str] = []
+    try:
+        secs = aws_json([
+            "secretsmanager", "list-secrets",
+            "--filters", f"Key=tag-value,Values={run_id}",
+        ], region=region).get("SecretList", [])
+        for s in secs:
+            arn = s.get("ARN")
+            if arn:
+                aws(["secretsmanager", "delete-secret", "--secret-id", arn, "--force-delete-without-recovery"], region=region)
+                deleted.append(arn)
+    except Exception:
+        pass
+    return deleted
+
+
 def build_node_userdata(
     image: str,
     role: str,
     chain_id: int,
-    bulk_seed_hex: str,
+    bulk_seed_secret_id: Optional[str],
     bulk_accounts: int,
     trusted_validators_csv: str,
     peers_csv: str,
-    validator_seed_hex: Optional[str],
+    validator_seed_secret_id: Optional[str],
     p2p_advertise: Optional[str] = None,
     min_quorum: int = 7,
     failsafe_mins: int = 265,
+    secrets_region: str = BOT_REGION,
 ) -> str:
-    seed_env = f"-e FORT_VALIDATOR_SEED_HEX={validator_seed_hex}" if validator_seed_hex else ""
-    # Use `--role full` across both validators and non-voting followers (followers use ephemeral
-    # non-roster keys and deterministic 250k genesis so they join P2P directly without hitting the
-    # 256 MiB FORTSS01 JSON snapshot ceiling).
-    node_role_arg = "full"
-    consensus_arg = "--consensus bft --signal-upgrade 13" if role == "validator" else "--consensus bft"
+    node_role_arg = "validator" if role == "validator" else "rpc"
+    consensus_arg = "--consensus bft --signal-upgrade 17" if role == "validator" else "--consensus bft"
     adv_line = f'  --p2p-advertise "{p2p_advertise}" \\\n' if p2p_advertise else ""
     genesis_args = (
         f"--genesis-bulk-accounts {bulk_accounts} \\\n"
-        f"  --genesis-bulk-amount {DEFAULT_AMOUNT_ATOMIC} \\\n"
-        f"  --genesis-bulk-seed-hex {bulk_seed_hex}"
+        f"  --genesis-bulk-amount {DEFAULT_AMOUNT_ATOMIC}"
     )
     max_val_peers_arg = "" if role == "validator" else "  --p2p-max-validator-peers 3 \\\n"
+
+    secret_fetch_lines = [
+        "mkdir -p /etc/fortitude",
+        "umask 077",
+        ": > /etc/fortitude/secrets.env",
+    ]
+    if bulk_seed_secret_id:
+        secret_fetch_lines.append(
+            f'echo "FORT_GENESIS_BULK_SEED_HEX=$(aws secretsmanager get-secret-value --region {secrets_region} --secret-id {bulk_seed_secret_id} --query SecretString --output text)" >> /etc/fortitude/secrets.env'
+        )
+    if validator_seed_secret_id:
+        secret_fetch_lines.append(
+            f'echo "FORT_VALIDATOR_SEED_HEX=$(aws secretsmanager get-secret-value --region {secrets_region} --secret-id {validator_seed_secret_id} --query SecretString --output text)" >> /etc/fortitude/secrets.env'
+        )
+    secret_fetch_lines.append("chmod 600 /etc/fortitude/secrets.env")
+    secret_fetch_block = "\n".join(secret_fetch_lines)
+
     return f"""#!/bin/bash
 set -euo pipefail
 # Secondary on-instance shutdown failsafe (pairs with instance-initiated-shutdown-behavior=terminate)
 systemd-run --on-active={failsafe_mins}m /sbin/poweroff || (sleep $(( {failsafe_mins} * 60 )) && /sbin/poweroff) &
 
-dnf install -y docker >/dev/null 2>&1 || yum install -y docker >/dev/null 2>&1
+dnf install -y docker awscli >/dev/null 2>&1 || yum install -y docker awscli >/dev/null 2>&1
 systemctl enable --now docker
 mkdir -p /opt/fort/data
 chown -R 65532:65532 /opt/fort/data
 
+{secret_fetch_block}
+
 cat >/etc/systemd/system/fort-node.service <<'EOF'
 [Unit]
-Description=Fortitude Chaos II Node ({role})
+Description=Fortitude v0.9.0 Chaos II Node ({node_role_arg})
 After=docker.service
 Requires=docker.service
 
@@ -219,8 +275,9 @@ Restart=always
 RestartSec=3
 ExecStartPre=-/usr/bin/docker rm -f fort-node
 ExecStart=/usr/bin/docker run --name fort-node --network host \\
+  --env-file /etc/fortitude/secrets.env \\
   -v /opt/fort/data:/data \\
-  {seed_env} \\
+  -e FORT_PROTOCOL_V17=true \\
   -e RUST_LOG=info \\
   {image} node \\
   --role {node_role_arg} \\
@@ -296,7 +353,9 @@ def handler(event, context):
         f.write(zip_bytes)
 
     fn_name = "fort-chaos2-reaper"
-    exec_role = role_arn or "arn:aws:iam::013969385921:role/pixi-reports-lambda-role"
+    exec_role = role_arn or os.environ.get("CHAOS_REAPER_ROLE_ARN")
+    if not exec_role:
+        raise ValueError("role_arn or CHAOS_REAPER_ROLE_ARN is required (AWS-006: no hardcoded account/role ARN)")
     try:
         fn_arn = aws(["lambda", "get-function", "--function-name", fn_name, "--query", "Configuration.FunctionArn", "--output", "text"], region=BOT_REGION)
         aws(["lambda", "update-function-code", "--function-name", fn_name, "--zip-file", f"fileb://{zip_path}"], region=BOT_REGION)
@@ -411,6 +470,9 @@ def teardown_run(run_id: str) -> dict:
         aws(["events", "delete-rule", "--name", rule_name], region=BOT_REGION)
     except Exception:
         pass
+    deleted_secrets = delete_run_secrets(run_id, region=BOT_REGION)
+    if deleted_secrets:
+        summary["secrets_deleted"] = deleted_secrets
     return summary
 
 
@@ -446,7 +508,6 @@ def build_controller_userdata(
     image: str,
     run_id: str,
     bootstrap_s3_prefix: str,
-    aws_env_b64: str,
     budget_limit_usd: float,
     duration_secs: int,
     failsafe_mins: int = 270,
@@ -461,7 +522,13 @@ dnf install -y docker python3 awscli >/dev/null 2>&1 || yum install -y docker py
 systemctl enable --now docker
 
 mkdir -p /opt/fort-chaos/state /opt/fort-chaos/evidence /opt/fort-chaos/telemetry /opt/fort-chaos/contracts
-echo '{aws_env_b64}' | base64 -d > /opt/fort-chaos/aws.env
+# Uses EC2 IAM Instance Profile automatically (zero AWS creds or seeds in UserData)
+cat >/opt/fort-chaos/aws.env <<ENVEOF
+AWS_DEFAULT_REGION={BOT_REGION}
+CHAOS_RUN_ID={run_id}
+CHAOS_S3_BUCKET={S3_BUCKET}
+CHAOS_S3_PREFIX={S3_PREFIX}
+ENVEOF
 chmod 600 /opt/fort-chaos/aws.env
 set -a; source /opt/fort-chaos/aws.env; set +a
 aws s3 cp "{bootstrap_s3_prefix}/topology.json" /opt/fort-chaos/topology.json
@@ -635,10 +702,14 @@ def provision_global_network(
     report_interval_secs: int = 600,
     allow_world_cidr: bool = False,
     ingress_cidr: Optional[str] = None,
+    reaper_role_arn: Optional[str] = None,
 ) -> dict:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import bench_metrics as bm
 
+    resolved_iam_profile = iam_profile or os.environ.get("CHAOS_IAM_PROFILE")
+    if not resolved_iam_profile:
+        raise ValueError("iam_profile or CHAOS_IAM_PROFILE is required (AWS-006: no static AWS keys in UserData)")
     resolved_cidr = bm.resolve_ingress_cidr(
         allow_world_cidr=allow_world_cidr,
         explicit_cidr=ingress_cidr,
@@ -646,9 +717,10 @@ def provision_global_network(
     expires_utc = utc_iso(time.time() + duration_secs + 35 * 60)
     chain_id = DEFAULT_CHAIN_ID
     bulk_seed_hex = secrets.token_hex(32)
+    bulk_seed_secret_arn = store_secret(f"fortitude/chaos/{run_id}/bulk-seed", bulk_seed_hex, run_id, BOT_REGION)
     print(f"[provision] Starting Maranaia Global Chaos Test II run_id={run_id} chain_id={chain_id} image={image} ingress={resolved_cidr}", flush=True)
 
-    # 1. Generate 10 independent ML-DSA-65 validator seeds & addresses
+    # 1. Generate 10 independent ML-DSA-65 validator seeds & addresses (stored in Secrets Manager)
     val_specs = []
     for idx, reg in enumerate(GLOBAL_REGIONS):
         seed_hex = secrets.token_hex(32)
@@ -658,9 +730,10 @@ def provision_global_network(
             env={**os.environ, "FORT_KEYGEN_SEED_HEX": seed_hex},
         )
         addr = next(line.split(":", 1)[1].strip() for line in out.splitlines() if line.startswith("Address:"))
-        val_specs.append({"idx": idx, "region": reg, "name": f"chaos2-val-{idx}-{reg}", "seed_hex": seed_hex, "address": addr})
+        val_secret_arn = store_secret(f"fortitude/chaos/{run_id}/val-{idx}-seed", seed_hex, run_id, BOT_REGION)
+        val_specs.append({"idx": idx, "region": reg, "name": f"chaos2-val-{idx}-{reg}", "seed_secret_arn": val_secret_arn, "address": addr})
     trusted_csv = ",".join(v["address"] for v in val_specs)
-    print(f"[provision] Generated 10 independent ML-DSA-65 validator identities across 10 regions.", flush=True)
+    print(f"[provision] Generated 10 independent ML-DSA-65 validator identities across 10 regions (stored in Secrets Manager).", flush=True)
 
     # 2. Fetch ARM64 AMIs and create per-region ephemeral Security Groups in parallel
     def prep_region(reg: str):
@@ -703,11 +776,12 @@ def provision_global_network(
         peers = ",".join(p for p in all_val_peers if not p.startswith(f"{my_ip}:"))
         ud = build_node_userdata(
             image=image, role="validator", chain_id=chain_id,
-            bulk_seed_hex=bulk_seed_hex, bulk_accounts=DEFAULT_BULK_ACCOUNTS,
+            bulk_seed_secret_id=bulk_seed_secret_arn, bulk_accounts=DEFAULT_BULK_ACCOUNTS,
             trusted_validators_csv=trusted_csv, peers_csv=peers,
-            validator_seed_hex=v["seed_hex"], p2p_advertise=f"{my_ip}:9665", min_quorum=7,
+            validator_seed_secret_id=v["seed_secret_arn"], p2p_advertise=f"{my_ip}:9665", min_quorum=7,
+            secrets_region=BOT_REGION,
         )
-        nd = run_ec2_instance(reg, amis[reg], "t4g.medium", sgs[reg], ud, v["name"], run_id, "validator", expires_utc, ebs_gb=20)
+        nd = run_ec2_instance(reg, amis[reg], "t4g.medium", sgs[reg], ud, v["name"], run_id, "validator", expires_utc, ebs_gb=20, iam_profile=resolved_iam_profile)
         nd["validator_address"] = v["address"]
         wait_public_ip_and_verify_shutdown(nd)
         # Associate deterministic validator EIP
@@ -734,11 +808,11 @@ def provision_global_network(
         subset = [all_val_peers[(idx * 3 + k) % n_vals] for k in range(min(3, n_vals))]
         ud = build_node_userdata(
             image=image, role="rpc", chain_id=chain_id,
-            bulk_seed_hex=bulk_seed_hex, bulk_accounts=DEFAULT_BULK_ACCOUNTS,
+            bulk_seed_secret_id=bulk_seed_secret_arn, bulk_accounts=DEFAULT_BULK_ACCOUNTS,
             trusted_validators_csv=trusted_csv, peers_csv=",".join(subset),
-            validator_seed_hex=None, min_quorum=7,
+            validator_seed_secret_id=None, min_quorum=7, secrets_region=BOT_REGION,
         )
-        nd = run_ec2_instance(reg, amis[reg], "t4g.small", sgs[reg], ud, name, run_id, role, expires_utc, ebs_gb=20)
+        nd = run_ec2_instance(reg, amis[reg], "t4g.small", sgs[reg], ud, name, run_id, role, expires_utc, ebs_gb=20, iam_profile=resolved_iam_profile)
         wait_public_ip_and_verify_shutdown(nd)
         return nd
 
@@ -749,14 +823,14 @@ def provision_global_network(
     print(f"[provision] Launched & verified shutdown=terminate on 3 eu-west-1 root RPCs + 10 regional RPCs!", flush=True)
 
     # 6. Install independent AWS-side EventBridge Scheduler + Lambda termination watchdog (T + 275m)
-    watchdog = deploy_aws_reaper_watchdog(run_id, fire_after_mins=int(duration_secs / 60) + 35)
+    watchdog = deploy_aws_reaper_watchdog(run_id, fire_after_mins=int(duration_secs / 60) + 35, role_arn=reaper_role_arn)
     print(f"[provision] Independent AWS-side watchdog: {json.dumps(watchdog)}", flush=True)
 
-    # 7. Wait for all 10 global validators to activate V13 and verify Genesis supply + end-to-end shielded transfer smoke test!
-    print("[provision] Waiting for 10 global validators to seed 250k genesis accounts and activate V13...", flush=True)
+    # 7. Wait for all 10 global validators to activate V17 and verify Genesis supply + end-to-end shielded transfer smoke test!
+    print("[provision] Waiting for 10 global validators to seed 250k genesis accounts and activate V17...", flush=True)
     ready_deadline = time.time() + 420
     while time.time() < ready_deadline:
-        v13_ready = 0
+        v17_ready = 0
         heights = []
         for v in validators:
             try:
@@ -765,23 +839,23 @@ def provision_global_network(
                     h = int(st.get("height", 0))
                     pv = int(st.get("protocol_version", 0))
                     heights.append(h)
-                    if h >= 32 and pv >= 13:
-                        v13_ready += 1
+                    if h >= 32 and pv >= 17:
+                        v17_ready += 1
             except Exception:
                 heights.append(-1)
-        print(f"  [wait] V13 validators ready: {v13_ready}/10 heights={heights}", flush=True)
-        if v13_ready == 10:
+        print(f"  [wait] V17 validators ready: {v17_ready}/10 heights={heights}", flush=True)
+        if v17_ready == 10:
             break
         time.sleep(10)
     else:
-        raise RuntimeError("10 global validators did not reach V13 within 420s")
+        raise RuntimeError("10 global validators did not reach V17 within 420s")
 
     # Verify /committee and /supply on-chain BEFORE starting timed campaign!
     with urllib.request.urlopen(f"{validators[0]['rpc_url']}/committee", timeout=5.0) as r:
         comm = json.loads(r.read().decode("utf-8"))
     assert comm["seat_count"] == 10 and int(comm["quorum_weight"]) == 7 and comm["max_seats"] == 100, f"bad committee: {comm}"
     assert int(comm["max_validator_weight_bps"]) <= 1000, f"validator weight > 10%: {comm}"
-    print(f"[provision] Verified V13 /committee on-chain: seats=10/100 weight=10 quorum=7 max_bps={comm['max_validator_weight_bps']}", flush=True)
+    print(f"[provision] Verified V17 /committee on-chain: seats=10/100 weight=10 quorum=7 max_bps={comm['max_validator_weight_bps']}", flush=True)
 
     # Run required pre-campaign end-to-end shielded transfer smoke test!
     smoke_out = subprocess.check_output(
@@ -809,7 +883,7 @@ def provision_global_network(
         "image": image,
         "bulk_accounts": DEFAULT_BULK_ACCOUNTS,
         "amount_per_account": DEFAULT_AMOUNT_ATOMIC,
-        "bulk_seed_hex": bulk_seed_hex,
+        "bulk_seed_secret_arn": bulk_seed_secret_arn,
         "initial_account_index": 10,  # skip indices 0..9 used in smoke test
         "bot_region": BOT_REGION,
         "bot_instance_type": "c7g.4xlarge",
@@ -831,31 +905,17 @@ def provision_global_network(
     subprocess.run(["tar", "-czf", bot_tar_path, "-C", tools_dir, "bot.py", "state.py", "oracle.py"], check=True)
     with open(topo_out, "w", encoding="utf-8") as f:
         json.dump(topology, f, indent=2)
-    bootstrap_s3_prefix = f"s3://testnet-maranaia/chaos-4h-logs/{run_id}/_bootstrap"
+    bootstrap_s3_prefix = f"s3://{S3_BUCKET}/{S3_PREFIX}/{run_id}/_bootstrap"
     aws(["s3", "cp", topo_out, f"{bootstrap_s3_prefix}/topology.json"], region=BOT_REGION)
     aws(["s3", "cp", bot_tar_path, f"{bootstrap_s3_prefix}/bot.tar.gz"], region=BOT_REGION)
 
-    # Convert shell `export K=V` env file into systemd EnvironmentFile `K=V` format
-    aws_lines = []
-    if aws_env_file and os.path.isfile(aws_env_file):
-        for ln in open(aws_env_file).read().splitlines():
-            ln = ln.strip()
-            if ln.startswith("export "):
-                ln = ln[len("export "):]
-            if "=" in ln and not ln.startswith("#"):
-                k, val = ln.split("=", 1)
-                val = val.strip().strip("'\"")
-                aws_lines.append(f"{k}={val}")
-    aws_env_b64 = base64.b64encode("\n".join(aws_lines).encode("utf-8")).decode("ascii")
-
     ctrl_ud = build_controller_userdata(
         image=image, run_id=run_id, bootstrap_s3_prefix=bootstrap_s3_prefix,
-        aws_env_b64=aws_env_b64,
         budget_limit_usd=budget_limit_usd, duration_secs=duration_secs,
         failsafe_mins=max(45, int(duration_secs / 60) + 30),
         phase_mode=phase_mode, report_interval_secs=report_interval_secs,
     )
-    ctrl = run_ec2_instance(BOT_REGION, amis[BOT_REGION], "c7g.4xlarge", sgs[BOT_REGION], ctrl_ud, f"chaos2-controller-{run_id}", run_id, "controller", expires_utc, ebs_gb=30, iam_profile=iam_profile)
+    ctrl = run_ec2_instance(BOT_REGION, amis[BOT_REGION], "c7g.4xlarge", sgs[BOT_REGION], ctrl_ud, f"chaos2-controller-{run_id}", run_id, "controller", expires_utc, ebs_gb=30, iam_profile=resolved_iam_profile)
     wait_public_ip_and_verify_shutdown(ctrl)
     topology["bot_instance_id"] = ctrl["instance_id"]
     topology["bot_public_ip"] = ctrl["public_ip"]
@@ -870,14 +930,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--action", required=True, choices=["estimate", "provision", "teardown", "verify-clean"])
     ap.add_argument("--run-id", default="")
-    ap.add_argument("--image", default="")
+    ap.add_argument("--image", default=DEFAULT_IMAGE)
     ap.add_argument("--fort-bin", default=os.path.abspath("target/release/fort"))
     ap.add_argument("--aws-env-file", default="")
     ap.add_argument("--duration-secs", type=int, default=4 * 3600)
     ap.add_argument("--budget-limit-usd", type=float, default=25.0)
     ap.add_argument("--phase-mode", default="full", choices=["full", "p7-p8"])
     ap.add_argument("--report-interval-secs", type=int, default=600)
-    ap.add_argument("--iam-profile", default=None)
+    ap.add_argument("--iam-profile", default=os.environ.get("CHAOS_IAM_PROFILE"))
+    ap.add_argument("--reaper-role-arn", default=os.environ.get("CHAOS_REAPER_ROLE_ARN"))
     ap.add_argument("--hours", type=float, default=4.5)
     ap.add_argument("--transfer-gb", type=float, default=120.0)
     ap.add_argument("--ingress-cidr", default=None, help="Explicit SG ingress CIDR (default: orchestrator public /32)")
@@ -900,6 +961,7 @@ def main():
             budget_limit_usd=args.budget_limit_usd, iam_profile=args.iam_profile,
             phase_mode=args.phase_mode, report_interval_secs=args.report_interval_secs,
             allow_world_cidr=args.allow_world_cidr, ingress_cidr=args.ingress_cidr,
+            reaper_role_arn=args.reaper_role_arn,
         )
     elif args.action == "teardown":
         assert args.run_id, "--run-id required"

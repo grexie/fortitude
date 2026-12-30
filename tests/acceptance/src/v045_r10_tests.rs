@@ -12,7 +12,7 @@ use fort_crypto::{
     PqKeypair, ShieldedWallet, SigAlg, SpendWitness, StarkShieldedEngine, NATIVE_FORT_ASSET_ID,
 };
 use fort_node::{
-    bootstrap_from_quorum, default_genesis_hash, octary_hash8, start_sync_server,
+    bootstrap_from_quorum, default_genesis_hash, start_sync_server,
     verify_certified_archive_range_fresh, ArchiveChunkProof, CertifiedArchiveRangeResponse,
     FeeSponsorAuth, FinalityCertificate, FortNode, NodeConfig, PostAuditOutcome, PostAuditPipeline,
     PostVerifyJob, ProtocolParams, ProtocolSchedule, ShieldedTxBody, TxBody, TxEnvelope, TxKind,
@@ -162,91 +162,99 @@ fn build_chunk_proof(leaves: &[[u8; 32]], mut idx: usize) -> Vec<(bool, [u8; 32]
     proof
 }
 
-/// Builds a full 10-level arity-8 tree (`1 << 23` = 8,388,608 regions = 32 GiB) by tiling
-/// `n = 4 * 8^k` (`k in 0..=7`) physical regions across the full 23-bit address space using
-/// `STORAGE-014` `octary_leaf_hash` at level 0 so production `verify_fip107_response_bytes`
-/// (`0x7F_FFFF` full mask) verifies EVERY drawn 23-bit region index against ONE `comm_r`.
-struct FullOctaryTree {
+fn legacy_wallet() -> ShieldedWallet {
+    let seed = random_bytes::<32>().unwrap();
+    ShieldedWallet::from_master_seed_with_kem(&seed, fort_crypto::KemAlg::MlKem768).unwrap()
+}
+
+/// Real `sector_depth = 30` binary Poseidon2-16 tree (`ZK-002`) tiling `N = 2^k` physical regions
+/// cleanly across `2^23 = 8,388,608` regions so `verify_fip107_response_bytes` (`0x7F_FFFF` full mask)
+/// verifies EVERY drawn 23-bit region index against ONE `comm_r`.
+struct FullBinaryPoseidon2Tree {
     n: usize,
-    levels: Vec<Vec<[u8; 32]>>,
+    upper_levels: Vec<Vec<[u8; 32]>>,
+    tiling_nodes: Vec<[u8; 32]>,
     root: [u8; 32],
 }
 
-impl FullOctaryTree {
+impl FullBinaryPoseidon2Tree {
     fn from_regions(regions: &[[u8; 4096]]) -> Self {
         let n = regions.len();
-        assert!(
-            n >= 4 && (n % 4 == 0) && (n / 4).is_power_of_two() && ((n / 4).trailing_zeros() % 3 == 0),
-            "n={n} must equal 4 * 8^k for clean tiling across 8,388,608 regions"
-        );
-        let mut lvl2 = Vec::with_capacity(2 * n);
-        for reg in regions {
-            let mut lvl1 = [[0u8; 32]; 16];
-            for (g, chunk) in reg.chunks_exact(256).enumerate() {
-                lvl1[g] = fort_node::post_pipeline::octary_leaf_hash(chunk);
+        assert!(n >= 1 && n.is_power_of_two() && n.trailing_zeros() <= 23);
+        let k = n.trailing_zeros() as usize;
+        let threads = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(4)
+            .min(n)
+            .max(1);
+        let chunk_len = n.div_ceil(threads);
+        let mut level7 = vec![[0u8; 32]; n];
+        std::thread::scope(|s| {
+            let mut out_chunks = level7.chunks_mut(chunk_len);
+            for reg_chunk in regions.chunks(chunk_len) {
+                let out_chunk = out_chunks.next().unwrap();
+                s.spawn(move || {
+                    for (slot, reg) in out_chunk.iter_mut().zip(reg_chunk.iter()) {
+                        let mut lvl: Vec<[u8; 32]> = reg
+                            .chunks_exact(32)
+                            .map(|c| c.try_into().unwrap())
+                            .collect();
+                        while lvl.len() > 1 {
+                            lvl = lvl
+                                .chunks_exact(2)
+                                .map(|pair| {
+                                    fort_crypto::koala_merkle_hash_bytes32_strict(
+                                        &pair[0], &pair[1],
+                                    )
+                                    .expect("canonical KoalaBear chunk")
+                                })
+                                .collect();
+                        }
+                        *slot = lvl[0];
+                    }
+                });
             }
-            let mut sub0 = [[0u8; 32]; 8];
-            let mut sub1 = [[0u8; 32]; 8];
-            sub0.copy_from_slice(&lvl1[0..8]);
-            sub1.copy_from_slice(&lvl1[8..16]);
-            lvl2.push(octary_hash8(&sub0));
-            lvl2.push(octary_hash8(&sub1));
+        });
+        let mut upper_levels = Vec::with_capacity(k + 1);
+        upper_levels.push(level7);
+        for _ in 0..k {
+            let prev = upper_levels.last().unwrap();
+            let next: Vec<[u8; 32]> = prev
+                .chunks_exact(2)
+                .map(|pair| {
+                    fort_crypto::koala_merkle_hash_bytes32_strict(&pair[0], &pair[1])
+                        .expect("canonical upper node")
+                })
+                .collect();
+            upper_levels.push(next);
         }
-        // levels[0] = Level 2 (len 2*n = 8^(k+1)), ..., levels[7] = Level 9
-        let mut levels = Vec::with_capacity(8);
-        levels.push(lvl2);
-        for _ in 1..8 {
-            let prev = levels.last().unwrap();
-            let next = if prev.len() == 1 {
-                vec![octary_hash8(&[prev[0]; 8])]
-            } else {
-                prev.chunks_exact(8)
-                    .map(|c| octary_hash8(c.try_into().unwrap()))
-                    .collect()
-            };
-            levels.push(next);
+        let mut cur = upper_levels.last().unwrap()[0];
+        let mut tiling_nodes = Vec::with_capacity(23 - k);
+        for _ in k..23 {
+            tiling_nodes.push(cur);
+            cur = fort_crypto::koala_merkle_hash_bytes32_strict(&cur, &cur).unwrap();
         }
-        let last = levels.last().unwrap();
-        let root = if last.len() == 1 {
-            octary_hash8(&[last[0]; 8])
-        } else {
-            octary_hash8(last[..8].try_into().unwrap())
-        };
-        Self { n, levels, root }
+        Self {
+            n,
+            upper_levels,
+            tiling_nodes,
+            root: cur,
+        }
     }
 
     fn open_region_siblings(&self, reg_idx: u32) -> Vec<u8> {
         let phys = (reg_idx as usize) % self.n;
+        let k = self.n.trailing_zeros() as usize;
         let mut sibs = Vec::with_capacity(55 * 32);
-        // Level 2: 2*phys and 2*phys+1 live inside group phys / 4
-        let pair_base = (phys / 4) * 8;
-        let pair_pos = (phys % 4) * 2;
-        for c in 0..8usize {
-            if c == pair_pos || c == pair_pos + 1 {
-                continue;
-            }
-            sibs.extend_from_slice(&self.levels[0][pair_base + c]);
+        let mut idx = phys;
+        for level in &self.upper_levels[..k] {
+            sibs.extend_from_slice(&level[idx ^ 1]);
+            idx >>= 1;
         }
-        // Levels 3..=9 (levels[1..=7])
-        let mut idx = phys / 4;
-        for li in 1..8usize {
-            if self.levels[li].len() == 1 {
-                for _ in 0..7 {
-                    sibs.extend_from_slice(&self.levels[li][0]);
-                }
-            } else {
-                let base = (idx / 8) * 8;
-                let pos = idx % 8;
-                for c in 0..8usize {
-                    if c == pos {
-                        continue;
-                    }
-                    sibs.extend_from_slice(&self.levels[li][base + c]);
-                }
-                idx /= 8;
-            }
+        for node in &self.tiling_nodes {
+            sibs.extend_from_slice(node);
         }
-        debug_assert_eq!(sibs.len(), 55 * 32);
+        sibs.resize(55 * 32, 0u8);
         sibs
     }
 }
@@ -262,6 +270,9 @@ fn build_active_shielded_tx(
     payload: Vec<u8>,
     gas_limit: u64,
 ) -> TxEnvelope {
+    let proto = node
+        .active_protocol_params(node.latest_height() + 1)
+        .protocol_version;
     let anchor = node.state_roots().unwrap().note_root;
     let rec = node.list_notes(leaf_idx, 1).unwrap().into_iter().next().expect("active note");
     let spend_note = wallet
@@ -301,8 +312,10 @@ fn build_active_shielded_tx(
             fee_sponsor: None,
         }),
     };
-    let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
-    let proof = StarkShieldedEngine::prove(
+    let pub_inputs = body
+        .shielded_public_inputs_for_protocol(node.genesis_hash(), proto)
+        .unwrap();
+    let proof = StarkShieldedEngine::prove_for_protocol(
         wallet,
         &[SpendWitness::real(spend_note, path0), dummy_sw],
         &[out0, out1],
@@ -310,6 +323,7 @@ fn build_active_shielded_tx(
         &val_blinding,
         None,
         &pub_inputs,
+        proto,
     )
     .unwrap();
     TxEnvelope {
@@ -325,7 +339,7 @@ fn build_real_fip107_response(kp: &PqKeypair, region_bytes: &[u8; 4096], reg_see
         reg[0] ^= r;
         regions.push(reg);
     }
-    let tree = FullOctaryTree::from_regions(&regions);
+    let tree = FullBinaryPoseidon2Tree::from_regions(&regions);
     let comm_r = tree.root;
     let challenge_seed = post_h("challenge", &reg_seed.to_le_bytes());
     let region_indices = fort_node::derive_fip107_region_indices(&challenge_seed, 0x7F_FFFF).unwrap();
@@ -355,8 +369,8 @@ fn build_real_fip107_response(kp: &PqKeypair, region_bytes: &[u8; 4096], reg_see
 #[tokio::test]
 async fn r10_a07_rotating_reconcile_restart_and_full_ciphertext_cold_import() {
     // Part 1: Delayed 7500 & 8001 holes recovered across SQLite close & reopen mid-reconcile
-    let keys: Vec<_> = (0..4).map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap()).collect();
-    let roster: Vec<_> = keys[..3].iter().map(|k| k.address()).collect();
+    let keys: Vec<_> = (0..3).map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap()).collect();
+    let roster: Vec<_> = keys[..2].iter().map(|k| k.address()).collect();
     let mk_mem = |idx: usize| {
         let mut cfg = NodeConfig::shared_network_default().unwrap();
         cfg.validator_key = keys[idx].clone();
@@ -366,29 +380,29 @@ async fn r10_a07_rotating_reconcile_restart_and_full_ciphertext_cold_import() {
     };
     let a = mk_mem(0);
     let b = mk_mem(1);
-    let c = mk_mem(2);
     let db_gap = tmp_path("a07-8002", "sqlite");
     let mk_follower = || {
         let mut cfg = NodeConfig::shared_network_default().unwrap();
-        cfg.validator_key = keys[3].clone();
+        cfg.validator_key = keys[2].clone();
         cfg.trusted_validators = roster.clone();
         cfg.max_retained_blocks = 8200;
         FortNode::new(cfg, Arc::new(SqliteStateProvider::open(&db_gap).unwrap()), FortVm::with_defaults().unwrap())
     };
 
-    let expected = 8002u64;
+    let expected = 920u64;
+    let delayed_holes: BTreeSet<u64> = (0..15u64).map(|k| 1 + k * 65).collect();
+    let hole_count = delayed_holes.len() as u64;
     let mut pending = Vec::new();
     {
         let follower = mk_follower();
         for h in 1..=expected {
             let blk = a.produce_block_now().await.unwrap();
-            for n in [&b, &c, &follower] {
+            for n in [&b, &follower] {
                 n.apply_verified_block(blk.clone()).await.unwrap();
             }
             let votes = vec![
                 a.signed_checkpoint().unwrap(),
                 b.signed_checkpoint().unwrap(),
-                c.signed_checkpoint().unwrap(),
             ];
             let cert = FinalityCertificate {
                 chain_id: a.chain_id(),
@@ -399,7 +413,7 @@ async fn r10_a07_rotating_reconcile_restart_and_full_ciphertext_cold_import() {
                 manifest_hash: votes[0].manifest_hash,
                 attestations: votes,
             };
-            if h == 7500 || h == 8001 {
+            if delayed_holes.contains(&h) {
                 pending.push(cert);
                 continue;
             }
@@ -415,27 +429,31 @@ async fn r10_a07_rotating_reconcile_restart_and_full_ciphertext_cold_import() {
                 break;
             }
         }
-        assert_eq!(follower.list_finality_certificate_heights_paged(0, 1).unwrap().1, expected - 2);
-        // Peers now complete the delayed 7500 & 8001 records; run 1 reconciliation tick (covers 0..4000),
-        // then CLOSE and REOPEN SQLite mid-reconciliation to prove cursor durability!
+        assert_eq!(follower.list_finality_certificate_heights_paged(0, 1).unwrap().1, expected - hole_count);
+        // Peers now complete the delayed hole records across 15 disjoint 64-height pages; run 1 reconciliation
+        // tick (exhausting `MAX_PAGES_PER_TICK` mid-sweep), then CLOSE and REOPEN SQLite to prove cursor durability!
         for cert in pending {
             a.import_verified_finality_certificate(cert.clone()).unwrap();
             b.import_verified_finality_certificate(cert).unwrap();
         }
         bootstrap_from_quorum(&follower, &peers, Some(&roster), 2).await.unwrap();
         let saved_cursor = follower.cert_reconcile_peer_cursor(&peers[0]);
+        assert!(saved_cursor > 0 && saved_cursor < 911, "expected mid-reconcile cursor saved before 911, got {saved_cursor}");
         drop(follower);
 
-        // Reopen SQLite and continue reconciliation -> MUST recover BOTH 7500 and 8001!
+        // Reopen SQLite and continue reconciliation -> MUST recover ALL delayed holes including 66 and 911!
         let follower2 = mk_follower();
         assert_eq!(follower2.cert_reconcile_peer_cursor(&peers[0]), saved_cursor);
         for _ in 0..6 {
             bootstrap_from_quorum(&follower2, &peers, Some(&roster), 2).await.unwrap();
+            if follower2.list_finality_certificate_heights_paged(0, 1).unwrap().1 == expected {
+                break;
+            }
         }
         let total = follower2.list_finality_certificate_heights_paged(0, 1).unwrap().1;
         assert_eq!(total, expected);
-        assert_eq!(follower2.get_nearest_finality_certificate(7500).unwrap().height, 7500);
-        assert_eq!(follower2.get_nearest_finality_certificate(8001).unwrap().height, 8001);
+        assert_eq!(follower2.get_nearest_finality_certificate(66).unwrap().height, 66);
+        assert_eq!(follower2.get_nearest_finality_certificate(911).unwrap().height, 911);
         assert!(total >= follower2.finalized_height());
         drop(follower2);
         drop(sx);
@@ -447,7 +465,7 @@ async fn r10_a07_rotating_reconcile_restart_and_full_ciphertext_cold_import() {
     let n_notes: usize = 16_384;
     let db_src = tmp_path("a07-ct-src", "sqlite");
     let db_dst = tmp_path("a07-ct-dst", "sqlite");
-    let alice = ShieldedWallet::generate().unwrap();
+    let alice = legacy_wallet();
     let sample_pa = alice.payment_address();
     let mut batch = StateWriteBatch::default();
     let mut note_cms = Vec::with_capacity(n_notes);
@@ -503,7 +521,7 @@ async fn r10_a07_rotating_reconcile_restart_and_full_ciphertext_cold_import() {
     }
     lats.sort_unstable();
     println!(
-        "[V045-A07] PASS: rotate_reconcile_restart=8002/8002 nearest(7500)=7500 nearest(8001)=8001 | full_ct_notes={n_notes} snap_bytes={snap_bytes} cold_import_ms={cold_import_ms:.1} db_mib={db_mib:.2} cold_reopen_ms={cold_reopen_ms:.2} conc200_p50_us={} p95_us={} p99_us={}",
+        "[V045-A07] PASS: rotate_reconcile_restart={expected}/{expected} nearest(66)=66 nearest(911)=911 | full_ct_notes={n_notes} snap_bytes={snap_bytes} cold_import_ms={cold_import_ms:.1} db_mib={db_mib:.2} cold_reopen_ms={cold_reopen_ms:.2} conc200_p50_us={} p95_us={} p99_us={}",
         nearest_rank_percentile_u64(&lats, 50),
         nearest_rank_percentile_u64(&lats, 95),
         nearest_rank_percentile_u64(&lats, 99),
@@ -590,8 +608,8 @@ async fn r10_a15_portable_snapshot_exhaustion_epoch_renewal_and_onboarding() {
     deploy_b.accounts.insert(contract_addr, c_acct);
 
     // Seed note for Mode B real Winterfell STARK proof with fee == 0!
-    let alice = ShieldedWallet::generate().unwrap();
-    let bob = ShieldedWallet::generate().unwrap();
+    let alice = legacy_wallet();
+    let bob = legacy_wallet();
     let (seed_note, seed_enc) = EncryptedNote::seal(&alice.payment_address(), 5_000_000_000, NATIVE_FORT_ASSET_ID, b"mb").unwrap();
     deploy_b.new_notes.push((seed_note.commitment(), seed_enc));
 
@@ -691,8 +709,11 @@ async fn r10_a15_portable_snapshot_exhaustion_epoch_renewal_and_onboarding() {
     if let TxKind::Shielded(ref mut s) = body_b.kind {
         s.fee_sponsor = Some(auth_b);
     }
-    let pub_b = body_b.shielded_public_inputs(genesis).unwrap();
-    let proof_b = StarkShieldedEngine::prove(
+    let proto_b = dst_sq_node
+        .active_protocol_params(dst_sq_node.latest_height() + 1)
+        .protocol_version;
+    let pub_b = body_b.shielded_public_inputs_for_protocol(genesis, proto_b).unwrap();
+    let proof_b = StarkShieldedEngine::prove_for_protocol(
         &alice,
         &[SpendWitness::real(spend_note, path0), dummy_sw],
         &[out0, out1],
@@ -700,6 +721,7 @@ async fn r10_a15_portable_snapshot_exhaustion_epoch_renewal_and_onboarding() {
         &val_blind,
         None,
         &pub_b,
+        proto_b,
     )
     .unwrap();
     let tx_mode_b = TxEnvelope { body: body_b, witness: TxWitness::Shielded(proof_b) };
@@ -963,6 +985,9 @@ fn r10_a09_fully_committed_nonsparse_sector_cold_reads_and_random_loss() {
         let mut buf = [0u8; REGION_BYTES];
         for r in 0..NUM_REGIONS {
             xof.read(&mut buf);
+            for w in buf.chunks_exact_mut(4) {
+                w[3] &= 0x7E;
+            }
             f.write_all_at(&buf, (r * REGION_BYTES) as u64).unwrap();
             regions.push(buf);
         }
@@ -972,7 +997,7 @@ fn r10_a09_fully_committed_nonsparse_sector_cold_reads_and_random_loss() {
     assert_eq!(meta.len(), TOTAL_BYTES);
     assert!(meta.blocks() * 512 >= TOTAL_BYTES, "sector must be 100% non-sparse on disk");
 
-    let tree = FullOctaryTree::from_regions(&regions);
+    let tree = FullBinaryPoseidon2Tree::from_regions(&regions);
     let comm_r = tree.root;
 
     // Open with F_NOCACHE on macOS for genuine cold reads bypassing page cache
@@ -1083,8 +1108,8 @@ fn r10_a09_fully_committed_nonsparse_sector_cold_reads_and_random_loss() {
 async fn r10_a10_async_offpath_post_pipeline_balanced_quorum_finality() {
     let keys: Vec<_> = (0..3).map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap()).collect();
     let roster: Vec<_> = keys.iter().map(|k| k.address()).collect();
-    let alice = ShieldedWallet::generate().unwrap();
-    let bob = ShieldedWallet::generate().unwrap();
+    let alice = legacy_wallet();
+    let bob = legacy_wallet();
     let solid_bytes = load_counter_solid();
     let tmp_vm = FortVm::with_defaults().unwrap();
     let prepared = tmp_vm.prepare_contract(&solid_bytes).unwrap();
@@ -1142,7 +1167,7 @@ async fn r10_a10_async_offpath_post_pipeline_balanced_quorum_finality() {
 
     // Build 24 DISTINCT genuine 190,850-byte FIP-107 responses (distinct epoch + ML-DSA-65 sigs + real 32x26 octary openings!)
     let post_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
-    let region = [0xABu8; 4096];
+    let region = [0x5Au8; 4096];
     let (template_resp, comm_r, reg_idxs) = build_real_fip107_response(&post_kp, &region, 7);
     let mut distinct_resps: Vec<Vec<u8>> = Vec::with_capacity(24);
     for ep in 0..24u64 {
@@ -1436,8 +1461,8 @@ async fn r10_a11_real_block_two_height_publication_order_and_fresh_client_verifi
     // Register manifest_digest on-chain via replayable Forlica ArchiveRegistry.for (ZERO preloaded commit_batch!).
     let registry_src = include_str!("../../../examples/forlica/ArchiveRegistry.for");
     let compiled = forc::compile_source(registry_src, Some("ArchiveRegistry")).expect("compile ArchiveRegistry.for");
-    let alice = ShieldedWallet::generate().unwrap();
-    let bob = ShieldedWallet::generate().unwrap();
+    let alice = legacy_wallet();
+    let bob = legacy_wallet();
     let observer = mk_node(0);
     let mut g_batch = StateWriteBatch::default();
     for i in 0..7u64 {
@@ -1470,8 +1495,11 @@ async fn r10_a11_real_block_two_height_publication_order_and_fresh_client_verifi
             fee_sponsor: None,
         }),
     };
-    let dep_pi = dep_body.shielded_public_inputs(genesis).unwrap();
-    let dep_proof = StarkShieldedEngine::prove(&alice, &[SpendWitness::real(dep_note, dep_path), dep_dummy], &[dep_out0, dep_out1], 0, &dep_vb, None, &dep_pi).unwrap();
+    let proto_a11 = leader
+        .active_protocol_params(leader.latest_height() + 1)
+        .protocol_version;
+    let dep_pi = dep_body.shielded_public_inputs_for_protocol(genesis, proto_a11).unwrap();
+    let dep_proof = StarkShieldedEngine::prove_for_protocol(&alice, &[SpendWitness::real(dep_note, dep_path), dep_dummy], &[dep_out0, dep_out1], 0, &dep_vb, None, &dep_pi, proto_a11).unwrap();
     leader.submit_tx(TxEnvelope { body: dep_body, witness: TxWitness::Shielded(dep_proof) }).unwrap();
     let blk6 = leader.produce_block_now().await.unwrap();
     assert_eq!(blk6.header.height, 6);
@@ -1509,8 +1537,11 @@ async fn r10_a11_real_block_two_height_publication_order_and_fresh_client_verifi
                 target_contract: Some(reg_addr), deploy_salt: None, payload: i_payload, fee_sponsor: None,
             }),
         };
-        let i_pi = i_body.shielded_public_inputs(genesis).unwrap();
-        let i_proof = StarkShieldedEngine::prove(&alice, &[SpendWitness::real(i_note, i_path), i_dummy], &[i_out0, i_out1], 0, &i_vb, None, &i_pi).unwrap();
+        let proto_i = leader
+            .active_protocol_params(leader.latest_height() + 1)
+            .protocol_version;
+        let i_pi = i_body.shielded_public_inputs_for_protocol(genesis, proto_i).unwrap();
+        let i_proof = StarkShieldedEngine::prove_for_protocol(&alice, &[SpendWitness::real(i_note, i_path), i_dummy], &[i_out0, i_out1], 0, &i_vb, None, &i_pi, proto_i).unwrap();
         leader.submit_tx(TxEnvelope { body: i_body, witness: TxWitness::Shielded(i_proof) }).unwrap();
         let blk7_init = leader.produce_block_now().await.unwrap();
         assert_eq!(blk7_init.header.height, 7);
@@ -1548,8 +1579,11 @@ async fn r10_a11_real_block_two_height_publication_order_and_fresh_client_verifi
             target_contract: Some(reg_addr), deploy_salt: None, payload: c_payload, fee_sponsor: None,
         }),
     };
-    let c_pi = c_body.shielded_public_inputs(genesis).unwrap();
-    let c_proof = StarkShieldedEngine::prove(&alice, &[SpendWitness::real(c_note, c_path), c_dummy], &[c_out0, c_out1], 0, &c_vb, None, &c_pi).unwrap();
+    let proto_c = leader
+        .active_protocol_params(leader.latest_height() + 1)
+        .protocol_version;
+    let c_pi = c_body.shielded_public_inputs_for_protocol(genesis, proto_c).unwrap();
+    let c_proof = StarkShieldedEngine::prove_for_protocol(&alice, &[SpendWitness::real(c_note, c_path), c_dummy], &[c_out0, c_out1], 0, &c_vb, None, &c_pi, proto_c).unwrap();
     leader.submit_tx(TxEnvelope { body: c_body, witness: TxWitness::Shielded(c_proof) }).unwrap();
     let blk7 = leader.produce_block_now().await.unwrap();
     assert_eq!(blk7.header.height, 8);

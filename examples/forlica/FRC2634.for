@@ -33,6 +33,7 @@ interface IFRC2634 {
     function isNullified(bytes32 nullifier) external view returns (bool);
     function permitDeadline(bytes32 permitCm) external view returns (uint64);
     function totalPermitsConsumed() external view returns (uint64);
+    function consumedSpendCommit(bytes32 consumeNf) external view returns (bytes32);
 
     function shieldedPermit(
         bytes32 domainSep,
@@ -73,18 +74,23 @@ interface IFRC2634Revocable {
 /// @title Reference FRC-2634 Private Gasless Permit Contract in Forlica (.for)
 contract FRC2634 is IFRC2634, IFRC2634Revocable, IFRC165 {
     bytes32 public domainSeparator;
+    bytes32 public genesisHash;
     uint64 public totalPermitsConsumed;
     uint64 public totalPermitsRevoked;
 
     noteset private permits;
     mapping(bytes32 => uint64) public permitDeadline;
+    mapping(bytes32 => bytes32) public consumedSpendCommit;
 
-    constructor(uint64 _chainId) {
+    constructor(uint64 _chainId, bytes32 _genesisHash) {
         require(_chainId > 0, "FRC2634: zero chainId");
-        domainSeparator = crypto.poseidon2Compress(
+        require(_genesisHash != bytes32(0), "FRC2634: zero genesisHash");
+        genesisHash = _genesisHash;
+        bytes32 baseDom = crypto.poseidon2Compress(
             crypto.poseidon2(this.address),
             crypto.poseidon2(_chainId)
         );
+        domainSeparator = crypto.poseidon2Compress(baseDom, crypto.poseidon2(_genesisHash));
         totalPermitsConsumed = 0;
         totalPermitsRevoked = 0;
     }
@@ -196,10 +202,13 @@ contract FRC2634 is IFRC2634, IFRC2634Revocable, IFRC165 {
 
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "FRC2634: domain mismatch");
         require(minBlock >= block.number, "FRC2634: permit expired");
+        require(spendCommit != bytes32(0), "FRC2634: zero spendCommit");
+        require(consumedSpendCommit[consumeNf] == bytes32(0), "FRC2634: already consumed");
         require(permits.isValidRoot(anchorRoot), "FRC2634: unknown anchor root");
         require(auxHash == crypto.poseidon2(encryptedReceipt), "FRC2634: auxHash mismatch");
 
         permits.nullify(consumeNf);
+        consumedSpendCommit[consumeNf] = spendCommit;
         totalPermitsConsumed += 1;
         emit ShieldedPermitConsumed(consumeNf, spendCommit, minBlock, auxHash, encryptedReceipt);
         return true;

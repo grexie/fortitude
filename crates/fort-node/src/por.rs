@@ -11,16 +11,20 @@
 
 use crate::archive::verify_fip113_chunk_proof;
 use crate::archive_service::{ArchiveService, ARCHIVE_TOTAL_SHARDS};
-use crate::epoch::EpochEngine;
+use crate::epoch::{EpochEngine, SectorPostStatus};
 use anyhow::{bail, ensure, Result};
 use fort_crypto::{sha3_256, verify_signature, Address, PqKeypair, SigAlg};
 use fort_state::{StateProvider, StateWriteBatch};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Maximum length of a `SubmitArchiveAppeal` reason string (bytes).
 pub const MAX_APPEAL_REASON_BYTES: usize = 512;
+/// Maximum simultaneous open `SubmitArchiveAppeal` entries per `(segment_id, shard_index, challenger)`.
+pub const MAX_OPEN_APPEALS_PER_SCOPE: u32 = 4;
+/// Number of epochs after submission before an open appeal expires and is pruned (`STORAGE-007`).
+pub const APPEAL_TTL_EPOCHS: u64 = 8;
 
 /// Durable state namespace for V13 `FIP-113` retrieval audit receipts and appeals.
 pub fn por_registry_address() -> Address {
@@ -357,8 +361,42 @@ impl PorAuditEngine {
         k
     }
 
-    /// Stages deletion of all per-epoch PoR challenge replay & credit keys after `epoch` settles
-    /// (`STORAGE-014` — bounds per-epoch PoR storage growth!).
+    fn appeal_item_key(appeal_id: &[u8; 32]) -> Vec<u8> {
+        let mut k = Vec::with_capacity(7 + 32);
+        k.extend_from_slice(b"appeal:");
+        k.extend_from_slice(appeal_id);
+        k
+    }
+
+    fn appeal_scope_key(segment_id: &[u8; 32], shard_index: u8, challenger: &Address) -> Vec<u8> {
+        let mut k = Vec::with_capacity(13 + 32 + 1 + 32);
+        k.extend_from_slice(b"appeal_scope:");
+        k.extend_from_slice(segment_id);
+        k.push(shard_index);
+        k.extend_from_slice(challenger.as_bytes());
+        k
+    }
+
+    fn appeal_exp_list_key(expiry_epoch: u64) -> Vec<u8> {
+        let mut k = Vec::with_capacity(11 + 8);
+        k.extend_from_slice(b"appeal_exp:");
+        k.extend_from_slice(&expiry_epoch.to_le_bytes());
+        k
+    }
+
+    /// Reads an appeal stored in sharded TTL-pruned storage (`STORAGE-007`).
+    pub fn get_sharded_appeal(&self, appeal_id: &[u8; 32]) -> Result<Option<PorArchiveAppeal>> {
+        let Some(raw) = self
+            .provider
+            .get_storage(&self.reg_addr, &Self::appeal_item_key(appeal_id))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice(&raw)?))
+    }
+
+    /// Stages deletion of all per-epoch PoR challenge replay & credit keys AND any expired
+    /// sharded `SubmitArchiveAppeal` entries whose TTL expires at `epoch` (`STORAGE-014`, `STORAGE-007`).
     pub fn stage_prune_epoch(&self, epoch: u64) -> Result<StateWriteBatch> {
         let mut batch = StateWriteBatch::default();
         batch
@@ -378,6 +416,35 @@ impl PorAuditEngine {
                 }
             }
             batch.storage.insert((self.reg_addr, list_key), None);
+        }
+        // `STORAGE-007`: Prune expired appeals keyed under `appeal_exp:<epoch>` and decrement scope counters.
+        let exp_key = Self::appeal_exp_list_key(epoch);
+        if let Some(raw) = self.provider.get_storage(&self.reg_addr, &exp_key)? {
+            if let Ok(items) = serde_json::from_slice::<Vec<([u8; 32], Vec<u8>)>>(&raw) {
+                let mut dec_counts: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
+                for (aid, scope_k) in items {
+                    batch
+                        .storage
+                        .insert((self.reg_addr, Self::appeal_item_key(&aid)), None);
+                    *dec_counts.entry(scope_k).or_insert(0) += 1;
+                }
+                for (scope_k, dec) in dec_counts {
+                    let cur = self
+                        .provider
+                        .get_storage(&self.reg_addr, &scope_k)?
+                        .and_then(|b| b.try_into().ok().map(u32::from_le_bytes))
+                        .unwrap_or(0);
+                    let next = cur.saturating_sub(dec);
+                    if next == 0 {
+                        batch.storage.insert((self.reg_addr, scope_k), None);
+                    } else {
+                        batch
+                            .storage
+                            .insert((self.reg_addr, scope_k), Some(next.to_le_bytes().to_vec()));
+                    }
+                }
+            }
+            batch.storage.insert((self.reg_addr, exp_key), None);
         }
         Ok(batch)
     }
@@ -722,6 +789,116 @@ impl PorAuditEngine {
         Ok((appeal, batch))
     }
 
+    /// Validates and persists a `SubmitArchiveAppeal` in sharded TTL-pruned storage (`STORAGE-007`).
+    ///
+    /// Enforces:
+    /// 1. Target `segment_id` exists in `archive_svc`.
+    /// 2. `challenger` holds active standing (either in `active_committee_addrs` or owns an
+    ///    `Active` storage sector in `epoch_eng`).
+    /// 3. At most `MAX_OPEN_APPEALS_PER_SCOPE` open appeals per `(segment_id, shard_index, challenger)`.
+    /// 4. Deduplicated appeal IDs stored at `appeal:<id>` + `appeal_exp:<expiry_epoch>` (NEVER
+    ///    bloating monolithic `por_registry` `b"state"` JSON!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_submit_appeal_verified(
+        &self,
+        segment_id: [u8; 32],
+        shard_index: u8,
+        challenger: Address,
+        reason: String,
+        archive_svc: &ArchiveService,
+        epoch_eng: &EpochEngine,
+        current_epoch: u64,
+        active_committee_addrs: &BTreeSet<Address>,
+    ) -> Result<(PorArchiveAppeal, StateWriteBatch)> {
+        ensure!(
+            (shard_index as usize) < ARCHIVE_TOTAL_SHARDS,
+            "invalid appeal shard_index {shard_index}"
+        );
+        ensure!(
+            !reason.is_empty() && reason.len() <= MAX_APPEAL_REASON_BYTES,
+            "appeal reason length {} out of bounds (1..={MAX_APPEAL_REASON_BYTES})",
+            reason.len()
+        );
+        ensure!(
+            archive_svc.get_segment(&segment_id)?.is_some(),
+            "STORAGE-007: cannot submit appeal for unknown archive segment {}",
+            hex::encode(segment_id)
+        );
+        let in_committee = active_committee_addrs.contains(&challenger);
+        let has_active_sector = if in_committee {
+            true
+        } else {
+            let ep_st = epoch_eng.load_state()?;
+            ep_st.sectors.values().any(|s| {
+                s.status == SectorPostStatus::Active
+                    && ep_st
+                        .providers
+                        .get(&hex::encode(s.provider_id))
+                        .is_some_and(|p| p.address == challenger)
+            })
+        };
+        ensure!(
+            has_active_sector,
+            "STORAGE-007: appeal challenger {} lacks active committee or sector standing",
+            challenger.to_bech32m()
+        );
+
+        let scope_key = Self::appeal_scope_key(&segment_id, shard_index, &challenger);
+        let open_count = self
+            .provider
+            .get_storage(&self.reg_addr, &scope_key)?
+            .and_then(|b| b.try_into().ok().map(u32::from_le_bytes))
+            .unwrap_or(0);
+        ensure!(
+            open_count < MAX_OPEN_APPEALS_PER_SCOPE,
+            "STORAGE-007: open appeal cap ({MAX_OPEN_APPEALS_PER_SCOPE}) exceeded for segment/shard/challenger"
+        );
+
+        let mut buf = Vec::with_capacity(88 + reason.len());
+        buf.extend_from_slice(b"fort:por:appeal:v2:");
+        buf.extend_from_slice(&current_epoch.to_le_bytes());
+        buf.extend_from_slice(&segment_id);
+        buf.push(shard_index);
+        buf.extend_from_slice(challenger.as_bytes());
+        buf.extend_from_slice(reason.as_bytes());
+        let appeal_id = sha3_256(&buf);
+        let item_key = Self::appeal_item_key(&appeal_id);
+        ensure!(
+            self.provider.get_storage(&self.reg_addr, &item_key)?.is_none(),
+            "STORAGE-007: duplicate archive appeal"
+        );
+
+        let appeal = PorArchiveAppeal {
+            appeal_id,
+            segment_id,
+            shard_index,
+            challenger,
+            reason,
+            resolved: false,
+        };
+        let expiry_epoch = current_epoch.saturating_add(APPEAL_TTL_EPOCHS);
+        let exp_key = Self::appeal_exp_list_key(expiry_epoch);
+        let mut exp_items: Vec<([u8; 32], Vec<u8>)> = self
+            .provider
+            .get_storage(&self.reg_addr, &exp_key)?
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default();
+        exp_items.push((appeal_id, scope_key.clone()));
+
+        let mut batch = StateWriteBatch::default();
+        batch
+            .storage
+            .insert((self.reg_addr, item_key), Some(serde_json::to_vec(&appeal)?));
+        batch.storage.insert(
+            (self.reg_addr, scope_key),
+            Some((open_count + 1).to_le_bytes().to_vec()),
+        );
+        batch
+            .storage
+            .insert((self.reg_addr, exp_key), Some(serde_json::to_vec(&exp_items)?));
+        Ok((appeal, batch))
+    }
+
     pub fn submit_appeal(
         &self,
         segment_id: [u8; 32],
@@ -732,5 +909,105 @@ impl PorAuditEngine {
         let (appeal, batch) = self.stage_submit_appeal(segment_id, shard_index, challenger, reason)?;
         self.provider.commit_batch(batch)?;
         Ok(appeal)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive_service::{ArchiveSegmentRecord, ArchiveService};
+    use crate::epoch::EpochConfig;
+    use fort_state::MemoryStateProvider;
+
+    #[test]
+    fn storage_007_verified_appeals_reject_unknown_segment_and_prune_by_ttl() {
+        let provider = Arc::new(MemoryStateProvider::new());
+        let por = PorAuditEngine::new(provider.clone());
+        let arch = ArchiveService::new(provider.clone());
+        let epoch = EpochEngine::new(provider.clone(), EpochConfig::default());
+
+        let member = Address([0xAA; 32]);
+        let mut committee = BTreeSet::new();
+        committee.insert(member);
+
+        let unknown_seg = [0x11; 32];
+        assert!(por
+            .stage_submit_appeal_verified(
+                unknown_seg,
+                0,
+                member,
+                "missing".to_string(),
+                &arch,
+                &epoch,
+                1,
+                &committee,
+            )
+            .is_err());
+
+        // Seed a valid segment in ArchiveService.
+        let known_seg = [0x22; 32];
+        let mut b = StateWriteBatch::default();
+        let rec = ArchiveSegmentRecord {
+            chain_id: 4314,
+            segment_id: known_seg,
+            start_height: 1,
+            end_height: 10,
+            manifest_hash: [0x33; 32],
+            shard_roots: [[0x44; 32]; ARCHIVE_TOTAL_SHARDS],
+            compressed_len: 1024,
+            shard_len: 128,
+            chunks_per_shard: 1,
+            chunk_size: 128,
+            segment_root: [0x55; 32],
+            confirmed_shards: BTreeMap::new(),
+            por_verified_shards: BTreeSet::new(),
+            pruned_local: false,
+        };
+        b.storage.insert(
+            (crate::archive_service::archive_service_registry_address(), {
+                let mut k = b"seg:".to_vec();
+                k.extend_from_slice(&known_seg);
+                k
+            }),
+            Some(serde_json::to_vec(&rec).unwrap()),
+        );
+        provider.commit_batch(b).unwrap();
+
+        // Outsider without committee or active sector standing is rejected.
+        let outsider = Address([0xBB; 32]);
+        assert!(por
+            .stage_submit_appeal_verified(
+                known_seg,
+                0,
+                outsider,
+                "outsider".to_string(),
+                &arch,
+                &epoch,
+                1,
+                &committee,
+            )
+            .is_err());
+
+        // Valid committee member succeeds & stores sharded without bloating monolithic `b"state"`.
+        let (ap, abatch) = por
+            .stage_submit_appeal_verified(
+                known_seg,
+                0,
+                member,
+                "timeout".to_string(),
+                &arch,
+                &epoch,
+                1,
+                &committee,
+            )
+            .unwrap();
+        provider.commit_batch(abatch).unwrap();
+        assert!(por.load_state().unwrap().appeals.is_empty());
+        assert_eq!(por.get_sharded_appeal(&ap.appeal_id).unwrap().unwrap(), ap);
+
+        // Pruning at `1 + APPEAL_TTL_EPOCHS` removes expired appeal.
+        let prune = por.stage_prune_epoch(1 + APPEAL_TTL_EPOCHS).unwrap();
+        provider.commit_batch(prune).unwrap();
+        assert!(por.get_sharded_appeal(&ap.appeal_id).unwrap().is_none());
     }
 }

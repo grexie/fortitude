@@ -5,6 +5,7 @@
 - **Ethereum Analog:** ERC-20 (`uint256`, enhanced with pseudonymous `tag32` ownership, SVG `iconUrl()`, and FIP-4 SHA3-256 selectors)
 - **FRC-165 Interface ID:** `0xb03c3088` (`IFRC20`), `0xfd46568b` (`IFRC20Push`), `0xc603f90f` (`IFRC20Receiver`)
 - **Status:** Final (`v0.8.7` — non-custodial unfreezable base token + `IFRC20Push` / `IFRC20Receiver` push-callback standard)
+- **Normative Conventions:** The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`, `RECOMMENDED`, `MAY`, and `OPTIONAL` in this document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174).
 
 ## Abstract
 **FRC-20** is the canonical fungible token standard for the **Fortitude (`FORT`)** deterministic integer-only Solid Wasm VM (`wasm32-wasip2`).

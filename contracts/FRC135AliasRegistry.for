@@ -53,6 +53,7 @@ contract FRC135AliasRegistry {
     mapping(bytes32 => uint64) private _callerNonce;
     mapping(bytes32 => uint64) private _pkAuthNonce;
     mapping(bytes32 => uint64) private _aliasAuthNonce;
+    mapping(bytes32 => bytes32) private _pendingOwner;
 
     event AliasRegistered(
         bytes32 indexed shortAddress,
@@ -64,6 +65,7 @@ contract FRC135AliasRegistry {
     event AliasRotated(bytes32 indexed shortAddress, bytes32 indexed owner);
     event AliasRevoked(bytes32 indexed shortAddress, bytes32 indexed owner);
     event AliasOwnershipClaimed(bytes32 indexed shortAddress, bytes32 indexed newCallerTag);
+    event AliasOwnershipProposed(bytes32 indexed shortAddress, bytes32 indexed currentOwner, bytes32 indexed pendingOwner);
     event AliasOwnershipTransferred(bytes32 indexed shortAddress, bytes32 indexed previousOwner, bytes32 indexed newOwner);
     event AliasOwnerPkRotated(bytes32 indexed shortAddress, bytes32 indexed previousPkHash, bytes32 indexed newPkHash);
 
@@ -170,7 +172,8 @@ contract FRC135AliasRegistry {
         bytes memory fullForts3 = abi.encodePacked(forts3Public, forts3Checksum);
         bytes32 pkHash = sha3(abi.encodePacked("fort:frc135:pk:v1:", ownerPk));
 
-        if (enforceSponsorQuota && sponsorEpochBlocks > 0 && maxSponsoredPerEpoch > 0) {
+        if (enforceSponsorQuota) {
+            require(sponsorEpochBlocks > 0 && maxSponsoredPerEpoch > 0, "FRC135: Mode A disabled");
             uint64 ep = block.number / sponsorEpochBlocks;
             uint64 used = sponsoredCountInEpoch[ep];
             require(used < maxSponsoredPerEpoch, "FRC135: sponsor epoch quota exceeded");
@@ -244,18 +247,30 @@ contract FRC135AliasRegistry {
 
         _status[shortAddress] = STATUS_REVOKED;
         delete _receivingAddress[shortAddress];
+        delete _pendingOwner[shortAddress];
         emit AliasRevoked(shortAddress, msg.sender);
     }
 
-    /// @notice `[DAO-015]` Transfers a caller-tag-owned alias to a new non-zero `caller_tag` owner.
-    function transferOwnership(bytes32 shortAddress, tag32 newOwner) external {
+    /// @notice `[FRC-006]` Step 1 of two-step ownership transfer for a caller-tag-owned alias.
+    function proposeOwnership(bytes32 shortAddress, tag32 newOwner) external {
         require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
         require(_ownerKind[shortAddress] == OWNER_CALLER_TAG, "FRC135: use rotateOwnerPk");
         require(msg.sender != bytes32(0) && msg.sender == _owner[shortAddress], "FRC135: not owner");
         bytes32 next = bytes32(newOwner);
         require(next != bytes32(0) && next != msg.sender, "FRC135: invalid new owner");
-        _owner[shortAddress] = next;
-        emit AliasOwnershipTransferred(shortAddress, msg.sender, next);
+        _pendingOwner[shortAddress] = next;
+        emit AliasOwnershipProposed(shortAddress, msg.sender, next);
+    }
+
+    /// @notice `[FRC-006]` Step 2 of two-step ownership transfer: pending caller-tag owner accepts control.
+    function acceptOwnership(bytes32 shortAddress) external {
+        require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
+        require(_ownerKind[shortAddress] == OWNER_CALLER_TAG, "FRC135: use rotateOwnerPk");
+        require(msg.sender != bytes32(0) && msg.sender == _pendingOwner[shortAddress], "FRC135: not pending owner");
+        bytes32 prev = _owner[shortAddress];
+        _owner[shortAddress] = msg.sender;
+        _pendingOwner[shortAddress] = bytes32(0);
+        emit AliasOwnershipTransferred(shortAddress, prev, msg.sender);
     }
 
     /// @notice Rotates an ML-DSA-65-owned alias via signed authorization using per-alias `aliasAuthNonce`
@@ -487,6 +502,17 @@ contract FRC135AliasRegistry {
             nonZeroOr = nonZeroOr | v;
         }
         require(nonZeroOr != 0, "FRC135: zero spend_pk");
+
+        // `[FRC-006]` Verify all 1,024 12-bit coefficients in ML-KEM-1024 viewing_ek[0..1536] satisfy < 3329 (FIPS 203).
+        for (uint256 pair = 0; pair < 512; pair = pair + 1) {
+            uint256 off = 33 + pair * 3;
+            uint16 b0 = uint16(uint8(forts3Public[off]));
+            uint16 b1 = uint16(uint8(forts3Public[off + 1]));
+            uint16 b2 = uint16(uint8(forts3Public[off + 2]));
+            uint16 c0 = b0 | ((b1 & 0x0f) << 8);
+            uint16 c1 = (b1 >> 4) | (b2 << 4);
+            require(c0 < 3329 && c1 < 3329, "FRC135: invalid ML-KEM-1024 viewing_ek coeff");
+        }
 
         // Verify exact 4-byte forts3 checksum via canonical big-endian prefix truncation `bytes4(h)`.
         bytes32 h = sha3(abi.encodePacked("fort:forts3:v1:", forts3Public));

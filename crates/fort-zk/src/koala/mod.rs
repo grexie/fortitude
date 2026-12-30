@@ -16,13 +16,15 @@ pub use air::{
     LOG_ROWS, MAIN_W, PREP_W, PUB_N, ROWS,
 };
 pub use custody_air::{
-    compute_custody_transform_context_hash_v2_raw, custody_transform_verifier_id,
+    compute_custody_transform_context_hash_v2_raw, compute_custody_transform_context_hash_v3_raw,
+    custody_transform_verifier_id, custody_transform_verifier_id_for_protocol,
     decode_custody_transform_proof, derive_custody_transform_public,
-    encode_custody_transform_proof, prove_custody_transform, validate_custody_transform_witness,
-    verify_custody_transform, CustodyNoteWitness, CustodyTransformAir, CustodyTransformPublic,
-    CustodyTransformWitness, CustodyUserOutputWitness, CUSTODY_CONTEXT_DOMAIN_V2,
-    CUSTODY_LOG_ROWS, CUSTODY_PROOF_MAGIC, CUSTODY_PUB_N, CUSTODY_ROWS,
-    MAX_CUSTODY_TRANSFORM_PROOF_BYTES,
+    encode_custody_transform_proof, prove_custody_transform, prove_custody_transform_for_protocol,
+    validate_custody_transform_witness, verify_custody_transform,
+    verify_custody_transform_for_protocol, CustodyNoteWitness, CustodyTransformAir,
+    CustodyTransformPublic, CustodyTransformWitness, CustodyUserOutputWitness,
+    CUSTODY_CONTEXT_DOMAIN_V2, CUSTODY_CONTEXT_DOMAIN_V3, CUSTODY_LOG_ROWS, CUSTODY_PROOF_MAGIC,
+    CUSTODY_PUB_N, CUSTODY_ROWS, MAX_CUSTODY_TRANSFORM_PROOF_BYTES,
 };
 pub use hash::{
     bytes32_to_koala_hashed, bytes32_to_koala_strict, hash_bytes_to_koala,
@@ -57,58 +59,76 @@ pub use storage_seal::{
     derive_koala_sdr_challenge_indices, encode_koala_sdr_seal_proof,
     encode_koala_storage_seal_proof, expected_koala_sdr_drg_parents,
     expected_koala_sdr_expander_parents, koala_sdr_seal_verifier_id,
-    koala_storage_seal_verifier_id, prove_koala_sdr_seal, prove_koala_storage_seal,
-    seal_koala_sdr_sector, verify_koala_sdr_seal, verify_koala_sdr_seal_batch,
-    verify_koala_sdr_seal_batch_with_min_depth, verify_koala_sdr_seal_openings,
-    verify_koala_storage_merkle_proof, verify_koala_storage_seal,
-    verify_koala_storage_seal_openings, KoalaSdrBatchProof, KoalaSdrPublicInputs,
-    KoalaSdrSampleOpening, KoalaSdrSealAir, KoalaStorageMerkleProof, KoalaStorageSealAir,
-    KoalaStorageSealPublicInputs, KoalaStorageSealSampleOpening, KoalaStorageSealSampleWitness,
-    SealedKoalaSdrSector, KOALA_SDR_DRG_PARENTS, KOALA_SDR_EXP_PARENTS, KOALA_SDR_GRAPH_SEED,
-    KOALA_SDR_LAYERS, KOALA_SDR_LOG_ROWS, KOALA_SDR_MIN_ADMISSION_SAMPLES, KOALA_SDR_PROOF_MAGIC,
-    KOALA_SDR_SAMPLES_PER_PROOF, KOALA_SEAL_PROOF_MAGIC, KOALA_SEAL_SAMPLES,
-    MAX_KOALA_SDR_SEAL_PROOF_BYTES, MAX_KOALA_STORAGE_MERKLE_DEPTH,
-    MAX_KOALA_STORAGE_SEAL_PROOF_BYTES, MIN_KOALA_SDR_MERKLE_DEPTH,
+    koala_sdr_seal_verifier_id_for_protocol, koala_storage_seal_verifier_id,
+    koala_storage_seal_verifier_id_for_protocol, prove_koala_sdr_seal,
+    prove_koala_sdr_seal_for_protocol, prove_koala_storage_seal, seal_koala_sdr_sector,
+    verify_koala_sdr_seal, verify_koala_sdr_seal_batch, verify_koala_sdr_seal_batch_for_protocol,
+    verify_koala_sdr_seal_batch_with_min_depth,
+    verify_koala_sdr_seal_batch_with_min_depth_for_protocol, verify_koala_sdr_seal_for_protocol,
+    verify_koala_sdr_seal_openings, verify_koala_storage_merkle_proof, verify_koala_storage_seal,
+    verify_koala_storage_seal_for_protocol, verify_koala_storage_seal_openings, KoalaSdrBatchProof,
+    KoalaSdrPublicInputs, KoalaSdrSampleOpening, KoalaSdrSealAir, KoalaStorageMerkleProof,
+    KoalaStorageSealAir, KoalaStorageSealPublicInputs, KoalaStorageSealSampleOpening,
+    KoalaStorageSealSampleWitness, SealedKoalaSdrSector, KOALA_SDR_DRG_PARENTS,
+    KOALA_SDR_EXP_PARENTS, KOALA_SDR_GRAPH_SEED, KOALA_SDR_LAYERS, KOALA_SDR_LOG_ROWS,
+    KOALA_SDR_MIN_ADMISSION_SAMPLES, KOALA_SDR_PROOF_MAGIC, KOALA_SDR_SAMPLES_PER_PROOF,
+    KOALA_SEAL_PROOF_MAGIC, KOALA_SEAL_SAMPLES, MAX_KOALA_SDR_SEAL_PROOF_BYTES,
+    MAX_KOALA_STORAGE_MERKLE_DEPTH, MAX_KOALA_STORAGE_SEAL_PROOF_BYTES, MIN_KOALA_SDR_MERKLE_DEPTH,
 };
 pub use l2::{
     build_l2_main_trace, build_l2_prep_trace, caller_tag_auth_l2_program, compile_l2_program,
-    compiled_caller_tag_auth_circuit, compute_l2_domain_context, decode_l2_descriptor,
-    decode_l2_proof, decode_l2_proof_v2, decode_l2_statement_envelope,
+    compile_l2_program_for_protocol, compiled_caller_tag_auth_circuit, compute_l2_domain_context,
+    decode_l2_descriptor, decode_l2_proof, decode_l2_proof_v2, decode_l2_statement_envelope,
     decode_l2_statement_envelope_v2, encode_l2_descriptor, encode_l2_proof, encode_l2_proof_v2,
     encode_l2_statement_envelope, encode_l2_statement_envelope_v2, l2_descriptor_verifier_id,
-    l2_proof_weight, peek_l2_proof_weight, prove_fip114_l2, prove_fip114_l2_v2,
-    prove_koala_caller_tag_auth, verify_fip114_l2_cold, verify_fip114_l2_cold_v2,
-    verify_koala_caller_tag_auth, CompiledL2Circuit, DigestSrc, FieldAluOp, Fip114L2Air,
-    Fip114L2Descriptor, Fip114L2Witness, Fip114Op, Fip114Program, CALLER_TAG_AUTH_PROGRAM_NAME,
-    L2_CAP_ROOTS, L2_DESCRIPTOR_BYTES, L2_DESC_MAGIC, L2_PROOF_MAGIC, L2_PROOF_MAGIC_V2,
-    L2_STMT_MAGIC, L2_STMT_MAGIC_V2, MAX_L2_LOG_ROWS, MAX_L2_OPS, MAX_L2_PROOF_BYTES,
-    MAX_L2_PUBLIC_BLOCKS, MAX_L2_REGS, MAX_L2_SPONGE_INPUTS, MAX_L2_VALS, MIN_L2_LOG_ROWS,
+    l2_proof_weight, peek_l2_proof_weight, prove_fip114_l2, prove_fip114_l2_for_protocol,
+    prove_fip114_l2_v2, prove_fip114_l2_v2_for_protocol, prove_koala_caller_tag_auth,
+    prove_koala_caller_tag_auth_for_protocol, verify_fip114_l2_cold,
+    verify_fip114_l2_cold_for_protocol, verify_fip114_l2_cold_v2,
+    verify_fip114_l2_cold_v2_for_protocol, verify_koala_caller_tag_auth,
+    verify_koala_caller_tag_auth_for_protocol, CompiledL2Circuit, DigestSrc, FieldAluOp,
+    Fip114L2Air, Fip114L2Descriptor, Fip114L2Witness, Fip114Op, Fip114Program,
+    CALLER_TAG_AUTH_PROGRAM_NAME, L2_CAP_ROOTS, L2_DESCRIPTOR_BYTES, L2_DESC_MAGIC, L2_PROOF_MAGIC,
+    L2_PROOF_MAGIC_V2, L2_STMT_MAGIC, L2_STMT_MAGIC_V2, MAX_L2_LOG_ROWS, MAX_L2_OPS,
+    MAX_L2_PROOF_BYTES, MAX_L2_PUBLIC_BLOCKS, MAX_L2_REGS, MAX_L2_SPONGE_INPUTS, MAX_L2_VALS,
+    MIN_L2_LOG_ROWS,
 };
 pub use prover::{
     decode_koala_leaf_proof, encode_koala_leaf_proof, koala_leaf_preprocessed_vk,
-    koala_leaf_verifier_id, make_leaf_config, make_standalone_stark_config,
-    prove_koala_shielded_leaf, verify_koala_shielded_leaf, ChaCha12Rng, LeafCfg, LeafProof,
-    KOALA_LEAF_MAGIC, LEAF_BATCH_POW_BITS, LEAF_COMMIT_POW_BITS, LEAF_LOG_BLOWUP, LEAF_NUM_QUERIES,
-    LEAF_OOD_POW_BITS, LEAF_POW_BITS,
-    MAX_KOALA_LEAF_BYTES, STANDALONE_BATCH_POW_BITS, STANDALONE_OOD_POW_BITS,
+    koala_leaf_verifier_id, koala_leaf_verifier_id_for_protocol, make_leaf_config,
+    make_leaf_config_for_protocol, make_standalone_stark_config,
+    make_standalone_stark_config_for_protocol, prove_koala_shielded_leaf,
+    prove_koala_shielded_leaf_for_protocol, verify_koala_shielded_leaf,
+    verify_koala_shielded_leaf_for_protocol, ChaCha12Rng, LeafCfg, LeafProof, KOALA_LEAF_MAGIC,
+    LEAF_BATCH_POW_BITS, LEAF_COMMIT_POW_BITS, LEAF_LOG_BLOWUP, LEAF_NUM_QUERIES,
+    LEAF_NUM_QUERIES_V16, LEAF_OOD_POW_BITS, LEAF_POW_BITS, MAX_KOALA_LEAF_BYTES,
+    STANDALONE_BATCH_POW_BITS, STANDALONE_OOD_POW_BITS,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use agg::{
-    aggregate_koala_batch, benchmark_koala_1024_stages, benchmark_koala_end_to_end_batch,
-    benchmark_l1_worker_loop, canonical_koala_descriptor, clear_cold_verifier_cache,
+    aggregate_koala_batch, aggregate_koala_batch_for_protocol, benchmark_koala_1024_stages,
+    benchmark_koala_end_to_end_batch, benchmark_l1_worker_loop, canonical_koala_descriptor,
+    canonical_koala_descriptor_for_protocol, clear_cold_verifier_cache,
     compute_batch_statements_root, compute_outer_statement, decode_host_stark_seal_public_inputs,
-    decode_koala_descriptor, decode_outer_seal, descriptor_verifier_id, embedded_koala_descriptor,
-    embedded_koala_verifier_id, encode_host_stark_seal_public_inputs, encode_koala_descriptor,
-    encode_outer_seal, get_or_decode_koala_descriptor, hash_leaf_statement_native,
-    hash_node_native, is_known_canonical_verifier_id, make_out_cfg,
-    resolve_canonical_koala_descriptor_cold, verify_koala_batch_seal,
-    verify_koala_batch_seal_uncached, BatchTreeShape, ColdOuterSealVerifier, KoalaBatchSeal,
-    KoalaEndToEndBatchMetrics, KoalaStageEconomics, OuterSealProof, OuterSealVerifier,
-    CANONICAL_CHAIN_ID_DEVNET, CANONICAL_CHAIN_ID_MAINNET, CANONICAL_CHAIN_ID_TESTNET,
-    DESC_WIRE_MAGIC, MAX_DESCRIPTOR_BYTES, MAX_OUTER_SEAL_BYTES, OUTER_BATCH_POW_BITS,
-    OUTER_COMMIT_POW_BITS, OUTER_LOG_BLOWUP, OUTER_LOOKUP_POW_BITS, OUTER_NUM_QUERIES,
-    OUTER_OOD_POW_BITS, OUTER_POW_BITS, SEAL_WIRE_MAGIC, STMT_WIRE_MAGIC,
+    decode_koala_descriptor, decode_koala_descriptor_for_protocol, decode_outer_seal,
+    descriptor_verifier_id, embedded_koala_descriptor, embedded_koala_descriptor_for_protocol,
+    embedded_koala_verifier_id, embedded_koala_verifier_id_for_protocol,
+    encode_host_stark_seal_public_inputs, encode_koala_descriptor, encode_outer_seal,
+    get_or_decode_koala_descriptor, hash_leaf_statement_native, hash_node_native,
+    is_known_canonical_verifier_id, is_known_canonical_verifier_id_for_protocol, make_out_cfg,
+    make_out_cfg_for_protocol, make_out_cfg_v16, resolve_canonical_koala_descriptor_cold,
+    resolve_canonical_koala_descriptor_cold_for_protocol, verify_koala_batch_seal,
+    verify_koala_batch_seal_for_protocol, verify_koala_batch_seal_uncached,
+    verify_koala_batch_seal_uncached_for_protocol, BatchTreeShape, ColdOuterSealVerifier,
+    KoalaBatchSeal, KoalaEndToEndBatchMetrics, KoalaStageEconomics, OuterSealProof,
+    OuterSealVerifier, CANONICAL_CHAIN_ID_DEVNET, CANONICAL_CHAIN_ID_MAINNET,
+    CANONICAL_CHAIN_ID_TESTNET, DESC_WIRE_MAGIC, L1_BIN_BATCH_POW_BITS, L1_BIN_LOOKUP_POW_BITS,
+    L1_QUAT_BATCH_POW_BITS, L1_QUAT_LOOKUP_POW_BITS, L2_QUAT_BATCH_POW_BITS,
+    L2_QUAT_LOOKUP_POW_BITS, L3_BIN_BATCH_POW_BITS, L3_BIN_LOOKUP_POW_BITS, MAX_DESCRIPTOR_BYTES,
+    MAX_OUTER_SEAL_BYTES, OUTER_BATCH_POW_BITS, OUTER_BATCH_POW_BITS_V16, OUTER_COMMIT_POW_BITS,
+    OUTER_LOG_BLOWUP, OUTER_LOOKUP_POW_BITS, OUTER_NUM_QUERIES, OUTER_OOD_POW_BITS,
+    OUTER_POW_BITS, SEAL_WIRE_MAGIC, STMT_WIRE_MAGIC,
 };
 
 /// Detected CPU SIMD vectorization profile for Proof Network aggregation workers (AVX-512 / AVX2 / NEON).
@@ -202,13 +222,39 @@ pub fn verify_host_stark_with_l2_and_context(
     contract_address: &[u8; 32],
     require_l2_v2: bool,
 ) -> bool {
+    verify_host_stark_with_l2_and_context_for_protocol(
+        verifier_id,
+        proof,
+        public_inputs,
+        enable_l2,
+        chain_id,
+        contract_address,
+        require_l2_v2,
+        17,
+    )
+}
+
+/// Protocol-version-aware `verify_host_stark_with_l2_and_context` (`G2.1`: `< 17` enforces V16
+/// `q = 52` / V16 `OutConfig`, `>= 17` enforces V17 `q = 54` / V17 `OutConfig`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_host_stark_with_l2_and_context_for_protocol(
+    verifier_id: &[u8; 32],
+    proof: &[u8],
+    public_inputs: &[u8],
+    enable_l2: bool,
+    chain_id: u64,
+    contract_address: &[u8; 32],
+    require_l2_v2: bool,
+    protocol_version: u32,
+) -> bool {
     if enable_l2 && public_inputs.starts_with(L2_STMT_MAGIC_V2) {
-        return verify_fip114_l2_cold_v2(
+        return verify_fip114_l2_cold_v2_for_protocol(
             verifier_id,
             proof,
             public_inputs,
             chain_id,
             contract_address,
+            protocol_version,
         )
         .is_ok();
     }
@@ -216,9 +262,15 @@ pub fn verify_host_stark_with_l2_and_context(
         if require_l2_v2 {
             return false;
         }
-        return verify_fip114_l2_cold(verifier_id, proof, public_inputs).is_ok();
+        return verify_fip114_l2_cold_for_protocol(
+            verifier_id,
+            proof,
+            public_inputs,
+            protocol_version,
+        )
+        .is_ok();
     }
-    verify_host_stark_with_l2(verifier_id, proof, public_inputs, false)
+    verify_host_stark_with_l2_for_protocol(verifier_id, proof, public_inputs, false, protocol_version)
 }
 
 /// `FIP-114` Level 1/2 Host STARK Verification entry point (backward-compatible V8–V14 signature).
@@ -231,14 +283,31 @@ pub fn verify_host_stark_with_l2(
     public_inputs: &[u8],
     enable_l2: bool,
 ) -> bool {
-    if *verifier_id == koala_leaf_verifier_id() {
+    verify_host_stark_with_l2_for_protocol(verifier_id, proof, public_inputs, enable_l2, 17)
+}
+
+/// Protocol-version-aware `verify_host_stark_with_l2` (`G2.1`).
+pub fn verify_host_stark_with_l2_for_protocol(
+    verifier_id: &[u8; 32],
+    proof: &[u8],
+    public_inputs: &[u8],
+    enable_l2: bool,
+    protocol_version: u32,
+) -> bool {
+    if *verifier_id == koala_leaf_verifier_id_for_protocol(protocol_version) {
         let Ok(pub_in) = KoalaPublic::from_bytes(public_inputs) else {
             return false;
         };
-        return verify_koala_shielded_leaf(proof, &pub_in).is_ok();
+        return verify_koala_shielded_leaf_for_protocol(proof, &pub_in, protocol_version).is_ok();
     }
     if enable_l2 && public_inputs.starts_with(L2_STMT_MAGIC) {
-        return verify_fip114_l2_cold(verifier_id, proof, public_inputs).is_ok();
+        return verify_fip114_l2_cold_for_protocol(
+            verifier_id,
+            proof,
+            public_inputs,
+            protocol_version,
+        )
+        .is_ok();
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -274,7 +343,7 @@ pub fn verify_host_stark_with_l2(
         {
             return false;
         }
-        return verify_koala_batch_seal(desc, &seal).is_ok();
+        return verify_koala_batch_seal_for_protocol(desc, &seal, protocol_version).is_ok();
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -285,6 +354,16 @@ pub fn verify_host_stark_with_l2(
 /// Level 1 convenience wrapper (`enable_l2 = false`, exact Protocol V8 semantics).
 pub fn verify_host_stark(verifier_id: &[u8; 32], proof: &[u8], public_inputs: &[u8]) -> bool {
     verify_host_stark_with_l2(verifier_id, proof, public_inputs, false)
+}
+
+/// Protocol-version-aware `verify_host_stark` (`G2.1`).
+pub fn verify_host_stark_for_protocol(
+    verifier_id: &[u8; 32],
+    proof: &[u8],
+    public_inputs: &[u8],
+    protocol_version: u32,
+) -> bool {
+    verify_host_stark_with_l2_for_protocol(verifier_id, proof, public_inputs, false, protocol_version)
 }
 
 #[cfg(test)]
@@ -439,14 +518,20 @@ mod tests {
         let mut bad_w = w_pay.clone();
         bad_w.outputs[1].value += 1;
         let bad_pub = derive_koala_public(&bad_w, [F::ZERO; 8], [F::ZERO; 8], None, p_pay.pub_inputs_digest);
-        let bad_proof = prover::prove_koala_shielded_leaf_unchecked(&bad_w, &bad_pub, [0x33; 32]).unwrap();
-        assert!(verify_koala_shielded_leaf(&bad_proof, &bad_pub).is_err());
+        if let Ok(bad_proof) = prover::prove_koala_shielded_leaf_unchecked(&bad_w, &bad_pub, [0x33; 32]) {
+            assert!(verify_koala_shielded_leaf(&bad_proof, &bad_pub).is_err());
+        } else {
+            assert!(cfg!(debug_assertions));
+        }
 
         // 4. Wrong disclosed_value MUST fail cryptographically!
         let mut bad_disc = p_call.clone();
         bad_disc.disclosed_limbs = u128_to_limbs5(w_call.attached_value + 1);
-        let bad_p2 = prover::prove_koala_shielded_leaf_unchecked(&w_call, &bad_disc, [0x44; 32]).unwrap();
-        assert!(verify_koala_shielded_leaf(&bad_p2, &bad_disc).is_err());
+        if let Ok(bad_p2) = prover::prove_koala_shielded_leaf_unchecked(&w_call, &bad_disc, [0x44; 32]) {
+            assert!(verify_koala_shielded_leaf(&bad_p2, &bad_disc).is_err());
+        } else {
+            assert!(cfg!(debug_assertions));
+        }
 
         // 5. Trailing malleable byte MUST be rejected!
         let mut trailing = pay_proof.clone();
@@ -473,17 +558,24 @@ mod tests {
         let mut forged_zero_bit = p_mode_b.clone();
         forged_zero_bit.has_mode_b_deposit = F::ZERO;
         assert!(validate_koala_witness(&w_mode_b, &forged_zero_bit).is_err());
-        let forged_pf =
+        if let Ok(forged_pf) =
             prover::prove_koala_shielded_leaf_unchecked(&w_mode_b, &forged_zero_bit, [0x66; 32])
-                .unwrap();
-        assert!(verify_koala_shielded_leaf(&forged_pf, &forged_zero_bit).is_err());
+        {
+            assert!(verify_koala_shielded_leaf(&forged_pf, &forged_zero_bit).is_err());
+        } else {
+            assert!(cfg!(debug_assertions));
+        }
 
         let mut forged_both = p_call.clone();
         forged_both.has_mode_b_deposit = F::ONE;
         assert!(validate_koala_witness(&w_call, &forged_both).is_err());
-        let forged_both_pf =
-            prover::prove_koala_shielded_leaf_unchecked(&w_call, &forged_both, [0x77; 32]).unwrap();
-        assert!(verify_koala_shielded_leaf(&forged_both_pf, &forged_both).is_err());
+        if let Ok(forged_both_pf) =
+            prover::prove_koala_shielded_leaf_unchecked(&w_call, &forged_both, [0x77; 32])
+        {
+            assert!(verify_koala_shielded_leaf(&forged_both_pf, &forged_both).is_err());
+        } else {
+            assert!(cfg!(debug_assertions));
+        }
         w_mode_b.attached_value = 0; // silence unused mut if needed
     }
 

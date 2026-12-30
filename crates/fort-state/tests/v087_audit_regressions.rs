@@ -99,6 +99,7 @@ fn storage_002_sponsor_and_chain_meta_roots_committed_in_state_root() {
             target_contract: Some(Address([0x44; 32])),
             expires_at_ms: 9_999_999,
             pop_verified: true,
+            last_funder_contract: None,
         }),
     );
     let r3 = db.commit_batch(b3).unwrap();
@@ -256,6 +257,7 @@ fn storage_005_and_010_streaming_fortss02_quorum_and_chunk_hash_verification() {
             target_contract: Some(Address([0x22; 32])),
             expires_at_ms: 888_888,
             pop_verified: true,
+            last_funder_contract: None,
         }),
     );
     let mut ext = ChainMetaExt::default();
@@ -759,6 +761,7 @@ fn consensus_per_height_locks_unlock_liveness_chain_meta_ext_and_evidence_pool()
         epoch: 4,
         total_weight: 100,
         frozen_fallback: false,
+        is_bootstrap_committee: false,
         seats: vec![PersistedCommitteeSeat {
             validator: val,
             operator_id: Address([0x42; 32]),
@@ -807,8 +810,8 @@ fn consensus_per_height_locks_unlock_liveness_chain_meta_ext_and_evidence_pool()
         assert!(db
             .record_bft_commit_vote_with_lock(4314, &val, &lock20_r0, 0, bh20_r2)
             .is_err());
-        // Lawful unlock in round 2 on `bh20_r2` WITH justifying higher-round Prepare/PreCommit QC MUST succeed!
-        let lock20_r2 = BftLockState {
+        // CONSENSUS-001: 1-phase PrepareQC MUST NOT overwrite an existing Commit-stage lock!
+        let bad_prepare_unlock = BftLockState {
             height: 20,
             highest_round: 2,
             locked_round: Some(2),
@@ -818,6 +821,29 @@ fn consensus_per_height_locks_unlock_liveness_chain_meta_ext_and_evidence_pool()
                     "height": 20,
                     "round": 2,
                     "vote_type": "prepare",
+                    "block_hash": hex::encode(bh20_r2),
+                    "signatures": [{"validator": "val1", "sig": "aa"}]
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        };
+        assert!(
+            db.record_bft_commit_vote_with_lock(4314, &val, &bad_prepare_unlock, 2, bh20_r2)
+                .is_err(),
+            "CONSENSUS-001: PrepareQC must NOT overwrite an existing Commit-stage lock"
+        );
+        // Lawful unlock in round 2 on `bh20_r2` WITH justifying higher-round PreCommitQC MUST succeed!
+        let lock20_r2 = BftLockState {
+            height: 20,
+            highest_round: 2,
+            locked_round: Some(2),
+            locked_block_hash: Some(bh20_r2),
+            high_qc_json: Some(
+                serde_json::json!({
+                    "height": 20,
+                    "round": 2,
+                    "vote_type": "pre_commit",
                     "block_hash": hex::encode(bh20_r2),
                     "signatures": [{"validator": "val1", "sig": "aa"}]
                 })
@@ -1231,6 +1257,7 @@ fn dao_001_monetary_008_fort103f_fort103r_lifecycle_and_supply_conservation() {
         max_spend_per_epoch: 500,
         epoch_spent: 0,
         funder_contract: Some(dao_addr),
+        last_funder_contract: None,
         admin_tag: None,
         target_contract: Some(target),
         expires_at_ms: 99_999,
@@ -1684,7 +1711,7 @@ fn consensus_003_pass1_pipelined_lock_never_poisons_legacy_slot_on_restart() {
                 serde_json::json!({
                     "height": 10,
                     "round": 1,
-                    "vote_type": "prepare",
+                    "vote_type": "pre_commit",
                     "block_hash": hex::encode(bh10_r1),
                     "signatures": [{"validator": "val1", "sig": "aa"}]
                 })
@@ -1753,7 +1780,7 @@ fn consensus_003_pass1_pipelined_lock_never_poisons_legacy_slot_on_restart() {
                 serde_json::json!({
                     "height": 10,
                     "round": 1,
-                    "vote_type": "prepare",
+                    "vote_type": "pre_commit",
                     "block_hash": hex::encode(bh10_r1),
                     "signatures": [{"validator": "val1", "sig": "aa"}]
                 })

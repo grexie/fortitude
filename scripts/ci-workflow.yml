@@ -3,87 +3,47 @@ name: Fortitude Security & Protocol CI
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
     branches: [main]
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  python-deploy-and-bench-gates:
-    name: Deploy, Release Metadata & Benchmark Integrity Gates
-    runs-on: ubuntu-latest
+  ci:
+    name: Security, Protocol & Overflow-Checked CI (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Verify release.json & Cargo.toml version + public grexie/solid pin consistency
-        run: |
-          python3 -c '
-          import json, re
-          rel = json.load(open("release.json"))
-          cargo = open("Cargo.toml").read()
-          m = re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", cargo)
-          assert m and m.group(1) == rel["version"], f"Cargo.toml {m and m.group(1)} != release.json {rel[\"version\"]}"
-          pin = rel.get("solid_revision", "")
-          assert len(pin) == 40, "release.json solid_revision must be a 40-char git SHA"
-          assert f"solid-core = {{ git = \"https://github.com/grexie/solid.git\", rev = \"{pin}\" }}" in cargo
-          assert f"solid-pkg = {{ git = \"https://github.com/grexie/solid.git\", rev = \"{pin}\" }}" in cargo
-          print("release.json metadata & public grexie/solid pin OK:", rel["version"], pin)
-          '
-      - name: Run deploy security & ECS placement/reader gates
-        run: |
-          python3 -m unittest deploy/test_deploy_security.py
-          python3 -m unittest discover -s deploy/ecs-fargate -p "test_*.py"
-      - name: Run chaos benchmark integrity & oracle gates
-        run: |
-          python3 -m unittest tools/chaos_4h/test_bench_integrity.py
-          python3 tools/chaos_4h/test_restart_and_oracle.py
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
-  grants-portal-web-and-server:
-    name: Grants Portal Web & Solid App
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-wasip2
-      - name: Test & build Grants web UI
-        working-directory: apps/grants/web
-        run: |
-          npm ci
-          npm test
-          npm run build
-      - name: Test & check Grants Solid server (host + wasm32-wasip2)
-        working-directory: apps/grants/solid-app
-        run: |
-          cargo test --lib
-          cargo check --target wasm32-wasip2 --release
 
-  rust-protocol-and-zk-gates:
-    name: Protocol Workspace, ZK Soundness & Overflow Gates
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Setup Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
           targets: wasm32-unknown-unknown,wasm32-wasip2
-      - uses: Swatinem/rust-cache@v2
-      - name: ZK-002 Plonky3 FRI Soundness Gate
-        run: |
-          cargo test --locked -p fort-zk --lib zk002_p3_security_soundness_gate -- --nocapture
-      - name: ZK-008 Overflow- & Debug-Assertion-Checked ZK Gate
-        env:
-          RUSTFLAGS: "-C overflow-checks=on -C debug-assertions=on"
-        run: |
-          cargo test --locked -p fort-zk --lib koala::custody_air::tests -- --nocapture
-          cargo test --locked -p fort-zk --lib koala::l2::tests -- --nocapture
-          cargo check --locked -p fort-zk --target wasm32-unknown-unknown
-      - name: Full Workspace Protocol & Compiler Test Suite
-        run: |
-          cargo test --locked --workspace --all-targets
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run Fortitude CI gate
+        run: ./scripts/ci.sh

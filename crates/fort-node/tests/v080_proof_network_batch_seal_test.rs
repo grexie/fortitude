@@ -4,8 +4,9 @@
 //! admission, monotonic sequence enforcement, per-epoch rate limits, and V12 rejection.
 
 use fort_crypto::{
-    compute_value_commitment, random_bytes, Address, BatchTreeShape, EncryptedNote, PqKeypair,
-    ShieldedNote, ShieldedWallet, SigAlg, SpendWitness, StarkShieldedEngine, NATIVE_FORT_ASSET_ID,
+    compute_value_commitment, random_bytes, Address, BatchTreeShape, EncryptedNote, KemAlg,
+    PqKeypair, ShieldedNote, ShieldedWallet, SigAlg, SpendWitness, StarkShieldedEngine,
+    NATIVE_FORT_ASSET_ID,
 };
 use fort_node::{
     compute_batch_seal_root, economics::PROVER_FEE_PER_WEIGHT, execute_block_staged_with_policy,
@@ -85,8 +86,8 @@ async fn v13_proof_network_batch_seal_verify_replay_and_system_tx_gates() {
     let genesis_hash = fort_node::default_genesis_hash(chain_id);
     let provider = Arc::new(MemoryStateProvider::new());
 
-    let alice = ShieldedWallet::generate().unwrap();
-    let bob = ShieldedWallet::generate().unwrap();
+    let alice = ShieldedWallet::from_master_seed_with_kem(&[0xA1; 32], KemAlg::MlKem768).unwrap();
+    let bob = ShieldedWallet::from_master_seed_with_kem(&[0xB2; 32], KemAlg::MlKem768).unwrap();
 
     // Seed two shielded notes in the NoteCommitmentTree
     let (note_a, enc_a) = EncryptedNote::seal(
@@ -207,7 +208,8 @@ async fn v13_proof_network_batch_seal_verify_replay_and_system_tx_gates() {
 
     // 4. TxKind::System: strictly rejected on V12, accepted fee-free on V13 with real staged handler & monotonic seq
     let validator_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
-    let val_reward_wallet = ShieldedWallet::generate().unwrap();
+    let val_reward_wallet =
+        ShieldedWallet::from_master_seed_with_kem(&[0xC3; 32], KemAlg::MlKem768).unwrap();
     let val_reward_addr = serde_json::to_vec(&val_reward_wallet.payment_address()).unwrap();
     let mk_sys = |seq: u64, epoch: u64| {
         let body = TxBody {

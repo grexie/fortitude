@@ -91,6 +91,7 @@ interface IFRC4634 {
 
     function shieldedClaimRedemption(
         bytes32 domainSep,
+        bytes32 redeemNf0,
         bytes32 claimCommitment,
         bytes32 claimNf,
         bytes32 auxHash,
@@ -115,6 +116,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
     uint8 public decimals;
     string public iconUrl;
     bytes32 public domainSeparator;
+    bytes32 public genesisHash;
     bytes32 public asset;
     uint128 public totalAssets;
     uint128 public totalShares;
@@ -134,19 +136,23 @@ contract FRC4634 is IFRC4634, IFRC165 {
         string memory _iconUrl,
         bytes32 _asset,
         bytes32 _stewardCommitment,
-        uint64 _chainId
+        uint64 _chainId,
+        bytes32 _genesisHash
     ) {
         require(_asset != bytes32(0), "FRC4634: zero asset");
         require(_stewardCommitment != bytes32(0), "FRC4634: zero steward");
         require(_chainId > 0, "FRC4634: zero chainId");
+        require(_genesisHash != bytes32(0), "FRC4634: zero genesisHash");
         name = _name;
         symbol = _symbol;
         decimals = _decimals;
         iconUrl = _iconUrl;
-        domainSeparator = crypto.poseidon2Compress(
+        genesisHash = _genesisHash;
+        bytes32 baseDom = crypto.poseidon2Compress(
             crypto.poseidon2(this.address),
             crypto.poseidon2(_chainId)
         );
+        domainSeparator = crypto.poseidon2Compress(baseDom, crypto.poseidon2(_genesisHash));
         asset = _asset;
         stewardCommitment = _stewardCommitment;
         // Asymmetric OpenZeppelin-style virtual offsets: full 1000x inflation resistance, <= 1 wei trapped yield!
@@ -231,11 +237,15 @@ contract FRC4634 is IFRC4634, IFRC165 {
         require(shareCm0 != shareCm1, "FRC4634: duplicate share commitment");
         require(!seenCommitments[shareCm0] && !seenCommitments[shareCm1], "FRC4634: commitment already exists");
         require(auxHash == crypto.poseidon2(encryptedNotes), "FRC4634: auxHash mismatch");
-        uint256 expected = (uint256(assets) * (uint256(totalShares) + uint256(virtualSharesOffset))) / (uint256(totalAssets) + uint256(virtualAssetsOffset));
-        require(expected > 0, "FRC4634: zero expected shares");
-        require(uint256(sharesOut) <= expected && sharesOut >= minSharesOut, "FRC4634: slippage exceeded");
+        uint256 num = uint256(sharesOut) * (uint256(totalAssets) + uint256(virtualAssetsOffset));
+        uint256 den = uint256(totalShares) + uint256(virtualSharesOffset);
+        uint256 actualAssets256 = (num + den - 1) / den;
+        require(actualAssets256 > 0 && actualAssets256 <= uint256(assets), "FRC4634: slippage exceeded");
+        uint256 expected = (uint256(assets) * den) / (uint256(totalAssets) + uint256(virtualAssetsOffset));
+        require(expected >= uint256(minSharesOut) && sharesOut >= minSharesOut, "FRC4634: slippage exceeded");
 
-        uint128 nextAssets = totalAssets + assets;
+        uint128 actualAssets = uint128(actualAssets256);
+        uint128 nextAssets = totalAssets + actualAssets;
         uint128 nextShares = totalShares + sharesOut;
         require(nextAssets <= 1329227995784915872903807060280344576, "FRC4634: asset cap");
         require(nextShares <= 1329227995784915872903807060280344576, "FRC4634: share cap");
@@ -247,7 +257,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
         seenCommitments[shareCm1] = true;
         shareBalances.insert(shareCm0);
         shareBalances.insert(shareCm1);
-        emit ShieldedDeposit(depositNf, assets, sharesOut, shareCm0, shareCm1, auxHash, encryptedNotes);
+        emit ShieldedDeposit(depositNf, actualAssets, sharesOut, shareCm0, shareCm1, auxHash, encryptedNotes);
         return sharesOut;
     }
 
@@ -388,8 +398,9 @@ contract FRC4634 is IFRC4634, IFRC165 {
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "FRC4634: domain mismatch");
         require(sharesToRedeem > 0, "FRC4634: zero redeem");
         require(claimCommitment != bytes32(0), "FRC4634: zero claim");
-        require(!usedClaimCommitments[claimCommitment], "FRC4634: claim already used");
-        require(redeemClaimAssets[claimCommitment] == 0, "FRC4634: duplicate claim");
+        bytes32 claimKey = crypto.poseidon2Compress(claimCommitment, nf0);
+        require(!usedClaimCommitments[claimKey], "FRC4634: claim already used");
+        require(redeemClaimAssets[claimKey] == 0, "FRC4634: duplicate claim");
         require(totalShares >= sharesToRedeem, "FRC4634: insufficient shares");
         require(shareBalances.isValidRoot(anchorRoot), "FRC4634: unknown anchor root");
         require(nf0 != nf1, "FRC4634: duplicate nullifier");
@@ -408,19 +419,20 @@ contract FRC4634 is IFRC4634, IFRC165 {
         shareBalances.insert(changeCm);
         totalShares -= sharesToRedeem;
         totalAssets -= assetsOut;
-        usedClaimCommitments[claimCommitment] = true;
-        redeemClaimAssets[claimCommitment] = assetsOut;
+        usedClaimCommitments[claimKey] = true;
+        redeemClaimAssets[claimKey] = assetsOut;
         emit ShieldedRedeem(nf0, nf1, changeCm, sharesToRedeem, assetsOut, claimCommitment, auxHash, encryptedNotes);
         return assetsOut;
     }
 
     /// @notice Completes a redemption by proving knowledge of `claimSecret` matching `claimCommitment`,
-    ///         nullifying `claimNf`, clearing `redeemClaimAssets[claimCommitment]`, and emitting the
-    ///         encrypted settlement receipt without ever exposing the claimant's wallet address.
+    ///         nullifying `claimNf`, clearing `redeemClaimAssets[poseidon2(claimCommitment, redeemNf0)]`,
+    ///         and emitting the encrypted settlement receipt without ever exposing the claimant's wallet address.
     function shieldedClaimRedemption(
         private bytes32 claimSecret,
         private bytes32 claimNonce,
         bytes32 domainSep,
+        bytes32 redeemNf0,
         bytes32 claimCommitment,
         bytes32 claimNf,
         bytes32 auxHash,
@@ -430,16 +442,18 @@ contract FRC4634 is IFRC4634, IFRC165 {
         circuit {
             require(poseidon2(DOM_FRC4634_CLAIM, domainSep, claimSecret, claimNonce) == claimCommitment);
             require(poseidon2(DOM_FRC4634_CLAIM_NF, domainSep, claimSecret, claimCommitment) == claimNf);
+            bind(redeemNf0);
             bind(auxHash);
         }
 
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "FRC4634: domain mismatch");
-        uint128 owed = redeemClaimAssets[claimCommitment];
+        bytes32 claimKey = crypto.poseidon2Compress(claimCommitment, redeemNf0);
+        uint128 owed = redeemClaimAssets[claimKey];
         require(owed > 0, "FRC4634: unknown claim");
         require(auxHash == crypto.poseidon2(encryptedPayout), "FRC4634: auxHash mismatch");
 
         shareBalances.nullify(claimNf);
-        redeemClaimAssets[claimCommitment] = 0;
+        redeemClaimAssets[claimKey] = 0;
         emit ShieldedRedemptionClaimed(claimCommitment, claimNf, owed, auxHash, encryptedPayout);
         return owed;
     }

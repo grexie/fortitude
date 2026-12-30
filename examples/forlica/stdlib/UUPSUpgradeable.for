@@ -11,33 +11,46 @@ interface IFIP1967UUPS {
     event Upgraded(bytes32 indexed implementation);
     event UpgradeProposed(bytes32 indexed pendingImplementation, uint64 activateHeight);
     event UpgradeCancelled(bytes32 indexed cancelledImplementation);
+    event AdminProposed(tag32 indexed currentAdmin, tag32 indexed pendingAdmin);
     event AdminChanged(tag32 indexed previousAdmin, tag32 indexed newAdmin);
     event ImplementationFrozen(bytes32 indexed implementation);
 
     function implementation() external view returns (bytes32);
     function admin() external view returns (tag32);
+    function pendingAdmin() external view returns (tag32);
     function isFrozen() external view returns (bool);
+    function minUpgradeDelay() external view returns (uint64);
     function pendingImplementation() external view returns (bytes32);
     function pendingActivateHeight() external view returns (uint64);
-    function upgradeTo(bytes32 newImpl) external returns (bool);
+    function proxiableUUID() external view returns (bytes32);
     function proposeUpgrade(bytes32 newImpl, uint64 delayBlocks) external returns (uint64);
     function cancelUpgrade() external returns (bool);
     function executeUpgrade() external returns (bool);
-    function changeAdmin(tag32 newAdmin) external returns (bool);
+    function proposeAdmin(tag32 newAdmin) external returns (bool);
+    function acceptAdmin() external returns (bool);
     function freezeImplementation() external returns (bool);
 }
 
 /// @title Minimal UUPS Forwarding Proxy (`FIP-1967`)
-/// @notice Supports atomic constructor `initData` delegation and blocks self-implementation bricking.
+/// @notice Supports deployer-triggered atomic constructor `initData` delegation and blocks
+///         self-implementation and non-proxiable implementation bricking.
 contract UUPSProxy {
     constructor(bytes32 initialImpl, tag32 initialAdmin, bytes memory initData) {
         require(initialImpl != bytes32(0), "UUPSProxy: zero impl");
         require(initialImpl != bytes32(this.address), "UUPSProxy: self impl");
         require(initialAdmin != tag32(0), "UUPSProxy: zero admin");
+        bytes memory uuidRes = staticCall(
+            tag32(initialImpl),
+            abi.encodeWithSelector(IFIP1967UUPS.proxiableUUID.selector)
+        );
+        require(uuidRes.length == 32 && abi.decode(uuidRes, (bytes32)) == FIP1967_IMPL_SLOT, "UUPSProxy: not proxiable");
         sstore(FIP1967_IMPL_SLOT, initialImpl);
         sstore(FIP1967_ADMIN_SLOT, bytes32(initialAdmin));
         if (initData.length > 0) {
+            bytes32 initSlot = sha3("fort:proxy:init-deployer:v1:");
+            sstore(initSlot, bytes32(msg.sender));
             delegatecall(initialImpl, initData);
+            sstore(initSlot, bytes32(0));
         }
     }
 
@@ -50,6 +63,7 @@ contract UUPSProxy {
 
 /// @title Reference UUPS Upgradeable Logic Contract (`FIP-1967`)
 contract UUPSUpgradeable is IFIP1967UUPS {
+    uint64 public constant DEFAULT_MIN_UPGRADE_DELAY = 1;
     uint64 public initializedVersion;
     uint256 public value;
 
@@ -58,10 +72,21 @@ contract UUPSUpgradeable is IFIP1967UUPS {
         initializedVersion = 18446744073709551615;
     }
 
-    /// @dev Dedicated SHA3-256 storage slot for timelock activation height (`FIP1967_TIMELOCK_HEIGHT_SLOT`).
-    ///      Uses ZERO sequential storage slots so derived contracts cannot collide across upgrades.
+    /// @dev Dedicated SHA3-256 storage slots (`FIP-1967`) consuming ZERO sequential slots.
     function _timelockHeightSlot() internal pure returns (bytes32) {
         return sha3("fort:proxy:timelock-height:v1:");
+    }
+
+    function _pendingAdminSlot() internal pure returns (bytes32) {
+        return sha3("fort:proxy:pending-admin:v1:");
+    }
+
+    function _minDelaySlot() internal pure returns (bytes32) {
+        return sha3("fort:proxy:min-upgrade-delay:v1:");
+    }
+
+    function _initDeployerSlot() internal pure returns (bytes32) {
+        return sha3("fort:proxy:init-deployer:v1:");
     }
 
     function _requireAdmin() internal view returns (bytes32) {
@@ -70,18 +95,54 @@ contract UUPSUpgradeable is IFIP1967UUPS {
         return cur;
     }
 
-    function initialize(tag32 initialAdmin, uint256 initialValue) external returns (bool) {
+    function _verifyProxiableImpl(bytes32 newImpl) internal view {
+        require(newImpl != bytes32(0), "UUPS: zero impl");
+        require(newImpl != bytes32(this.address), "UUPS: self impl");
+        bytes memory uuidRes = staticCall(
+            tag32(newImpl),
+            abi.encodeWithSelector(IFIP1967UUPS.proxiableUUID.selector)
+        );
+        require(
+            uuidRes.length == 32 && abi.decode(uuidRes, (bytes32)) == FIP1967_IMPL_SLOT,
+            "UUPS: not ERC1822 proxiable"
+        );
+        bytes memory supRes = staticCall(
+            tag32(newImpl),
+            abi.encodeWithSelector(bytes4(0x80ada41b), type(IFIP1967UUPS).interfaceId)
+        );
+        require(supRes.length == 1 && abi.decode(supRes, (bool)), "UUPS: missing IFIP1967UUPS");
+    }
+
+    function _initCommon(tag32 initialAdmin, uint256 initialValue, uint64 delayBlocks) internal {
         require(initializedVersion == 0, "UUPS: already initialized");
         require(initialAdmin != tag32(0), "UUPS: zero admin");
+        require(delayBlocks >= DEFAULT_MIN_UPGRADE_DELAY, "UUPS: zero min delay");
         bytes32 existingAdmin = sload(FIP1967_ADMIN_SLOT);
-        // `[PROXY-M01]` Require call through an initialized proxy (`FIP1967_ADMIN_SLOT` set by proxy constructor).
+        bytes32 initDeployer = sload(_initDeployerSlot());
         require(
-            msg.sender != tag32(0) && existingAdmin != bytes32(0) && bytes32(msg.sender) == existingAdmin,
+            msg.sender != tag32(0)
+                && existingAdmin != bytes32(0)
+                && (bytes32(msg.sender) == existingAdmin
+                    || (initDeployer != bytes32(0) && bytes32(msg.sender) == initDeployer)),
             "UUPS: only proxy admin"
         );
         initializedVersion = 1;
         value = initialValue;
+        sstore(_minDelaySlot(), bytes32(uint256(delayBlocks)));
         sstore(FIP1967_ADMIN_SLOT, bytes32(initialAdmin));
+    }
+
+    function initialize(tag32 initialAdmin, uint256 initialValue) external returns (bool) {
+        _initCommon(initialAdmin, initialValue, DEFAULT_MIN_UPGRADE_DELAY);
+        return true;
+    }
+
+    function initializeWithDelay(
+        tag32 initialAdmin,
+        uint256 initialValue,
+        uint64 delayBlocks
+    ) external returns (bool) {
+        _initCommon(initialAdmin, initialValue, delayBlocks);
         return true;
     }
 
@@ -93,8 +154,20 @@ contract UUPSUpgradeable is IFIP1967UUPS {
         return tag32(sload(FIP1967_ADMIN_SLOT));
     }
 
+    function pendingAdmin() external view returns (tag32) {
+        return tag32(sload(_pendingAdminSlot()));
+    }
+
     function isFrozen() external view returns (bool) {
         return sload(FIP1967_FROZEN_SLOT) != bytes32(0);
+    }
+
+    function minUpgradeDelay() public view returns (uint64) {
+        uint64 d = uint64(uint256(sload(_minDelaySlot())));
+        if (d == 0) {
+            return DEFAULT_MIN_UPGRADE_DELAY;
+        }
+        return d;
     }
 
     function pendingImplementation() external view returns (bytes32) {
@@ -105,21 +178,13 @@ contract UUPSUpgradeable is IFIP1967UUPS {
         return uint64(uint256(sload(_timelockHeightSlot())));
     }
 
+    function proxiableUUID() external pure returns (bytes32) {
+        return FIP1967_IMPL_SLOT;
+    }
+
     function setValue(uint256 nextValue) external returns (bool) {
         _requireAdmin();
         value = nextValue;
-        return true;
-    }
-
-    function upgradeTo(bytes32 newImpl) external returns (bool) {
-        _requireAdmin();
-        require(sload(FIP1967_FROZEN_SLOT) == bytes32(0), "UUPS: frozen");
-        require(sload(FIP1967_TIMELOCK_SLOT) == bytes32(0), "UUPS: timelock pending");
-        require(newImpl != bytes32(0), "UUPS: zero impl");
-        require(newImpl != bytes32(this.address), "UUPS: self impl");
-        sstore(FIP1967_IMPL_SLOT, newImpl);
-        sstore(_timelockHeightSlot(), bytes32(0));
-        emit Upgraded(newImpl);
         return true;
     }
 
@@ -128,9 +193,8 @@ contract UUPSUpgradeable is IFIP1967UUPS {
         require(sload(FIP1967_FROZEN_SLOT) == bytes32(0), "UUPS: frozen");
         // Require explicit cancellation before replacing a pending timelocked upgrade.
         require(sload(FIP1967_TIMELOCK_SLOT) == bytes32(0), "UUPS: upgrade already pending");
-        require(newImpl != bytes32(0), "UUPS: zero impl");
-        require(newImpl != bytes32(this.address), "UUPS: self impl");
-        require(delayBlocks > 0, "UUPS: zero delay");
+        require(delayBlocks >= minUpgradeDelay(), "UUPS: delay below minimum");
+        _verifyProxiableImpl(newImpl);
         uint64 activateAt = block.number + delayBlocks;
         sstore(FIP1967_TIMELOCK_SLOT, newImpl);
         sstore(_timelockHeightSlot(), bytes32(uint256(activateAt)));
@@ -155,6 +219,7 @@ contract UUPSUpgradeable is IFIP1967UUPS {
         require(pending != bytes32(0), "UUPS: no pending upgrade");
         uint64 activateAt = uint64(uint256(sload(_timelockHeightSlot())));
         require(block.number >= activateAt, "UUPS: timelock active");
+        _verifyProxiableImpl(pending);
         sstore(FIP1967_IMPL_SLOT, pending);
         sstore(FIP1967_TIMELOCK_SLOT, bytes32(0));
         sstore(_timelockHeightSlot(), bytes32(0));
@@ -162,11 +227,24 @@ contract UUPSUpgradeable is IFIP1967UUPS {
         return true;
     }
 
-    function changeAdmin(tag32 newAdmin) external returns (bool) {
+    function proposeAdmin(tag32 newAdmin) external returns (bool) {
         bytes32 cur = _requireAdmin();
         require(newAdmin != tag32(0), "UUPS: zero admin");
-        sstore(FIP1967_ADMIN_SLOT, bytes32(newAdmin));
-        emit AdminChanged(tag32(cur), newAdmin);
+        sstore(_pendingAdminSlot(), bytes32(newAdmin));
+        emit AdminProposed(tag32(cur), newAdmin);
+        return true;
+    }
+
+    function acceptAdmin() external returns (bool) {
+        bytes32 pending = sload(_pendingAdminSlot());
+        require(
+            msg.sender != tag32(0) && pending != bytes32(0) && bytes32(msg.sender) == pending,
+            "UUPS: only pending admin"
+        );
+        bytes32 prev = sload(FIP1967_ADMIN_SLOT);
+        sstore(FIP1967_ADMIN_SLOT, pending);
+        sstore(_pendingAdminSlot(), bytes32(0));
+        emit AdminChanged(tag32(prev), tag32(pending));
         return true;
     }
 

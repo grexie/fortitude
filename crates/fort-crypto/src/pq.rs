@@ -86,18 +86,38 @@ pub fn random_bytes<const N: usize>() -> Result<[u8; N]> {
     Ok(buf)
 }
 
-/// Supported NIST post-quantum signature algorithms.
+/// Canonical FIP-118 §2.2 signature algorithm registry wire IDs.
+pub const SIG_ALG_ML_DSA_65: u8 = 0x01;
+pub const SIG_ALG_ML_DSA_87: u8 = 0x02;
+pub const SIG_ALG_SLH_DSA_SHAKE_128F: u8 = 0x03;
+
+/// Supported NIST post-quantum signature algorithms (`FIP-118` §2.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum SigAlg {
-    /// NIST FIPS 204 ML-DSA-65 (primary account & transaction signing).
-    MlDsa65,
-    /// NIST FIPS 204 ML-DSA-87 (high-margin validator / block header signing).
-    MlDsa87,
-    /// NIST FIPS 205 SLH-DSA-SHAKE-128f (stateless hash-based fallback, zero lattice assumption).
-    SlhDsaShake128f,
+    /// NIST FIPS 204 ML-DSA-65 (primary account & transaction signing, wire ID `0x01`).
+    MlDsa65 = SIG_ALG_ML_DSA_65,
+    /// NIST FIPS 204 ML-DSA-87 (high-margin validator / block header signing, wire ID `0x02`).
+    MlDsa87 = SIG_ALG_ML_DSA_87,
+    /// NIST FIPS 205 SLH-DSA-SHAKE-128f (stateless hash-based fallback, wire ID `0x03`).
+    SlhDsaShake128f = SIG_ALG_SLH_DSA_SHAKE_128F,
 }
 
 impl SigAlg {
+    #[inline]
+    pub const fn to_byte(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_byte(b: u8) -> Result<Self> {
+        match b {
+            SIG_ALG_ML_DSA_65 => Ok(Self::MlDsa65),
+            SIG_ALG_ML_DSA_87 => Ok(Self::MlDsa87),
+            SIG_ALG_SLH_DSA_SHAKE_128F => Ok(Self::SlhDsaShake128f),
+            other => Err(anyhow!("unsupported FIP-118 SigAlg wire ID: 0x{other:02x}")),
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             SigAlg::MlDsa65 => "ml-dsa-65",
@@ -717,6 +737,19 @@ impl ExpandedKemDecapsulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pq010_sig_alg_repr_u8_wire_tags_roundtrip() {
+        assert_eq!(SigAlg::MlDsa65.to_byte(), 0x01);
+        assert_eq!(SigAlg::MlDsa87.to_byte(), 0x02);
+        assert_eq!(SigAlg::SlhDsaShake128f.to_byte(), 0x03);
+        for b in [0x01u8, 0x02, 0x03] {
+            let alg = SigAlg::from_byte(b).unwrap();
+            assert_eq!(alg.to_byte(), b);
+        }
+        assert!(SigAlg::from_byte(0x00).is_err());
+        assert!(SigAlg::from_byte(0xFF).is_err());
+    }
 
     #[test]
     fn pq002_hedged_signing_produces_distinct_valid_signatures_across_all_algorithms() {

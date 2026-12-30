@@ -12,7 +12,9 @@
 //! NOTE: This module is used strictly in observation/pilot mode; binding storage voting,
 //! rewards, and penalties remain inactive on Chain `4080`.
 
-use fort_crypto::{sha3_256, shake256_xof, verify_signature, SigAlg};
+use fort_crypto::{
+    koala_merkle_hash_bytes32_strict, sha3_256, shake256_xof, verify_signature, PqKeypair, SigAlg,
+};
 use sha3::{Digest, Sha3_256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -293,10 +295,127 @@ impl PipelineShared {
     }
 }
 
-/// Verifies a raw `190,850`-byte FIP-107 response (signature + all 32 × 26 octary internal hashes).
-/// Requires the expected commitment and ordered indices. Checks every opening against
-/// `expected_comm_r` using the exact FIP-107 §4.1 arity-8 tree layout (16 + 2 + 1 + 7 = 26 hashes).
+/// Verifies a raw `190,850`-byte FIP-107 response (signature + 32 binary Poseidon2-16 subtree
+/// openings against `expected_comm_r` at production `sector_depth = 30`, `ZK-002`).
 pub fn verify_fip107_response_bytes(
+    bytes: &[u8],
+    provider_pubkey: &[u8],
+    expected_comm_r: Option<&[u8; 32]>,
+    region_indices: Option<&[u32; 32]>,
+) -> bool {
+    verify_fip107_binary_poseidon2_response_bytes(
+        bytes,
+        provider_pubkey,
+        expected_comm_r,
+        region_indices,
+        30,
+    )
+}
+
+/// Verifies a raw `190,850`-byte `FIP-107` response against a `sector_depth`-level binary
+/// Poseidon2-16 `comm_r` Merkle tree (`7` region levels for 128 × 32B leaves + `sector_depth - 7`
+/// upper binary siblings, with trailing unused sibling slots strictly zero-padded, `ZK-002`).
+pub fn verify_fip107_binary_poseidon2_response_bytes(
+    bytes: &[u8],
+    provider_pubkey: &[u8],
+    expected_comm_r: Option<&[u8; 32]>,
+    region_indices: Option<&[u32; 32]>,
+    sector_depth: usize,
+) -> bool {
+    if expected_comm_r.is_none()
+        || region_indices.is_none()
+        || bytes.len() != FIP107_RESPONSE_BYTES
+        || !(7..=30).contains(&sector_depth)
+    {
+        return false;
+    }
+    let digest = response_digest(&bytes[..FIP107_BODY_BYTES]);
+    verify_openings_binary_poseidon2(
+        bytes,
+        provider_pubkey,
+        expected_comm_r,
+        region_indices,
+        digest,
+        sector_depth,
+    )
+}
+
+/// Builds a canonical `190,850`-byte `FIP-107` PoSt response with binary Poseidon2-16 subtree
+/// openings directly from a sealed sector's `tree_r` levels (`ZK-002`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_fip107_binary_poseidon2_response(
+    chain_id: u64,
+    genesis_hash: [u8; 32],
+    profile: [u8; 32],
+    pc_id: [u8; 32],
+    epoch: u64,
+    cohort: u32,
+    seed: [u8; 32],
+    tree_r: &[Vec<[u8; 32]>],
+    provider_kp: &PqKeypair,
+) -> anyhow::Result<([u32; 32], Vec<u8>)> {
+    anyhow::ensure!(
+        tree_r.len() >= 8 && tree_r.len() <= 31,
+        "ZK-002: tree_r depth {} must be in 7..=30",
+        tree_r.len().saturating_sub(1)
+    );
+    let sector_depth = tree_r.len() - 1;
+    let upper_depth = sector_depth - 7;
+    let mask = ((1u64 << upper_depth) - 1) as u32;
+    let region_indices = derive_fip107_region_indices(&seed, mask)
+        .ok_or_else(|| anyhow::anyhow!("ZK-002: failed to derive 32 distinct PoSt region indices"))?;
+
+    let mut body = Vec::with_capacity(FIP107_BODY_BYTES);
+    body.push(0x01);
+    body.extend_from_slice(&chain_id.to_le_bytes());
+    body.extend_from_slice(&genesis_hash);
+    body.extend_from_slice(&profile);
+    body.extend_from_slice(&pc_id);
+    body.extend_from_slice(&epoch.to_le_bytes());
+    body.extend_from_slice(&cohort.to_le_bytes());
+    body.extend_from_slice(&seed);
+    for &ri in &region_indices {
+        let leaf_start = (ri as usize) * 128;
+        anyhow::ensure!(
+            leaf_start + 128 <= tree_r[0].len(),
+            "ZK-002: region index {ri} out of bounds for tree_r[0] len {}",
+            tree_r[0].len()
+        );
+        for leaf in &tree_r[0][leaf_start..leaf_start + 128] {
+            body.extend_from_slice(leaf);
+        }
+        let mut idx = ri as usize;
+        for bit in 0..upper_depth {
+            let level = &tree_r[7 + bit];
+            let sib_idx = idx ^ 1;
+            anyhow::ensure!(
+                sib_idx < level.len(),
+                "ZK-002: missing tree_r sibling at level {} idx {sib_idx}",
+                7 + bit
+            );
+            body.extend_from_slice(&level[sib_idx]);
+            idx >>= 1;
+        }
+        for _ in upper_depth..55 {
+            body.extend_from_slice(&[0u8; 32]);
+        }
+    }
+    debug_assert_eq!(body.len(), FIP107_BODY_BYTES);
+    let digest = response_digest(&body);
+    let sig = provider_kp.sign(&digest)?;
+    anyhow::ensure!(
+        sig.len() == FIP107_SIG_BYTES,
+        "unexpected ML-DSA-65 sig len {}",
+        sig.len()
+    );
+    let mut out = Vec::with_capacity(FIP107_RESPONSE_BYTES);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&sig);
+    Ok((region_indices, out))
+}
+
+/// Verifies legacy <V17 octary `FIP-107` PoSt responses for historical compatibility.
+pub fn verify_fip107_octary_response_bytes(
     bytes: &[u8],
     provider_pubkey: &[u8],
     expected_comm_r: Option<&[u8; 32]>,
@@ -307,12 +426,14 @@ pub fn verify_fip107_response_bytes(
         return false;
     }
     let digest = response_digest(&bytes[..FIP107_BODY_BYTES]);
-    verify_openings(bytes, provider_pubkey, expected_comm_r, region_indices, digest)
+    verify_openings_octary(bytes, provider_pubkey, expected_comm_r, region_indices, digest)
 }
 
-/// Verifies that the 32-byte challenge seed committed in `body[117..149]` is non-zero and
-/// cryptographically derives `region_indices` (`[NODE-M10]`).
-pub fn verify_region_schedule_seed(body: &[u8], region_indices: &[u32; 32]) -> bool {
+pub fn verify_region_schedule_seed_masked(
+    body: &[u8],
+    region_indices: &[u32; 32],
+    mask: u32,
+) -> bool {
     if body.len() < 149 {
         return false;
     }
@@ -320,25 +441,139 @@ pub fn verify_region_schedule_seed(body: &[u8], region_indices: &[u32; 32]) -> b
     if seed == [0u8; 32] {
         return false;
     }
-    if derive_fip107_region_indices(&seed, 0x7F_FFFF).as_ref() == Some(region_indices) {
+    derive_fip107_region_indices(&seed, mask).as_ref() == Some(region_indices)
+}
+
+/// Verifies that the 32-byte challenge seed committed in `body[117..149]` is non-zero and
+/// cryptographically derives `region_indices` (`[NODE-M10]`).
+pub fn verify_region_schedule_seed(body: &[u8], region_indices: &[u32; 32]) -> bool {
+    if verify_region_schedule_seed_masked(body, region_indices, 0x7F_FFFF) {
         return true;
     }
     // `[ZK-08]` Reduced power-of-two fixture masks are strictly test-only; production builds enforce 0x7F_FFFF!
     #[cfg(test)]
     {
-        if (6u32..23).any(|bits| {
-            let mask = (1u32 << bits) - 1;
-            region_indices.iter().all(|&ri| ri <= mask)
-                && derive_fip107_region_indices(&seed, mask).as_ref() == Some(region_indices)
-        }) {
-            return true;
+        if body.len() >= 149 {
+            let seed: [u8; 32] = body[117..149].try_into().unwrap();
+            if seed != [0u8; 32]
+                && (6u32..23).any(|bits| {
+                    let mask = (1u32 << bits) - 1;
+                    region_indices.iter().all(|&ri| ri <= mask)
+                        && derive_fip107_region_indices(&seed, mask).as_ref() == Some(region_indices)
+                })
+            {
+                return true;
+            }
         }
     }
     false
 }
 
+/// Verifies a `FIP-107` response against a binary Poseidon2-16 `comm_r` tree (`ZK-002`).
+fn verify_openings_binary_poseidon2(
+    bytes: &[u8],
+    provider_pubkey: &[u8],
+    expected_comm_r: Option<&[u8; 32]>,
+    region_indices: Option<&[u32; 32]>,
+    body_digest: [u8; 32],
+    sector_depth: usize,
+) -> bool {
+    if !(7..=30).contains(&sector_depth) || bytes.len() != FIP107_RESPONSE_BYTES {
+        return false;
+    }
+    let upper_depth = sector_depth - 7;
+    let region_mask = ((1u64 << upper_depth) - 1) as u32;
+    let body = &bytes[..FIP107_BODY_BYTES];
+    let sig = &bytes[FIP107_BODY_BYTES..];
+    if body[0] != 0x01 {
+        return false;
+    }
+    if let Some(idxs) = region_indices {
+        for (i, &ri) in idxs.iter().enumerate() {
+            if u64::from(ri) >= (1u64 << upper_depth) || idxs[..i].contains(&ri) {
+                return false;
+            }
+        }
+        if !verify_region_schedule_seed_masked(body, idxs, region_mask) {
+            return false;
+        }
+    }
+    if !verify_signature(SigAlg::MlDsa65, provider_pubkey, &body_digest, sig) {
+        return false;
+    }
+
+    let openings = &body[149..];
+    for q in 0..32usize {
+        let off = q * FIP107_OPENING_BYTES;
+        let region = &openings[off..off + 4096];
+        let sibs = &openings[off + 4096..off + FIP107_OPENING_BYTES];
+
+        // Fold 128 canonical 32-byte leaves through 7 binary Poseidon2-16 levels to obtain region root.
+        let mut nodes = [[0u8; 32]; 128];
+        for (dst, chunk) in nodes.iter_mut().zip(region.chunks_exact(32)) {
+            dst.copy_from_slice(chunk);
+        }
+        let mut width = 128usize;
+        while width > 1 {
+            let half = width / 2;
+            for i in 0..half {
+                let Ok(h) = koala_merkle_hash_bytes32_strict(&nodes[2 * i], &nodes[2 * i + 1]) else {
+                    return false;
+                };
+                nodes[i] = h;
+            }
+            width = half;
+        }
+        let mut cur = nodes[0];
+
+        let mut idx = region_indices.map(|a| a[q]).unwrap_or(0) as usize;
+        for bit in 0..upper_depth {
+            let sib_off = bit * 32;
+            let sib: [u8; 32] = sibs[sib_off..sib_off + 32].try_into().unwrap();
+            let next = if (idx & 1) == 1 {
+                koala_merkle_hash_bytes32_strict(&sib, &cur)
+            } else {
+                koala_merkle_hash_bytes32_strict(&cur, &sib)
+            };
+            let Ok(h) = next else {
+                return false;
+            };
+            cur = h;
+            idx >>= 1;
+        }
+        // Require canonical zero-padding on all trailing unused sibling slots.
+        if sibs[upper_depth * 32..].iter().any(|&b| b != 0) {
+            return false;
+        }
+
+        if let Some(comm_r) = expected_comm_r {
+            if &cur != comm_r {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 // Only called with the digest computed from this same immutable job.
 fn verify_openings(
+    bytes: &[u8],
+    provider_pubkey: &[u8],
+    expected_comm_r: Option<&[u8; 32]>,
+    region_indices: Option<&[u32; 32]>,
+    body_digest: [u8; 32],
+) -> bool {
+    verify_openings_binary_poseidon2(
+        bytes,
+        provider_pubkey,
+        expected_comm_r,
+        region_indices,
+        body_digest,
+        30,
+    )
+}
+
+fn verify_openings_octary(
     bytes: &[u8],
     provider_pubkey: &[u8],
     expected_comm_r: Option<&[u8; 32]>,
@@ -787,4 +1022,54 @@ fn node_m10_verify_region_schedule_seed_rejects_unbound_indices() {
     // Zero seed MUST fail!
     body[117..149].fill(0);
     assert!(!verify_region_schedule_seed(&body, &valid_idxs));
+}
+
+#[test]
+fn zk_002_binary_poseidon2_post_openings_verify_and_reject_tamper() {
+    let depth = 14usize;
+    let leaf_count = 1usize << depth; // 16,384 leaves -> 128 regions of 128 leaves
+    let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let leaves: Vec<[u8; 32]> = (0..leaf_count)
+        .map(|i| fort_crypto::hash_bytes_to_koala_bytes32(&(i as u64).to_le_bytes()))
+        .collect();
+    let mut tree = Vec::with_capacity(depth + 1);
+    tree.push(leaves);
+    for d in 0..depth {
+        let prev = &tree[d];
+        let mut lvl = Vec::with_capacity(prev.len() / 2);
+        for pair in prev.chunks_exact(2) {
+            lvl.push(koala_merkle_hash_bytes32_strict(&pair[0], &pair[1]).unwrap());
+        }
+        tree.push(lvl);
+    }
+    let comm_r = tree.last().unwrap()[0];
+    let seed = sha3_256(b"zk002-test-seed");
+    let (idxs, mut resp) = build_fip107_binary_poseidon2_response(
+        4314,
+        [0x11; 32],
+        [0x22; 32],
+        [0x33; 32],
+        1,
+        0,
+        seed,
+        &tree,
+        &kp,
+    )
+    .unwrap();
+    assert!(verify_fip107_binary_poseidon2_response_bytes(
+        &resp,
+        &kp.pubkey,
+        Some(&comm_r),
+        Some(&idxs),
+        depth,
+    ));
+    // Mutate trailing unused sibling zero-padding -> rejected
+    resp[149 + 4096 + 32] = 1;
+    assert!(!verify_fip107_binary_poseidon2_response_bytes(
+        &resp,
+        &kp.pubkey,
+        Some(&comm_r),
+        Some(&idxs),
+        depth,
+    ));
 }

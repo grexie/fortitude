@@ -377,8 +377,16 @@ pub struct ShieldedTxBuildParams<'a> {
 
 /// Builds and STARK-proves a shielded transaction with CSPRNG-randomized output ordering
 /// (`randomize_shielded_outputs`) and input ordering (`randomize_spend_inputs`), eliminating
-/// deterministic `[recipient, change]` slot fingerprinting (`PRIVACY-007`).
+/// deterministic `[recipient, change]` slot fingerprinting (`PRIVACY-007`), under V17 defaults.
 pub fn build_randomized_shielded_tx(params: ShieldedTxBuildParams<'_>) -> Result<TxEnvelope> {
+    build_randomized_shielded_tx_for_protocol(params, 17)
+}
+
+/// Protocol-version-aware variant of [`build_randomized_shielded_tx`] (`G2.1` / `PQ-010`).
+pub fn build_randomized_shielded_tx_for_protocol(
+    params: ShieldedTxBuildParams<'_>,
+    protocol_version: u32,
+) -> Result<TxEnvelope> {
     let [in_a, in_b] = params.spend_inputs;
     let ([sw0, sw1], _swapped_in) = randomize_spend_inputs(in_a, in_b)?;
     let nf0 = params.wallet.nullifier_for(&sw0.note);
@@ -416,9 +424,9 @@ pub fn build_randomized_shielded_tx(params: ShieldedTxBuildParams<'_>) -> Result
         }),
     };
     let pub_inputs = body
-        .shielded_public_inputs(params.genesis_hash)
+        .shielded_public_inputs_for_protocol(params.genesis_hash, protocol_version)
         .ok_or_else(|| anyhow!("failed to build shielded public inputs"))?;
-    let proof = StarkShieldedEngine::prove(
+    let proof = StarkShieldedEngine::prove_for_protocol(
         params.wallet,
         &[sw0, sw1],
         &[note0, note1],
@@ -426,6 +434,7 @@ pub fn build_randomized_shielded_tx(params: ShieldedTxBuildParams<'_>) -> Result
         &val_blinding,
         params.tag_salt,
         &pub_inputs,
+        protocol_version,
     )?;
     Ok(TxEnvelope {
         body,

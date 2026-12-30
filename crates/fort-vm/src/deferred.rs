@@ -199,6 +199,8 @@ async fn exec_deferred_host(
     parameters: Vec<u8>,
     gas_limit: u64,
 ) -> wasmtime::Result<(std::result::Result<Vec<u8>, String>,)> {
+    // `SOLID-002` & `FIP-117-04`: Meter host argument copy upfront BEFORE any version/size/read-only check.
+    consume_host_fuel(&mut store, 50u64.saturating_add(host_copy_fuel(parameters.len())))?;
     let (
         v15,
         v16,
@@ -238,9 +240,6 @@ async fn exec_deferred_host(
             "FIP-117 deferred execution requires protocol version >= 15",
         )));
     }
-    // FIP-117-04: Meter host argument copy upfront (propagating OutOfFuel via `?`) and enforce
-    // `read_only` trap BEFORE any guest-catchable parameter/opcode validation returns.
-    consume_host_fuel(&mut store, 50u64.saturating_add(host_copy_fuel(parameters.len())))?;
     if read_only {
         return Err(wasmtime::Error::new(HostTrapError::read_only_write()));
     }

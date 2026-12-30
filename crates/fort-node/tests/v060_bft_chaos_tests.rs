@@ -52,8 +52,8 @@ async fn v060_e2e_shielded_stark_tx_gossip_bft_http_fortss01_fortar01_and_status
     roster.sort();
 
     let alice_seed = [0x42u8; 32];
-    let alice = ShieldedWallet::from_master_seed(&alice_seed).unwrap();
-    let bob = ShieldedWallet::generate().unwrap();
+    let alice = ShieldedWallet::from_master_seed_with_kem(&alice_seed, fort_crypto::KemAlg::MlKem768).unwrap();
+    let bob = ShieldedWallet::from_master_seed_with_kem(&random_bytes::<32>().unwrap(), fort_crypto::KemAlg::MlKem768).unwrap();
     let kem_seed = sha3_256(b"fort:test:v060:e2e:kem:");
     let blinding = sha3_256(b"fort:test:v060:e2e:blind:");
 
@@ -97,17 +97,24 @@ async fn v060_e2e_shielded_stark_tx_gossip_bft_http_fortss01_fortar01_and_status
         assert_eq!(n.state_roots().unwrap(), r0);
     }
 
-    // Full mesh connect over encrypted ML-KEM-768 TCP
+    // Full mesh connect over encrypted ML-KEM-768 TCP with spawned retries (`Grok NETWORK-002`)
     for i in 0..4 {
         for j in (i + 1)..4 {
             let pi = p2ps[i].clone();
             let target = addrs[j].clone();
             tokio::spawn(async move {
-                let _ = pi.connect_peer(target).await;
+                for attempt in 0..10 {
+                    if pi.connect_peer(target.clone()).await.is_ok() {
+                        break;
+                    }
+                    if attempt + 1 < 10 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
             });
         }
     }
-    for _ in 0..80 {
+    for _ in 0..100 {
         if p2ps.iter().all(|p| p.validator_peer_count() == 3) {
             break;
         }
@@ -123,7 +130,7 @@ async fn v060_e2e_shielded_stark_tx_gossip_bft_http_fortss01_fortar01_and_status
                 nodes[i].clone(),
                 p2ps[i].clone(),
                 BftEngineConfig {
-                    slot_interval: Duration::from_millis(80),
+                    slot_interval: Duration::from_millis(120),
                     base_round_timeout: Duration::from_secs(6),
                     max_round_timeout: Duration::from_secs(15),
                     ..Default::default()
@@ -192,8 +199,13 @@ async fn v060_e2e_shielded_stark_tx_gossip_bft_http_fortss01_fortar01_and_status
             fee_sponsor: None,
         }),
     };
-    let pub_in = body.shielded_public_inputs(nodes[0].genesis_hash()).unwrap();
-    let proof = StarkShieldedEngine::prove(
+    let proto = nodes[0]
+        .active_protocol_params(nodes[0].latest_height() + 1)
+        .protocol_version;
+    let pub_in = body
+        .shielded_public_inputs_for_protocol(nodes[0].genesis_hash(), proto)
+        .unwrap();
+    let proof = StarkShieldedEngine::prove_for_protocol(
         &alice,
         &[SpendWitness::real(spend_note, path0), dummy_sw],
         &[out_bob.clone(), out_change],
@@ -201,6 +213,7 @@ async fn v060_e2e_shielded_stark_tx_gossip_bft_http_fortss01_fortar01_and_status
         &val_blind,
         tag_salt,
         &pub_in,
+        proto,
     )
     .unwrap();
     let tx = TxEnvelope {

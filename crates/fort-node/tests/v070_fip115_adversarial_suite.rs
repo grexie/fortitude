@@ -6,7 +6,7 @@
 //! `FullStateSnapshot` (`FORTSS01`) verification, and `FIP-104` `SupplySnapshot` conservation.
 
 use fort_crypto::{
-    compute_value_commitment, random_bytes, sha3_256, Address, EncryptedNote, PqKeypair,
+    compute_value_commitment, random_bytes, sha3_256, Address, EncryptedNote, KemAlg, PqKeypair,
     ShieldedNote, ShieldedPublicInputs, ShieldedWallet, SigAlg, SpendWitness, StarkShieldedEngine,
     NATIVE_FORT_ASSET_ID,
 };
@@ -36,7 +36,8 @@ fn load_fip115_wasm() -> Vec<u8> {
 fn encode_sealed_envelope(buf: &mut Vec<u8>, note: &ShieldedNote, enc: &EncryptedNote) {
     buf.extend_from_slice(&note.stealth_pk_hash);
     buf.extend_from_slice(&note.blinding);
-    buf.extend_from_slice(&(enc.kem_ciphertext.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&((1 + enc.kem_ciphertext.len()) as u16).to_le_bytes());
+    buf.push(enc.kem_alg);
     buf.extend_from_slice(&enc.kem_ciphertext);
     let mut aead = Vec::with_capacity(4 + 32 + enc.ciphertext.len());
     aead.extend_from_slice(&enc.ephemeral_tag);
@@ -109,7 +110,7 @@ async fn fip115_adversarial_gates_1_through_7_live_wasm_vm() {
         "V10 VM must reject FIP-115 custody import"
     );
 
-    let vm = FortVm::with_v11_defaults().unwrap();
+    let vm = FortVm::with_v16_defaults().unwrap();
     let prep = vm.prepare_contract_onchain(&wasm).unwrap();
     let provider = Arc::new(MemoryStateProvider::new());
     let contract = Address([0xC1u8; 32]);
@@ -305,6 +306,7 @@ async fn fip115_adversarial_gates_1_through_7_live_wasm_vm() {
     let bob = ShieldedWallet::generate().unwrap();
     let bob_addr = bob.payment_address();
     let mut steal_legacy = vec![0x12];
+    steal_legacy.push(bob_addr.kem_alg.to_byte());
     steal_legacy.extend_from_slice(&bob_addr.viewing_ek);
     steal_legacy.extend_from_slice(&bob_addr.spend_pk);
     steal_legacy.extend_from_slice(&(3 * MIN_BUCKET_AMOUNT).to_le_bytes());
@@ -672,8 +674,8 @@ async fn fip115_gate_8_live_v11_stark_block_sealed_payout_fip104_sqlite_and_snap
     provider.commit_batch(seed).unwrap();
 
     let node = FortNode::new(cfg, provider.clone(), FortVm::with_defaults().unwrap());
-    let alice = ShieldedWallet::generate().unwrap();
-    let bob = ShieldedWallet::generate().unwrap();
+    let alice = ShieldedWallet::from_master_seed_with_kem(&[0xA1u8; 32], KemAlg::MlKem768).unwrap();
+    let bob = ShieldedWallet::from_master_seed_with_kem(&[0xB2u8; 32], KemAlg::MlKem768).unwrap();
 
     // Mint 20 * MIN_BUCKET_AMOUNT genesis shielded note to Alice
     let total_in = 20 * MIN_BUCKET_AMOUNT;
@@ -714,7 +716,15 @@ async fn fip115_gate_8_live_v11_stark_block_sealed_payout_fip104_sqlite_and_snap
     let (chg_note, chg_enc) =
         EncryptedNote::seal(&alice.payment_address(), change, NATIVE_FORT_ASSET_ID, b"chg")
             .unwrap();
-    let (decoy_note, decoy_enc) = EncryptedNote::seal_decoy().unwrap();
+    let (decoy_note, decoy_enc) = EncryptedNote::seal(
+        &ShieldedWallet::from_master_seed_with_kem(&[0xD3u8; 32], KemAlg::MlKem768)
+            .unwrap()
+            .payment_address(),
+        0,
+        NATIVE_FORT_ASSET_ID,
+        &[],
+    )
+    .unwrap();
     let (dummy_spend, nf1) = alice.dummy_spend().unwrap();
     let val_blind = random_bytes::<32>().unwrap();
     let val_cm = compute_value_commitment(attached, &val_blind);
@@ -743,9 +753,9 @@ async fn fip115_gate_8_live_v11_stark_block_sealed_payout_fip104_sqlite_and_snap
         }),
     };
     let pub_in: ShieldedPublicInputs = body
-        .shielded_public_inputs(node.genesis_hash())
+        .shielded_public_inputs_for_protocol(node.genesis_hash(), 11)
         .expect("public inputs");
-    let proof = StarkShieldedEngine::prove(
+    let proof = StarkShieldedEngine::prove_for_protocol(
         &alice,
         &[SpendWitness::real(in_note, path), dummy_spend],
         &[chg_note, decoy_note],
@@ -753,6 +763,7 @@ async fn fip115_gate_8_live_v11_stark_block_sealed_payout_fip104_sqlite_and_snap
         &val_blind,
         None,
         &pub_in,
+        11,
     )
     .expect("prove KoalaBear STARK with attached_value");
 
@@ -886,13 +897,14 @@ async fn vm_aud_02_legacy_emit_cannot_double_mint_or_spend_unaccepted_custody() 
     );
     provider.commit_batch(setup).unwrap();
 
-    let vm = FortVm::with_v11_defaults().unwrap();
+    let vm = FortVm::with_v16_defaults().unwrap();
     let bob = ShieldedWallet::generate().unwrap();
     let bob_pa = bob.payment_address();
 
     // 1. Legacy emit-shielded-output (0x12) attempting to spend MORE than existing account balance
-    //    using unaccepted attached_value MUST fail closed under V11+!
+    //    using unaccepted attached_value MUST fail closed under V16!
     let mut over_payload = vec![0x12];
+    over_payload.push(bob_pa.kem_alg.to_byte());
     over_payload.extend_from_slice(&bob_pa.viewing_ek);
     over_payload.extend_from_slice(&bob_pa.spend_pk);
     over_payload.extend_from_slice(&(6 * MIN_BUCKET_AMOUNT).to_le_bytes());
@@ -920,6 +932,7 @@ async fn vm_aud_02_legacy_emit_cannot_double_mint_or_spend_unaccepted_custody() 
     // 2. Legacy emit-shielded-output (0x12) spending valid pre-existing balance (2 * MIN)
     //    MUST debit custody_state directly so total custody drops from 5 -> 3 (never double-counted)!
     let mut ok_payload = vec![0x12];
+    ok_payload.push(bob_pa.kem_alg.to_byte());
     ok_payload.extend_from_slice(&bob_pa.viewing_ek);
     ok_payload.extend_from_slice(&bob_pa.spend_pk);
     ok_payload.extend_from_slice(&(2 * MIN_BUCKET_AMOUNT).to_le_bytes());

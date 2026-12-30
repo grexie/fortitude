@@ -1048,7 +1048,7 @@ contract {contract_name} is IAuthProof {{
     let addr_a = Address([0xAA; 32]);
     let addr_b = Address([0xBB; 32]);
     let proof_for_a = compiled_l2
-        .prove_v2(&witness, &pub_blocks, 4314, addr_a.as_bytes(), [7u8; 32])
+        .prove_v2_for_protocol(&witness, &pub_blocks, 4314, addr_a.as_bytes(), [7u8; 32], 13)
         .expect("prove_v2 for addr_a");
 
     let mut payload = fip4_selector("verifyAuth(bytes32,bytes)").to_vec();

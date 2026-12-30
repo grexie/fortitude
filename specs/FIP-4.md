@@ -4,6 +4,7 @@
 - **Category:** Interface / ABI
 - **Ethereum Analog:** Solidity Contract ABI (4-byte Keccak-256 selectors, `uint256`)
 - **Status:** Final
+- **Normative Conventions:** The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`, `RECOMMENDED`, `MAY`, and `OPTIONAL` in this document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174).
 
 ## Abstract
 Specifies the canonical binary calling convention for all Fortitude Wasm (`wasm32-wasip2` `fort:contract/contract@0.1.0` and `fort:contract/contract-slots@0.1.0`) smart contracts so that method selectors are **1-for-1 reproducible** across every FRC specification, SDK, and validator implementation, using canonical **`uint256`** for token quantities and IDs.
@@ -65,9 +66,9 @@ selector(sig)         = SHA3-256(UTF8(sig))[0..4]   // All other methods (MUST N
 calldata = selector (4 bytes) || encoded_arg_0 || encoded_arg_1 || ...
 ```
 
-### `FIP-114` Level 2 `external shielded` Extensions (Protocol V9–V16)
-1. **`private` Parameter Stripping:** Parameters marked `private` in a Forlica `function ... external shielded` function are client-side STARK witnesses only; they are **excluded** from both the canonical selector signature string and on-chain calldata.
-2. **Trailing `zkProof: bytes` Framing (`u32` LE):** Every `external shielded` function appends a trailing `bytes` parameter (`zkProof`) in its canonical selector signature and encodes `zkProof` on the wire with a **4-byte `u32` LE** byte length prefix (`<= 262,144` bytes = `MAX_L2_PROOF_BYTES` in `v0.8.7+` for hardened `q = 20` `FTL2PF02` proofs; historical V9–V13 limit was `196,608` bytes) followed by the raw `FTL2PF02` / `FTL2PF01` proof bytes. All other `bytes` arguments retain standard 2-byte `u16` LE framing.
+### `FIP-114` Level 2 `external shielded` Extensions (Protocol V9–V17)
+1. **`private` Parameter Stripping:** Parameters marked `private` in a Forlica `function ... external shielded` function are client-side STARK witnesses only; they MUST be **excluded** from both the canonical selector signature string and on-chain calldata.
+2. **Trailing `zkProof: bytes` Framing (`u32` LE):** Every `external shielded` function MUST append a trailing `bytes` parameter (`zkProof`) in its canonical selector signature and MUST encode `zkProof` on the wire with a **4-byte `u32` LE** byte length prefix (`<= 262,144` bytes = `MAX_L2_PROOF_BYTES` in `v0.9.0` / V17 `q = 54` leaf / `Fip114L2Air` `FTL2PF02` proofs [V16: `q = 52`]; historical V9–V13 limit was `196,608` bytes) followed by the raw `FTL2PF02` / `FTL2PF01` proof bytes. All other `bytes` arguments MUST retain standard 2-byte `u16` LE framing.
 
 ## Return Data Framing
 Contracts return either `Ok(encoded_return_value)` or `Err(utf8_revert_reason)`. On `Err(...)` or Wasm trap, `fort-vm` atomically reverts all `solid:chain-state/kv` and `solid:chain-state/slots` writes (along with any pending events and emitted shielded outputs) while retaining gas fees paid.

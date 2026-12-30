@@ -5,8 +5,8 @@
 //!   `D_EXP = 8` 4-round Feistel bipartite expander parents across the entire `2^depth` sector,
 //!   distinct per-layer tags, and `>= 176` pairwise-distinct challenge samples in `KoalaSdrBatchProof`).
 //!   Geometry: `2,048` rows (`2^11`), `120` main columns, `104` preprocessed columns, `530` public
-//!   inputs, max constraint degree `4`, hardened standalone FRI (`q = 20`, `query_pow = 20`,
-//!   `commit_pow = 12`, `batch_pow = 18`, `ood_pow = 12`).
+//!   inputs, max constraint degree `4`, hardened standalone FRI (`q = 52`/`54`, `log_blowup = 4`,
+//!   `query_pow = 18`, `commit_pow = 16`, `batch_pow = 20`, `ood_pow = 12`).
 //! - **Legacy (`FTSEAL02`, `KoalaStorageSealAir`):**
 //!   Geometry: `256` rows (`2^8`), `48` main columns, `36` preprocessed columns, `214` public inputs
 //!   (`ZK-011` doc fix). Disabled (fails closed) by default under `STORAGE-001` because 2 layers +
@@ -18,9 +18,10 @@ use super::hash::{
     DOM_SEAL_ENCODE_V3, DOM_SEAL_LABEL, DOM_SEAL_LABEL_V3, DOM_SEAL_PARENTS_V3, KOALABEAR_MODULUS,
 };
 use super::prover::{
-    make_standalone_stark_config, LeafCfg, LeafProof, LEAF_CAP_HEIGHT, LEAF_COMMIT_POW_BITS,
-    LEAF_LOG_BLOWUP, LEAF_LOG_FINAL_POLY_LEN, LEAF_NUM_QUERIES, LEAF_NUM_RANDOM_CODEWORDS,
-    LEAF_POW_BITS, LEAF_SALT, STANDALONE_BATCH_POW_BITS, STANDALONE_OOD_POW_BITS,
+    make_standalone_stark_config_for_protocol, LeafCfg, LeafProof, LEAF_CAP_HEIGHT,
+    LEAF_COMMIT_POW_BITS, LEAF_LOG_BLOWUP, LEAF_LOG_FINAL_POLY_LEN, LEAF_NUM_QUERIES,
+    LEAF_NUM_QUERIES_V16, LEAF_NUM_RANDOM_CODEWORDS, LEAF_POW_BITS, LEAF_SALT,
+    STANDALONE_BATCH_POW_BITS, STANDALONE_OOD_POW_BITS,
 };
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{PrimeCharacteristicRing, PrimeField32};
@@ -874,43 +875,66 @@ struct CachedKoalaSealPreprocessed {
 }
 
 static KOALA_SEAL_PREPROCESSED: OnceLock<CachedKoalaSealPreprocessed> = OnceLock::new();
+static KOALA_SEAL_PREPROCESSED_V16: OnceLock<CachedKoalaSealPreprocessed> = OnceLock::new();
 
+fn build_koala_seal_preprocessed(protocol_version: u32) -> CachedKoalaSealPreprocessed {
+    let (cfg, _, _, _) = make_standalone_stark_config_for_protocol([0u8; 32], protocol_version);
+    let air = KoalaStorageSealAir;
+    let (prover_data, verifier_key) = setup_preprocessed(&cfg, &air, KOALA_SEAL_LOG_ROWS)
+        .expect("KoalaStorageSealAir preprocessed setup")
+        .expect("KoalaStorageSealAir has preprocessed columns");
+
+    let num_queries = if protocol_version >= 17 {
+        LEAF_NUM_QUERIES
+    } else {
+        LEAF_NUM_QUERIES_V16
+    };
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"fort:v080:verifier:koala-storage-seal:v2:");
+    hasher.update(&(LEAF_LOG_BLOWUP as u32).to_le_bytes());
+    hasher.update(&(num_queries as u32).to_le_bytes());
+    hasher.update(&(LEAF_POW_BITS as u32).to_le_bytes());
+    hasher.update(&(LEAF_COMMIT_POW_BITS as u32).to_le_bytes());
+    hasher.update(&(LEAF_CAP_HEIGHT as u32).to_le_bytes());
+    hasher.update(&(LEAF_LOG_FINAL_POLY_LEN as u32).to_le_bytes());
+    hasher.update(&(LEAF_NUM_RANDOM_CODEWORDS as u32).to_le_bytes());
+    hasher.update(&(LEAF_SALT as u32).to_le_bytes());
+    for root in verifier_key.commitment.roots() {
+        for el in root {
+            hasher.update(el.as_canonical_u32().to_le_bytes());
+        }
+    }
+    let verifier_id: [u8; 32] = hasher.finalize().into();
+
+    CachedKoalaSealPreprocessed {
+        verify_cfg: cfg,
+        prover_data,
+        verifier_key,
+        verifier_id,
+    }
+}
+
+#[allow(dead_code)]
 fn koala_seal_preprocessed() -> &'static CachedKoalaSealPreprocessed {
-    KOALA_SEAL_PREPROCESSED.get_or_init(|| {
-        let (cfg, _, _, _) = make_standalone_stark_config([0u8; 32]);
-        let air = KoalaStorageSealAir;
-        let (prover_data, verifier_key) = setup_preprocessed(&cfg, &air, KOALA_SEAL_LOG_ROWS)
-            .expect("KoalaStorageSealAir preprocessed setup")
-            .expect("KoalaStorageSealAir has preprocessed columns");
+    koala_seal_preprocessed_for_protocol(17)
+}
 
-        let mut hasher = Sha3_256::new();
-        hasher.update(b"fort:v080:verifier:koala-storage-seal:v2:");
-        hasher.update(&(LEAF_LOG_BLOWUP as u32).to_le_bytes());
-        hasher.update(&(LEAF_NUM_QUERIES as u32).to_le_bytes());
-        hasher.update(&(LEAF_POW_BITS as u32).to_le_bytes());
-        hasher.update(&(LEAF_COMMIT_POW_BITS as u32).to_le_bytes());
-        hasher.update(&(LEAF_CAP_HEIGHT as u32).to_le_bytes());
-        hasher.update(&(LEAF_LOG_FINAL_POLY_LEN as u32).to_le_bytes());
-        hasher.update(&(LEAF_NUM_RANDOM_CODEWORDS as u32).to_le_bytes());
-        hasher.update(&(LEAF_SALT as u32).to_le_bytes());
-        for root in verifier_key.commitment.roots() {
-            for el in root {
-                hasher.update(el.as_canonical_u32().to_le_bytes());
-            }
-        }
-        let verifier_id: [u8; 32] = hasher.finalize().into();
-
-        CachedKoalaSealPreprocessed {
-            verify_cfg: cfg,
-            prover_data,
-            verifier_key,
-            verifier_id,
-        }
-    })
+#[allow(dead_code)]
+fn koala_seal_preprocessed_for_protocol(protocol_version: u32) -> &'static CachedKoalaSealPreprocessed {
+    if protocol_version >= 17 {
+        KOALA_SEAL_PREPROCESSED.get_or_init(|| build_koala_seal_preprocessed(17))
+    } else {
+        KOALA_SEAL_PREPROCESSED_V16.get_or_init(|| build_koala_seal_preprocessed(16))
+    }
 }
 
 pub fn koala_storage_seal_verifier_id() -> [u8; 32] {
-    koala_seal_preprocessed().verifier_id
+    koala_storage_seal_verifier_id_for_protocol(17)
+}
+
+/// Protocol-version-aware `FTSEAL02` verifier ID (`G2.1`).
+pub fn koala_storage_seal_verifier_id_for_protocol(protocol_version: u32) -> [u8; 32] {
+    koala_seal_preprocessed_for_protocol(protocol_version).verifier_id
 }
 
 pub fn encode_koala_storage_seal_proof(proof: &LeafProof) -> Result<Vec<u8>, String> {
@@ -978,7 +1002,7 @@ pub fn prove_koala_storage_seal(
         verify_koala_storage_seal_openings(pub_in)?;
         let trace = build_koala_storage_seal_main_trace(pub_in)?;
         let pvs = pub_in.to_felts()?;
-        let (cfg, _, _, _) = make_standalone_stark_config(*seed);
+        let (cfg, _, _, _) = make_standalone_stark_config_for_protocol(*seed, 17);
         drop(seed);
         let prep = koala_seal_preprocessed();
         let proof = prove_with_preprocessed(
@@ -999,8 +1023,22 @@ pub fn prove_koala_storage_seal(
     note = "STORAGE-001: legacy 2-layer 1D FTSEAL02 is disabled; migrate to 11-layer Stacked DRG+Expander KoalaSdrSealAir (FTSEAL03)"
 )]
 pub fn verify_koala_storage_seal(
+    proof_bytes: &[u8],
+    pub_in: &KoalaStorageSealPublicInputs,
+) -> Result<(), String> {
+    #[allow(deprecated)]
+    verify_koala_storage_seal_for_protocol(proof_bytes, pub_in, 17)
+}
+
+/// Protocol-version-aware legacy 2-layer 1D-chain `FTSEAL02` verifier (disabled by default under `STORAGE-001`).
+#[deprecated(
+    since = "0.8.7",
+    note = "STORAGE-001: legacy 2-layer 1D FTSEAL02 is disabled; migrate to 11-layer Stacked DRG+Expander KoalaSdrSealAir (FTSEAL03)"
+)]
+pub fn verify_koala_storage_seal_for_protocol(
     #[allow(unused_variables)] proof_bytes: &[u8],
     #[allow(unused_variables)] pub_in: &KoalaStorageSealPublicInputs,
+    #[allow(unused_variables)] protocol_version: u32,
 ) -> Result<(), String> {
     #[cfg(not(feature = "legacy-ftseal02"))]
     {
@@ -1015,7 +1053,7 @@ pub fn verify_koala_storage_seal(
         verify_koala_storage_seal_openings(pub_in)?;
         let proof = decode_koala_storage_seal_proof(proof_bytes)?;
         let pvs = pub_in.to_felts()?;
-        let prep = koala_seal_preprocessed();
+        let prep = koala_seal_preprocessed_for_protocol(protocol_version);
         verify_with_preprocessed(
             &prep.verify_cfg,
             &KoalaStorageSealAir,
@@ -1978,50 +2016,67 @@ struct CachedKoalaSdrPreprocessed {
 }
 
 static KOALA_SDR_PREPROCESSED: OnceLock<CachedKoalaSdrPreprocessed> = OnceLock::new();
+static KOALA_SDR_PREPROCESSED_V16: OnceLock<CachedKoalaSdrPreprocessed> = OnceLock::new();
 
-fn koala_sdr_preprocessed() -> &'static CachedKoalaSdrPreprocessed {
-    KOALA_SDR_PREPROCESSED.get_or_init(|| {
-        let (cfg, _, _, _) = make_standalone_stark_config([0u8; 32]);
-        let air = KoalaSdrSealAir;
-        let (prover_data, verifier_key) = setup_preprocessed(&cfg, &air, KOALA_SDR_LOG_ROWS)
-            .expect("KoalaSdrSealAir preprocessed setup")
-            .expect("KoalaSdrSealAir has preprocessed columns");
+fn build_koala_sdr_preprocessed(protocol_version: u32) -> CachedKoalaSdrPreprocessed {
+    let (cfg, _, _, _) = make_standalone_stark_config_for_protocol([0u8; 32], protocol_version);
+    let air = KoalaSdrSealAir;
+    let (prover_data, verifier_key) = setup_preprocessed(&cfg, &air, KOALA_SDR_LOG_ROWS)
+        .expect("KoalaSdrSealAir preprocessed setup")
+        .expect("KoalaSdrSealAir has preprocessed columns");
 
-        let mut hasher = Sha3_256::new();
-        hasher.update(b"fort:v087:verifier:koala-sdr-seal:v3:");
-        hasher.update(&(KOALA_SDR_LAYERS as u32).to_le_bytes());
-        hasher.update(&(KOALA_SDR_DRG_PARENTS as u32).to_le_bytes());
-        hasher.update(&(KOALA_SDR_EXP_PARENTS as u32).to_le_bytes());
-        hasher.update(&(KOALA_SDR_SAMPLES_PER_PROOF as u32).to_le_bytes());
-        hasher.update(&(LEAF_LOG_BLOWUP as u32).to_le_bytes());
-        hasher.update(&(LEAF_NUM_QUERIES as u32).to_le_bytes());
-        hasher.update(&(LEAF_POW_BITS as u32).to_le_bytes());
-        hasher.update(&(LEAF_COMMIT_POW_BITS as u32).to_le_bytes());
-        hasher.update(&(STANDALONE_BATCH_POW_BITS as u32).to_le_bytes());
-        hasher.update(&(STANDALONE_OOD_POW_BITS as u32).to_le_bytes());
-        hasher.update(&(LEAF_CAP_HEIGHT as u32).to_le_bytes());
-        hasher.update(&(LEAF_LOG_FINAL_POLY_LEN as u32).to_le_bytes());
-        hasher.update(&(LEAF_NUM_RANDOM_CODEWORDS as u32).to_le_bytes());
-        hasher.update(&(LEAF_SALT as u32).to_le_bytes());
-        for root in verifier_key.commitment.roots() {
-            for el in root {
-                hasher.update(el.as_canonical_u32().to_le_bytes());
-            }
+    let num_queries = if protocol_version >= 17 {
+        LEAF_NUM_QUERIES
+    } else {
+        LEAF_NUM_QUERIES_V16
+    };
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"fort:v087:verifier:koala-sdr-seal:v3:");
+    hasher.update(&(KOALA_SDR_LAYERS as u32).to_le_bytes());
+    hasher.update(&(KOALA_SDR_DRG_PARENTS as u32).to_le_bytes());
+    hasher.update(&(KOALA_SDR_EXP_PARENTS as u32).to_le_bytes());
+    hasher.update(&(KOALA_SDR_SAMPLES_PER_PROOF as u32).to_le_bytes());
+    hasher.update(&(LEAF_LOG_BLOWUP as u32).to_le_bytes());
+    hasher.update(&(num_queries as u32).to_le_bytes());
+    hasher.update(&(LEAF_POW_BITS as u32).to_le_bytes());
+    hasher.update(&(LEAF_COMMIT_POW_BITS as u32).to_le_bytes());
+    hasher.update(&(STANDALONE_BATCH_POW_BITS as u32).to_le_bytes());
+    hasher.update(&(STANDALONE_OOD_POW_BITS as u32).to_le_bytes());
+    hasher.update(&(LEAF_CAP_HEIGHT as u32).to_le_bytes());
+    hasher.update(&(LEAF_LOG_FINAL_POLY_LEN as u32).to_le_bytes());
+    hasher.update(&(LEAF_NUM_RANDOM_CODEWORDS as u32).to_le_bytes());
+    hasher.update(&(LEAF_SALT as u32).to_le_bytes());
+    for root in verifier_key.commitment.roots() {
+        for el in root {
+            hasher.update(el.as_canonical_u32().to_le_bytes());
         }
-        let verifier_id: [u8; 32] = hasher.finalize().into();
+    }
+    let verifier_id: [u8; 32] = hasher.finalize().into();
 
-        CachedKoalaSdrPreprocessed {
-            verify_cfg: cfg,
-            prover_data,
-            verifier_key,
-            verifier_id,
-        }
-    })
+    CachedKoalaSdrPreprocessed {
+        verify_cfg: cfg,
+        prover_data,
+        verifier_key,
+        verifier_id,
+    }
+}
+
+fn koala_sdr_preprocessed_for_protocol(protocol_version: u32) -> &'static CachedKoalaSdrPreprocessed {
+    if protocol_version >= 17 {
+        KOALA_SDR_PREPROCESSED.get_or_init(|| build_koala_sdr_preprocessed(17))
+    } else {
+        KOALA_SDR_PREPROCESSED_V16.get_or_init(|| build_koala_sdr_preprocessed(16))
+    }
 }
 
 /// Returns the deterministic 32-byte verifier ID for 11-layer Stacked DRG + Expander `FTSEAL03`.
 pub fn koala_sdr_seal_verifier_id() -> [u8; 32] {
-    koala_sdr_preprocessed().verifier_id
+    koala_sdr_seal_verifier_id_for_protocol(17)
+}
+
+/// Protocol-version-aware verifier ID for `FTSEAL03` (`G2.1`: `< 17` pins `q = 52`, `>= 17` pins `q = 54`).
+pub fn koala_sdr_seal_verifier_id_for_protocol(protocol_version: u32) -> [u8; 32] {
+    koala_sdr_preprocessed_for_protocol(protocol_version).verifier_id
 }
 
 pub fn encode_koala_sdr_seal_proof(proof: &LeafProof) -> Result<Vec<u8>, String> {
@@ -2062,7 +2117,16 @@ pub fn decode_koala_sdr_seal_proof(bytes: &[u8]) -> Result<LeafProof, String> {
 /// Proves one 4-sample 11-layer Stacked DRG + Expander `FTSEAL03` STARK chunk.
 pub fn prove_koala_sdr_seal(
     pub_in: &KoalaSdrPublicInputs,
+    zk_seed: [u8; 32],
+) -> Result<Vec<u8>, String> {
+    prove_koala_sdr_seal_for_protocol(pub_in, zk_seed, 17)
+}
+
+/// Protocol-version-aware `FTSEAL03` STARK prover (`G2.1`: `< 17` uses `q = 52`, `>= 17` uses `q = 54`).
+pub fn prove_koala_sdr_seal_for_protocol(
+    pub_in: &KoalaSdrPublicInputs,
     mut zk_seed: [u8; 32],
+    protocol_version: u32,
 ) -> Result<Vec<u8>, String> {
     if zk_seed == [0u8; 32] {
         return Err("zk_seed must be non-zero random entropy".into());
@@ -2072,9 +2136,9 @@ pub fn prove_koala_sdr_seal(
     let verified = verify_koala_sdr_seal_openings(pub_in)?;
     let trace = build_koala_sdr_seal_main_trace(pub_in, &verified)?;
     let pvs = pub_in.to_felts(&verified)?;
-    let (cfg, _, _, _) = make_standalone_stark_config(*seed);
+    let (cfg, _, _, _) = make_standalone_stark_config_for_protocol(*seed, protocol_version);
     drop(seed);
-    let prep = koala_sdr_preprocessed();
+    let prep = koala_sdr_preprocessed_for_protocol(protocol_version);
     let proof = prove_with_preprocessed(
         &cfg,
         &KoalaSdrSealAir,
@@ -2092,10 +2156,19 @@ pub fn verify_koala_sdr_seal(
     proof_bytes: &[u8],
     pub_in: &KoalaSdrPublicInputs,
 ) -> Result<(), String> {
+    verify_koala_sdr_seal_for_protocol(proof_bytes, pub_in, 17)
+}
+
+/// Protocol-version-aware `FTSEAL03` STARK chunk verifier (`G2.1`: `< 17` enforces `q = 52`, `>= 17` enforces `q = 54`).
+pub fn verify_koala_sdr_seal_for_protocol(
+    proof_bytes: &[u8],
+    pub_in: &KoalaSdrPublicInputs,
+    protocol_version: u32,
+) -> Result<(), String> {
     let verified = verify_koala_sdr_seal_openings(pub_in)?;
     let proof = decode_koala_sdr_seal_proof(proof_bytes)?;
     let pvs = pub_in.to_felts(&verified)?;
-    let prep = koala_sdr_preprocessed();
+    let prep = koala_sdr_preprocessed_for_protocol(protocol_version);
     verify_with_preprocessed(
         &prep.verify_cfg,
         &KoalaSdrSealAir,
@@ -2160,11 +2233,33 @@ pub fn verify_koala_sdr_seal_batch_with_min_depth(
     min_samples: usize,
     min_sector_depth: usize,
 ) -> Result<(), String> {
+    verify_koala_sdr_seal_batch_with_min_depth_for_protocol(
+        batch,
+        min_samples,
+        min_sector_depth,
+        17,
+    )
+}
+
+/// Protocol-version-aware `verify_koala_sdr_seal_batch_with_min_depth` (`G2.1`).
+pub fn verify_koala_sdr_seal_batch_with_min_depth_for_protocol(
+    batch: &KoalaSdrBatchProof,
+    min_samples: usize,
+    min_sector_depth: usize,
+    protocol_version: u32,
+) -> Result<(), String> {
     let required = min_samples.max(KOALA_SDR_MIN_ADMISSION_SAMPLES);
     let min_depth = min_sector_depth.max(MIN_KOALA_SDR_MERKLE_DEPTH);
     if min_depth > MAX_KOALA_STORAGE_MERKLE_DEPTH {
         return Err(format!(
             "STORAGE-001: min_sector_depth {min_depth} exceeds MAX_KOALA_STORAGE_MERKLE_DEPTH {MAX_KOALA_STORAGE_MERKLE_DEPTH}"
+        ));
+    }
+    let expected_chunks = required.div_ceil(KOALA_SDR_SAMPLES_PER_PROOF);
+    if batch.chunks.len() != expected_chunks {
+        return Err(format!(
+            "ZK-004: SDR batch chunk count {} != exact expected {expected_chunks} for {required} samples",
+            batch.chunks.len()
         ));
     }
     let total_samples = batch
@@ -2239,14 +2334,14 @@ pub fn verify_koala_sdr_seal_batch_with_min_depth(
             .par_iter()
             .enumerate()
             .try_for_each(|(ci, (pi, pf))| {
-                verify_koala_sdr_seal(pf, pi)
+                verify_koala_sdr_seal_for_protocol(pf, pi, protocol_version)
                     .map_err(|e| format!("SDR batch chunk {ci} failed verification: {e}"))
             })?;
     }
     #[cfg(target_arch = "wasm32")]
     {
         for (ci, (pi, pf)) in batch.chunks.iter().enumerate() {
-            verify_koala_sdr_seal(pf, pi)
+            verify_koala_sdr_seal_for_protocol(pf, pi, protocol_version)
                 .map_err(|e| format!("SDR batch chunk {ci} failed verification: {e}"))?;
         }
     }
@@ -2259,7 +2354,21 @@ pub fn verify_koala_sdr_seal_batch(
     batch: &KoalaSdrBatchProof,
     min_samples: usize,
 ) -> Result<(), String> {
-    verify_koala_sdr_seal_batch_with_min_depth(batch, min_samples, MIN_KOALA_SDR_MERKLE_DEPTH)
+    verify_koala_sdr_seal_batch_for_protocol(batch, min_samples, 17)
+}
+
+/// Protocol-version-aware `verify_koala_sdr_seal_batch` (`G2.1`).
+pub fn verify_koala_sdr_seal_batch_for_protocol(
+    batch: &KoalaSdrBatchProof,
+    min_samples: usize,
+    protocol_version: u32,
+) -> Result<(), String> {
+    verify_koala_sdr_seal_batch_with_min_depth_for_protocol(
+        batch,
+        min_samples,
+        MIN_KOALA_SDR_MERKLE_DEPTH,
+        protocol_version,
+    )
 }
 
 /// Complete sealed small/test SDR sector artifacts produced by [`seal_koala_sdr_sector`].
@@ -2560,7 +2669,7 @@ mod tests {
         };
         assert!(verify_koala_sdr_seal_batch(&too_small_batch, KOALA_SDR_MIN_ADMISSION_SAMPLES)
             .unwrap_err()
-            .contains("STORAGE-001"));
+            .contains("ZK-004"));
 
         // 7b. Deterministic challenge derivation for depth=8 (256 nodes) produces 176 distinct non-zero indices.
         let derived_176 =
@@ -2790,5 +2899,132 @@ mod tests {
         assert!(verify_koala_storage_seal(&proof, &bad_leaf).is_err());
 
         assert_ne!(koala_storage_seal_verifier_id(), [0u8; 32]);
+    }
+
+    #[test]
+    fn zk004_production_depth30_44_chunk_exact_count_and_size_bound() {
+        let depth = 6usize;
+        let replica_id = [0x42u8; 32];
+        let mut data_leaves = Vec::with_capacity(1usize << depth);
+        for i in 0..(1usize << depth) {
+            let mut raw = [0u8; 32];
+            raw[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+            data_leaves.push(koala_digest_to_bytes32(&bytes32_to_koala_hashed(&raw)));
+        }
+        let sector = seal_koala_sdr_sector(replica_id, data_leaves).unwrap();
+        let indices = [3u32, 17, 41, 62];
+        let openings: [KoalaSdrSampleOpening; KOALA_SDR_SAMPLES_PER_PROOF] =
+            std::array::from_fn(|s| sector.opening_for(indices[s]).unwrap());
+        let pub_in = KoalaSdrPublicInputs {
+            stage: 1,
+            profile: [0x01; 32],
+            pc_id: [0x02; 32],
+            ticket: [0x03; 32],
+            replica_id,
+            comm_d: sector.comm_d,
+            comm_c: sector.comm_c,
+            comm_r: sector.comm_r,
+            stage_seed: [0x04; 32],
+            beacon: [0x05; 32],
+            precommit_height: 100,
+            challenge_height: 110,
+            indices,
+            openings,
+        };
+        let single_proof = prove_koala_sdr_seal(&pub_in, [0x77; 32]).unwrap();
+        let derived_176 = derive_koala_sdr_challenge_indices(
+            &pub_in.stage_seed,
+            30,
+            KOALA_SDR_MIN_ADMISSION_SAMPLES,
+        )
+        .unwrap();
+        let make_depth30_chunk = |idxs: [u32; KOALA_SDR_SAMPLES_PER_PROOF]| {
+            let mut pi = pub_in.clone();
+            pi.indices = idxs;
+            for (s, op) in pi.openings.iter_mut().enumerate() {
+                op.index = idxs[s];
+                op.col_merkle_proof.siblings = vec![[0xAAu8; 32]; 30];
+                op.replica_merkle_proof.siblings = vec![[0xBBu8; 32]; 30];
+                op.data_merkle_proof.siblings = vec![[0xCCu8; 32]; 30];
+            }
+            (pi, single_proof.clone())
+        };
+        let chunks_44: Vec<_> = derived_176
+            .chunks_exact(KOALA_SDR_SAMPLES_PER_PROOF)
+            .map(|sl| make_depth30_chunk([sl[0], sl[1], sl[2], sl[3]]))
+            .collect();
+        assert_eq!(chunks_44.len(), 44);
+
+        // Enforce exact chunk count == 44 (45 chunks MUST fail).
+        let mut chunks_45 = chunks_44.clone();
+        chunks_45.push(make_depth30_chunk([1, 2, 3, 4]));
+        let err_45 = verify_koala_sdr_seal_batch(
+            &KoalaSdrBatchProof { chunks: chunks_45 },
+            KOALA_SDR_MIN_ADMISSION_SAMPLES,
+        )
+        .unwrap_err();
+        assert!(
+            err_45.contains("ZK-004") && err_45.contains("45 != exact expected 44"),
+            "expected exact 44-chunk enforcement, got: {err_45}"
+        );
+
+        let batch = KoalaSdrBatchProof { chunks: chunks_44 };
+        let encoded_len = postcard::to_allocvec(&batch).unwrap().len();
+        eprintln!(
+            "ZK-004 depth=30 measurement: single_proof={} B, 44-chunk postcard_bytes={} B ({:.2} MiB)",
+            single_proof.len(),
+            encoded_len,
+            encoded_len as f64 / (1024.0 * 1024.0)
+        );
+    }
+
+    #[test]
+    fn g2_1_sdr_seal_v16_vs_v17_protocol_isolation() {
+        let depth = 6usize;
+        let replica_id = [0x11; 32];
+        let mut data_leaves = Vec::with_capacity(1usize << depth);
+        for i in 0..(1usize << depth) {
+            let mut raw = [0u8; 32];
+            raw[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+            data_leaves.push(koala_digest_to_bytes32(&bytes32_to_koala_hashed(&raw)));
+        }
+        let sector = seal_koala_sdr_sector(replica_id, data_leaves).unwrap();
+        let indices = [3u32, 17, 41, 62];
+        let openings: [KoalaSdrSampleOpening; KOALA_SDR_SAMPLES_PER_PROOF] =
+            std::array::from_fn(|s| sector.opening_for(indices[s]).unwrap());
+        let pub_in = KoalaSdrPublicInputs {
+            stage: 1,
+            profile: [0x22; 32],
+            pc_id: [0x33; 32],
+            ticket: [0x44; 32],
+            replica_id,
+            comm_d: sector.comm_d,
+            comm_c: sector.comm_c,
+            comm_r: sector.comm_r,
+            stage_seed: [0x55; 32],
+            beacon: [0x66; 32],
+            precommit_height: 1,
+            challenge_height: 2,
+            indices,
+            openings,
+        };
+        assert_ne!(
+            koala_sdr_seal_verifier_id_for_protocol(16),
+            koala_sdr_seal_verifier_id_for_protocol(17)
+        );
+        let pf16 = prove_koala_sdr_seal_for_protocol(&pub_in, [0x81; 32], 16).unwrap();
+        verify_koala_sdr_seal_for_protocol(&pf16, &pub_in, 16)
+            .expect("V16 SDR seal proof must verify under protocol=16");
+        assert!(
+            verify_koala_sdr_seal_for_protocol(&pf16, &pub_in, 17).is_err(),
+            "V16 q=52 SDR proof MUST fail under protocol=17"
+        );
+        let pf17 = prove_koala_sdr_seal_for_protocol(&pub_in, [0x82; 32], 17).unwrap();
+        verify_koala_sdr_seal_for_protocol(&pf17, &pub_in, 17)
+            .expect("V17 SDR seal proof must verify under protocol=17");
+        assert!(
+            verify_koala_sdr_seal_for_protocol(&pf17, &pub_in, 16).is_err(),
+            "V17 q=54 SDR proof MUST fail under protocol=16"
+        );
     }
 }

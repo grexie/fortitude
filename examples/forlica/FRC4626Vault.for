@@ -44,14 +44,16 @@ interface IFRC4626 {
 }
 
 /// @title Protocol V13 Composable FRC-4626 Vault (`FIP-114` Level 3 Cross-Contract Calls)
-/// @notice Self-custodial tokenized vault over `IFRC20(asset)` with:
+/// @notice Self-custodial tokenized vault over standard non-fee-on-transfer `IFRC20(asset)` tokens with:
 ///         - Standardized `IFRC20Receiver.onFRC20Received` push deposits (called by `FRC20.transferAndCall`
 ///           or `IFRC2634ScopedPermit.consumeScopedPermitAndCall`) measuring true received balance delta
-///           against `trackedAssets` so fee-on-transfer tokens and unbacked callbacks cannot mint phantom shares,
-///           while preserving yield donations for existing shareholders.
+///           against `trackedAssets`. (Requires standard non-FoT `IFRC20` assets unless callers call
+///           `syncAssets()` before deposits; fee-on-transfer tokens are NOT supported with unsynced yield.)
 ///         - Full `previewDeposit`/`previewMint`/`previewWithdraw`/`previewRedeem` and `max*` views
-///           matching executed vault-favoring rounding (floor on deposit/redeem, ceil on mint/withdraw).
-///         - Asymmetric 1000:1 virtual share/asset offset, reentrancy lock, and zero-caller guards.
+///           matching executed vault-favoring rounding (floor on deposit/redeem, ceil on mint/withdraw)
+///           with overflow-safe `uint128` deposit/mint ceilings (`FRC-007`).
+///         - Asymmetric 1000:1 virtual share/asset offset (`decimals = asset.decimals() + 3`),
+///           reentrancy lock, and zero-caller guards.
 /// @dev IDENTITY SCOPING ON FORTITUDE:
 ///      Because EOA `msg.sender` is contract-scoped (`Poseidon2(spend_key, contract)`):
 ///      - EOA deposits MUST use `IFRC20Push(asset).transferAndCall(vault, assets, abi.encode(vaultReceiverTag))`
@@ -65,6 +67,7 @@ interface IFRC4626 {
 ///        `receiver` will strand underlying tokens on `IFRC20(asset)`!
 contract FRC4626Vault is IFRC4626, IFRC20, IFRC20Receiver, IFRC165 {
     bytes4 private constant FRC20_RECEIVER_OK = bytes4(0x150b7a02);
+    uint256 private constant MAX_SAFE_U128 = 340282366920938463463374607431768211455; // type(uint128).max
 
     string public name;
     string public symbol;
@@ -93,9 +96,13 @@ contract FRC4626Vault is IFRC4626, IFRC20, IFRC20Receiver, IFRC165 {
         tag32 _asset
     ) {
         require(_asset != tag32(0), "FRC4626: zero asset");
+        uint8 assetDec = IFRC20(_asset).decimals();
+        require(assetDec <= 33, "FRC4626: asset decimals overflow");
+        uint8 enforcedDec = assetDec + 3;
+        require(_decimals == 0 || _decimals == assetDec || _decimals == enforcedDec, "FRC4626: bad decimals");
         name = _name;
         symbol = _symbol;
-        decimals = _decimals;
+        decimals = enforcedDec;
         iconUrl = _iconUrl;
         asset = _asset;
         totalSupply = 0;
@@ -160,14 +167,18 @@ contract FRC4626Vault is IFRC4626, IFRC20, IFRC20Receiver, IFRC165 {
         if (_receiver == tag32(0) || _receiver == this.address) {
             return 0;
         }
-        return type(uint256).max;
+        uint256 denom = totalSupply + 1000;
+        uint256 head = type(uint256).max / denom;
+        return head < MAX_SAFE_U128 ? head : MAX_SAFE_U128;
     }
 
     function maxMint(tag32 _receiver) external view returns (uint256) {
         if (_receiver == tag32(0) || _receiver == this.address) {
             return 0;
         }
-        return type(uint256).max;
+        uint256 denom = totalAssets() + 1;
+        uint256 head = type(uint256).max / denom;
+        return head < MAX_SAFE_U128 ? head : MAX_SAFE_U128;
     }
 
     function maxWithdraw(tag32 owner) external view returns (uint256) {

@@ -1,4 +1,4 @@
-"""Security & release-hygiene regression linter for Fortitude v0.8.9 deployment configs.
+"""Security & release-hygiene regression linter for Fortitude v0.9.0 deployment configs.
 
 Enforces:
 - NETWORK-008: Public RPC services never mount or load validator.env / validator seeds.
@@ -6,10 +6,14 @@ Enforces:
   strict quorum >= 3 (never --min-quorum 1 or 2) and non-root execution.
 - NETWORK-014 / BUILD-001 / RELEASE-001 / NETWORK-003: Dockerfiles pin base images by
   @sha256 digest, pass --locked to cargo build, build standalone from public grexie/solid
-  pinned in Cargo.toml & release.json, and Compose/ECS manifests ship v0.8.9.
+  pinned in Cargo.toml & release.json, and Compose/ECS manifests ship v0.9.0.
+- NETWORK-002 / NETWORK-005 / AWS-010: Baked maranaia-v0.8.10.json genesis checksum check,
+  --genesis-file / FORT_GENESIS_FILE, forts3: payment scheme, localhost-bound :9090 sync,
+  FORT_SYNC_AUTH_TOKEN, readonlyRootFilesystem: true + isolated faucet + >=2048/4096 replica.
 - BENCH-007: Root solid.toml targets Chain 4314 (never deprecated 4077).
 """
 
+import hashlib
 import json
 import re
 import unittest
@@ -17,24 +21,47 @@ from pathlib import Path
 
 DEPLOY_DIR = Path(__file__).resolve().parent
 REPO_ROOT = DEPLOY_DIR.parent
+EXPECTED_GENESIS_FILE = "/etc/fortitude/genesis/maranaia-v0.8.10.json"
 
 
 class DeploySecurityLinterTests(unittest.TestCase):
     def test_network008_compose_rpc_never_loads_validator_env(self):
         compose = (DEPLOY_DIR / "docker" / "docker-compose.yml").read_text()
         self.assertIn("\n  fort-rpc:\n", compose)
+        self.assertIn(":v0.9.0", compose)
         validator_section, rpc_section = compose.split("\n  fort-rpc:\n", 1)
         self.assertNotIn("validator.env", rpc_section)
         self.assertIn("./rpc.env", rpc_section)
         self.assertIn('user: "65532:65532"', rpc_section)
         self.assertIn("read_only: true", rpc_section)
         self.assertIn("no-new-privileges:true", rpc_section)
+        self.assertIn("--genesis-file", rpc_section)
+        self.assertIn(EXPECTED_GENESIS_FILE, rpc_section)
 
         self.assertIn("--p2p-allow-public-followers", validator_section)
         self.assertIn("false", validator_section)
         self.assertIn("--p2p-extra-peers", validator_section)
         self.assertIn("fort-rpc:9666", validator_section)
         self.assertIn('user: "65532:65532"', validator_section)
+        self.assertIn("--genesis-file", validator_section)
+        self.assertIn(EXPECTED_GENESIS_FILE, validator_section)
+
+        # NETWORK-005: docker-compose.rpc.yml must bind :9090 to 127.0.0.1 only (never 0.0.0.0 / "9090:9090/tcp")
+        rpc_compose = (DEPLOY_DIR / "docker" / "docker-compose.rpc.yml").read_text()
+        self.assertIn(":v0.9.0", rpc_compose)
+        self.assertNotIn('"9090:9090/tcp"', rpc_compose)
+        self.assertIn('"127.0.0.1:9090:9090/tcp"', rpc_compose)
+        self.assertIn("127.0.0.1:9090", rpc_compose)
+        self.assertIn(EXPECTED_GENESIS_FILE, rpc_compose)
+
+        # NETWORK-002 + NETWORK-005: Env examples must use forts3:, FORT_GENESIS_FILE, and FORT_SYNC_AUTH_TOKEN
+        val_env = (DEPLOY_DIR / "docker" / "validator.env.example").read_text()
+        rpc_env = (DEPLOY_DIR / "docker" / "rpc.env.example").read_text()
+        self.assertNotIn("forts2:", val_env)
+        self.assertIn("forts3:", val_env)
+        for env_txt in (val_env, rpc_env):
+            self.assertIn(f"FORT_GENESIS_FILE={EXPECTED_GENESIS_FILE}", env_txt)
+            self.assertIn("FORT_SYNC_AUTH_TOKEN=", env_txt)
 
     def test_network012_ecs_task_definitions_enforce_strict_bft_quorum_and_non_root(self):
         for name in (
@@ -48,9 +75,11 @@ class DeploySecurityLinterTests(unittest.TestCase):
             container = data["containerDefinitions"][0]
             cmd = container["command"]
             env = {item["name"]: item["value"] for item in container["environment"]}
+            secret_names = {s["name"] for s in container.get("secrets", [])}
 
-            # Non-root hardened container execution (no root-owned empty Fargate bind volume shadowing /tmp!)
+            # Non-root hardened container execution + AWS-010 readonlyRootFilesystem: true
             self.assertEqual(container.get("user"), "65532:65532", name)
+            self.assertTrue(container.get("readonlyRootFilesystem"), f"{name}: AWS-010 requires readonlyRootFilesystem: true")
             self.assertEqual(
                 container.get("linuxParameters", {}).get("capabilities", {}).get("drop"),
                 ["ALL"],
@@ -63,6 +92,13 @@ class DeploySecurityLinterTests(unittest.TestCase):
                     f"{name}: empty Fargate bind volume {vol.get('name')} mounts root:root 0755 (unwritable by uid 65532)",
                 )
             self.assertEqual(env.get("SQLITE_TMPDIR"), "/data", name)
+            self.assertEqual(env.get("TMPDIR"), "/data", name)
+
+            # NETWORK-002 + NETWORK-005: --genesis-file, FORT_GENESIS_FILE, FORT_SYNC_AUTH_TOKEN
+            self.assertIn("--genesis-file", cmd, name)
+            self.assertEqual(cmd[cmd.index("--genesis-file") + 1], EXPECTED_GENESIS_FILE, name)
+            self.assertEqual(env.get("FORT_GENESIS_FILE"), EXPECTED_GENESIS_FILE, name)
+            self.assertIn("FORT_SYNC_AUTH_TOKEN", secret_names | set(env), name)
 
             # BFT consensus + strict quorum >= 3
             self.assertIn("--consensus", cmd, name)
@@ -76,11 +112,18 @@ class DeploySecurityLinterTests(unittest.TestCase):
                 f"{name}: weak FORT_MIN_QUORUM={env.get('FORT_MIN_QUORUM')}",
             )
 
-            # No validator seed on RPC task definition
+            # AWS-010: root-replica sizing >= 2048 CPU / 4096 MiB
+            if name == "root-replica-task-def.json":
+                self.assertGreaterEqual(int(data["cpu"]), 2048, name)
+                self.assertGreaterEqual(int(data["memory"]), 4096, name)
+
+            # No validator seed OR faucet seed/flag on public RPC task definition (AWS-010)
             if "rpc" in name:
-                secret_names = {s["name"] for s in container.get("secrets", [])}
                 self.assertNotIn("FORT_VALIDATOR_SEED_HEX", secret_names)
                 self.assertNotIn("FORT_VALIDATOR_SEED_HEX", env)
+                self.assertNotIn("FORT_FAUCET_SEED_HEX", secret_names)
+                self.assertNotIn("FORT_FAUCET_SEED_HEX", env)
+                self.assertNotIn("--enable-faucet", cmd)
                 self.assertIn("--require-quorum-readiness", cmd)
             else:
                 self.assertIn("--p2p-allow-public-followers", cmd, name)
@@ -91,16 +134,25 @@ class DeploySecurityLinterTests(unittest.TestCase):
                 # FORT_TRUSTED_RPC_PEERS so managed Maranaia RPC followers can peer cleanly.
                 self.assertIn("FORT_TRUSTED_RPC_PEERS", env, name)
 
-            # Updated log prefix (no stale v051)
+            # Updated log prefix (no stale v051 / v089)
             prefix = container["logConfiguration"]["options"]["awslogs-stream-prefix"]
             self.assertNotIn("v051", prefix, name)
-            self.assertIn("v089", prefix, name)
+            self.assertIn("v090", prefix, name)
+
+        # AWS-010: Verify edge/render.py documents sha3_256 vs sha2(256) hashing parity
+        render_py = (DEPLOY_DIR / "ecs-fargate" / "edge" / "render.py").read_text()
+        self.assertIn("sha2(256)", render_py)
+        self.assertIn("sha3_256", render_py)
 
     def test_network014_dockerfiles_pin_digests_and_enforce_cargo_locked(self):
+        genesis_path = DEPLOY_DIR / "genesis" / "maranaia-v0.8.10.json"
+        genesis_sha256 = hashlib.sha256(genesis_path.read_bytes()).hexdigest()
         digest_re = re.compile(r"^FROM\s+\S+@sha256:[0-9a-f]{64}\b")
         arg_re = re.compile(r"^ARG\s+([A-Z0-9_]+)=(.+)$")
         for rel in ("docker/Dockerfile", "ecs-fargate/Dockerfile"):
             text = (DEPLOY_DIR / rel).read_text()
+            self.assertIn(genesis_sha256, text, f"{rel}: missing SHA-256 verification for maranaia-v0.8.10.json")
+            self.assertIn('version="0.9.0"', text, rel)
             args = {}
             from_lines = []
             for raw in text.splitlines():
@@ -161,7 +213,7 @@ class DeploySecurityLinterTests(unittest.TestCase):
         workflow_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
         self.assertTrue(workflow_path.is_file(), ".github/workflows/release.yml must exist")
         wf = workflow_path.read_text()
-        self.assertIn("actions/attest-build-provenance@v2", wf)
+        self.assertRegex(wf, r"actions/attest-build-provenance@[0-9a-f]{40}\b")
         self.assertIn("cosign sign-blob", wf)
         self.assertIn("RELEASE_SIGNING_KEY.pub", wf)
         self.assertNotIn("solid_wasm", wf)
@@ -170,16 +222,26 @@ class DeploySecurityLinterTests(unittest.TestCase):
         rpc_unit = (DEPLOY_DIR / "systemd" / "fort-rpc.service").read_text()
         self.assertIn("--min-quorum 3", rpc_unit)
         self.assertIn("--require-quorum-readiness", rpc_unit)
+        self.assertIn(f"--genesis-file {EXPECTED_GENESIS_FILE}", rpc_unit)
         self.assertIn("NoNewPrivileges=true", rpc_unit)
         self.assertIn("ProtectSystem=strict", rpc_unit)
-        self.assertIn("v0.8.9", rpc_unit)
+        self.assertIn("v0.9.0", rpc_unit)
 
         val_unit = (DEPLOY_DIR / "systemd" / "fort-validator.service").read_text()
         self.assertIn("--min-quorum 3", val_unit)
         self.assertIn("--p2p-allow-public-followers false", val_unit)
         self.assertIn("--require-durable-signer", val_unit)
+        self.assertIn(f"--genesis-file {EXPECTED_GENESIS_FILE}", val_unit)
         self.assertIn("NoNewPrivileges=true", val_unit)
-        self.assertIn("v0.8.9", val_unit)
+        self.assertIn("v0.9.0", val_unit)
+
+        rpc_env = (DEPLOY_DIR / "systemd" / "fort-rpc.env.example").read_text()
+        val_env = (DEPLOY_DIR / "systemd" / "fort-validator.env.example").read_text()
+        self.assertNotIn("forts2:", val_env)
+        self.assertIn("forts3:", val_env)
+        for env_txt in (rpc_env, val_env):
+            self.assertIn(f"FORT_GENESIS_FILE={EXPECTED_GENESIS_FILE}", env_txt)
+            self.assertIn("FORT_SYNC_AUTH_TOKEN=", env_txt)
 
     def test_bench007_solid_toml_uses_chain_4314(self):
         solid_toml = (REPO_ROOT / "solid.toml").read_text()

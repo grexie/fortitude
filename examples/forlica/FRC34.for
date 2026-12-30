@@ -102,6 +102,7 @@ contract FRC34 is IFRC34, IFRC165 {
     uint8 public decimals;
     string public iconUrl;
     bytes32 public domainSeparator;
+    bytes32 public genesisHash;
     uint128 public totalSupply;
     uint128 public maxSupply;
     bytes32 public minterCommitment;
@@ -122,19 +123,23 @@ contract FRC34 is IFRC34, IFRC165 {
         string memory _iconUrl,
         bytes32 _minterCommitment,
         uint128 _maxSupply,
-        uint64 _chainId
+        uint64 _chainId,
+        bytes32 _genesisHash
     ) {
         require(_minterCommitment != bytes32(0), "FRC34: zero minter commitment");
         require(_maxSupply > 0, "FRC34: zero maxSupply");
         require(_chainId > 0, "FRC34: zero chainId");
+        require(_genesisHash != bytes32(0), "FRC34: zero genesisHash");
         name = _name;
         symbol = _symbol;
         decimals = _decimals;
         iconUrl = _iconUrl;
-        domainSeparator = crypto.poseidon2Compress(
+        genesisHash = _genesisHash;
+        bytes32 baseDom = crypto.poseidon2Compress(
             crypto.poseidon2(this.address),
             crypto.poseidon2(_chainId)
         );
+        domainSeparator = crypto.poseidon2Compress(baseDom, crypto.poseidon2(_genesisHash));
         minterCommitment = _minterCommitment;
         maxSupply = _maxSupply;
         totalSupply = 0;

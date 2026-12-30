@@ -39,8 +39,9 @@ pub struct LibraryDecl {
 #[derive(Debug, Clone)]
 pub struct UsingDecl {
     pub library: String,
-    /// Specific functions when written `using {f, g} for T;`, or empty for whole library.
-    pub functions: Vec<String>,
+    /// Specific functions when written `using {LibA.f, LibB.g} for T;` as `(lib_name_opt, fn_name)`,
+    /// or empty for whole library `using Lib for T;`.
+    pub functions: Vec<(Option<String>, String)>,
     /// `None` means `using Lib for *;`
     pub target_type: Option<Type>,
 }
@@ -220,6 +221,10 @@ impl Type {
 
     pub fn is_signed(&self) -> bool {
         matches!(self, Type::Int(_))
+    }
+
+    pub fn is_numeric_int(&self) -> bool {
+        matches!(self, Type::Uint(_) | Type::Int(_))
     }
 
     pub fn is_bytes32_like(&self) -> bool {

@@ -43,6 +43,27 @@ pub const MAX_SNAPSHOT_V2_COMPRESSED_BYTES: usize = 512 * 1024 * 1024;
 const PER_CHUNK_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Signed manifest committing to an immutable, pinned `FORTSS01` chunked snapshot stream.
+/// Certified epoch-handover link proving weighted supermajority > 2/3 continuity from
+/// `prev_committee` to `next_committee` at `settlement_height` (`STORAGE-004`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EpochHandoverLink {
+    pub epoch: u64,
+    pub settlement_height: u64,
+    pub prev_committee: Vec<crate::committee::WeightedSeat>,
+    pub next_committee: Vec<crate::committee::WeightedSeat>,
+    pub finality_cert: FinalityCertificate,
+    /// Pre-`ChainMeta` folded state root (`fold_chain_meta_into_state_root(r, None)`) at `settlement_height` (`STORAGE-004`).
+    pub pre_chain_meta_state_root: [u8; 32],
+    /// Exact committed `ChainMeta` at `settlement_height` binding `chain_meta_ext` into `finality_cert.roots.state_root` (`STORAGE-004`).
+    pub chain_meta: fort_state::ChainMeta,
+    /// Active FIFO note root window at `settlement_height` (`STORAGE-004`).
+    pub known_note_roots: Vec<[u8; 32]>,
+    /// Historical epoch `(epoch, note_root, epoch_digest)` summaries at `settlement_height` (`STORAGE-004`).
+    pub historical_epoch_digests: Vec<(u64, [u8; 32], [u8; 32])>,
+    /// Exact committed `ChainMetaExt` at `settlement_height` carrying `active_committee` (`next_committee`) (`STORAGE-004`).
+    pub chain_meta_ext: fort_state::ChainMetaExt,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChunkedSnapshotManifest {
     pub magic: String,
@@ -63,6 +84,9 @@ pub struct ChunkedSnapshotManifest {
     /// Optional multi-validator `FinalityCertificate` proving strict `> 2N/3` quorum on this snapshot height.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finality_cert: Option<FinalityCertificate>,
+    /// Certified epoch-handover chain anchoring post-rotation committees back to genesis (`STORAGE-004`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub epoch_handover_chain: Vec<EpochHandoverLink>,
     /// Validator PQ signature authenticating the chunk metadata (`chunks_merkle_root`, sizes,
     /// `chunk_size`, `chunk_count`, `merkle_depth`) so an adversary cannot splice a valid checkpoint
     /// onto forged chunk parameters (`[C-C1]`).
@@ -245,9 +269,12 @@ impl ChunkedSnapshotManifest {
             !excluded_set.contains(&self.checkpoint.validator),
             "snapshot checkpoint signer is an excluded equivocator"
         );
-        let total_weight: u128 = active_seats.iter().map(|s| u128::from(s.weight)).sum();
-        let weight_by_val: std::collections::HashMap<Address, u128> = active_seats
+        // STORAGE-002: Epoch denominator D(e) MUST remain immutable across ALL committee seats
+        // (including `excluded_validators`), never shrinking D(e) by excluding equivocators!
+        let total_weight: u128 = seats.iter().map(|s| u128::from(s.weight)).sum();
+        let weight_by_val: std::collections::HashMap<Address, u128> = seats
             .iter()
+            .filter(|s| !excluded_set.contains(&s.validator) && s.weight > 0)
             .map(|s| (s.validator, u128::from(s.weight)))
             .collect();
         if let Some(ref cert) = self.finality_cert {
@@ -271,7 +298,7 @@ impl ChunkedSnapshotManifest {
                     }
                 }
             }
-            if !active_seats.is_empty() {
+            if !seats.is_empty() {
                 ensure!(
                     crate::committee::has_weighted_supermajority(signed_weight, total_weight),
                     "weighted snapshot FinalityCertificate insufficient quorum ({signed_weight}/{total_weight})"
@@ -283,9 +310,10 @@ impl ChunkedSnapshotManifest {
                     seen.len()
                 );
             }
-        } else if min_quorum >= 2 || active_seats.len() > 1 {
+        } else if min_quorum >= 2 || seats.len() > 1 {
             bail!(
-                "weighted snapshot manifest missing required multi-validator FinalityCertificate (active_seats={})",
+                "weighted snapshot manifest missing required multi-validator FinalityCertificate (seats={}, active_seats={})",
+                seats.len(),
                 active_seats.len()
             );
         }
@@ -562,6 +590,30 @@ pub fn encode_fortss02_snapshot(mut snapshot: FullStateSnapshot) -> Result<Vec<u
     Ok(out)
 }
 
+fn validate_encrypted_note_kem_invariants(enc: &fort_crypto::EncryptedNote) -> Result<()> {
+    let expected_kem_len = match enc.kem_alg {
+        fort_crypto::KEM_ALG_ML_KEM_768 => fort_crypto::KemAlg::MlKem768.ct_len(),
+        fort_crypto::KEM_ALG_ML_KEM_1024 => fort_crypto::KemAlg::MlKem1024.ct_len(),
+        other => bail!(
+            "STORAGE-006: invalid EncryptedNote kem_alg {other:#04x}"
+        ),
+    };
+    ensure!(
+        enc.kem_ciphertext.len() == expected_kem_len,
+        "STORAGE-006: EncryptedNote kem_alg {:#04x} kem_ciphertext length {} != expected {}",
+        enc.kem_alg,
+        enc.kem_ciphertext.len(),
+        expected_kem_len
+    );
+    ensure!(
+        enc.ciphertext.len() == fort_crypto::FIXED_NOTE_PLAINTEXT_LEN,
+        "STORAGE-006: EncryptedNote ciphertext length {} != expected {}",
+        enc.ciphertext.len(),
+        fort_crypto::FIXED_NOTE_PLAINTEXT_LEN
+    );
+    Ok(())
+}
+
 /// Decodes a compact binary `FORTSS02` payload back into a lossless `FullStateSnapshot`.
 pub fn decode_fortss02_snapshot(raw: &[u8]) -> Result<FullStateSnapshot> {
     ensure!(
@@ -590,16 +642,18 @@ pub fn decode_fortss02_snapshot(raw: &[u8]) -> Result<FullStateSnapshot> {
         let mac = read_fixed::<32>(raw, &mut off)?;
         let kem_ciphertext = read_u32_bytes(raw, &mut off)?;
         let ciphertext = read_u32_bytes(raw, &mut off)?;
+        let encrypted_note = fort_crypto::EncryptedNote {
+            kem_alg,
+            kem_ciphertext,
+            ephemeral_tag,
+            ciphertext,
+            mac,
+        };
+        validate_encrypted_note_kem_invariants(&encrypted_note)?;
         notes.push(fort_state::ShieldedNoteRecord {
             leaf_index,
             commitment,
-            encrypted_note: fort_crypto::EncryptedNote {
-                kem_alg,
-                kem_ciphertext,
-                ephemeral_tag,
-                ciphertext,
-                mac,
-            },
+            encrypted_note,
         });
     }
     snapshot.notes = notes;
@@ -659,16 +713,18 @@ pub fn decode_fortss02_snapshot(raw: &[u8]) -> Result<FullStateSnapshot> {
                 let mac = read_fixed::<32>(raw, &mut off)?;
                 let kem_ciphertext = read_u32_bytes(raw, &mut off)?;
                 let ciphertext = read_u32_bytes(raw, &mut off)?;
+                let encrypted_note = fort_crypto::EncryptedNote {
+                    kem_alg,
+                    kem_ciphertext,
+                    ephemeral_tag,
+                    ciphertext,
+                    mac,
+                };
+                validate_encrypted_note_kem_invariants(&encrypted_note)?;
                 ep_notes.push(fort_state::ShieldedNoteRecord {
                     leaf_index,
                     commitment,
-                    encrypted_note: fort_crypto::EncryptedNote {
-                        kem_alg,
-                        kem_ciphertext,
-                        ephemeral_tag,
-                        ciphertext,
-                        mac,
-                    },
+                    encrypted_note,
                 });
             }
             epochs.push(fort_state::ArchivedEpochSnapshot {
@@ -704,7 +760,16 @@ fn decode_snapshot_payload(
     if magic == SNAPSHOT_MAGIC_V2 {
         decode_fortss02_snapshot(&raw)
     } else {
-        Ok(serde_json::from_slice(&raw)?)
+        let snap: FullStateSnapshot = serde_json::from_slice(&raw)?;
+        for n in &snap.notes {
+            validate_encrypted_note_kem_invariants(&n.encrypted_note)?;
+        }
+        for ep in &snap.historical_epochs {
+            for n in &ep.notes {
+                validate_encrypted_note_kem_invariants(&n.encrypted_note)?;
+            }
+        }
+        Ok(snap)
     }
 }
 
@@ -839,6 +904,7 @@ impl PinnedSnapshotStore {
         let merkle_depth = merkle_depth_for_leaves(leaves.len());
         let levels = build_merkle_levels(leaves);
         let finality_cert = self.node.get_finality_certificate(ckpt.height);
+        let epoch_handover_chain = self.node.collect_epoch_handover_chain();
 
         let mut manifest = ChunkedSnapshotManifest {
             magic: magic_str.to_string(),
@@ -856,6 +922,7 @@ impl PinnedSnapshotStore {
             chunks_merkle_root,
             checkpoint: ckpt,
             finality_cert,
+            epoch_handover_chain,
             manifest_sig: Vec::new(),
         };
         let pre = manifest.manifest_sig_preimage();
@@ -1339,10 +1406,14 @@ pub async fn sync_chunked_snapshot_from_p2p(
     let expected_uncomp = manifest.uncompressed_bytes;
     let magic_clone = manifest.magic.clone();
     let cert_opt = manifest.finality_cert.clone();
+    let handover_chain = manifest.epoch_handover_chain.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
         let snapshot = decode_snapshot_payload(&magic_clone, &compressed, expected_uncomp)?;
         drop(compressed);
         node_clone.hydrate_from_verified_snapshot(snapshot, ckpt_clone)?;
+        if !handover_chain.is_empty() {
+            node_clone.hydrate_epoch_handover_chain(handover_chain);
+        }
         if let Some(cert) = cert_opt {
             // `STORAGE-005`: Never silently discard certificate recording failures!
             record_sync_certificate(&node_clone, cert)?;
@@ -1494,10 +1565,14 @@ pub async fn sync_chunked_snapshot_from_http(
     let expected_uncomp = manifest.uncompressed_bytes;
     let magic_clone = manifest.magic.clone();
     let cert_opt = manifest.finality_cert.clone();
+    let handover_chain = manifest.epoch_handover_chain.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
         let snapshot = decode_snapshot_payload(&magic_clone, &compressed, expected_uncomp)?;
         drop(compressed);
         node_clone.hydrate_from_verified_snapshot(snapshot, ckpt_clone)?;
+        if !handover_chain.is_empty() {
+            node_clone.hydrate_epoch_handover_chain(handover_chain);
+        }
         if let Some(cert) = cert_opt {
             // `STORAGE-005`: Propagate certificate persistence errors instead of swallowing them!
             record_sync_certificate(&node_clone, cert)?;
@@ -1507,6 +1582,220 @@ pub async fn sync_chunked_snapshot_from_http(
     .await
     .map_err(|e| anyhow!("HTTP snapshot hydrate task panicked: {e}"))??;
     Ok(manifest)
+}
+
+pub(crate) fn verify_epoch_handover_chain_weighted(
+    expected_chain_id: u64,
+    expected_genesis: [u8; 32],
+    manifest_height: u64,
+    chain: &[EpochHandoverLink],
+    anchor_validators: Option<&[Address]>,
+    anchor_seats: Option<&[crate::committee::WeightedSeat]>,
+) -> Result<Vec<crate::committee::WeightedSeat>> {
+    ensure!(
+        !chain.is_empty() && chain.len() <= 4096,
+        "STORAGE-004: invalid epoch handover chain length {}",
+        chain.len()
+    );
+    let mut prev_epoch: Option<u64> = None;
+    let mut prev_height: u64 = 0;
+    let mut current_seats: Vec<crate::committee::WeightedSeat> = Vec::new();
+    let local_anchor_seats = anchor_seats.filter(|s| !s.is_empty());
+    let mut saw_local_anchor_seats = local_anchor_seats.is_none();
+    for (idx, link) in chain.iter().enumerate() {
+        ensure!(
+            !link.prev_committee.is_empty() && !link.next_committee.is_empty(),
+            "STORAGE-004: epoch handover link {} has empty committee",
+            idx
+        );
+        ensure!(
+            link.known_note_roots.len() <= 4096 && link.historical_epoch_digests.len() <= 65_536,
+            "STORAGE-004: epoch handover link {} state commitment witness exceeds bounds",
+            idx
+        );
+        ensure!(
+            link.settlement_height > prev_height && link.settlement_height <= manifest_height,
+            "STORAGE-004: epoch handover link {} invalid settlement_height {} (prev {}, manifest {})",
+            idx,
+            link.settlement_height,
+            prev_height,
+            manifest_height
+        );
+        if let Some(pe) = prev_epoch {
+            ensure!(
+                link.epoch > pe,
+                "STORAGE-004: epoch handover link {} epoch {} did not advance past {}",
+                idx,
+                link.epoch,
+                pe
+            );
+            ensure!(
+                link.prev_committee == current_seats,
+                "STORAGE-004: epoch handover link {} prev_committee diverged from prior next_committee",
+                idx
+            );
+        } else if let Some(seats) = local_anchor_seats {
+            if link.prev_committee == seats {
+                saw_local_anchor_seats = true;
+            } else {
+                // Allow a full genesis-anchored chain when catching up from an earlier epoch,
+                // provided it starts from equal bootstrap weight=1 genesis seats and passes
+                // through `seats` along the verified progression (`STORAGE-004`).
+                let tv = anchor_validators.filter(|v| !v.is_empty()).ok_or_else(|| {
+                    anyhow!(
+                        "STORAGE-004: epoch handover link 0 prev_committee diverged from local anchor seats without genesis roster"
+                    )
+                })?;
+                let tv_set: std::collections::HashSet<Address> = tv.iter().copied().collect();
+                let prev_set: std::collections::HashSet<Address> =
+                    link.prev_committee.iter().map(|s| s.validator).collect();
+                ensure!(
+                    link.prev_committee.iter().all(|s| s.weight == 1)
+                        && prev_set.len() == link.prev_committee.len()
+                        && prev_set == tv_set,
+                    "STORAGE-004: epoch handover link 0 prev_committee diverged from local anchor seats and equal-weight genesis roster"
+                );
+            }
+        } else if let Some(tv) = anchor_validators.filter(|v| !v.is_empty()) {
+            let tv_set: std::collections::HashSet<Address> = tv.iter().copied().collect();
+            let prev_set: std::collections::HashSet<Address> =
+                link.prev_committee.iter().map(|s| s.validator).collect();
+            ensure!(
+                link.prev_committee.iter().all(|s| s.weight == 1)
+                    && prev_set.len() == link.prev_committee.len()
+                    && prev_set == tv_set,
+                "STORAGE-004: epoch handover link 0 prev_committee must match full equal-weight (weight == 1) genesis roster"
+            );
+        } else {
+            bail!(
+                "STORAGE-004: cannot verify epoch handover chain without non-empty anchor committee or trusted_validators"
+            );
+        }
+        if let Some(seats) = local_anchor_seats {
+            if link.prev_committee == seats || link.next_committee == seats {
+                saw_local_anchor_seats = true;
+            }
+        }
+        ensure!(
+            link.finality_cert.height == link.settlement_height,
+            "STORAGE-004: epoch handover link {} cert height {} != settlement_height {}",
+            idx,
+            link.finality_cert.height,
+            link.settlement_height
+        );
+        // Cryptographically bind `link.next_committee` (and `prev_committee` if populated) to
+        // `link.finality_cert.roots.state_root` via `ChainMeta::execution_params_commitment` (`STORAGE-004`).
+        let active_snap = link
+            .chain_meta_ext
+            .active_committee
+            .as_ref()
+            .ok_or_else(|| {
+                anyhow!(
+                    "STORAGE-004: epoch handover link {} missing committed ChainMetaExt.active_committee",
+                    idx
+                )
+            })?;
+        ensure!(
+            active_snap.epoch == link.epoch,
+            "STORAGE-004: epoch handover link {} epoch {} != ChainMetaExt.active_committee.epoch {}",
+            idx,
+            link.epoch,
+            active_snap.epoch
+        );
+        let committed_next = crate::committee::SelectedCommittee::seats_from_persisted(active_snap);
+        ensure!(
+            committed_next == link.next_committee,
+            "STORAGE-004: epoch handover link {} next_committee does not match committed ChainMetaExt.active_committee",
+            idx
+        );
+        if let Some(ref prev_snap) = link.chain_meta_ext.prev_committee {
+            let committed_prev = crate::committee::SelectedCommittee::seats_from_persisted(prev_snap);
+            ensure!(
+                committed_prev == link.prev_committee,
+                "STORAGE-004: epoch handover link {} prev_committee does not match committed ChainMetaExt.prev_committee",
+                idx
+            );
+        }
+        let known_deque: std::collections::VecDeque<[u8; 32]> =
+            link.known_note_roots.iter().copied().collect();
+        let mut hist_map: std::collections::BTreeMap<u64, ([u8; 32], [u8; 32])> =
+            std::collections::BTreeMap::new();
+        for &(ep, root, digest) in &link.historical_epoch_digests {
+            ensure!(
+                hist_map.insert(ep, (root, digest)).is_none(),
+                "STORAGE-004: epoch handover link {} duplicate historical epoch {}",
+                idx,
+                ep
+            );
+        }
+        ensure!(
+            link.chain_meta.active_protocol_version >= fort_state::STATE_ROOT_V2_PROTOCOL_VERSION
+                || !link.chain_meta_ext.is_empty(),
+            "STORAGE-004: epoch handover link {} lacks V2/ChainMetaExt commitment",
+            idx
+        );
+        let chain_meta_root = link.chain_meta.execution_params_commitment(
+            &known_deque,
+            &hist_map,
+            &link.chain_meta_ext,
+        );
+        let expected_state_root = fort_state::fold_chain_meta_into_state_root(
+            link.pre_chain_meta_state_root,
+            Some(chain_meta_root),
+        );
+        ensure!(
+            expected_state_root == link.finality_cert.roots.state_root,
+            "STORAGE-004: epoch handover link {} next_committee is not cryptographically bound to finality_cert.roots.state_root",
+            idx
+        );
+        let roster_addrs: Vec<Address> = link.prev_committee.iter().map(|s| s.validator).collect();
+        let min_distinct_signers = if link.prev_committee.iter().all(|s| s.weight == 1) {
+            crate::upgrade::strict_bft_quorum(roster_addrs.len())
+        } else {
+            1
+        };
+        link.finality_cert
+            .check_quorum(
+                expected_chain_id,
+                expected_genesis,
+                Some(&roster_addrs),
+                min_distinct_signers,
+            )
+            .map_err(|r| anyhow!("STORAGE-004: epoch handover link {} invalid finality_cert: {r}", idx))?;
+        let total_weight: u128 = link
+            .prev_committee
+            .iter()
+            .map(|s| u128::from(s.weight))
+            .sum();
+        let weight_by_val: std::collections::HashMap<Address, u128> = link
+            .prev_committee
+            .iter()
+            .filter(|s| s.weight > 0)
+            .map(|s| (s.validator, u128::from(s.weight)))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut signed_weight: u128 = 0;
+        for att in &link.finality_cert.attestations {
+            if seen.insert(att.validator) {
+                if let Some(&w) = weight_by_val.get(&att.validator) {
+                    signed_weight = signed_weight.saturating_add(w);
+                }
+            }
+        }
+        ensure!(
+            crate::committee::has_weighted_supermajority(signed_weight, total_weight),
+            "STORAGE-004: epoch handover link {} insufficient weighted quorum ({signed_weight}/{total_weight})",
+            idx
+        );
+        prev_epoch = Some(link.epoch);
+        prev_height = link.settlement_height;
+        current_seats = link.next_committee.clone();
+    }
+    ensure!(
+        saw_local_anchor_seats,
+        "STORAGE-004: epoch handover chain never passed through local anchor committee seats"
+    );
+    Ok(current_seats)
 }
 
 /// Unified manifest verification helper dispatching to weighted active-committee quorum
@@ -1519,9 +1808,34 @@ fn verify_manifest_for_node(
 ) -> Result<()> {
     let excluded = node.excluded_validators();
     let params = node.active_protocol_params(manifest.height);
+    if !manifest.epoch_handover_chain.is_empty() {
+        let sel = node.selected_weighted_committee();
+        let anchor_seats = if (!sel.frozen_fallback || !sel.is_bootstrap_committee) && !sel.seats.is_empty() {
+            Some(sel.seats.as_slice())
+        } else {
+            None
+        };
+        let target_seats = verify_epoch_handover_chain_weighted(
+            node.chain_id(),
+            node.genesis_hash(),
+            manifest.height,
+            &manifest.epoch_handover_chain,
+            trusted_validators,
+            anchor_seats,
+        )?;
+        return manifest.verify_with_weighted_committee(
+            node.chain_id(),
+            node.genesis_hash(),
+            &target_seats,
+            &excluded,
+            min_quorum,
+        );
+    }
     if params.enable_weighted_bft_committee() {
         let sel = node.selected_weighted_committee();
-        if !sel.frozen_fallback && !sel.seats.is_empty() {
+        // CONSENSUS-003: Post-handover frozen committees (`!sel.is_bootstrap_committee`) are STILL
+        // genuine weighted committees and must NOT fall back to bootstrap `trusted_validators`!
+        if (!sel.frozen_fallback || !sel.is_bootstrap_committee) && !sel.seats.is_empty() {
             return manifest.verify_with_weighted_committee(
                 node.chain_id(),
                 node.genesis_hash(),
@@ -1860,10 +2174,26 @@ mod tests {
         let mut roster: Vec<Address> = kps.iter().map(|k| k.address()).collect();
         roster.sort();
 
+        fn spawn_connect_with_retry(p2p: &P2pHandle, addr: &str) {
+            let p2p_c = p2p.clone();
+            let addr_s = addr.to_string();
+            tokio::spawn(async move {
+                for attempt in 0..10 {
+                    if p2p_c.connect_peer(addr_s.clone()).await.is_ok() {
+                        break;
+                    }
+                    if attempt + 1 < 10 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            });
+        }
+
         // Boot 4 BFT validators over live encrypted ML-KEM-768 TCP
         let mut nodes = Vec::new();
         let mut p2ps = Vec::new();
         let mut addrs = Vec::new();
+        let mut stores = Vec::new();
         for (i, kp) in kps.iter().enumerate() {
             let n = make_bft_node(kp.clone(), roster.clone(), None);
             let mut cfg = P2pConfig::default_for_bind("127.0.0.1:0".parse().unwrap());
@@ -1872,27 +2202,29 @@ mod tests {
             cfg.max_per_ip = 64;
             let p = P2pHandle::start(n.clone(), cfg).await.unwrap();
             // Attach pinned FORTSS01 snapshot responder with tiny 4 KiB chunks to exercise multi-chunk Merkle proofs!
-            let store = PinnedSnapshotStore::new(n.clone(), Some(dir.join(format!("snap-{i}"))), 4096, 1);
-            p.attach_snapshot_responder(store);
+            // Keep `refresh_every_blocks = 50` so rapid block ticks never evict a manifest mid-chunk-fetch.
+            let store = PinnedSnapshotStore::new(n.clone(), Some(dir.join(format!("snap-{i}"))), 4096, 50);
+            p.attach_snapshot_responder(store.clone());
+            stores.push(store);
             addrs.push(p.local_addr().to_string());
             nodes.push(n);
             p2ps.push(p);
         }
         for i in 0..4 {
             for j in (i + 1)..4 {
-                let pi = p2ps[i].clone();
-                let target = addrs[j].clone();
-                tokio::spawn(async move {
-                    let _ = pi.connect_peer(target).await;
-                });
+                spawn_connect_with_retry(&p2ps[i], &addrs[j]);
             }
         }
-        for _ in 0..60 {
+        for _ in 0..100 {
             if p2ps.iter().all(|p| p.validator_peer_count() == 3) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        assert!(
+            p2ps.iter().all(|p| p.validator_peer_count() == 3),
+            "Grok NETWORK-002: expected full 4-validator mesh"
+        );
         let mut runners = Vec::new();
         for i in 0..4 {
             runners.push(
@@ -1900,7 +2232,7 @@ mod tests {
                     nodes[i].clone(),
                     p2ps[i].clone(),
                     BftEngineConfig {
-                        slot_interval: Duration::from_millis(80),
+                        slot_interval: Duration::from_millis(120),
                         base_round_timeout: Duration::from_secs(6),
                         ..Default::default()
                     },
@@ -1915,6 +2247,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(nodes[0].latest_height() >= 3);
+        let _ = stores[0].get_or_pin_latest().unwrap();
 
         // Verify tamper detection on a FORTSS01 chunk proof AND manifest_sig directly!
         let store0 = PinnedSnapshotStore::new(nodes[0].clone(), None, 4096, 1);
@@ -1948,17 +2281,15 @@ mod tests {
         cold_cfg.validator_allowlist = Some(roster.clone());
         cold_cfg.max_per_ip = 64;
         let cold_p2p = P2pHandle::start(cold_node.clone(), cold_cfg).await.unwrap();
-        let cold_p2p_c = cold_p2p.clone();
-        let seed_addr = addrs[0].clone();
-        tokio::spawn(async move {
-            let _ = cold_p2p_c.connect_peer(seed_addr).await;
-        });
-        for _ in 0..60 {
-            if cold_p2p.peer_count() >= 1 {
+        spawn_connect_with_retry(&cold_p2p, &addrs[0]);
+        spawn_connect_with_retry(&cold_p2p, &addrs[1]);
+        for _ in 0..80 {
+            if cold_p2p.peer_count() >= 2 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        assert!(cold_p2p.peer_count() >= 1);
 
         // Sync chunked FORTSS01 snapshot with strict 3-of-4 FinalityCertificate verification!
         let synced_m = sync_chunked_snapshot_from_p2p(
@@ -2003,12 +2334,8 @@ mod tests {
         let relay = CachedSnapshotRelay::new();
         sentry_p2p.attach_snapshot_responder(relay.clone());
         let sentry_addr = sentry_p2p.local_addr().to_string();
-        let sentry_p2p_c = sentry_p2p.clone();
-        let val0_addr = addrs[0].clone();
-        tokio::spawn(async move {
-            let _ = sentry_p2p_c.connect_peer(val0_addr).await;
-        });
-        for _ in 0..60 {
+        spawn_connect_with_retry(&sentry_p2p, &addrs[0]);
+        for _ in 0..80 {
             if sentry_p2p.validator_peer_count() >= 1 {
                 break;
             }
@@ -2030,11 +2357,8 @@ mod tests {
         ext_cfg.allow_public_followers = true;
         ext_cfg.max_per_ip = 64;
         let ext_p2p = P2pHandle::start(ext_node.clone(), ext_cfg).await.unwrap();
-        let ext_p2p_c = ext_p2p.clone();
-        tokio::spawn(async move {
-            let _ = ext_p2p_c.connect_peer(sentry_addr).await;
-        });
-        for _ in 0..60 {
+        spawn_connect_with_retry(&ext_p2p, &sentry_addr);
+        for _ in 0..80 {
             if ext_p2p.peer_count() >= 1 {
                 break;
             }
@@ -2158,5 +2482,393 @@ mod tests {
         let m1_cached = store.get_or_pin_latest().unwrap();
         assert_eq!(m1_cached.height, 1);
         assert_eq!(m1_cached.manifest_hash, m1.manifest_hash);
+    }
+
+    #[test]
+    fn storage_002_weighted_snapshot_verify_keeps_immutable_denominator_with_excluded_seat() {
+        let kps: Vec<PqKeypair> = (0..5)
+            .map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap())
+            .collect();
+        let seats: Vec<crate::committee::WeightedSeat> = kps
+            .iter()
+            .map(|k| crate::committee::WeightedSeat {
+                validator: k.address(),
+                operator_id: k.address().0,
+                weight: 100,
+            })
+            .collect();
+        let excluded = vec![kps[4].address()];
+        let chain_id = crate::FINAL_TESTNET_CHAIN_ID;
+        let genesis = crate::default_genesis_hash(chain_id);
+        let roots = StateRoots::default();
+        let height = 25u64;
+        let block_hash = [0x44u8; 32];
+        let manifest_hash = [0x55u8; 32];
+
+        let make_ckpt = |kp: &PqKeypair| {
+            StateCheckpoint {
+                chain_id,
+                genesis_hash: genesis,
+                protocol_version: crate::upgrade::PROTOCOL_VERSION_V16_089,
+                height,
+                timestamp_ms: 0,
+                block_hash,
+                roots,
+                manifest_hash,
+                validator: kp.address(),
+                sig_alg: kp.alg,
+                pubkey: kp.pubkey.clone(),
+                signature: Vec::new(),
+            }
+            .sign(kp)
+            .unwrap()
+        };
+
+        // 3 attestations out of 5 equal seats (60%): MUST fail even with 1 excluded seat (would be 3/4 = 75% if denominator shrunk!).
+        let mut manifest = ChunkedSnapshotManifest {
+            magic: SNAPSHOT_MAGIC_V2.to_string(),
+            chain_id,
+            genesis_hash: genesis,
+            height,
+            block_hash,
+            roots,
+            manifest_hash,
+            total_bytes: 8192,
+            uncompressed_bytes: 16384,
+            chunk_size: 4096,
+            chunk_count: 2,
+            merkle_depth: 1,
+            chunks_merkle_root: [0x77u8; 32],
+            checkpoint: make_ckpt(&kps[0]),
+            finality_cert: Some(FinalityCertificate {
+                chain_id,
+                genesis_hash: genesis,
+                height,
+                block_hash,
+                roots,
+                manifest_hash,
+                attestations: vec![make_ckpt(&kps[0]), make_ckpt(&kps[1]), make_ckpt(&kps[2])],
+            }),
+            epoch_handover_chain: Vec::new(),
+            manifest_sig: Vec::new(),
+        };
+        let pre = manifest.manifest_sig_preimage();
+        manifest.manifest_sig =
+            fort_crypto::ValidatorSigner::sign_snapshot_manifest_preimage(
+                &fort_crypto::LocalKeypairSigner::new(kps[0].clone()),
+                &pre,
+            )
+            .unwrap();
+        assert!(
+            manifest
+                .verify_with_weighted_committee(chain_id, genesis, &seats, &excluded, 1)
+                .is_err(),
+            "STORAGE-002: 3/5 (60%) must fail against immutable D(e)=500 despite 1 excluded equivocator"
+        );
+
+        // Adding a 4th non-excluded signer (400/500 = 80% > 2/3) MUST pass.
+        manifest.finality_cert.as_mut().unwrap().attestations.push(make_ckpt(&kps[3]));
+        manifest
+            .verify_with_weighted_committee(chain_id, genesis, &seats, &excluded, 1)
+            .expect("STORAGE-002: 4/5 (80%) must pass against immutable D(e)=500");
+    }
+
+    #[test]
+    fn storage_006_fortss02_rejects_mismatched_kem_alg_and_ciphertext_len() {
+        let mut snap = FullStateSnapshot {
+            accounts: Vec::new(),
+            storage: Vec::new(),
+            code: Vec::new(),
+            nullifiers: Vec::new(),
+            notes: vec![fort_state::ShieldedNoteRecord {
+                leaf_index: 0,
+                commitment: [0x11u8; 32],
+                encrypted_note: fort_crypto::EncryptedNote {
+                    kem_alg: fort_crypto::KEM_ALG_ML_KEM_1024,
+                    kem_ciphertext: vec![0x5Au8; 1568],
+                    ephemeral_tag: [1, 2, 3, 4],
+                    ciphertext: vec![0xA5u8; 144],
+                    mac: [0x99u8; 32],
+                },
+            }],
+            known_note_roots: Vec::new(),
+            meta: fort_state::ChainMeta::default(),
+            sponsor_budgets: Vec::new(),
+            sponsor_used_nonces: Vec::new(),
+            sponsor_budget_epochs: Vec::new(),
+            historical_epochs: Vec::new(),
+            custody_states: Vec::new(),
+            custody_buckets: Vec::new(),
+            custody_notes: Vec::new(),
+            spent_custody_notes: Vec::new(),
+            sponsor_meta: Vec::new(),
+            chain_meta_ext: Default::default(),
+            supply_ext: Default::default(),
+            deferred_executions: Vec::new(),
+            deferred_next_seq: 0,
+        };
+        snap.notes[0].encrypted_note.kem_alg = fort_crypto::KEM_ALG_ML_KEM_768; // mismatch against 1568B CT!
+        let bad_bin = encode_fortss02_snapshot(snap.clone()).unwrap();
+        assert!(
+            decode_fortss02_snapshot(&bad_bin).is_err(),
+            "STORAGE-006: FORTSS02 must reject kem_alg 0x01 paired with 1568B ciphertext"
+        );
+
+        snap.notes[0].encrypted_note.kem_alg = 0x7F;
+        let bad_alg_bin = encode_fortss02_snapshot(snap).unwrap();
+        assert!(
+            decode_fortss02_snapshot(&bad_alg_bin).is_err(),
+            "STORAGE-006: FORTSS02 must reject unknown kem_alg byte"
+        );
+    }
+
+    #[test]
+    fn storage_004_epoch_handover_chain_verifies_rotated_committee_for_cold_join() {
+        let gen_kps: Vec<PqKeypair> = (0..4)
+            .map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap())
+            .collect();
+        let gen_roster: Vec<Address> = gen_kps.iter().map(|k| k.address()).collect();
+        let new_kps: Vec<PqKeypair> = (0..4)
+            .map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap())
+            .collect();
+        let gen_seats: Vec<crate::committee::WeightedSeat> = gen_kps
+            .iter()
+            .map(|k| crate::committee::WeightedSeat {
+                validator: k.address(),
+                operator_id: k.address().0,
+                weight: 1,
+            })
+            .collect();
+        let new_seats: Vec<crate::committee::WeightedSeat> = new_kps
+            .iter()
+            .map(|k| crate::committee::WeightedSeat {
+                validator: k.address(),
+                operator_id: k.address().0,
+                weight: 250,
+            })
+            .collect();
+        let chain_id = crate::FINAL_TESTNET_CHAIN_ID;
+        let genesis = crate::default_genesis_hash(chain_id);
+        let to_persisted = |ep: u64, seats: &[crate::committee::WeightedSeat]| {
+            fort_state::PersistedCommitteeSnapshot {
+                epoch: ep,
+                total_weight: seats.iter().map(|s| s.weight).sum(),
+                frozen_fallback: false,
+                is_bootstrap_committee: false,
+                seats: seats
+                    .iter()
+                    .map(|s| fort_state::PersistedCommitteeSeat {
+                        validator: s.validator,
+                        operator_id: Address(s.operator_id),
+                        weight: s.weight,
+                    })
+                    .collect(),
+            }
+        };
+        let mk_bound_link = |epoch: u64,
+                             h: u64,
+                             prev_seats: &[crate::committee::WeightedSeat],
+                             next_seats: &[crate::committee::WeightedSeat],
+                             signers: &[PqKeypair]| {
+            let bh = [h as u8; 32];
+            let mh = [(h + 1) as u8; 32];
+            let pre_root = [7u8; 32];
+            let mut chain_meta = fort_state::ChainMeta::default();
+            chain_meta.height = h;
+            chain_meta.active_protocol_version = crate::upgrade::PROTOCOL_VERSION_V16_089;
+            let chain_meta_ext = fort_state::ChainMetaExt {
+                signaling_voters: std::collections::BTreeMap::new(),
+                prev_committee: Some(to_persisted(epoch.saturating_sub(1), prev_seats)),
+                active_committee: Some(to_persisted(epoch, next_seats)),
+            };
+            let known = std::collections::VecDeque::new();
+            let hist = std::collections::BTreeMap::new();
+            let cm_root = chain_meta.execution_params_commitment(&known, &hist, &chain_meta_ext);
+            let mut roots = StateRoots::default();
+            roots.state_root = fort_state::fold_chain_meta_into_state_root(pre_root, Some(cm_root));
+            let attestations = signers
+                .iter()
+                .map(|kp| {
+                    StateCheckpoint {
+                        chain_id,
+                        genesis_hash: genesis,
+                        protocol_version: crate::upgrade::PROTOCOL_VERSION_V16_089,
+                        height: h,
+                        timestamp_ms: 0,
+                        block_hash: bh,
+                        roots,
+                        manifest_hash: mh,
+                        validator: kp.address(),
+                        sig_alg: kp.alg,
+                        pubkey: kp.pubkey.clone(),
+                        signature: Vec::new(),
+                    }
+                    .sign(kp)
+                    .unwrap()
+                })
+                .collect();
+            EpochHandoverLink {
+                epoch,
+                settlement_height: h,
+                prev_committee: prev_seats.to_vec(),
+                next_committee: next_seats.to_vec(),
+                finality_cert: FinalityCertificate {
+                    chain_id,
+                    genesis_hash: genesis,
+                    height: h,
+                    block_hash: bh,
+                    roots,
+                    manifest_hash: mh,
+                    attestations,
+                },
+                pre_chain_meta_state_root: pre_root,
+                chain_meta,
+                known_note_roots: Vec::new(),
+                historical_epoch_digests: Vec::new(),
+                chain_meta_ext,
+            }
+        };
+
+        let handover = mk_bound_link(1, 10, &gen_seats, &new_seats, &gen_kps[..3]);
+        let verified_seats = verify_epoch_handover_chain_weighted(
+            chain_id,
+            genesis,
+            20,
+            &[handover.clone()],
+            Some(&gen_roster),
+            None,
+        )
+        .expect("STORAGE-004: genesis roster certifies epoch-1 handover to non-bootstrap committee");
+        assert_eq!(verified_seats, new_seats);
+
+        // Forged `next_committee` attached to a real historical `FinalityCertificate` MUST FAIL!
+        let attacker_kps: Vec<PqKeypair> = (0..4)
+            .map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap())
+            .collect();
+        let attacker_seats: Vec<crate::committee::WeightedSeat> = attacker_kps
+            .iter()
+            .map(|k| crate::committee::WeightedSeat {
+                validator: k.address(),
+                operator_id: k.address().0,
+                weight: 250,
+            })
+            .collect();
+        let mut forged_next_only = handover.clone();
+        forged_next_only.next_committee = attacker_seats.clone();
+        assert!(
+            verify_epoch_handover_chain_weighted(
+                chain_id,
+                genesis,
+                20,
+                &[forged_next_only],
+                Some(&gen_roster),
+                None,
+            )
+            .is_err(),
+            "STORAGE-004: forged next_committee attached to real FinalityCertificate must be rejected"
+        );
+        let mut forged_ext_and_next = handover.clone();
+        forged_ext_and_next.next_committee = attacker_seats.clone();
+        forged_ext_and_next.chain_meta_ext.active_committee = Some(to_persisted(1, &attacker_seats));
+        assert!(
+            verify_epoch_handover_chain_weighted(
+                chain_id,
+                genesis,
+                20,
+                &[forged_ext_and_next],
+                Some(&gen_roster),
+                None,
+            )
+            .is_err(),
+            "STORAGE-004: mutated ChainMetaExt.active_committee diverging from finality_cert.roots.state_root must be rejected"
+        );
+
+        // 1-of-4 skewed weight forgery (`V0: weight 1_000_000`, `V1..V3: weight 1`, signed ONLY by V0)
+        // MUST FAIL when `anchor_seats` is None (`STORAGE-004`)!
+        let mut skewed_seats = gen_seats.clone();
+        skewed_seats[0].weight = 1_000_000;
+        let mut skewed_handover = mk_bound_link(1, 10, &skewed_seats, &attacker_seats, &gen_kps[..1]);
+        skewed_handover.chain_meta_ext.prev_committee = None;
+        let skewed_cm_root = skewed_handover.chain_meta.execution_params_commitment(
+            &std::collections::VecDeque::new(),
+            &std::collections::BTreeMap::new(),
+            &skewed_handover.chain_meta_ext,
+        );
+        skewed_handover.finality_cert.roots.state_root = fort_state::fold_chain_meta_into_state_root(
+            skewed_handover.pre_chain_meta_state_root,
+            Some(skewed_cm_root),
+        );
+        skewed_handover.finality_cert.attestations = vec![StateCheckpoint {
+            chain_id,
+            genesis_hash: genesis,
+            protocol_version: crate::upgrade::PROTOCOL_VERSION_V16_089,
+            height: 10,
+            timestamp_ms: 0,
+            block_hash: skewed_handover.finality_cert.block_hash,
+            roots: skewed_handover.finality_cert.roots,
+            manifest_hash: skewed_handover.finality_cert.manifest_hash,
+            validator: gen_kps[0].address(),
+            sig_alg: gen_kps[0].alg,
+            pubkey: gen_kps[0].pubkey.clone(),
+            signature: Vec::new(),
+        }
+        .sign(&gen_kps[0])
+        .unwrap()];
+        assert!(
+            verify_epoch_handover_chain_weighted(
+                chain_id,
+                genesis,
+                20,
+                &[skewed_handover],
+                Some(&gen_roster),
+                None,
+            )
+            .is_err(),
+            "STORAGE-004: 1-of-N weight-skewed genesis handover (V0 weight=1_000_000 signed alone) must be rejected"
+        );
+
+        // 1-of-4 subset of `trusted_validators` MUST FAIL when `anchor_seats` is None!
+        let subset_handover = mk_bound_link(1, 10, &gen_seats[..1], &attacker_seats, &gen_kps[..1]);
+        assert!(
+            verify_epoch_handover_chain_weighted(
+                chain_id,
+                genesis,
+                20,
+                &[subset_handover],
+                Some(&gen_roster),
+                None,
+            )
+            .is_err(),
+            "STORAGE-004: 1-of-4 subset of trusted_validators must be rejected as genesis handover anchor"
+        );
+
+        // Empty/missing `trusted_validators` with `anchor_seats = None` MUST FAIL!
+        assert!(
+            verify_epoch_handover_chain_weighted(
+                chain_id,
+                genesis,
+                20,
+                &[handover],
+                None,
+                None,
+            )
+            .is_err(),
+            "STORAGE-004: unanchored handover chain without trusted_validators or anchor_seats must fail"
+        );
+
+        // Tampered link signed only by untrusted new_kps without genesis handover MUST fail!
+        let forged_handover = mk_bound_link(1, 10, &new_seats, &new_seats, &new_kps[..3]);
+        assert!(
+            verify_epoch_handover_chain_weighted(
+                chain_id,
+                genesis,
+                20,
+                &[forged_handover],
+                Some(&gen_roster),
+                None,
+            )
+            .is_err(),
+            "STORAGE-004: unanchored handover from non-bootstrap keys must be rejected"
+        );
     }
 }

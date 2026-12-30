@@ -485,6 +485,7 @@ async fn reaudit_v16_frozen_fallback_cert_and_replay_and_mid_epoch_proposer_pari
         epoch: 5,
         total_weight: 400,
         frozen_fallback: false,
+        is_bootstrap_committee: false,
         seats: persisted_seats,
     });
     let mut b_ext = StateWriteBatch::default();

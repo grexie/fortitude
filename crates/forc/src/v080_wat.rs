@@ -332,12 +332,20 @@ pub fn emit_v13_host_wrappers(
     uses_custody: bool,
     err_sealed_env: Option<(u32, u32)>,
     uses_custody_notes: bool,
+    uses_yul: bool,
 ) {
+    let halted = if uses_yul {
+        "(i32.or (global.get $reverted) (global.get $evm_early_return))"
+    } else {
+        "(global.get $reverted)"
+    };
     if uses_call_contract {
-        out.push_str(
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
             r#"  (func $host_call_contract (param $target i32) (param $payload i32) (param $val128 i32) (param $catch_err i32) (result i32)
     (local $ret i32) (local $p i32) (local $l i32)
-    (if (global.get $reverted)
+    (if {halted}
       (then
         (global.set $try_ok (i32.const 0))
         (return (call $str_from_raw (i32.const 0) (i32.const 0)))))
@@ -363,10 +371,12 @@ pub fn emit_v13_host_wrappers(
         );
     }
     if uses_static_call {
-        out.push_str(
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
             r#"  (func $host_static_call (param $target i32) (param $payload i32) (param $catch_err i32) (result i32)
     (local $ret i32) (local $p i32) (local $l i32)
-    (if (global.get $reverted)
+    (if {halted}
       (then
         (global.set $try_ok (i32.const 0))
         (return (call $str_from_raw (i32.const 0) (i32.const 0)))))
@@ -391,10 +401,12 @@ pub fn emit_v13_host_wrappers(
         );
     }
     if uses_clone_contract {
-        out.push_str(
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
             r#"  (func $host_clone_contract (param $src i32) (param $salt i32) (param $init_pl i32) (result i32)
     (local $ret i32) (local $out i32)
-    (if (global.get $reverted) (then (return (call $b32_zero))))
+    (if {halted} (then (return (call $b32_zero))))
     (local.set $ret (call $alloc (i32.const 16)))
     (call $ctx_clone_contract (local.get $src) (i32.const 32) (local.get $salt) (i32.const 32)
       (i32.add (local.get $init_pl) (i32.const 4)) (i32.load (local.get $init_pl))
@@ -412,10 +424,12 @@ pub fn emit_v13_host_wrappers(
         );
     }
     if uses_init_cloned {
-        out.push_str(
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
             r#"  (func $host_init_cloned (param $cloned i32) (param $init_pl i32) (result i32)
     (local $ret i32)
-    (if (global.get $reverted) (then (return (call $str_from_raw (i32.const 0) (i32.const 0)))))
+    (if {halted} (then (return (call $str_from_raw (i32.const 0) (i32.const 0)))))
     (local.set $ret (call $alloc (i32.const 16)))
     (call $ctx_init_cloned (local.get $cloned) (i32.const 32)
       (i32.add (local.get $init_pl) (i32.const 4)) (i32.load (local.get $init_pl))
@@ -472,10 +486,12 @@ pub fn emit_v13_host_wrappers(
         );
     }
     if uses_custody {
-        out.push_str(
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
             r#"  (func $host_custody_accept (result i32)
     (local $ret i32) (local $out i32)
-    (if (global.get $reverted) (then (return (call $b32_zero))))
+    (if {halted} (then (return (call $b32_zero))))
     (local.set $ret (call $alloc (i32.const 16)))
     (call $custody_accept (local.get $ret))
     (if (i32.eqz (i32.load8_u (local.get $ret)))
@@ -504,7 +520,7 @@ pub fn emit_v13_host_wrappers(
     (local.get $tup))
   (func $host_custody_burn (param $val128 i32)
     (local $ret i32)
-    (if (global.get $reverted) (then (return)))
+    (if {halted} (then (return)))
     (local.set $ret (call $alloc (i32.const 16)))
     (call $custody_burn (local.get $val128) (i32.const 16) (local.get $ret))
     (if (i32.ne (i32.load8_u (local.get $ret)) (i32.const 0))
@@ -518,7 +534,7 @@ pub fn emit_v13_host_wrappers(
             out,
             r#"  (func $host_custody_emit_sealed_output (param $val128 i32) (param $env i32) (result i32)
     (local $ret i32) (local $base i32) (local $out i32)
-    (if (global.get $reverted) (then (return (call $b32_zero))))
+    (if {halted} (then (return (call $b32_zero))))
     (if (i32.ne (i32.load (local.get $env)) (i32.const 1813))
       (then
         (call $set_revert (i32.const {err_p}) (i32.const {err_l}))
@@ -545,10 +561,12 @@ pub fn emit_v13_host_wrappers(
         );
     }
     if uses_custody_notes {
-        out.push_str(
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
             r#"  (func $host_custody_accept_note (result i32)
     (local $ret i32) (local $out i32)
-    (if (global.get $reverted) (then (return (call $b32_zero))))
+    (if {halted} (then (return (call $b32_zero))))
     (local.set $ret (call $alloc (i32.const 16)))
     (call $cnotes_accept (local.get $ret))
     (if (i32.eqz (i32.load8_u (local.get $ret)))
@@ -562,7 +580,7 @@ pub fn emit_v13_host_wrappers(
     (call $b32_zero))
   (func $host_custody_forward_note (param $cm i32) (param $target i32) (param $payload i32) (result i32)
     (local $ret i32)
-    (if (global.get $reverted) (then (return (call $str_from_raw (i32.const 0) (i32.const 0)))))
+    (if {halted} (then (return (call $str_from_raw (i32.const 0) (i32.const 0)))))
     (local.set $ret (call $alloc (i32.const 16)))
     (call $cnotes_forward (local.get $cm) (i32.const 32) (local.get $target) (i32.const 32)
       (i32.add (local.get $payload) (i32.const 4)) (i32.load (local.get $payload))
@@ -667,12 +685,20 @@ pub fn emit_v13_gas_host_wrappers(
     uses_call_contract_gas: bool,
     uses_static_call_gas: bool,
     uses_delegate_call_gas: bool,
+    uses_yul: bool,
 ) {
+    let halted = if uses_yul {
+        "(i32.or (global.get $reverted) (global.get $evm_early_return))"
+    } else {
+        "(global.get $reverted)"
+    };
     if uses_call_contract_gas {
-        out.push_str(
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
             r#"  (func $host_call_contract_gas (param $target i32) (param $payload i32) (param $val128 i32) (param $gas_cap i64) (param $catch_err i32) (result i32)
     (local $ret i32) (local $p i32) (local $l i32)
-    (if (global.get $reverted)
+    (if {halted}
       (then
         (global.set $try_ok (i32.const 0))
         (return (call $str_from_raw (i32.const 0) (i32.const 0)))))
@@ -698,10 +724,12 @@ pub fn emit_v13_gas_host_wrappers(
         );
     }
     if uses_static_call_gas {
-        out.push_str(
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
             r#"  (func $host_static_call_gas (param $target i32) (param $payload i32) (param $gas_cap i64) (param $catch_err i32) (result i32)
     (local $ret i32) (local $p i32) (local $l i32)
-    (if (global.get $reverted)
+    (if {halted}
       (then
         (global.set $try_ok (i32.const 0))
         (return (call $str_from_raw (i32.const 0) (i32.const 0)))))
@@ -726,10 +754,12 @@ pub fn emit_v13_gas_host_wrappers(
         );
     }
     if uses_delegate_call_gas {
-        out.push_str(
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
             r#"  (func $host_delegate_call_gas_try (param $target i32) (param $payload i32) (param $gas_cap i64) (result i32)
     (local $ret i32) (local $p i32) (local $l i32)
-    (if (global.get $reverted)
+    (if {halted}
       (then
         (global.set $try_ok (i32.const 0))
         (return (call $str_from_raw (i32.const 0) (i32.const 0)))))
@@ -763,16 +793,24 @@ pub fn emit_v15_deferred_wrappers(
     uses_deferred: bool,
     uses_cancel: bool,
     uses_is_pending: bool,
+    uses_yul: bool,
 ) {
     if !uses_deferred && !uses_cancel && !uses_is_pending {
         return;
     }
+    let halted = if uses_yul {
+        "(i32.or (global.get $reverted) (global.get $evm_early_return))"
+    } else {
+        "(global.get $reverted)"
+    };
     if uses_deferred {
-        out.push_str(
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
             r#"  (func $host_deferred (param $ts i64) (param $has_guard i32) (param $guard_op i32) (param $body_op i32) (param $params_buf i32) (param $gas_limit i64) (result i32)
     (local $ret i32) (local $p i32) (local $l i32) (local $pp i32) (local $pl i32) (local $out i32)
     (local.set $out (call $b32_zero))
-    (if (global.get $reverted) (then (return (local.get $out))))
+    (if {halted} (then (return (local.get $out))))
     (if (local.get $params_buf)
       (then
         (local.set $pp (i32.add (local.get $params_buf) (i32.const 4)))
@@ -802,10 +840,12 @@ pub fn emit_v15_deferred_wrappers(
         );
     }
     if uses_cancel {
-        out.push_str(
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
             r#"  (func $host_cancel_deferred (param $id_ptr i32) (result i64)
     (local $ret i32) (local $p i32) (local $l i32)
-    (if (global.get $reverted) (then (return (i64.const 0))))
+    (if {halted} (then (return (i64.const 0))))
     (local.set $ret (call $alloc (i32.const 16)))
     (call $ctx_cancel_deferred (local.get $id_ptr) (i32.const 32) (local.get $ret))
     (if (i32.ne (i32.load8_u (local.get $ret)) (i32.const 0))
@@ -819,9 +859,11 @@ pub fn emit_v15_deferred_wrappers(
         );
     }
     if uses_is_pending {
-        out.push_str(
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
             r#"  (func $host_is_deferred_pending (param $id_ptr i32) (result i64)
-    (if (global.get $reverted) (then (return (i64.const 0))))
+    (if {halted} (then (return (i64.const 0))))
     (i64.extend_i32_u (call $ctx_is_deferred_pending (local.get $id_ptr) (i32.const 32))))
 "#,
         );

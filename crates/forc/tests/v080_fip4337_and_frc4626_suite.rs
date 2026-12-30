@@ -152,7 +152,27 @@ async fn v13_nested_frc20_and_frc4626_vault_composition() {
     xfer.extend_from_slice(&u256_le(500));
     assert!(vm_call(&vm, &provider, token_addr, p20.code_hash, &p20.component_bytes, alice, 6, xfer).await.status.is_success());
 
-    // 6. Alice redeems half her shares (500_000) to Bob -> vault pushes ~749 UND to Bob via nested IFRC20(asset).transfer!
+    // 6. Verify FRC4626Vault.previewDeposit(vault.maxDeposit(alice)) succeeds without uint256 overflow (`FRC-007`)
+    let mut md_q = Vec::from(fip4_selector("maxDeposit(tag32)"));
+    md_q.extend_from_slice(&alice);
+    let r_md = vm_call(&vm, &provider, vault_addr, p4626.code_hash, &p4626.component_bytes, alice, 8, md_q).await;
+    let max_dep = match r_md.status {
+        VmStatus::Success(b) => decode_u256(&b),
+        other => panic!("maxDeposit failed: {other:?}"),
+    };
+    assert!(max_dep > 0);
+    let mut pd_q = Vec::from(fip4_selector("previewDeposit(uint256)"));
+    let mut max_dep_b = [0u8; 32];
+    max_dep_b[..16].copy_from_slice(&max_dep.to_le_bytes());
+    pd_q.extend_from_slice(&max_dep_b);
+    let r_pd = vm_call(&vm, &provider, vault_addr, p4626.code_hash, &p4626.component_bytes, alice, 8, pd_q).await;
+    assert!(
+        r_pd.status.is_success(),
+        "previewDeposit(maxDeposit(alice)) MUST succeed without overflow, got {:?}",
+        r_pd.status
+    );
+
+    // 7. Alice redeems half her shares (500_000) to Bob -> vault pushes ~749 UND to Bob via nested IFRC20(asset).transfer!
     let mut red = Vec::from(fip4_selector("redeem(uint256,tag32,tag32)"));
     red.extend_from_slice(&u256_le(500_000));
     red.extend_from_slice(&bob);
@@ -793,4 +813,201 @@ contract ValueTarget {
         ),
         "TEST-001: old owner ML-DSA-65 signature MUST revert after guardian recovery clears ownerPkHash"
     );
+}
+
+#[tokio::test]
+async fn frc007_frc4634_shielded_deposit_yield_rounding_succeeds_cleanly() {
+    use forc::circuit::{PrivateBinding, PublicBinding};
+    use fort_crypto::{
+        compile_l2_program, hash_bytes_to_koala_bytes32, koala_digest_to_bytes32,
+        koala_merkle_hash_bytes32_strict, Fip114L2Witness, DOM_FRC34_OWNER,
+        DOM_FRC4634_DEPOSIT_NF, DOM_FRC4634_SHARE, DOM_FRC4634_YIELD_NF, DOM_SPEND_PK,
+    };
+    use fort_zk::koala::{
+        bytes32_to_koala_hashed, bytes32_to_koala_strict, limbs5_pad8, p2_sponge, u128_to_limbs5,
+        KoalaDigest,
+    };
+    use std::collections::HashMap;
+
+    let frc4634_src = include_str!("../../../examples/forlica/FRC4634.for");
+    let out = compile_for(frc4634_src, Some("FRC4634"), StorageTarget::Slots).unwrap();
+    let vm = FortVm::with_v9_defaults().unwrap();
+    let prep = vm.prepare_contract(&out.solid_bytes).unwrap();
+    let provider = Arc::new(MemoryStateProvider::new());
+    let addr = Address([0x47u8; 32]);
+    let mut seed = StateWriteBatch::default();
+    seed.code.insert(prep.code_hash, prep.component_bytes.clone());
+    seed.accounts.insert(addr, Account { code_hash: Some(prep.code_hash), ..Default::default() });
+    provider.commit_batch(seed).unwrap();
+
+    let chain_id: u64 = 4314;
+    let genesis_hash: [u8; 32] = [0x42u8; 32];
+    let a = hash_bytes_to_koala_bytes32(addr.as_bytes());
+    let c = hash_bytes_to_koala_bytes32(&chain_id.to_le_bytes());
+    let g = hash_bytes_to_koala_bytes32(&genesis_hash);
+    let base_dom = koala_merkle_hash_bytes32_strict(&a, &c).unwrap();
+    let ds_b = koala_merkle_hash_bytes32_strict(&base_dom, &g).unwrap();
+    let ds_d = bytes32_to_koala_strict(&ds_b).unwrap();
+
+    let d_hash = |t: &[u8]| bytes32_to_koala_hashed(&sha3_256(t));
+    let d_bytes = |d: &KoalaDigest| koala_digest_to_bytes32(d);
+    let zero_d: KoalaDigest = [p3_field::PrimeCharacteristicRing::ZERO; 8];
+
+    let steward_sk = d_hash(b"frc007-steward-sk");
+    let steward_pk = p2_sponge(DOM_SPEND_PK, &[steward_sk]);
+    let alice_sk = d_hash(b"frc007-alice-sk");
+    let alice_pk = p2_sponge(DOM_SPEND_PK, &[alice_sk]);
+
+    let mut init = Vec::from(fip4_selector("init(string,string,u8,string,bytes32,bytes32,u64,bytes32)"));
+    push_str(&mut init, "Shielded Yield Vault");
+    push_str(&mut init, "svFORT");
+    init.push(6);
+    push_str(&mut init, "https://v");
+    init.extend_from_slice(&[0x11u8; 32]);
+    init.extend_from_slice(&d_bytes(&steward_pk));
+    init.extend_from_slice(&chain_id.to_le_bytes());
+    init.extend_from_slice(&genesis_hash);
+    assert!(vm_call(&vm, &provider, addr, prep.code_hash, &prep.component_bytes, [0x01; 32], 1, init).await.status.is_success());
+
+    let prove_dep = |assets: u128, shares_out: u128, min_shares: u128, nonce_tag: &[u8], seed_byte: u8| {
+        let dep_nonce = d_hash(nonce_tag);
+        let nf = p2_sponge(DOM_FRC4634_DEPOSIT_NF, &[ds_d, steward_sk, limbs5_pad8(u128_to_limbs5(assets)), dep_nonce]);
+        let sa = p2_sponge(DOM_FRC34_OWNER, &[alice_pk, d_hash(nonce_tag)]);
+        let ba = d_hash(&[nonce_tag, b"-b0"].concat());
+        let bd = d_hash(&[nonce_tag, b"-b1"].concat());
+        let cm0 = p2_sponge(DOM_FRC4634_SHARE, &[ds_d, zero_d, sa, limbs5_pad8(u128_to_limbs5(shares_out)), ba]);
+        let cm1 = p2_sponge(DOM_FRC4634_SHARE, &[ds_d, zero_d, zero_d, limbs5_pad8(u128_to_limbs5(0)), bd]);
+        let enc = b"frc007-dep".to_vec();
+        let aux = hash_bytes_to_koala_bytes32(&enc);
+
+        let circ = out.circuits.iter().find(|x| x.function_name == "shieldedDeposit").unwrap();
+        let priv_d = HashMap::from([
+            ("stewardSk", steward_sk),
+            ("depositNonce", dep_nonce),
+            ("outMap0", zero_d),
+            ("outStealth0", sa),
+            ("outBlind0", ba),
+            ("outMap1", zero_d),
+            ("outStealth1", zero_d),
+            ("outBlind1", bd),
+        ]);
+        let priv_u = HashMap::from([("valOut0", shares_out), ("valOut1", 0u128)]);
+        let pub_d = HashMap::from([
+            ("domainSep", ds_b),
+            ("stewardComm", d_bytes(&steward_pk)),
+            ("depositNf", d_bytes(&nf)),
+            ("shareCm0", d_bytes(&cm0)),
+            ("shareCm1", d_bytes(&cm1)),
+            ("auxHash", aux),
+        ]);
+        let pub_u = HashMap::from([("assets", assets), ("sharesOut", shares_out), ("minSharesOut", min_shares)]);
+        let mut w = Fip114L2Witness::default();
+        w.digests = vec![zero_d; 16];
+        for pb in &circ.private_bindings {
+            match pb {
+                PrivateBinding::InitReg { name, reg_idx } => w.init_regs[*reg_idx as usize] = priv_d[name.as_str()],
+                PrivateBinding::WitnessDigest { name, witness_idx } => w.digests[*witness_idx as usize] = priv_d[name.as_str()],
+                PrivateBinding::Uint128Val { name, val_idx } => {
+                    w.values[*val_idx as usize] = if let Some(pn) = name.strip_prefix("__pub_") {
+                        pub_u[pn]
+                    } else {
+                        priv_u[name.as_str()]
+                    };
+                }
+                _ => {}
+            }
+        }
+        let mut pub_blocks = Vec::with_capacity(circ.public_bindings.len());
+        for b in &circ.public_bindings {
+            let dig = match b {
+                PublicBinding::ContractAddress => bytes32_to_koala_hashed(addr.as_bytes()),
+                PublicBinding::CanonicalDigest { param_name } => bytes32_to_koala_strict(&pub_d[param_name.as_str()]).unwrap(),
+                PublicBinding::HashedBytes32 { param_name } => bytes32_to_koala_hashed(&pub_d[param_name.as_str()]),
+                PublicBinding::HashedDynamic { param_name } => bytes32_to_koala_strict(&pub_d[param_name.as_str()]).unwrap(),
+                PublicBinding::Uint128Limbs { param_name } => limbs5_pad8(u128_to_limbs5(pub_u[param_name.as_str()])),
+                PublicBinding::ScalarU64Limbs { .. } => unreachable!(),
+            };
+            pub_blocks.push(dig);
+        }
+        let compiled = compile_l2_program(&circ.program).unwrap();
+        let pf = compiled
+            .prove_v2_for_protocol(&w, &pub_blocks, chain_id, addr.as_bytes(), [seed_byte; 32], vm.protocol_version())
+            .unwrap();
+
+        let mut pl = Vec::from(fip4_selector("shieldedDeposit(bytes32,bytes32,bytes32,uint128,uint128,uint128,bytes32,bytes32,bytes32,bytes,bytes)"));
+        pl.extend_from_slice(&ds_b);
+        pl.extend_from_slice(&d_bytes(&steward_pk));
+        pl.extend_from_slice(&d_bytes(&nf));
+        pl.extend_from_slice(&assets.to_le_bytes());
+        pl.extend_from_slice(&shares_out.to_le_bytes());
+        pl.extend_from_slice(&min_shares.to_le_bytes());
+        pl.extend_from_slice(&d_bytes(&cm0));
+        pl.extend_from_slice(&d_bytes(&cm1));
+        pl.extend_from_slice(&aux);
+        push_bytes(&mut pl, &enc);
+        pl.extend_from_slice(&(pf.len() as u32).to_le_bytes());
+        pl.extend_from_slice(&pf);
+        pl
+    };
+
+    // 1. Initial deposit: 10_000 assets -> 10_000_000 shares
+    assert!(vm_call(&vm, &provider, addr, prep.code_hash, &prep.component_bytes, [0x02; 32], 2, prove_dep(10_000, 10_000_000, 10_000_000, b"d1", 0x11)).await.status.is_success());
+
+    // 2. Accrue 3_000 yield -> totalAssets = 13_000, totalShares = 10_000_000
+    let y_nonce = d_hash(b"y1");
+    let y_nf = p2_sponge(DOM_FRC4634_YIELD_NF, &[ds_d, steward_sk, limbs5_pad8(u128_to_limbs5(3_000)), y_nonce]);
+    let aux_y = hash_bytes_to_koala_bytes32(b"y1");
+    let c_y = out.circuits.iter().find(|x| x.function_name == "shieldedAccrueYield").unwrap();
+    let mut w_y = Fip114L2Witness::default();
+    w_y.digests = vec![zero_d; 4];
+    for pb in &c_y.private_bindings {
+        match pb {
+            PrivateBinding::InitReg { name, reg_idx } => {
+                w_y.init_regs[*reg_idx as usize] = if name == "stewardSk" { steward_sk } else { y_nonce };
+            }
+            PrivateBinding::WitnessDigest { name, witness_idx } => {
+                w_y.digests[*witness_idx as usize] = if name == "stewardSk" { steward_sk } else { y_nonce };
+            }
+            PrivateBinding::Uint128Val { val_idx, .. } => w_y.values[*val_idx as usize] = 3_000,
+            _ => {}
+        }
+    }
+    let pub_y_d = HashMap::from([
+        ("domainSep", ds_b),
+        ("stewardComm", d_bytes(&steward_pk)),
+        ("yieldNf", d_bytes(&y_nf)),
+        ("auxHash", aux_y),
+    ]);
+    let pub_y: Vec<KoalaDigest> = c_y
+        .public_bindings
+        .iter()
+        .map(|b| match b {
+            PublicBinding::ContractAddress => bytes32_to_koala_hashed(addr.as_bytes()),
+            PublicBinding::CanonicalDigest { param_name } => bytes32_to_koala_strict(&pub_y_d[param_name.as_str()]).unwrap(),
+            PublicBinding::HashedBytes32 { param_name } => bytes32_to_koala_hashed(&pub_y_d[param_name.as_str()]),
+            PublicBinding::HashedDynamic { param_name } => bytes32_to_koala_strict(&pub_y_d[param_name.as_str()]).unwrap(),
+            PublicBinding::Uint128Limbs { .. } => limbs5_pad8(u128_to_limbs5(3_000)),
+            PublicBinding::ScalarU64Limbs { .. } => unreachable!(),
+        })
+        .collect();
+    let pf_y = compile_l2_program(&c_y.program)
+        .unwrap()
+        .prove_v2_for_protocol(&w_y, &pub_y, chain_id, addr.as_bytes(), [0x12; 32], vm.protocol_version())
+        .unwrap();
+    let mut pl_y = Vec::from(fip4_selector("shieldedAccrueYield(bytes32,bytes32,bytes32,uint128,bytes32,bytes)"));
+    pl_y.extend_from_slice(&ds_b);
+    pl_y.extend_from_slice(&d_bytes(&steward_pk));
+    pl_y.extend_from_slice(&d_bytes(&y_nf));
+    pl_y.extend_from_slice(&3_000u128.to_le_bytes());
+    pl_y.extend_from_slice(&aux_y);
+    pl_y.extend_from_slice(&(pf_y.len() as u32).to_le_bytes());
+    pl_y.extend_from_slice(&pf_y);
+    assert!(vm_call(&vm, &provider, addr, prep.code_hash, &prep.component_bytes, [0x03; 32], 3, pl_y).await.status.is_success());
+
+    // 3. Yield-rounding deposit: assets=1_001, sharesOut=769_248 -> ceil(769_248 * 13_001 / 10_001_000) = 1_000 actualAssets
+    //    Verifies `FRC4634.shieldedDeposit` succeeds cleanly and credits exact rounded `actualAssets = 1_000` (totalAssets = 14_000)!
+    let r_dep2 = vm_call(&vm, &provider, addr, prep.code_hash, &prep.component_bytes, [0x04; 32], 4, prove_dep(1_001, 769_248, 769_000, b"d2", 0x13)).await;
+    assert_eq!(r_dep2.status, VmStatus::Success(769_248u128.to_le_bytes().to_vec()));
+    let r_ta = vm_call(&vm, &provider, addr, prep.code_hash, &prep.component_bytes, [0x04; 32], 4, Vec::from(fip4_selector("totalAssets()"))).await;
+    assert_eq!(r_ta.status, VmStatus::Success(14_000u128.to_le_bytes().to_vec()));
 }

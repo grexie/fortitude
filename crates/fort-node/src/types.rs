@@ -1,6 +1,7 @@
 use fort_crypto::{
-    compute_note_commitment, hash_encrypted_notes, sha3_256, Address, EncryptedNote, PqKeypair,
-    ShieldedPaymentAddress, ShieldedProof, ShieldedPublicInputs, SigAlg, NATIVE_FORT_ASSET_ID,
+    compute_note_commitment, hash_encrypted_notes_for_protocol, sha3_256, Address, EncryptedNote,
+    PqKeypair, ShieldedPaymentAddress, ShieldedProof, ShieldedPublicInputs, SigAlg,
+    NATIVE_FORT_ASSET_ID,
 };
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +18,12 @@ pub const CONTRACT_DEPLOY_BASE_GAS: u64 = 55_000;
 pub const MAX_TX_GAS: u64 = 10_000_000;
 /// Hard ingress cap on serialized transaction payload size (512 KiB binary; 512 KiB JSON pre-V9).
 pub const MAX_TX_SERIALIZED_BYTES: usize = 512 * 1024;
+/// Maximum PoRep `FTSEAL03` batch chunks allowed (`ceil(176 / 4) = 44`, `ZK-004`).
+pub const MAX_POREP_BATCH_CHUNKS: usize = 44;
+/// Hard ingress cap on dedicated PoRep (`PreCommitSector` / `ProveCommitSector`) serialized payloads (`16 MiB`, `ZK-004`).
+pub const MAX_POREP_TX_SERIALIZED_BYTES: usize = 16 * 1024 * 1024;
+/// Hard ingress cap on dedicated PoRep (`PreCommitSector` / `ProveCommitSector`) JSON-RPC payloads (`24 MiB`, `ZK-004`).
+pub const MAX_POREP_TX_JSON_BYTES: usize = 24 * 1024 * 1024;
 /// Hard ingress cap on JSON-encoded `TxEnvelope` size once Protocol V9 (`FIP-114` Level 2) is active
 /// (2 MiB JSON = matching `rpc.rs::max_body_bytes`, while raw binary size remains capped at 512 KiB).
 pub const MAX_TX_JSON_BYTES_V9: usize = 2 * 1024 * 1024;
@@ -622,6 +629,13 @@ impl SystemTxAction {
     }
 
     /// Exact `O(1)` binary wire byte size estimate (zero heap allocation, zero JSON bloat).
+    pub fn is_porep(&self) -> bool {
+        matches!(
+            self,
+            Self::PreCommitSector { .. } | Self::ProveCommitSector { .. }
+        )
+    }
+
     pub fn estimated_wire_bytes(&self) -> usize {
         let opening_bytes = |os: &[fort_crypto::KoalaStorageSealSampleOpening]| -> usize {
             os.iter()
@@ -845,6 +859,14 @@ impl TxBody {
     /// Builds complete `ShieldedPublicInputs` binding EVERY body field (`[H-04]`)
     /// so relayers cannot mutate encrypted notes, gas parameters, access lists, or deploy salt.
     pub fn shielded_public_inputs(&self, genesis_hash: [u8; 32]) -> Option<ShieldedPublicInputs> {
+        self.shielded_public_inputs_for_protocol(genesis_hash, 17)
+    }
+
+    pub fn shielded_public_inputs_for_protocol(
+        &self,
+        genesis_hash: [u8; 32],
+        protocol_version: u32,
+    ) -> Option<ShieldedPublicInputs> {
         let TxKind::Shielded(s) = &self.kind else {
             return None;
         };
@@ -859,7 +881,10 @@ impl TxBody {
             anchor_root: s.anchor_root,
             nullifiers: s.nullifiers.clone(),
             output_commitments: s.output_commitments.clone(),
-            encrypted_notes_hash: hash_encrypted_notes(&s.encrypted_notes),
+            encrypted_notes_hash: hash_encrypted_notes_for_protocol(
+                &s.encrypted_notes,
+                protocol_version,
+            ),
             attached_value_commitment: s.attached_value_commitment,
             disclosed_value: s.disclosed_value,
             has_mode_b_deposit: s.has_mode_b_deposit,
@@ -1387,6 +1412,33 @@ impl ProposerTipNote {
             &self.encrypted_note,
         )
         .is_err()
+        {
+            return false;
+        }
+        let expected = compute_note_commitment(
+            expected_value,
+            &self.stealth_pk_hash,
+            &NATIVE_FORT_ASSET_ID,
+            &self.blinding,
+        );
+        self.commitment == expected
+    }
+
+    /// Protocol-version-aware `ProposerTipNote` verification (`PQ-006`):
+    /// enforces `ML-KEM-768` for `protocol_version < 16` and `ML-KEM-1024` for `protocol_version >= 16`.
+    pub fn verify_value_for_protocol(&self, expected_value: u128, protocol_version: u32) -> bool {
+        let is_koala = |bytes: &[u8; 32]| {
+            bytes
+                .chunks_exact(4)
+                .all(|c| u32::from_le_bytes(c.try_into().unwrap()) < fort_crypto::KOALABEAR_MODULUS)
+        };
+        if !is_koala(&self.stealth_pk_hash) || !is_koala(&self.commitment) || self.commitment == [0u8; 32] {
+            return false;
+        }
+        if self
+            .encrypted_note
+            .validate_canonical_wire_sizes_for_protocol(protocol_version)
+            .is_err()
         {
             return false;
         }

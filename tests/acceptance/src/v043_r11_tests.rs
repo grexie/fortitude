@@ -149,6 +149,28 @@ fn make_cert(chain_id: u64, genesis_hash: [u8; 32], ckpts: Vec<StateCheckpoint>)
     }
 }
 
+fn legacy_wallet() -> ShieldedWallet {
+    let seed = random_bytes::<32>().unwrap();
+    ShieldedWallet::from_master_seed_with_kem(&seed, fort_crypto::KemAlg::MlKem768).unwrap()
+}
+
+fn seal_decoy_for_proto(proto: u32) -> (fort_crypto::ShieldedNote, EncryptedNote) {
+    let alg = fort_crypto::KemAlg::active_for_protocol(proto);
+    if alg == fort_crypto::ACTIVE_KEM_ALG {
+        return EncryptedNote::seal_decoy().unwrap();
+    }
+    let throwaway = fort_crypto::KemKeypair::generate_with_alg(alg).unwrap();
+    let dummy_sk = random_bytes::<32>().unwrap();
+    let dummy_spend_pk = fort_crypto::derive_spend_pk(&dummy_sk);
+    let dummy_addr = fort_crypto::ShieldedPaymentAddress {
+        kem_alg: throwaway.alg,
+        display_id: Address::ZERO,
+        spend_pk: dummy_spend_pk,
+        viewing_ek: throwaway.encapsulation_key.clone(),
+    };
+    EncryptedNote::seal(&dummy_addr, 0, NATIVE_FORT_ASSET_ID, &[]).unwrap()
+}
+
 fn build_shielded_tx_with_path(
     node: &FortNode,
     wallet: &ShieldedWallet,
@@ -163,13 +185,16 @@ fn build_shielded_tx_with_path(
     fee: u128,
     payload: Vec<u8>,
 ) -> TxEnvelope {
+    let proto = node
+        .active_protocol_params(node.latest_height() + 1)
+        .protocol_version;
     let send_val = recipient.map(|(_, v)| v).unwrap_or(0);
     let change = spend_note.value - send_val - fee;
     let (out0, enc0) = match recipient {
         Some((recip_addr, amt)) => {
             EncryptedNote::seal(recip_addr, amt, NATIVE_FORT_ASSET_ID, b"r11-tx").unwrap()
         }
-        None => EncryptedNote::seal_decoy().unwrap(),
+        None => seal_decoy_for_proto(proto),
     };
     let (out1, enc1) = if change > 0 {
         EncryptedNote::seal(
@@ -180,7 +205,7 @@ fn build_shielded_tx_with_path(
         )
         .unwrap()
     } else {
-        EncryptedNote::seal_decoy().unwrap()
+        seal_decoy_for_proto(proto)
     };
     let (dummy_sw, nf1) = wallet.dummy_spend().unwrap();
     let nf0 = wallet.nullifier_for(&spend_note);
@@ -211,8 +236,10 @@ fn build_shielded_tx_with_path(
             fee_sponsor: None,
         }),
     };
-    let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
-    let proof = StarkShieldedEngine::prove(
+    let pub_inputs = body
+        .shielded_public_inputs_for_protocol(node.genesis_hash(), proto)
+        .unwrap();
+    let proof = StarkShieldedEngine::prove_for_protocol(
         wallet,
         &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
         &[out0, out1],
@@ -220,6 +247,7 @@ fn build_shielded_tx_with_path(
         &val_blinding,
         tag_salt,
         &pub_inputs,
+        proto,
     )
     .unwrap();
     TxEnvelope {
@@ -508,7 +536,7 @@ async fn r11_a01_per_root_fencing_replacement_and_last_decision_continuity() {
 #[tokio::test]
 async fn r11_a07_paged_history_and_realistic_scale_epoch_restart_memory_witness() {
     let db_path = tmp_path("a07-scale", "sqlite");
-    let wallet = ShieldedWallet::generate().unwrap();
+    let wallet = legacy_wallet();
     let addr = wallet.payment_address();
     let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
     let v_addr = kp.address();
@@ -604,7 +632,7 @@ async fn r11_a07_paged_history_and_realistic_scale_epoch_restart_memory_witness(
     cfg.trusted_validators = vec![v_addr];
     cfg.protocol_schedule = ProtocolSchedule::v5_to_v6_at(1, false);
     let node = FortNode::new(cfg, reopened, FortVm::with_defaults().unwrap());
-    let bob = ShieldedWallet::generate().unwrap();
+    let bob = legacy_wallet();
     let spend_tx = build_shielded_tx_with_path(
         &node,
         &wallet,
@@ -919,8 +947,8 @@ async fn r11_a10_paired_mixed_workload_190850b_post_quorum_and_unassessed() {
     let r2 = mk_node(2);
     let r1_srv = start_sync_server(r1.clone(), "127.0.0.1:0".parse().unwrap(), 32).await.unwrap();
     let r2_srv = start_sync_server(r2.clone(), "127.0.0.1:0".parse().unwrap(), 32).await.unwrap();
-    let alice = ShieldedWallet::generate().unwrap();
-    let bob = ShieldedWallet::generate().unwrap();
+    let alice = legacy_wallet();
+    let bob = legacy_wallet();
     let (_, mut cur_idx, _) = leader.mint_genesis_shielded_note(&alice.payment_address(), 100_000_000_000, b"g").unwrap();
     let snap = leader.provider().export_snapshot().unwrap();
     let roots = leader.state_roots().unwrap();
@@ -1577,9 +1605,9 @@ async fn r11_a16_v5_to_v6_receipt_to_header_reconciliation_and_frozen_260622330(
 
     let k1 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
     let roster = vec![k1.address()];
-    let alice = ShieldedWallet::generate().unwrap();
-    let bob = ShieldedWallet::generate().unwrap();
-    let prop_w = ShieldedWallet::generate().unwrap();
+    let alice = legacy_wallet();
+    let bob = legacy_wallet();
+    let prop_w = legacy_wallet();
 
     let mut cfg = NodeConfig::shared_network_default().unwrap();
     cfg.validator_key = k1.clone();
@@ -1610,8 +1638,8 @@ async fn r11_a16_v5_to_v6_receipt_to_header_reconciliation_and_frozen_260622330(
     assert_eq!(node.get_account(&k1.address()).unwrap().balance, frozen_after_v5);
 
     let tip_note = ProposerTipNote::seal(&prop_w.payment_address(), 4_500_000).unwrap();
-    assert!(tip_note.verify_value(4_500_000));
-    assert!(!tip_note.verify_value(4_500_001));
+    assert!(tip_note.verify_value_for_protocol(4_500_000, PROTOCOL_VERSION_V6_042));
+    assert!(!tip_note.verify_value_for_protocol(4_500_001, PROTOCOL_VERSION_V6_042));
 }
 
 /// `[A17]` Explicit tracked regression test: retired `FIR-1` interface IDs & token classifications,

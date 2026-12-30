@@ -535,8 +535,8 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     let fir1_wasm = std::fs::read(&fir1_wasm_path).expect("compiled fir1_token.wasm missing");
     assert_eq!(
         hex::encode(sha3_256(&fir1_wasm))[..16],
-        *"ee31fea4e9467211",
-        "must test exact published v0.8.7 Rust fir1-token artifact identity"
+        *"0fb40885728d8ec4",
+        "must test exact published v0.9.0 Rust fir1-token artifact identity"
     );
 
     // V2 Successor reconstructing `allocations_root` ON-CHAIN using `sha3_pair` over actual
@@ -596,13 +596,16 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     "#;
     let v2_wasm = forc::compile_source(v2_src, None).unwrap().component_wasm;
 
-    // Strictly Protocol V5 (`shielded_only = true` from height 1!)
+    // Protocol V17 (`shielded_only = true`, `allow_cross_contract_calls = true`, `ML-KEM-1024`).
+    let val_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
     let mut cfg = NodeConfig::shared_network_default().unwrap();
-    cfg.validator_key = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    cfg.validator_key = val_kp.clone();
+    cfg.trusted_validators = vec![val_kp.address()];
+    cfg.protocol_schedule = fort_node::ProtocolSchedule::v17_090_genesis();
     let node = FortNode::new(
         cfg,
         Arc::new(MemoryStateProvider::new()),
-        FortVm::with_defaults().unwrap(),
+        FortVm::with_v17_defaults().unwrap(),
     );
     assert!(node.active_protocol_params(1).shielded_only);
 
@@ -610,15 +613,21 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     let alice = ShieldedWallet::generate().unwrap();
     let bob = ShieldedWallet::generate().unwrap();
     for w in [&owner, &alice, &bob] {
-        node.mint_genesis_shielded_note(&w.payment_address(), 50_000_000_000, b"v5-mig")
-            .unwrap();
+        node.mint_genesis_shielded_note(
+            &w.payment_address(),
+            100 * fort_state::vesting::FORT,
+            b"v5-mig",
+        )
+        .unwrap();
     }
 
     let find_unspent = |w: &ShieldedWallet| -> u64 {
         let notes = node.list_notes(0, 500).unwrap();
         for rec in notes.iter().rev() {
             if let Some(n) = w.try_open_note(&rec.commitment, &rec.encrypted_note) {
-                if n.value >= 100_000_000 && !node.provider().has_nullifier(&w.nullifier_for(&n)).unwrap() {
+                if n.value >= fort_state::vesting::FORT
+                    && !node.provider().has_nullifier(&w.nullifier_for(&n)).unwrap()
+                {
                     return rec.leaf_index;
                 }
             }
@@ -637,13 +646,64 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
         sha3_256(&buf)
     };
 
-    // Helper: submit V5 shielded tx, produce block, return receipt!
+    let commit_block = || {
+        let node = node.clone();
+        let kp = val_kp.clone();
+        async move {
+            let next_h = node.latest_height() + 1;
+            let parent_qc = node.expected_parent_qc_hash(next_h);
+            let staged = node
+                .build_block_proposal(0, 1_700_000_000_000 + next_h * 1_000, parent_qc, vec![])
+                .await
+                .unwrap();
+            let prof = node
+                .active_protocol_params(staged.block.header.height)
+                .consensus_profile_digest();
+            let vote = fort_node::bft::BftVote::sign_with_signer(
+                node.chain_id(),
+                node.genesis_hash(),
+                staged.block.header.protocol_version,
+                staged.block.header.committee_root,
+                Some(prof),
+                staged.block.header.height,
+                0,
+                fort_node::bft::BftVoteType::Commit,
+                staged.block.header.block_hash(),
+                staged.block.header.timestamp_ms,
+                staged.roots,
+                staged.manifest_hash,
+                None,
+                &fort_crypto::LocalKeypairSigner::new(kp),
+            )
+            .unwrap();
+            let blk = staged.block.clone();
+            node.commit_finalized_block(
+                staged,
+                fort_node::bft::QuorumCertificate::from_votes(&[vote]).unwrap(),
+            )
+            .await
+            .unwrap();
+            blk
+        }
+    };
+
+    // Helper: submit shielded tx covering fixed_base_fee, return receipt via BFT commit!
     let exec_v5 = |w: &ShieldedWallet,
                    target: Option<Address>,
                    salt: Option<[u8; 32]>,
                    tag_salt: Option<[u8; 32]>,
                    payload: Vec<u8>| {
         let leaf = find_unspent(w);
+        let op = if salt.is_some() {
+            fort_node::economics::Operation::ContractDeploy {
+                code_bytes: payload.len() as u64,
+            }
+        } else {
+            fort_node::economics::Operation::ContractCall {
+                fuel_limit: 5_000_000,
+            }
+        };
+        let fee = fort_node::economics::fixed_base_fee(op).unwrap() + 1_000_000;
         let env = build_v5_shielded_tx(
             &node,
             w,
@@ -653,24 +713,48 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
             salt,
             tag_salt,
             5_000_000,
-            60_000_000,
+            fee,
             payload,
         );
         node.submit_tx(env).unwrap();
     };
 
+    let wrap_fortdep1 = |w: &ShieldedWallet, salt: &[u8; 32], wasm: &[u8]| -> Vec<u8> {
+        let prepared = node.vm().prepare_contract_onchain(wasm).unwrap();
+        let deploy_tag = w.derive_caller_tag(&Address::ZERO, None);
+        let expected_addr = Address::derive_contract(&deploy_tag, salt, &prepared.code_hash);
+        let creator_tag = w.derive_caller_tag(&expected_addr, None);
+        let mut out = Vec::with_capacity(40 + wasm.len());
+        out.extend_from_slice(b"FORTDEP1");
+        out.extend_from_slice(&creator_tag);
+        out.extend_from_slice(wasm);
+        out
+    };
+
     // =========================================================================
-    // PART 1: Reference Forlica `FRC20.for` V1 -> V2 via V5 Shielded Transactions
+    // PART 1: Reference Forlica `FRC20.for` V1 -> V2 via Shielded Transactions
     // =========================================================================
     let salt_f1 = sha3_256(b"a06:forlica:v1");
-    exec_v5(&owner, None, Some(salt_f1), None, forlica_v1_wasm.clone());
-    let v1_forlica = node.produce_block_now().await.unwrap().receipts[0]
+    exec_v5(
+        &owner,
+        None,
+        Some(salt_f1),
+        None,
+        wrap_fortdep1(&owner, &salt_f1, &forlica_v1_wasm),
+    );
+    let v1_forlica = commit_block().await.receipts[0]
         .deployed_contract
         .unwrap();
 
     let salt_v2a = sha3_256(b"a06:forlica:v2");
-    exec_v5(&owner, None, Some(salt_v2a), None, v2_wasm.clone());
-    let v2_forlica = node.produce_block_now().await.unwrap().receipts[0]
+    exec_v5(
+        &owner,
+        None,
+        Some(salt_v2a),
+        None,
+        wrap_fortdep1(&owner, &salt_v2a, &v2_wasm),
+    );
+    let v2_forlica = commit_block().await.receipts[0]
         .deployed_contract
         .unwrap();
 
@@ -693,31 +777,31 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     init1.extend_from_slice(&u256(1_000));
     init1.extend_from_slice(&alice_v1);
     exec_v5(&owner, Some(v1_forlica), None, None, init1);
-    assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+    assert!(commit_block().await.receipts[0].success);
 
     let mut xfer = fort_crypto::fip4_selector("transfer(tag32,uint256)").to_vec();
     xfer.extend_from_slice(&bob_v1);
     xfer.extend_from_slice(&u256(300));
     exec_v5(&alice, Some(v1_forlica), None, None, xfer);
-    assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+    assert!(commit_block().await.receipts[0].success);
 
     let mut appr = fort_crypto::fip4_selector("approve(tag32,uint256)").to_vec();
     appr.extend_from_slice(&bob_v1);
     appr.extend_from_slice(&u256(250));
     exec_v5(&alice, Some(v1_forlica), None, None, appr);
-    assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+    assert!(commit_block().await.receipts[0].success);
 
     // Freeze V1 via V5 shielded owner call & verify non-owner cannot freeze & post-freeze transfer fails!
     exec_v5(&alice, Some(v1_forlica), None, None, fort_crypto::fip4_selector("freeze()").to_vec());
-    assert!(!node.produce_block_now().await.unwrap().receipts[0].success, "non-owner freeze MUST fail");
+    assert!(!commit_block().await.receipts[0].success, "non-owner freeze MUST fail");
     exec_v5(&owner, Some(v1_forlica), None, None, fort_crypto::fip4_selector("freeze()").to_vec());
-    assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+    assert!(commit_block().await.receipts[0].success);
 
     let mut post_freeze = fort_crypto::fip4_selector("transfer(tag32,uint256)").to_vec();
     post_freeze.extend_from_slice(&bob_v1);
     post_freeze.extend_from_slice(&u256(10));
     exec_v5(&alice, Some(v1_forlica), None, None, post_freeze);
-    assert!(!node.produce_block_now().await.unwrap().receipts[0].success, "frozen V1 transfer MUST fail");
+    assert!(!commit_block().await.receipts[0].success, "frozen V1 transfer MUST fail");
 
     // Compute exact on-chain `allocations_root` over `(alice_v1, alice_v2, 700)` and `(bob_v1, bob_v2, 300)`
     // (`FORLICA-001`: `uint256` -> `bytes32` coercion in `sha3_pair` uses canonical big-endian 32-byte encoding).
@@ -737,7 +821,7 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     init2.extend_from_slice(&schema_id);
     init2.extend_from_slice(&alloc_root);
     exec_v5(&owner, Some(v2_forlica), None, None, init2);
-    assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+    assert!(commit_block().await.receipts[0].success);
 
     let sel_mig = fort_crypto::fip4_selector(
         "finalizeMigration(bytes32,bytes32,tag32,tag32,uint256,tag32,tag32,uint256)",
@@ -754,7 +838,7 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     bad_mig.extend_from_slice(&u256(300));
     exec_v5(&owner, Some(v2_forlica), None, None, bad_mig);
     assert!(
-        !node.produce_block_now().await.unwrap().receipts[0].success,
+        !commit_block().await.receipts[0].success,
         "V2 MUST reject tampered allocation entry on-chain"
     );
 
@@ -769,9 +853,9 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     ok_mig.extend_from_slice(&bob_v2);
     ok_mig.extend_from_slice(&u256(300));
     exec_v5(&owner, Some(v2_forlica), None, None, ok_mig.clone());
-    assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+    assert!(commit_block().await.receipts[0].success);
     exec_v5(&owner, Some(v2_forlica), None, None, ok_mig);
-    assert!(!node.produce_block_now().await.unwrap().receipts[0].success, "replay MUST revert");
+    assert!(!commit_block().await.receipts[0].success, "replay MUST revert");
 
     // Allowance reset to 0 & post-cutover V5 shielded spend on V2!
     let mut qa = fort_crypto::fip4_selector("allowance(tag32,tag32)").to_vec();
@@ -788,7 +872,7 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     xfer2.extend_from_slice(&bob_v2);
     xfer2.extend_from_slice(&u256(50));
     exec_v5(&alice, Some(v2_forlica), None, None, xfer2);
-    assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+    assert!(commit_block().await.receipts[0].success);
 
     let mut q_a2 = fort_crypto::fip4_selector("balanceOf(tag32)").to_vec();
     q_a2.extend_from_slice(&alice_v2);
@@ -800,17 +884,29 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
 
     // =========================================================================
     // PART 2: Actual Published Rust `fir1_token.wasm` (NO `freeze()`!) -> V2
-    // Accessible Holder-Driven Burn-and-Claim Retirement Path under Protocol V5
+    // Accessible Holder-Driven Burn-and-Claim Retirement Path under Protocol V17
     // =========================================================================
     let salt_fir1 = sha3_256(b"a06:fir1:v1");
-    exec_v5(&owner, None, Some(salt_fir1), None, fir1_wasm.clone());
-    let v1_fir1 = node.produce_block_now().await.unwrap().receipts[0]
+    exec_v5(
+        &owner,
+        None,
+        Some(salt_fir1),
+        None,
+        wrap_fortdep1(&owner, &salt_fir1, &fir1_wasm),
+    );
+    let v1_fir1 = commit_block().await.receipts[0]
         .deployed_contract
         .unwrap();
 
     let salt_v2b = sha3_256(b"a06:fir1:v2");
-    exec_v5(&owner, None, Some(salt_v2b), None, v2_wasm.clone());
-    let v2_fir1 = node.produce_block_now().await.unwrap().receipts[0]
+    exec_v5(
+        &owner,
+        None,
+        Some(salt_v2b),
+        None,
+        wrap_fortdep1(&owner, &salt_v2b, &v2_wasm),
+    );
+    let v2_fir1 = commit_block().await.receipts[0]
         .deployed_contract
         .unwrap();
 
@@ -831,13 +927,13 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     init_f1.extend_from_slice(&u256(1_000));
     init_f1.extend_from_slice(&alice_f1);
     exec_v5(&owner, Some(v1_fir1), None, None, init_f1);
-    assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+    assert!(commit_block().await.receipts[0].success);
 
     let mut fxfer = fort_crypto::fip4_selector("transfer(tag32,uint256)").to_vec();
     fxfer.extend_from_slice(&bob_f1);
     fxfer.extend_from_slice(&u256(300));
     exec_v5(&alice, Some(v1_fir1), None, None, fxfer);
-    assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+    assert!(commit_block().await.receipts[0].success);
 
     // Since published `fir1_token.wasm` is immutable without `freeze()`, holders retire V1 balances
     // into provably unspendable deterministic burn tags bound to `(v1_fir1, v2_fir1, new_tag)`!
@@ -855,13 +951,13 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     burn_a.extend_from_slice(&alice_burn);
     burn_a.extend_from_slice(&u256(700));
     exec_v5(&alice, Some(v1_fir1), None, None, burn_a);
-    assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+    assert!(commit_block().await.receipts[0].success);
 
     let mut burn_b = fort_crypto::fip4_selector("transfer(tag32,uint256)").to_vec();
     burn_b.extend_from_slice(&bob_burn);
     burn_b.extend_from_slice(&u256(300));
     exec_v5(&bob, Some(v1_fir1), None, None, burn_b);
-    assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+    assert!(commit_block().await.receipts[0].success);
 
     // Active holder balances on V1 `fir1_token` are now strictly 0 (cannot spend again on V1)!
     let mut q_af1 = fort_crypto::fip4_selector("balanceOf(tag32)").to_vec();
@@ -881,7 +977,7 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     init_f2.extend_from_slice(&f_schema);
     init_f2.extend_from_slice(&f_root);
     exec_v5(&owner, Some(v2_fir1), None, None, init_f2);
-    assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+    assert!(commit_block().await.receipts[0].success);
 
     let mut mig_f2 = sel_mig.to_vec();
     mig_f2.extend_from_slice(&f_schema);
@@ -893,7 +989,7 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     mig_f2.extend_from_slice(&bob_f2);
     mig_f2.extend_from_slice(&u256(300));
     exec_v5(&owner, Some(v2_fir1), None, None, mig_f2);
-    assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+    assert!(commit_block().await.receipts[0].success);
 
     let mut q_af2 = fort_crypto::fip4_selector("balanceOf(tag32)").to_vec();
     q_af2.extend_from_slice(&alice_f2);
@@ -912,8 +1008,8 @@ async fn a07_note_tree_epoch_rollover_and_bounded_perf() {
     let lock_path = PathBuf::from(format!("{}.signer.lock", db_path.display()));
     let sidecar_path = PathBuf::from(format!("{}.signer.json", db_path.display()));
 
-    let alice = ShieldedWallet::generate().unwrap();
-    let bob = ShieldedWallet::generate().unwrap();
+    let alice = ShieldedWallet::from_master_seed_with_kem(&[0xA7; 32], fort_crypto::KemAlg::MlKem768).unwrap();
+    let bob = ShieldedWallet::from_master_seed_with_kem(&[0xB7; 32], fort_crypto::KemAlg::MlKem768).unwrap();
     let val_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
 
     let (epoch0_note, epoch0_path, epoch0_root) = {
@@ -1009,8 +1105,13 @@ async fn a07_note_tree_epoch_rollover_and_bounded_perf() {
                 fee_sponsor: None,
             }),
         };
-        let pi = body.shielded_public_inputs(node.genesis_hash()).unwrap();
-        let proof = StarkShieldedEngine::prove(
+        let proto = node
+            .active_protocol_params(node.latest_height() + 1)
+            .protocol_version;
+        let pi = body
+            .shielded_public_inputs_for_protocol(node.genesis_hash(), proto)
+            .unwrap();
+        let proof = StarkShieldedEngine::prove_for_protocol(
             &alice,
             &[SpendWitness::real(epoch0_note, epoch0_path), dummy_sw],
             &[out0, out1],
@@ -1018,6 +1119,7 @@ async fn a07_note_tree_epoch_rollover_and_bounded_perf() {
             &vb,
             Some(ts),
             &pi,
+            proto,
         )
         .unwrap();
         node.submit_tx(TxEnvelope {
@@ -1541,7 +1643,7 @@ fn a13_committee_selection_fixed_denominator_and_handover() {
     );
 }
 
-/// `[A14]` Every public FIP-101 / FIP-116 5-pool manifest entry & KoalaBear `forts2:` pin must match spec.
+/// `[A14]` Every public FIP-101 / FIP-116 5-pool manifest entry & KoalaBear `forts3:`/`forts2:` pin must match spec.
 #[test]
 fn a14_mainnet_treasury_pins_and_vesting_vectors() {
     use fort_state::treasury::MainnetTreasury::*;
@@ -1551,13 +1653,13 @@ fn a14_mainnet_treasury_pins_and_vesting_vectors() {
     assert_eq!(manifest["schedule_version"], "fip101-dao-v2");
     assert_eq!(manifest["total_allocation_fort"], 40_000_000);
 
-    // 1. Canonical Role 0 (`grexie_treasury`) KoalaBear `forts2:` wallet pin matches both JSON & FIP-101.md!
+    // 1. Canonical Role 0 (`grexie_treasury`) KoalaBear `forts3:` wallet pin matches both JSON & FIP-101.md!
     let grexie = GrexieTreasury.recipient().unwrap();
     grexie
         .validate_koala_spend_pk()
         .expect("grexie_treasury must carry canonical KoalaBear spend_pk");
-    let grexie_addr = grexie.to_forts2().unwrap();
-    assert_eq!(grexie_addr.len(), 1634);
+    let grexie_addr = grexie.to_forts3().unwrap();
+    assert_eq!(grexie_addr.len(), 2147);
     let grexie_pool = &manifest["pools"]["grexie_treasury"];
     assert_eq!(grexie_pool["role_index"], 0);
     assert_eq!(grexie_pool["allocation_fort"], 10_000_000);
@@ -1587,9 +1689,9 @@ fn a14_mainnet_treasury_pins_and_vesting_vectors() {
     let mut total: u64 = grexie_pool["allocation_fort"].as_u64().unwrap();
     for (idx, bucket, cap) in [
         (1u64, "ecosystem_grants", 15_000_000u64),
-        (2u64, "community_adoption", 5_000_000u64),
-        (3u64, "security_research", 5_000_000u64),
-        (4u64, "sponsored_transactions", 5_000_000u64),
+        (2u64, "community_adoption", 6_000_000u64),
+        (3u64, "security_research", 7_000_000u64),
+        (4u64, "sponsored_transactions", 2_000_000u64),
     ] {
         let pool = &manifest["pools"][bucket];
         assert_eq!(pool["role_index"], idx);
@@ -1602,20 +1704,23 @@ fn a14_mainnet_treasury_pins_and_vesting_vectors() {
     }
     assert_eq!(total, 40_000_000);
 
-    // 3. All 4 Vault KoalaBear forts2: entries are distinct canonical KoalaBear pins, with pre-DAO roles 1..=3 marked retired.
+    // 3. All 4 legacy pre-DAO Vault KoalaBear forts2: entries are distinct canonical KoalaBear pins marked retired.
     let mut spend_keys = std::collections::BTreeSet::new();
     let mut viewing_keys = std::collections::BTreeSet::new();
-    for (role, bucket, retired) in [
-        (GrexieTreasury, "grexie_treasury", false),
-        (EcosystemGrants, "ecosystem_grants", true),
-        (CommunityAdoption, "community_adoption", true),
-        (SecurityResearch, "security_research", true),
+    for (role, bucket) in [
+        (None, "grexie_treasury"),
+        (Some(EcosystemGrants), "ecosystem_grants"),
+        (Some(CommunityAdoption), "community_adoption"),
+        (Some(SecurityResearch), "security_research"),
     ] {
-        let recipient = role.recipient().unwrap();
+        let entry = &manifest["legacy_pre_dao_v07_recipients"][bucket];
+        assert_eq!(entry["retired_for_mainnet_genesis"], true);
+        let recipient = match role {
+            Some(r) => r.recipient().unwrap(),
+            None => ShieldedPaymentAddress::from_forts2(entry["address"].as_str().unwrap()).unwrap(),
+        };
         recipient.validate_koala_spend_pk().unwrap();
         let addr = recipient.to_forts2().unwrap();
-        let entry = &manifest["legacy_pre_dao_v07_recipients"][bucket];
-        assert_eq!(entry["retired_for_mainnet_genesis"], retired);
         assert_eq!(entry["address"], addr);
         assert_eq!(entry["display_id"], recipient.display_id.to_bech32m());
         assert_eq!(entry["spend_pk"], hex::encode(recipient.spend_pk));

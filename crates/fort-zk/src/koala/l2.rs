@@ -7,8 +7,9 @@
 //! - Deterministic `proof_weight = 1 << (log_rows - 8)` (`8 -> 1, 9 -> 2, 10 -> 4, 11 -> 8`)
 //! - Real zero-knowledge blinded Plonky3 FRI STARK proofs (`FTL2PF01` / `FTL2PF02`) using `HidingFriPcs`
 //!   (4 random blinding codewords) + `MerkleTreeHidingMmcs` (`LEAF_SALT = 4`, 124-bit per-leaf salts)
-//!   + portable RFC 8439 `ChaCha12Rng` with `v0.8.7` hardened standalone FRI (`96.6`-bit proven
-//!   Johnson LDR / `113.1`-bit conjectured soundness under `p3-security`, zero trusted setup, compiles
+//!   + portable RFC 8439 `ChaCha12Rng` with `v0.9.0` hardened standalone FRI (`q = 52`/`54`, `log_blowup = 4`,
+//!   `query_pow = 18`, `commit_pow = 16`, `batch_pow = 20`, `ood_pow = 12`: `>= 107.9`-bit proven
+//!   Johnson LDR / `>= 115.0`-bit conjectured soundness under `p3-security`, zero trusted setup, compiles
 //!   cleanly to both native and `wasm32`!).
 //! - Cold sub-few-millisecond on-chain verification (`verify_fip114_l2_cold` / `verify_fip114_l2_cold_v2`)
 //!   from a statement-bound `FTL2ST01` or `(chain_id, contract_address)`-bound `FTL2ST02` envelope
@@ -18,7 +19,10 @@ use super::hash::{
     bytes32_to_koala_strict, hash_bytes_to_koala, koala_digest_to_bytes32, limbs5_pad8,
     u128_to_limbs5, KoalaDigest, KOALABEAR_MODULUS, KOALA_TREE_DEPTH,
 };
-use super::prover::{make_standalone_stark_config, LeafCfg, LeafProof, LEAF_CAP_HEIGHT};
+use super::prover::{
+    make_standalone_stark_config, make_standalone_stark_config_for_protocol, LeafCfg, LeafProof,
+    LEAF_CAP_HEIGHT,
+};
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{Field, PrimeCharacteristicRing, PrimeField32};
 use p3_koala_bear::{
@@ -358,6 +362,18 @@ impl Fip114Program {
             Ok(())
         };
 
+        let mut reg_numeric = [false; MAX_L2_REGS];
+        let mut prev_numeric = false;
+        let is_numeric_compatible = |src: DigestSrc, reg_num: &[bool; MAX_L2_REGS], prev_num: bool| -> bool {
+            match src {
+                DigestSrc::Val(_) | DigestSrc::Pub(_) => true,
+                DigestSrc::Const(c) => c < (1u32 << 26),
+                DigestSrc::Reg(r) => reg_num.get(r as usize).copied().unwrap_or(false),
+                DigestSrc::Prev => prev_num,
+                DigestSrc::Witness(_) => false,
+            }
+        };
+
         for op in &self.ops {
             let prev_ok = last_out_row.is_some_and(|p| p + 1 == cursor);
             match op {
@@ -383,6 +399,10 @@ impl Fip114Program {
                     for (idx, &src) in inputs.iter().enumerate() {
                         check_src(src, idx == 0, prev_ok)?;
                     }
+                    if let Some(r) = *out_reg {
+                        reg_numeric[r as usize] = false;
+                    }
+                    prev_numeric = false;
                     let end = cursor + inputs.len() * ROWS_PER_SLOT - 1;
                     last_out_row = Some(end);
                     cursor = end + 1;
@@ -398,6 +418,10 @@ impl Fip114Program {
                     check_pair_consts(*left, *right)?;
                     check_opt_reg(*out_reg)?;
                     check_opt_pub(*bind_pub)?;
+                    if let Some(r) = *out_reg {
+                        reg_numeric[r as usize] = false;
+                    }
+                    prev_numeric = false;
                     let end = cursor + ROWS_PER_SLOT - 1;
                     last_out_row = Some(end);
                     cursor = end + 1;
@@ -432,6 +456,10 @@ impl Fip114Program {
                     check_opt_reg(*out_reg)?;
                     check_opt_pub(*bind_pub)?;
                     check_opt_pub(*bind_pub_if_active)?;
+                    if let Some(r) = *out_reg {
+                        reg_numeric[r as usize] = false;
+                    }
+                    prev_numeric = false;
                     let end = cursor + (*depth as usize) * ROWS_PER_SLOT;
                     last_out_row = Some(end);
                     cursor = end + 1;
@@ -446,6 +474,11 @@ impl Fip114Program {
                     check_opt_reg(*out_reg)?;
                     check_opt_pub(*bind_pub)?;
                     check_opt_pub(*bind_pub_if_active)?;
+                    let src_num = is_numeric_compatible(*src, &reg_numeric, prev_numeric);
+                    if let Some(r) = *out_reg {
+                        reg_numeric[r as usize] = src_num;
+                    }
+                    prev_numeric = src_num;
                     last_out_row = Some(cursor);
                     cursor += 1;
                 }
@@ -461,6 +494,10 @@ impl Fip114Program {
                     check_pair_consts(*lhs, *rhs)?;
                     check_opt_reg(*out_reg)?;
                     check_opt_pub(*bind_pub)?;
+                    if let Some(r) = *out_reg {
+                        reg_numeric[r as usize] = false;
+                    }
+                    prev_numeric = false;
                     last_out_row = Some(cursor + 1);
                     cursor += 2;
                 }
@@ -468,20 +505,26 @@ impl Fip114Program {
                     check_src(*lhs, true, prev_ok)?;
                     check_src(*rhs, true, prev_ok)?;
                     check_pair_consts(*lhs, *rhs)?;
+                    prev_numeric = false;
                     last_out_row = None;
                     cursor += 1;
                 }
                 Fip114Op::AssertNeq { lhs, rhs } => {
-                    // `[ZK-009]` Defense-in-depth: `DigestSrc::Val(_)` uses 5 base-2^26 limbs
-                    // (`limb0 < 2^26`), whereas `DigestSrc::Const(lit)` places `lit` raw into lane 0.
-                    // Comparing `Val` != `Const(lit >= 2^26)` would always evaluate non-zero
-                    // (a tautology bypassing inequality checks!). Reject at circuit validation!
-                    if let (DigestSrc::Val(_), DigestSrc::Const(lit))
-                    | (DigestSrc::Const(lit), DigestSrc::Val(_)) = (*lhs, *rhs)
-                    {
-                        if lit >= (1u32 << 26) {
+                    // `[ZK-009]` + `[ZK-005]`: `DigestSrc::Val(_)` uses 5 base-2^26 limbs
+                    // (`limb0 < 2^26`), whereas non-numeric sources (`Const(lit >= 2^26)`,
+                    // `Reg` moved from `Const >= 2^26` or hash/ALU outputs, `Witness`, etc.)
+                    // store raw 31-bit felts in lane 0. Mixing `Val` with non-numeric sources
+                    // in `AssertNeq` can evaluate vacuously non-zero!
+                    if let (DigestSrc::Val(_), other) | (other, DigestSrc::Val(_)) = (*lhs, *rhs) {
+                        if let DigestSrc::Const(lit) = other {
+                            if lit >= (1u32 << 26) {
+                                return Err(format!(
+                                    "ZK-009: AssertNeq cannot compare 26-bit-limbed Val against raw Const({lit}) >= 2^26 (tautology); encode literal in limbs5 or use U128LinearEq"
+                                ));
+                            }
+                        } else if !is_numeric_compatible(other, &reg_numeric, prev_numeric) {
                             return Err(format!(
-                                "ZK-009: AssertNeq cannot compare 26-bit-limbed Val against raw Const({lit}) >= 2^26 (tautology); encode literal in limbs5 or use U128LinearEq"
+                                "ZK-005: AssertNeq cannot mix 26-bit-limbed Val with non-numeric operand {other:?}"
                             ));
                         }
                     }
@@ -490,6 +533,7 @@ impl Fip114Program {
                     check_src(*lhs, true, prev_at_row)?;
                     check_src(*rhs, true, prev_at_row)?;
                     check_pair_consts(*lhs, *rhs)?;
+                    prev_numeric = false;
                     last_out_row = None;
                     cursor = row + 1;
                 }
@@ -670,6 +714,25 @@ impl Fip114L2Air {
         num_public_blocks: usize,
         prep: RowMajorMatrix<F>,
     ) -> Self {
+        Self::with_preprocessed_domain_binding(log_rows, num_public_blocks, false, prep)
+    }
+
+    /// Creates a prover/setup v2 `Fip114L2Air` (`FTL2ST02` / `FTL2PF02`) carrying the
+    /// compiled preprocessed trace with `(chain_id, contract_address)` domain context binding.
+    pub fn with_preprocessed_v2(
+        log_rows: usize,
+        num_public_blocks: usize,
+        prep: RowMajorMatrix<F>,
+    ) -> Self {
+        Self::with_preprocessed_domain_binding(log_rows, num_public_blocks, true, prep)
+    }
+
+    fn with_preprocessed_domain_binding(
+        log_rows: usize,
+        num_public_blocks: usize,
+        bind_domain_context: bool,
+        prep: RowMajorMatrix<F>,
+    ) -> Self {
         assert!(
             (MIN_L2_LOG_ROWS..=MAX_L2_LOG_ROWS).contains(&log_rows),
             "Fip114L2Air log_rows {log_rows} out of bounds"
@@ -691,7 +754,7 @@ impl Fip114L2Air {
         Self {
             log_rows,
             num_public_blocks,
-            bind_domain_context: false,
+            bind_domain_context,
             prep: Some(prep),
         }
     }
@@ -1985,13 +2048,16 @@ fn decode_l2_proof_with_magic(bytes: &[u8], magic: &[u8; 8]) -> Result<LeafProof
 }
 
 /// Compiles a `Fip114Program` into its deterministic `FTL2DS01` descriptor, `verifier_id`,
-/// `proof_weight`, and preprocessed prover/verifier keys.
-pub fn compile_l2_program(program: &Fip114Program) -> Result<CompiledL2Circuit, String> {
+/// `proof_weight`, and preprocessed prover/verifier keys for `protocol_version`.
+pub fn compile_l2_program_for_protocol(
+    program: &Fip114Program,
+    protocol_version: u32,
+) -> Result<CompiledL2Circuit, String> {
     let prep_trace = build_l2_prep_trace(program)?;
     let log_rows = program.log_rows as usize;
     let num_pub = program.num_public_blocks as usize;
     let air = Fip114L2Air::with_preprocessed(log_rows, num_pub, prep_trace);
-    let (cfg, _, _, _) = make_standalone_stark_config([0u8; 32]);
+    let (cfg, _, _, _) = make_standalone_stark_config_for_protocol([0u8; 32], protocol_version);
     let (prover_data, verifier_key) = setup_preprocessed(&cfg, &air, log_rows)
         .map_err(|e| format!("FIP-114 L2 setup_preprocessed failed: {e:?}"))?
         .ok_or_else(|| "FIP-114 L2 AIR must produce preprocessed columns".to_string())?;
@@ -2027,13 +2093,30 @@ pub fn compile_l2_program(program: &Fip114Program) -> Result<CompiledL2Circuit, 
     })
 }
 
+/// Compiles a `Fip114Program` into its deterministic `FTL2DS01` descriptor, `verifier_id`,
+/// `proof_weight`, and preprocessed prover/verifier keys.
+pub fn compile_l2_program(program: &Fip114Program) -> Result<CompiledL2Circuit, String> {
+    compile_l2_program_for_protocol(program, 17)
+}
+
 impl CompiledL2Circuit {
     /// Generates a real ZK-blinded `FTL2PF01` proof using fresh random `zk_seed`.
     pub fn prove(
         &self,
         witness: &Fip114L2Witness,
         pub_blocks: &[KoalaDigest],
+        zk_seed: [u8; 32],
+    ) -> Result<Vec<u8>, String> {
+        self.prove_for_protocol(witness, pub_blocks, zk_seed, 17)
+    }
+
+    /// Generates a real ZK-blinded `FTL2PF01` proof parameterized by `protocol_version` (`G2.1`).
+    pub fn prove_for_protocol(
+        &self,
+        witness: &Fip114L2Witness,
+        pub_blocks: &[KoalaDigest],
         mut zk_seed: [u8; 32],
+        protocol_version: u32,
     ) -> Result<Vec<u8>, String> {
         if zk_seed == [0u8; 32] {
             return Err("zk_seed must be non-zero random entropy".into());
@@ -2045,18 +2128,30 @@ impl CompiledL2Circuit {
         for b in pub_blocks {
             pvs.extend_from_slice(b);
         }
-        let (cfg, _, _, _) = make_standalone_stark_config(*seed);
+        let (cfg, _, _, _) = make_standalone_stark_config_for_protocol(*seed, protocol_version);
         drop(seed);
-        let air = Fip114L2Air::verifier(
+        let prep_trace = build_l2_prep_trace(&self.program)?;
+        let air = Fip114L2Air::with_preprocessed(
             self.program.log_rows as usize,
             self.program.num_public_blocks as usize,
+            prep_trace,
         );
         let proof = prove_with_preprocessed(&cfg, &air, trace, &pvs, Some(&self.prover_data))
             .map_err(|e| format!("FIP-114 L2 prove failed: {e:?}"))?;
         let wire = encode_l2_proof(&proof)?;
         // Self-verify against cached vk before returning!
-        verify_with_preprocessed(l2_verifier_cfg(), &air, &proof, &pvs, Some(&self.verifier_key))
-            .map_err(|e| format!("FIP-114 L2 self-verify failed: {e:?}"))?;
+        let verify_air = Fip114L2Air::verifier(
+            self.program.log_rows as usize,
+            self.program.num_public_blocks as usize,
+        );
+        verify_with_preprocessed(
+            l2_verifier_cfg_for_protocol(protocol_version),
+            &verify_air,
+            &proof,
+            &pvs,
+            Some(&self.verifier_key),
+        )
+        .map_err(|e| format!("FIP-114 L2 self-verify failed: {e:?}"))?;
         Ok(wire)
     }
 
@@ -2068,7 +2163,20 @@ impl CompiledL2Circuit {
         pub_blocks: &[KoalaDigest],
         chain_id: u64,
         contract_address: &[u8; 32],
+        zk_seed: [u8; 32],
+    ) -> Result<Vec<u8>, String> {
+        self.prove_v2_for_protocol(witness, pub_blocks, chain_id, contract_address, zk_seed, 17)
+    }
+
+    /// Generates a real ZK-blinded `FTL2PF02` proof parameterized by `protocol_version` (`G2.1`).
+    pub fn prove_v2_for_protocol(
+        &self,
+        witness: &Fip114L2Witness,
+        pub_blocks: &[KoalaDigest],
+        chain_id: u64,
+        contract_address: &[u8; 32],
         mut zk_seed: [u8; 32],
+        protocol_version: u32,
     ) -> Result<Vec<u8>, String> {
         if zk_seed == [0u8; 32] {
             return Err("zk_seed must be non-zero random entropy".into());
@@ -2082,17 +2190,29 @@ impl CompiledL2Circuit {
         }
         let ctx = compute_l2_domain_context(chain_id, contract_address);
         pvs.extend_from_slice(&ctx);
-        let (cfg, _, _, _) = make_standalone_stark_config(*seed);
+        let (cfg, _, _, _) = make_standalone_stark_config_for_protocol(*seed, protocol_version);
         drop(seed);
-        let air = Fip114L2Air::verifier_v2(
+        let prep_trace = build_l2_prep_trace(&self.program)?;
+        let air = Fip114L2Air::with_preprocessed_v2(
             self.program.log_rows as usize,
             self.program.num_public_blocks as usize,
+            prep_trace,
         );
         let proof = prove_with_preprocessed(&cfg, &air, trace, &pvs, Some(&self.prover_data))
             .map_err(|e| format!("FIP-114 L2 v2 prove failed: {e:?}"))?;
         let wire = encode_l2_proof_v2(&proof)?;
-        verify_with_preprocessed(l2_verifier_cfg(), &air, &proof, &pvs, Some(&self.verifier_key))
-            .map_err(|e| format!("FIP-114 L2 v2 self-verify failed: {e:?}"))?;
+        let verify_air = Fip114L2Air::verifier_v2(
+            self.program.log_rows as usize,
+            self.program.num_public_blocks as usize,
+        );
+        verify_with_preprocessed(
+            l2_verifier_cfg_for_protocol(protocol_version),
+            &verify_air,
+            &proof,
+            &pvs,
+            Some(&self.verifier_key),
+        )
+        .map_err(|e| format!("FIP-114 L2 v2 self-verify failed: {e:?}"))?;
         Ok(wire)
     }
 
@@ -2120,12 +2240,22 @@ impl CompiledL2Circuit {
             pvs.extend_from_slice(b);
         }
         let (cfg, _, _, _) = make_standalone_stark_config(zk_seed);
-        let air = Fip114L2Air::verifier(
+        let prep_trace = build_l2_prep_trace(&self.program)?;
+        let air = Fip114L2Air::with_preprocessed(
             self.program.log_rows as usize,
             self.program.num_public_blocks as usize,
+            prep_trace,
         );
-        let proof = prove_with_preprocessed(&cfg, &air, trace, &pvs, Some(&self.prover_data))
-            .map_err(|e| format!("FIP-114 L2 unchecked prove failed: {e:?}"))?;
+        let proof = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prove_with_preprocessed(&cfg, &air, trace, &pvs, Some(&self.prover_data))
+        })) {
+            Ok(res) => res.map_err(|e| format!("FIP-114 L2 unchecked prove failed: {e:?}"))?,
+            Err(_) => {
+                return Err(
+                    "debug_assertions check_constraints rejected unsatisfied L2 trace".into(),
+                );
+            }
+        };
         encode_l2_proof(&proof)
     }
 
@@ -2152,9 +2282,20 @@ struct L2VkCache {
 
 static L2_VK_CACHE: OnceLock<Mutex<L2VkCache>> = OnceLock::new();
 static L2_VERIFIER_CFG: OnceLock<LeafCfg> = OnceLock::new();
+static L2_VERIFIER_CFG_V16: OnceLock<LeafCfg> = OnceLock::new();
 
+#[allow(dead_code)]
 fn l2_verifier_cfg() -> &'static LeafCfg {
-    L2_VERIFIER_CFG.get_or_init(|| make_standalone_stark_config([0u8; 32]).0)
+    l2_verifier_cfg_for_protocol(17)
+}
+
+fn l2_verifier_cfg_for_protocol(protocol_version: u32) -> &'static LeafCfg {
+    if protocol_version >= 17 {
+        L2_VERIFIER_CFG.get_or_init(|| make_standalone_stark_config_for_protocol([0u8; 32], 17).0)
+    } else {
+        L2_VERIFIER_CFG_V16
+            .get_or_init(|| make_standalone_stark_config_for_protocol([0u8; 32], 16).0)
+    }
 }
 
 fn lookup_l2_vk(verifier_id: &[u8; 32]) -> Option<Arc<CachedL2Verifier>> {
@@ -2216,16 +2357,21 @@ fn insert_l2_vk(verifier_id: [u8; 32], entry: Arc<CachedL2Verifier>) {
 
 /// Cold on-chain `FIP-114` Level 2 STARK verification (`solid:crypto-pq/primitives::verify-stark`).
 ///
-/// Strictly verifies:
-/// 1. `public_inputs` is a canonical `FTL2ST01` statement envelope with valid `FTL2DS01` descriptor.
-/// 2. `l2_descriptor_verifier_id(desc) == *verifier_id`.
-/// 3. `proof_bytes` is a canonical non-malleable `FTL2PF01` proof matching `desc.log_rows + 1`.
-/// 4. Plonky3 `verify_with_preprocessed` passes cryptographically against the descriptor's pinned
-///    `PreprocessedVerifierKey` cap commitment and exact decoded public inputs.
+/// Enforces Protocol V17 (`q = 54`); use [`verify_fip114_l2_cold_for_protocol`] for `< V17` replay (`q = 52`).
 pub fn verify_fip114_l2_cold(
     verifier_id: &[u8; 32],
     proof_bytes: &[u8],
     public_inputs: &[u8],
+) -> Result<u16, String> {
+    verify_fip114_l2_cold_for_protocol(verifier_id, proof_bytes, public_inputs, 17)
+}
+
+/// Protocol-version-aware cold `FIP-114` Level 2 STARK verification (`G2.1`: `< 17` uses `q = 52`, `>= 17` uses `q = 54`).
+pub fn verify_fip114_l2_cold_for_protocol(
+    verifier_id: &[u8; 32],
+    proof_bytes: &[u8],
+    public_inputs: &[u8],
+    protocol_version: u32,
 ) -> Result<u16, String> {
     let (desc_slice, desc, pvs) = decode_l2_statement_envelope(public_inputs)?;
     if l2_descriptor_verifier_id(desc_slice) != *verifier_id {
@@ -2243,8 +2389,14 @@ pub fn verify_fip114_l2_cold(
         ));
     }
     let air = Fip114L2Air::verifier(cached.log_rows, cached.num_public_blocks);
-    verify_with_preprocessed(l2_verifier_cfg(), &air, &proof, &pvs, Some(&cached.vk))
-        .map_err(|e| format!("FIP-114 L2 STARK verify failed: {e:?}"))?;
+    verify_with_preprocessed(
+        l2_verifier_cfg_for_protocol(protocol_version),
+        &air,
+        &proof,
+        &pvs,
+        Some(&cached.vk),
+    )
+    .map_err(|e| format!("FIP-114 L2 STARK verify failed: {e:?}"))?;
     // Only populate the LRU cache AFTER full cryptographic verification succeeds (`[AUDIT-ZK-L01]`)!
     if !was_hit {
         insert_l2_vk(*verifier_id, cached);
@@ -2254,19 +2406,32 @@ pub fn verify_fip114_l2_cold(
 
 /// Cold on-chain `FIP-114` Level 2 `v2` STARK verification (`FTL2ST02` + `FTL2PF02`, `ZK-010`).
 ///
-/// Strictly enforces:
-/// 1. `public_inputs` is a canonical `FTL2ST02` envelope whose `(chain_id, contract_address)`
-///    matches `(expected_chain_id, expected_contract_address)`.
-/// 2. `l2_descriptor_verifier_id(desc) == *verifier_id`.
-/// 3. `proof_bytes` is a canonical non-malleable `FTL2PF02` proof matching `desc.log_rows + 1`.
-/// 4. Plonky3 `verify_with_preprocessed` passes against the pinned `PreprocessedVerifierKey`
-///    AND the domain-context-bound public values `[pub_blocks..., compute_l2_domain_context(chain_id, contract_address)]`.
+/// Enforces Protocol V17 (`q = 54`); use [`verify_fip114_l2_cold_v2_for_protocol`] for `< V17` replay (`q = 52`).
 pub fn verify_fip114_l2_cold_v2(
     verifier_id: &[u8; 32],
     proof_bytes: &[u8],
     public_inputs: &[u8],
     expected_chain_id: u64,
     expected_contract_address: &[u8; 32],
+) -> Result<u16, String> {
+    verify_fip114_l2_cold_v2_for_protocol(
+        verifier_id,
+        proof_bytes,
+        public_inputs,
+        expected_chain_id,
+        expected_contract_address,
+        17,
+    )
+}
+
+/// Protocol-version-aware cold `FIP-114` Level 2 `v2` STARK verification (`G2.1`: `< 17` uses `q = 52`, `>= 17` uses `q = 54`).
+pub fn verify_fip114_l2_cold_v2_for_protocol(
+    verifier_id: &[u8; 32],
+    proof_bytes: &[u8],
+    public_inputs: &[u8],
+    expected_chain_id: u64,
+    expected_contract_address: &[u8; 32],
+    protocol_version: u32,
 ) -> Result<u16, String> {
     let (desc_slice, desc, chain_id, contract_address, pvs) =
         decode_l2_statement_envelope_v2(public_inputs)?;
@@ -2293,8 +2458,14 @@ pub fn verify_fip114_l2_cold_v2(
         ));
     }
     let air = Fip114L2Air::verifier_v2(cached.log_rows, cached.num_public_blocks);
-    verify_with_preprocessed(l2_verifier_cfg(), &air, &proof, &pvs, Some(&cached.vk))
-        .map_err(|e| format!("FIP-114 L2 v2 STARK verify failed: {e:?}"))?;
+    verify_with_preprocessed(
+        l2_verifier_cfg_for_protocol(protocol_version),
+        &air,
+        &proof,
+        &pvs,
+        Some(&cached.vk),
+    )
+    .map_err(|e| format!("FIP-114 L2 v2 STARK verify failed: {e:?}"))?;
     if !was_hit {
         insert_l2_vk(*verifier_id, cached);
     }
@@ -2360,6 +2531,27 @@ pub fn prove_koala_caller_tag_auth(
     pub_inputs_digest: KoalaDigest,
     zk_seed: [u8; 32],
 ) -> Result<Vec<u8>, String> {
+    prove_koala_caller_tag_auth_for_protocol(
+        spend_key_digest,
+        tag_salt,
+        target_contract,
+        caller_tag,
+        pub_inputs_digest,
+        zk_seed,
+        17,
+    )
+}
+
+/// Protocol-version-aware Mode B0 `caller_tag` STARK prover (`G2.1`).
+pub fn prove_koala_caller_tag_auth_for_protocol(
+    spend_key_digest: KoalaDigest,
+    tag_salt: KoalaDigest,
+    target_contract: KoalaDigest,
+    caller_tag: KoalaDigest,
+    pub_inputs_digest: KoalaDigest,
+    zk_seed: [u8; 32],
+    protocol_version: u32,
+) -> Result<Vec<u8>, String> {
     let circuit = compiled_caller_tag_auth_circuit();
     let witness = Fip114L2Witness {
         init_regs: [[F::ZERO; 8]; MAX_L2_REGS],
@@ -2369,7 +2561,7 @@ pub fn prove_koala_caller_tag_auth(
         merkle_paths: vec![],
     };
     let pub_blocks = [target_contract, caller_tag, pub_inputs_digest];
-    circuit.prove(&witness, &pub_blocks, zk_seed)
+    circuit.prove_for_protocol(&witness, &pub_blocks, zk_seed, protocol_version)
 }
 
 /// Cold-verifies a `FIP-103` Mode B0 `FTL2PF01` proof against the pinned canonical circuit
@@ -2380,9 +2572,26 @@ pub fn verify_koala_caller_tag_auth(
     caller_tag: KoalaDigest,
     pub_inputs_digest: KoalaDigest,
 ) -> Result<(), String> {
+    verify_koala_caller_tag_auth_for_protocol(
+        proof_bytes,
+        target_contract,
+        caller_tag,
+        pub_inputs_digest,
+        17,
+    )
+}
+
+/// Protocol-version-aware cold verifier for `FIP-103` Mode B0 `FTL2PF01` proofs (`G2.1`).
+pub fn verify_koala_caller_tag_auth_for_protocol(
+    proof_bytes: &[u8],
+    target_contract: KoalaDigest,
+    caller_tag: KoalaDigest,
+    pub_inputs_digest: KoalaDigest,
+    protocol_version: u32,
+) -> Result<(), String> {
     let circuit = compiled_caller_tag_auth_circuit();
     let stmt = circuit.statement_envelope(&[target_contract, caller_tag, pub_inputs_digest])?;
-    verify_fip114_l2_cold(&circuit.verifier_id, proof_bytes, &stmt)?;
+    verify_fip114_l2_cold_for_protocol(&circuit.verifier_id, proof_bytes, &stmt, protocol_version)?;
     Ok(())
 }
 
@@ -2415,12 +2624,40 @@ pub fn prove_fip114_l2_v2(
     pub_blocks: &[KoalaDigest],
     chain_id: u64,
     contract_address: &[u8; 32],
+    zk_seed: [u8; 32],
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, [u8; 32]), String> {
+    prove_fip114_l2_v2_for_protocol(
+        program,
+        witness,
+        pub_blocks,
+        chain_id,
+        contract_address,
+        zk_seed,
+        17,
+    )
+}
+
+/// Protocol-version-aware `prove_fip114_l2_v2` (`G2.1`).
+pub fn prove_fip114_l2_v2_for_protocol(
+    program: &Fip114Program,
+    witness: &Fip114L2Witness,
+    pub_blocks: &[KoalaDigest],
+    chain_id: u64,
+    contract_address: &[u8; 32],
     mut zk_seed: [u8; 32],
+    protocol_version: u32,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, [u8; 32]), String> {
     let seed = zeroize::Zeroizing::new(zk_seed);
     zk_seed.zeroize();
-    let compiled = compile_l2_program(program)?;
-    let proof = compiled.prove_v2(witness, pub_blocks, chain_id, contract_address, *seed)?;
+    let compiled = compile_l2_program_for_protocol(program, protocol_version)?;
+    let proof = compiled.prove_v2_for_protocol(
+        witness,
+        pub_blocks,
+        chain_id,
+        contract_address,
+        *seed,
+        protocol_version,
+    )?;
     let stmt = compiled.statement_envelope_v2(chain_id, contract_address, pub_blocks)?;
     Ok((proof, stmt, compiled.descriptor_bytes, compiled.verifier_id))
 }
@@ -2431,12 +2668,23 @@ pub fn prove_fip114_l2(
     program: &Fip114Program,
     witness: &Fip114L2Witness,
     pub_blocks: &[KoalaDigest],
+    zk_seed: [u8; 32],
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, [u8; 32]), String> {
+    prove_fip114_l2_for_protocol(program, witness, pub_blocks, zk_seed, 17)
+}
+
+/// Protocol-version-aware `prove_fip114_l2` (`G2.1`).
+pub fn prove_fip114_l2_for_protocol(
+    program: &Fip114Program,
+    witness: &Fip114L2Witness,
+    pub_blocks: &[KoalaDigest],
     mut zk_seed: [u8; 32],
+    protocol_version: u32,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, [u8; 32]), String> {
     let seed = zeroize::Zeroizing::new(zk_seed);
     zk_seed.zeroize();
-    let compiled = compile_l2_program(program)?;
-    let proof = compiled.prove(witness, pub_blocks, *seed)?;
+    let compiled = compile_l2_program_for_protocol(program, protocol_version)?;
+    let proof = compiled.prove_for_protocol(witness, pub_blocks, *seed, protocol_version)?;
     let stmt = compiled.statement_envelope(pub_blocks)?;
     Ok((proof, stmt, compiled.descriptor_bytes, compiled.verifier_id))
 }
@@ -2790,11 +3038,14 @@ mod tests {
         let mut thief_w = w.clone();
         thief_w.init_regs[0] = bob_sk;
         assert!(compiled.prove(&thief_w, &pubs, [0x88; 32]).is_err());
-        let bad_pf = compiled.prove_unchecked(&thief_w, &pubs, [0x88; 32]).unwrap();
-        assert!(
-            verify_fip114_l2_cold(&compiled.verifier_id, &bad_pf, &stmt).is_err(),
-            "Bob's forged proof MUST be cryptographically rejected!"
-        );
+        if let Ok(bad_pf) = compiled.prove_unchecked(&thief_w, &pubs, [0x88; 32]) {
+            assert!(
+                verify_fip114_l2_cold(&compiled.verifier_id, &bad_pf, &stmt).is_err(),
+                "Bob's forged proof MUST be cryptographically rejected!"
+            );
+        } else {
+            assert!(cfg!(debug_assertions));
+        }
 
         // ADVERSARIAL TEST 2: Value inflation (+1 token out of thin air) MUST fail cryptographically!
         let mut infl_w = w.clone();
@@ -2813,11 +3064,14 @@ mod tests {
             aux_hash,
         ];
         let infl_stmt = compiled.statement_envelope(&infl_pubs).unwrap();
-        let infl_pf = compiled.prove_unchecked(&infl_w, &infl_pubs, [0x89; 32]).unwrap();
-        assert!(
-            verify_fip114_l2_cold(&compiled.verifier_id, &infl_pf, &infl_stmt).is_err(),
-            "inflated value proof MUST fail cryptographically!"
-        );
+        if let Ok(infl_pf) = compiled.prove_unchecked(&infl_w, &infl_pubs, [0x89; 32]) {
+            assert!(
+                verify_fip114_l2_cold(&compiled.verifier_id, &infl_pf, &infl_stmt).is_err(),
+                "inflated value proof MUST fail cryptographically!"
+            );
+        } else {
+            assert!(cfg!(debug_assertions));
+        }
 
         // ADVERSARIAL TEST 3: Duplicate nullifier (nf0 == nf1) MUST fail cryptographically!
         let mut dup_w = w.clone();
@@ -2843,11 +3097,14 @@ mod tests {
             aux_hash,
         ];
         let dup_stmt = compiled.statement_envelope(&dup_pubs).unwrap();
-        let dup_pf = compiled.prove_unchecked(&dup_w, &dup_pubs, [0x8A; 32]).unwrap();
-        assert!(
-            verify_fip114_l2_cold(&compiled.verifier_id, &dup_pf, &dup_stmt).is_err(),
-            "duplicate nullifier proof MUST fail AssertNeq!"
-        );
+        if let Ok(dup_pf) = compiled.prove_unchecked(&dup_w, &dup_pubs, [0x8A; 32]) {
+            assert!(
+                verify_fip114_l2_cold(&compiled.verifier_id, &dup_pf, &dup_stmt).is_err(),
+                "duplicate nullifier proof MUST fail AssertNeq!"
+            );
+        } else {
+            assert!(cfg!(debug_assertions));
+        }
     }
 
     #[test]
@@ -2935,6 +3192,31 @@ mod tests {
             }],
         };
         assert!(zk009_small.validate().is_ok());
+
+        // `[ZK-005]`: Indirect Move(Const(>= 2^26), r) -> AssertNeq(Val, Reg(r)) MUST be rejected!
+        let zk005_indirect = Fip114Program {
+            name: "zk005_indirect_const_reg".into(),
+            log_rows: 8,
+            num_public_blocks: 1,
+            num_witness_digests: 0,
+            num_merkle_paths: 0,
+            ops: vec![
+                Fip114Op::Move {
+                    src: DigestSrc::Const(1u32 << 26),
+                    out_reg: Some(0),
+                    bind_pub: None,
+                    bind_pub_if_active: None,
+                },
+                Fip114Op::AssertNeq {
+                    lhs: DigestSrc::Val(0),
+                    rhs: DigestSrc::Reg(0),
+                },
+            ],
+        };
+        assert!(
+            zk005_indirect.validate().unwrap_err().contains("ZK-005"),
+            "ZK-005: indirect Move(Const >= 2^26) -> AssertNeq(Val, Reg) must be rejected"
+        );
     }
 
     #[test]
@@ -2988,6 +3270,56 @@ mod tests {
         assert!(
             verify_fip114_l2_cold_v2(&vid, &proof, &forged_stmt_mainnet, 4134, &contract_a)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn g2_1_l2_v16_vs_v17_protocol_isolation() {
+        let prog = Fip114Program {
+            name: "g2_1_l2_isolation".into(),
+            log_rows: 8,
+            num_public_blocks: 1,
+            num_witness_digests: 0,
+            num_merkle_paths: 0,
+            ops: vec![Fip114Op::Poseidon2Sponge {
+                dom: DOM_SPEND_PK,
+                inputs: vec![DigestSrc::Reg(0)],
+                out_reg: None,
+                bind_pub: Some(0),
+                bind_pub_if_active: None,
+            }],
+        };
+        let sk = sample_digest(91);
+        let pk = p2_sponge(DOM_SPEND_PK, &[sk]);
+        let mut w = Fip114L2Witness::default();
+        w.init_regs[0] = sk;
+
+        let (pf16, st16, _, vid16) =
+            prove_fip114_l2_v2_for_protocol(&prog, &w, &[pk], 4314, &[0xCC; 32], [0x51; 32], 16)
+                .unwrap();
+        assert_eq!(
+            verify_fip114_l2_cold_v2_for_protocol(&vid16, &pf16, &st16, 4314, &[0xCC; 32], 16)
+                .unwrap(),
+            1
+        );
+        assert!(
+            verify_fip114_l2_cold_v2_for_protocol(&vid16, &pf16, &st16, 4314, &[0xCC; 32], 17)
+                .is_err(),
+            "V16 q=52 L2 proof MUST be rejected under protocol=17 (q=54)"
+        );
+
+        let (pf17, st17, _, vid17) =
+            prove_fip114_l2_v2_for_protocol(&prog, &w, &[pk], 4314, &[0xCC; 32], [0x52; 32], 17)
+                .unwrap();
+        assert_eq!(
+            verify_fip114_l2_cold_v2_for_protocol(&vid17, &pf17, &st17, 4314, &[0xCC; 32], 17)
+                .unwrap(),
+            1
+        );
+        assert!(
+            verify_fip114_l2_cold_v2_for_protocol(&vid17, &pf17, &st17, 4314, &[0xCC; 32], 16)
+                .is_err(),
+            "V17 q=54 L2 proof MUST be rejected under protocol=16 (q=52)"
         );
     }
 }

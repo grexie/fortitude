@@ -1,6 +1,7 @@
 //! Protocol V13 (`v0.8.0`) Post-Quantum Commit-Reveal Randomness Beacon (`FIP-105` / `FIP-106` / `FIP-107`).
 //!
-//! Provides an unbiasable epoch randomness beacon using ML-DSA-65 signed validator commit-reveal:
+//! Provides a deterministic epoch randomness beacon with bounded penalized withholding bias using
+//! ML-DSA-65 signed validator commit-reveal:
 //! - Commit phase: validators submit `commitment = SHA3-256("fort:beacon:commit:v1:" || epoch || secret || pubkey)`.
 //! - Reveal phase: validators submit `secret`, verified against their prior epoch commit.
 //! - Finalization: if `reveals.len() >= min_reveals`, derives
@@ -136,6 +137,17 @@ impl BeaconEpochRecord {
 
     pub fn is_stalled(&self) -> bool {
         self.status == BeaconStatus::Stalled
+    }
+}
+
+/// Computes the scaled minimum beacon reveals required to finalize an epoch beacon without stalling
+/// (`CONSENSUS-008`): scales dynamically to `>= (committee_len / 3) + 1` when `committee_len >= 4`
+/// so a single colluder cannot unilaterally finalize a biased epoch beacon.
+pub fn dynamic_min_beacon_reveals(committee_len: usize, configured_min: usize) -> usize {
+    if committee_len >= 4 {
+        configured_min.max((committee_len / 3) + 1)
+    } else {
+        configured_min.max(1)
     }
 }
 
@@ -475,5 +487,81 @@ impl BeaconEngine {
             self.provider.commit_batch(batch)?;
         }
         Ok(rec)
+    }
+
+    /// Committee-scaled variant of [`Self::stage_finalize_epoch`] (`CONSENSUS-008`).
+    pub fn stage_finalize_epoch_for_committee(
+        &self,
+        epoch: u64,
+        configured_min_reveals: usize,
+        committee_len: usize,
+    ) -> Result<(BeaconEpochRecord, StateWriteBatch)> {
+        let threshold = dynamic_min_beacon_reveals(committee_len, configured_min_reveals);
+        self.stage_finalize_epoch(epoch, threshold)
+    }
+
+    /// Committee-scaled variant of [`Self::finalize_epoch`] (`CONSENSUS-008`).
+    pub fn finalize_epoch_for_committee(
+        &self,
+        epoch: u64,
+        configured_min_reveals: usize,
+        committee_len: usize,
+    ) -> Result<BeaconEpochRecord> {
+        let (rec, batch) =
+            self.stage_finalize_epoch_for_committee(epoch, configured_min_reveals, committee_len)?;
+        if !batch.storage.is_empty() {
+            self.provider.commit_batch(batch)?;
+        }
+        Ok(rec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fort_crypto::{PqKeypair, SigAlg};
+    use fort_state::MemoryStateProvider;
+
+    #[test]
+    fn consensus_008_dynamic_min_beacon_reveals_stalls_single_reveal_in_10_seat_committee() {
+        assert_eq!(dynamic_min_beacon_reveals(1, 1), 1);
+        assert_eq!(dynamic_min_beacon_reveals(3, 1), 1);
+        assert_eq!(dynamic_min_beacon_reveals(4, 1), 2);
+        assert_eq!(dynamic_min_beacon_reveals(10, 1), 4);
+        assert_eq!(dynamic_min_beacon_reveals(100, 1), 34);
+
+        let prov = Arc::new(MemoryStateProvider::new());
+        let eng = BeaconEngine::new(prov, [0x77; 32]);
+        let validators: Vec<PqKeypair> = (0..10)
+            .map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap())
+            .collect();
+
+        // Epoch 1: only 1 reveal in a 10-seat committee -> MUST stall (`< (10 / 3) + 1 = 4`).
+        let s0 = [0x11u8; 32];
+        eng.submit_commit(
+            1,
+            validators[0].address(),
+            compute_beacon_commitment(1, &s0, &validators[0].pubkey),
+        )
+        .unwrap();
+        eng.submit_reveal(1, validators[0].address(), &validators[0].pubkey, s0)
+            .unwrap();
+        let rec1 = eng.finalize_epoch_for_committee(1, 1, validators.len()).unwrap();
+        assert_eq!(rec1.status, BeaconStatus::Stalled);
+        assert!(rec1.is_stalled());
+
+        // Epoch 2: 4 reveals (`>= (10 / 3) + 1`) -> MUST finalize!
+        for (i, kp) in validators.iter().take(4).enumerate() {
+            let sec = [(i as u8) + 0x20; 32];
+            eng.submit_commit(2, kp.address(), compute_beacon_commitment(2, &sec, &kp.pubkey))
+                .unwrap();
+        }
+        for (i, kp) in validators.iter().take(4).enumerate() {
+            let sec = [(i as u8) + 0x20; 32];
+            eng.submit_reveal(2, kp.address(), &kp.pubkey, sec).unwrap();
+        }
+        let rec2 = eng.finalize_epoch_for_committee(2, 1, validators.len()).unwrap();
+        assert_eq!(rec2.status, BeaconStatus::Finalized);
+        assert!(!rec2.is_stalled());
     }
 }

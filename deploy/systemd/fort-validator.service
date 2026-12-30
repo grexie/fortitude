@@ -1,5 +1,5 @@
 [Unit]
-Description=Fortitude v0.8.9 Multi-Operator BFT Validator
+Description=Fortitude v0.9.0 Multi-Operator BFT Validator
 After=network-online.target
 Wants=network-online.target
 
@@ -11,6 +11,7 @@ EnvironmentFile=/etc/fortitude/validator.env
 ExecStart=/usr/local/bin/fort node \
   --role validator \
   --consensus bft \
+  --genesis-file /etc/fortitude/genesis/maranaia-v0.8.10.json \
   --min-quorum 3 \
   --p2p-allow-public-followers false \
   --db /var/lib/fortitude/state.sqlite \

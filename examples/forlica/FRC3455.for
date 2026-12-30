@@ -89,6 +89,7 @@ contract FRC3455 is IFRC3455, IFRC165 {
     string public symbol;
     string public iconUrl;
     bytes32 public domainSeparator;
+    bytes32 public genesisHash;
     bytes32 public minterCommitment;
 
     noteset private balances;
@@ -102,17 +103,21 @@ contract FRC3455 is IFRC3455, IFRC165 {
         string memory _symbol,
         string memory _iconUrl,
         bytes32 _minterCommitment,
-        uint64 _chainId
+        uint64 _chainId,
+        bytes32 _genesisHash
     ) {
         require(_minterCommitment != bytes32(0), "FRC3455: zero minter commitment");
         require(_chainId > 0, "FRC3455: zero chainId");
+        require(_genesisHash != bytes32(0), "FRC3455: zero genesisHash");
         name = _name;
         symbol = _symbol;
         iconUrl = _iconUrl;
-        domainSeparator = crypto.poseidon2Compress(
+        genesisHash = _genesisHash;
+        bytes32 baseDom = crypto.poseidon2Compress(
             crypto.poseidon2(this.address),
             crypto.poseidon2(_chainId)
         );
+        domainSeparator = crypto.poseidon2Compress(baseDom, crypto.poseidon2(_genesisHash));
         minterCommitment = _minterCommitment;
     }
 

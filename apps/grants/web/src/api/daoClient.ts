@@ -17,6 +17,7 @@ import {
   encodeFortAddress,
   encodeString,
   encodeU16Le,
+  encodeU32Le,
   encodeU64Le,
   encodeU8,
   encodeU128Le,
@@ -310,17 +311,24 @@ export function encodeRegisterParticipantCalldata(args: {
   profileUri: string;
   fort1DisplayAddress?: string;
   forts3Address: string;
+  callerTagHex?: string;
+  zkProofHex?: string;
 }): string {
   const parsed = parseAndValidateForts3(args.forts3Address);
   const zeroDisplay = new Uint8Array(32);
+  const callerTag = args.callerTagHex ? encodeBytes32(args.callerTagHex) : new Uint8Array(32);
+  const zkProof = args.zkProofHex ? hexToBytes(args.zkProofHex) : new Uint8Array(0);
   const payload = concatBytes(
-    fip4Selector("registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)"),
+    fip4Selector("registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)"),
     encodeString(args.handle.trim()),
     encodeString(args.profileUri.trim()),
     zeroDisplay,
     parsed.spendPk,
     encodeBytes(parsed.viewingEk),
-    parsed.checksum
+    parsed.checksum,
+    callerTag,
+    encodeU32Le(zkProof.length),
+    zkProof
   );
   return bytesToHex(payload, true);
 }
@@ -372,28 +380,43 @@ export function encodeVoteRevokeGrantCalldata(proposalId: number, fraudSlash: bo
 
 export function encodeBridgePool4ToL1Calldata(
   targetContract: string,
-  sponsorIdHex: string
+  sponsorIdHex: string,
+  sponsorPubkeyHex = "",
+  sponsorPopSigHex = ""
 ): string {
   const targetBytes = targetContract.trim().toLowerCase().startsWith("fort1")
     ? decodeFortAddress(targetContract)
     : encodeBytes32(targetContract);
+  const spkBytes = sponsorPubkeyHex ? hexToBytes(sponsorPubkeyHex) : new Uint8Array(0);
+  const ssigBytes = sponsorPopSigHex ? hexToBytes(sponsorPopSigHex) : new Uint8Array(0);
   return bytesToHex(
     concatBytes(
-      fip4Selector("bridgePool4ToL1(bytes32,bytes32)"),
+      fip4Selector("bridgePool4ToL1(bytes32,bytes32,bytes,bytes)"),
       targetBytes,
-      encodeBytes32(sponsorIdHex)
+      encodeBytes32(sponsorIdHex),
+      encodeBytes(spkBytes),
+      encodeBytes(ssigBytes)
     ),
     true
   );
 }
 
-export function encodeUpdateReceivingAddressCalldata(forts3Address: string): string {
+export function encodeUpdateReceivingAddressCalldata(
+  forts3Address: string,
+  callerTagHex = "",
+  zkProofHex = ""
+): string {
   const parsed = parseAndValidateForts3(forts3Address);
+  const callerTag = callerTagHex ? encodeBytes32(callerTagHex) : new Uint8Array(32);
+  const zkProof = zkProofHex ? hexToBytes(zkProofHex) : new Uint8Array(0);
   const payload = concatBytes(
-    fip4Selector("updateReceivingAddress(bytes32,bytes,bytes4)"),
+    fip4Selector("updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)"),
     parsed.spendPk,
     encodeBytes(parsed.viewingEk),
-    parsed.checksum
+    parsed.checksum,
+    callerTag,
+    encodeU32Le(zkProof.length),
+    zkProof
   );
   return bytesToHex(payload, true);
 }

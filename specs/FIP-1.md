@@ -24,9 +24,9 @@ Defines the structure, numbering, lifecycle, and consensus upgrade gates for **F
 `Idea` -> `Draft` -> `Review` -> `Last Call` -> `Final` (or `Superseded` / `Withdrawn`).
 
 ## Determinism & Quantum-Resistance Invariants
-Every Core FIP and FRC MUST preserve:
+Every Core FIP and FRC MUST preserve (with RFC 2119 and RFC 8174 normative keyword semantics):
 1. **Strict Integer-Only Execution:** Zero `f32`/`f64` instructions in Wasm contracts; all arithmetic uses exact `u8`..`uint256` / `i8`..`int256` integer operations.
-2. **Post-Quantum Cryptography:** NIST FIPS 203 (ML-KEM-768), FIPS 204 (ML-DSA-65/87), FIPS 205 (SLH-DSA), NIST FIPS 202 (SHA3-256 / SHAKE256), and post-quantum-compatible proof systems with no trusted setup where practicable.
+2. **Post-Quantum Cryptography:** NIST FIPS 203 (`ML-KEM-1024` active in V16/V17 `forts3:`; `ML-KEM-768` deprecated pre-V16), FIPS 204 (`ML-DSA-65`/`87`), FIPS 205 (`SLH-DSA`), NIST FIPS 202 (`SHA3-256` / `SHAKE256`), and post-quantum-compatible proof systems with no trusted setup where practicable.
 3. **Mandatory Shielded Native Privacy:** Protocol V5+ disables non-anonymous public native transactions at the consensus layer; native transfers, block rewards, and vesting disbursements settle exclusively as shielded notes.
 4. **1-for-1 Reproducible Method Selectors:** All FRC contract methods MUST derive their 4-byte selector via `FIP-4` (`SHA3-256(signature)[0..4]`).
 

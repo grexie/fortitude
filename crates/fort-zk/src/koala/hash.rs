@@ -315,6 +315,9 @@ pub fn limbs5_pad8(l: [KoalaBear; 5]) -> KoalaDigest {
 }
 
 /// Algebraic Poseidon2 Merkle parent hash on 32-byte digests (falls back to hashing if non-canonical).
+#[deprecated(
+    note = "ZK-006: non-strict fallback helper hashes non-canonical bytes; use koala_merkle_hash_bytes32_strict instead"
+)]
 #[inline]
 pub fn koala_merkle_hash_bytes32(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     let l = bytes32_to_koala_strict(left).unwrap_or_else(|_| bytes32_to_koala_hashed(left));
@@ -392,6 +395,9 @@ pub fn try_koala_derive_stealth_pk_hash_bytes(
     )))
 }
 
+#[deprecated(
+    note = "ZK-006: non-strict fallback helper; use try_koala_derive_stealth_pk_hash_bytes instead"
+)]
 #[inline]
 pub fn koala_derive_stealth_pk_hash_bytes(
     spend_pk_bytes: &[u8; 32],
@@ -451,6 +457,9 @@ pub fn try_koala_compute_note_commitment_bytes(
     )))
 }
 
+#[deprecated(
+    note = "ZK-006: non-strict fallback helper; use try_koala_compute_note_commitment_bytes instead"
+)]
 #[inline]
 pub fn koala_compute_note_commitment_bytes(
     value: u128,
@@ -484,6 +493,9 @@ pub fn try_koala_compute_nullifier_bytes(
     Ok(koala_digest_to_bytes32(&koala_compute_nullifier(&sk, &cm)))
 }
 
+#[deprecated(
+    note = "ZK-006: non-strict fallback helper; use try_koala_compute_nullifier_bytes instead"
+)]
 #[inline]
 pub fn koala_compute_nullifier_bytes(spend_key_raw: &[u8; 32], cm_bytes: &[u8; 32]) -> [u8; 32] {
     let sk = bytes32_to_koala_hashed(spend_key_raw);
@@ -587,4 +599,21 @@ pub fn try_koala_compute_custody_note_commitment_bytes(
     Ok(koala_digest_to_bytes32(
         &koala_compute_custody_note_commitment(&contract_digest, &val_cm),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zk006_p2_sponge_v2_domain_separated_from_p2_merkle() {
+        let x: KoalaDigest = std::array::from_fn(|i| KoalaBear::from_u32(i as u32 + 42));
+        let mut dom_pad = [KoalaBear::ZERO; 8];
+        dom_pad[0] = KoalaBear::from_u32(DOM_SPEND_PK);
+        assert_ne!(
+            p2_sponge_v2(DOM_SPEND_PK, &[x]),
+            p2_merkle(x, dom_pad),
+            "ZK-006: p2_sponge_v2(DOM_SPEND_PK, &[x]) must not collide with p2_merkle(x, [DOM_SPEND_PK, 0..0])"
+        );
+    }
 }

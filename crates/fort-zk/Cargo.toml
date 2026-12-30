@@ -11,9 +11,11 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 default = []
+# Grok ZK-001: Deprecated ~80-bit Winterfell STARK provers/verifiers are off by default.
+legacy-winterfell = ["dep:winterfell", "legacy-winterfell-porep"]
 # STORAGE-001: legacy insecure star-graph Winterfell PoRep & 2-layer 1D FTSEAL02 are
 # disabled by default (fail closed) and only compile-unlocked for historical archaeology.
-legacy-winterfell-porep = []
+legacy-winterfell-porep = ["dep:winterfell"]
 legacy-ftseal02 = []
 
 [dependencies]
@@ -32,7 +34,7 @@ p3-symmetric = { workspace = true }
 p3-uni-stark = { workspace = true }
 postcard = { workspace = true }
 rand = { workspace = true }
-winterfell = { workspace = true, features = ["std"] }
+winterfell = { workspace = true, features = ["std"], optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 hex = { workspace = true }

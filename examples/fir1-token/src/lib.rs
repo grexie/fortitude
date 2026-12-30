@@ -29,28 +29,40 @@
 //! - `0x052d988e` `configureFaucet(uint256,u64)` (+ optional trailing `uint256 globalCap`, admin-only)
 //! - `0x786bbb90` `faucetDrip(tag32) -> uint256` (rate-limited by caller AND recipient + global mint cap)
 
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 extern crate alloc;
 
+#[cfg(not(test))]
 use alloc::string::{String, ToString};
+#[cfg(not(test))]
 use alloc::vec::Vec;
+#[cfg(not(test))]
 use core::alloc::{GlobalAlloc, Layout};
+#[cfg(not(test))]
 use core::cell::UnsafeCell;
 
+#[cfg(test)]
+use std::{string::String, string::ToString, vec, vec::Vec};
+
+#[cfg(not(test))]
 #[repr(align(16))]
 struct BumpAlloc {
     buf: UnsafeCell<[u8; 256 * 1024]>,
     pos: UnsafeCell<usize>,
 }
+#[cfg(not(test))]
 const _: () = assert!(core::mem::align_of::<BumpAlloc>() >= 16);
+#[cfg(not(test))]
 unsafe impl Sync for BumpAlloc {}
 
+#[cfg(not(test))]
 #[global_allocator]
 static ALLOC: BumpAlloc = BumpAlloc {
     buf: UnsafeCell::new([0u8; 256 * 1024]),
     pos: UnsafeCell::new(0),
 };
 
+#[cfg(not(test))]
 unsafe impl GlobalAlloc for BumpAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let p = self.pos.get();
@@ -66,11 +78,13 @@ unsafe impl GlobalAlloc for BumpAlloc {
     unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     core::arch::wasm32::unreachable()
 }
 
+#[cfg(not(test))]
 #[no_mangle]
 pub unsafe extern "C" fn cabi_realloc(
     old_ptr: *mut u8,
@@ -93,14 +107,85 @@ pub unsafe extern "C" fn cabi_realloc(
     new_ptr
 }
 
+#[cfg(not(test))]
 wit_bindgen::generate!({
     path: "../../wit",
     world: "fort:contract/contract@0.1.0",
     generate_all,
 });
 
+#[cfg(test)]
+mod host_mock {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    thread_local! {
+        pub static KV: RefCell<BTreeMap<Vec<u8>, Vec<u8>>> = const { RefCell::new(BTreeMap::new()) };
+        pub static CALLER: RefCell<Vec<u8>> = RefCell::new(vec![0x11u8; 32]);
+        pub static HEIGHT: RefCell<u64> = const { RefCell::new(100) };
+        pub static CALL_LOG: RefCell<Vec<([u8; 32], Vec<u8>)>> = const { RefCell::new(Vec::new()) };
+        pub static NEXT_CALL_RET: RefCell<Result<Vec<u8>, String>> = RefCell::new(Ok(vec![0x15, 0x0b, 0x7a, 0x02]));
+    }
+
+    pub fn reset(caller: [u8; 32]) {
+        KV.with(|k| k.borrow_mut().clear());
+        CALLER.with(|c| *c.borrow_mut() = caller.to_vec());
+        HEIGHT.with(|h| *h.borrow_mut() = 100);
+        CALL_LOG.with(|l| l.borrow_mut().clear());
+        NEXT_CALL_RET.with(|r| *r.borrow_mut() = Ok(vec![0x15, 0x0b, 0x7a, 0x02]));
+    }
+
+    pub trait Guest {
+        fn execute(payload: Vec<u8>) -> Result<Vec<u8>, String>;
+    }
+
+    pub mod solid {
+        pub mod chain_ctx {
+            pub mod context {
+                pub fn caller_tag() -> Vec<u8> {
+                    crate::host_mock::CALLER.with(|c| c.borrow().clone())
+                }
+                pub fn block_height() -> u64 {
+                    crate::host_mock::HEIGHT.with(|h| *h.borrow())
+                }
+                pub fn call_contract(
+                    target: &[u8],
+                    payload: &[u8],
+                    _value_le: &[u8],
+                ) -> Result<Vec<u8>, String> {
+                    let mut addr = [0u8; 32];
+                    addr.copy_from_slice(target);
+                    crate::host_mock::CALL_LOG.with(|l| l.borrow_mut().push((addr, payload.to_vec())));
+                    crate::host_mock::NEXT_CALL_RET.with(|r| r.borrow().clone())
+                }
+            }
+        }
+        pub mod chain_state {
+            pub mod kv {
+                pub fn get(key: &[u8]) -> Option<Vec<u8>> {
+                    crate::host_mock::KV.with(|k| k.borrow().get(key).cloned())
+                }
+                pub fn set(key: &[u8], val: &[u8]) {
+                    crate::host_mock::KV.with(|k| {
+                        k.borrow_mut().insert(key.to_vec(), val.to_vec());
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(test))]
 use solid::chain_ctx::context;
+#[cfg(not(test))]
 use solid::chain_state::kv;
+
+#[cfg(test)]
+use host_mock::solid::chain_ctx::context;
+#[cfg(test)]
+use host_mock::solid::chain_state::kv;
+#[cfg(test)]
+use host_mock::Guest;
 
 /// Deterministic `#![no_std]` unsigned 256-bit integer (4 little-endian `u64` limbs).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -212,6 +297,9 @@ const SEL_TRANSFER: [u8; 4] = [0x3b, 0x1f, 0x03, 0x3a]; // transfer(tag32,uint25
 const SEL_APPROVE: [u8; 4] = [0x65, 0x72, 0xbd, 0xbb]; // approve(tag32,uint256)
 const SEL_ALLOWANCE: [u8; 4] = [0x90, 0x78, 0xe1, 0xe9]; // allowance(tag32,tag32)
 const SEL_TRANSFER_FROM: [u8; 4] = [0xbf, 0xaf, 0x92, 0x5b]; // transferFrom(tag32,tag32,uint256)
+const SEL_TRANSFER_AND_CALL: [u8; 4] = [0xfd, 0x46, 0x56, 0x8b]; // transferAndCall(tag32,uint256,bytes)
+const SEL_ON_FRC20_RECEIVED: [u8; 4] = [0xc6, 0x03, 0xf9, 0x0f]; // onFRC20Received(tag32,uint256,bytes)
+const FRC20_RECEIVER_OK: [u8; 4] = [0x15, 0x0b, 0x7a, 0x02];
 const SEL_INIT: [u8; 4] = [0x00, 0x00, 0x00, 0x00]; // Protocol V12 reserved init opcode (FIP-4)
 
 // Separate non-standard Testnet Faucet extension selectors (excluded from FRC-20 interface ID)
@@ -221,6 +309,7 @@ const SEL_FAUCET_DRIP: [u8; 4] = [0x78, 0x6b, 0xbb, 0x90]; // faucetDrip(tag32)
 // Canonical FRC-165 Interface IDs (XOR of core method selectors)
 const IFACE_FRC165: [u8; 4] = [0x80, 0xad, 0xa4, 0x1b];
 const IFACE_FRC20: [u8; 4] = [0xb0, 0x3c, 0x30, 0x88];
+const IFACE_FRC20_PUSH: [u8; 4] = [0xfd, 0x46, 0x56, 0x8b];
 
 // Default global faucet mint cap multiplier when caller uses the 40-byte `configureFaucet(drip, cooldown)` form.
 const DEFAULT_FAUCET_CAP_DRIPS: u64 = 10_000;
@@ -404,8 +493,13 @@ impl Guest for Frc20Token {
                     return Err("FRC165: supportsInterface expects 4-byte interfaceId".to_string());
                 }
                 let id = [args[0], args[1], args[2], args[3]];
-                let supported = id == IFACE_FRC165 || id == IFACE_FRC20;
-                Ok(alloc::vec![if supported { 1u8 } else { 0u8 }])
+                let supported =
+                    id == IFACE_FRC165 || id == IFACE_FRC20 || id == IFACE_FRC20_PUSH;
+                #[cfg(not(test))]
+                let out = alloc::vec![if supported { 1u8 } else { 0u8 }];
+                #[cfg(test)]
+                let out = vec![if supported { 1u8 } else { 0u8 }];
+                Ok(out)
             }
 
             // init(string name, string symbol, u8 decimals, string iconUrl, uint256 initialSupply, tag32 holder)
@@ -540,7 +634,55 @@ impl Guest for Frc20Token {
                     }
                 }
                 emit_kv_event(&TOPIC_TRANSFER, &from, &to, amount);
-                Ok(alloc::vec![1u8])
+                Ok(vec_1u8())
+            }
+
+            // IFRC20Push: transferAndCall(tag32 to, uint256 amount, bytes data) -> bool (`0xfd46568b`)
+            // `[FRC-009]` Transfers `amount` to `to` in CEI order and atomically invokes
+            // `IFRC20Receiver(to).onFRC20Received(msg.sender, amount, data)` expecting `0x150b7a02`.
+            SEL_TRANSFER_AND_CALL => {
+                require_initialized()?;
+                if args.len() < 66 {
+                    return Err("FRC20: transferAndCall expects (tag32, uint256, bytes)".to_string());
+                }
+                let from = caller_tag_32()?;
+                let to = parse_nonzero_tag(&args[0..32], "FRC20: zero recipient tag32")?;
+                let amount = parse_u256(&args[32..64])?;
+                let mut pos = 64usize;
+                let data = read_fip4_str(args, &mut pos, 65_535)?;
+                if pos != args.len() {
+                    return Err("FRC20: trailing calldata in transferAndCall".to_string());
+                }
+                if !amount.is_zero() {
+                    let fk = bal_key(&from);
+                    let from_bal = read_u256(&fk);
+                    let new_from = from_bal
+                        .checked_sub(amount)
+                        .ok_or_else(|| "FRC20: insufficient balance".to_string())?;
+                    if from != to {
+                        let tk = bal_key(&to);
+                        let to_bal = read_u256(&tk);
+                        let new_to = to_bal
+                            .checked_add(amount)
+                            .ok_or_else(|| "FRC20: recipient balance overflow".to_string())?;
+                        write_u256(&fk, new_from);
+                        write_u256(&tk, new_to);
+                    }
+                }
+                emit_kv_event(&TOPIC_TRANSFER, &from, &to, amount);
+
+                let mut cb = Vec::with_capacity(4 + 32 + 32 + 2 + data.len());
+                cb.extend_from_slice(&SEL_ON_FRC20_RECEIVED);
+                cb.extend_from_slice(&from);
+                cb.extend_from_slice(&amount.to_le_bytes());
+                cb.extend_from_slice(&(data.len() as u16).to_le_bytes());
+                cb.extend_from_slice(data);
+                let ret = context::call_contract(&to, &cb, &[])
+                    .map_err(|_| "FRC20: onFRC20Received callback failed".to_string())?;
+                if ret.as_slice() != FRC20_RECEIVER_OK {
+                    return Err("FRC20: receiver rejected".to_string());
+                }
+                Ok(vec_1u8())
             }
 
             // FRC-20: approve(tag32 spender, uint256 amount) -> bool
@@ -602,7 +744,7 @@ impl Guest for Frc20Token {
                     }
                 }
                 emit_kv_event(&TOPIC_TRANSFER, &from, &to, amount);
-                Ok(alloc::vec![1u8])
+                Ok(vec_1u8())
             }
 
             // Non-Standard Testnet Faucet Extension:
@@ -698,4 +840,81 @@ impl Guest for Frc20Token {
     }
 }
 
+#[cfg(not(test))]
 export!(Frc20Token);
+
+fn vec_1u8() -> Vec<u8> {
+    let mut v = Vec::with_capacity(1);
+    v.push(1u8);
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_token(admin: [u8; 32], supply: u128) {
+        host_mock::reset(admin);
+        let mut pl = SEL_INIT.to_vec();
+        pl.extend_from_slice(&encode_fip4_str(b"Test FIR1"));
+        pl.extend_from_slice(&encode_fip4_str(b"FIR1"));
+        pl.push(18);
+        pl.extend_from_slice(&encode_fip4_str(b"https://fortitude.grexie.com/fir1.svg"));
+        let mut sup = [0u8; 32];
+        sup[0..16].copy_from_slice(&supply.to_le_bytes());
+        pl.extend_from_slice(&sup);
+        pl.extend_from_slice(&admin);
+        assert_eq!(Frc20Token::execute(pl).unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn frc009_faucet_disabled_by_default() {
+        let admin = [0x11u8; 32];
+        init_token(admin, 1_000_000);
+        let mut drip = SEL_FAUCET_DRIP.to_vec();
+        drip.extend_from_slice(&[0x22u8; 32]);
+        let err = Frc20Token::execute(drip).unwrap_err();
+        assert!(err.contains("disabled"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn frc009_transfer_and_call_supports_iface_and_invokes_receiver() {
+        let alice = [0x11u8; 32];
+        let vault = [0x46u8; 32];
+        init_token(alice, 1_000);
+
+        let mut si = SEL_SUPPORTS_INTERFACE.to_vec();
+        si.extend_from_slice(&SEL_TRANSFER_AND_CALL);
+        assert_eq!(Frc20Token::execute(si).unwrap(), vec![1]);
+
+        let mut pl = SEL_TRANSFER_AND_CALL.to_vec();
+        pl.extend_from_slice(&vault);
+        let mut amt = [0u8; 32];
+        amt[0..16].copy_from_slice(&250u128.to_le_bytes());
+        pl.extend_from_slice(&amt);
+        pl.extend_from_slice(&encode_fip4_str(b"vault-deposit"));
+        assert_eq!(Frc20Token::execute(pl.clone()).unwrap(), vec![1]);
+
+        // Verify balances moved and callback payload matched onFRC20Received(tag32,uint256,bytes)
+        let mut bal_v = SEL_BALANCE_OF.to_vec();
+        bal_v.extend_from_slice(&vault);
+        let got_v = parse_u256(&Frc20Token::execute(bal_v).unwrap()).unwrap();
+        assert_eq!(got_v.0, [250, 0, 0, 0]);
+
+        host_mock::CALL_LOG.with(|log| {
+            let log = log.borrow();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].0, vault);
+            assert_eq!(&log[0].1[0..4], &SEL_ON_FRC20_RECEIVED);
+            assert_eq!(&log[0].1[4..36], &alice);
+            assert_eq!(&log[0].1[36..68], &amt);
+            assert_eq!(&log[0].1[68..70], &(13u16.to_le_bytes()));
+            assert_eq!(&log[0].1[70..], b"vault-deposit");
+        });
+
+        // Wrong receiver magic MUST revert!
+        host_mock::NEXT_CALL_RET.with(|r| *r.borrow_mut() = Ok(vec![0xde, 0xad, 0xbe, 0xef]));
+        let err = Frc20Token::execute(pl).unwrap_err();
+        assert!(err.contains("rejected"), "expected receiver rejection, got {err}");
+    }
+}

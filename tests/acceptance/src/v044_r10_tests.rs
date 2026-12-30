@@ -183,6 +183,11 @@ fn draw_fip107_indices(seed: &[u8; 32], count: usize, mask: u32) -> Vec<u32> {
     out
 }
 
+fn legacy_wallet() -> ShieldedWallet {
+    let seed = random_bytes::<32>().unwrap();
+    ShieldedWallet::from_master_seed_with_kem(&seed, fort_crypto::KemAlg::MlKem768).unwrap()
+}
+
 fn build_active_shielded_tx(
     node: &FortNode,
     wallet: &ShieldedWallet,
@@ -194,6 +199,9 @@ fn build_active_shielded_tx(
     payload: Vec<u8>,
     gas_limit: u64,
 ) -> TxEnvelope {
+    let proto = node
+        .active_protocol_params(node.latest_height() + 1)
+        .protocol_version;
     let anchor = node.state_roots().unwrap().note_root;
     let rec = node.list_notes(leaf_idx, 1).unwrap().into_iter().next().expect("active note");
     let spend_note = wallet
@@ -233,8 +241,10 @@ fn build_active_shielded_tx(
             fee_sponsor: None,
         }),
     };
-    let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
-    let proof = StarkShieldedEngine::prove(
+    let pub_inputs = body
+        .shielded_public_inputs_for_protocol(node.genesis_hash(), proto)
+        .unwrap();
+    let proof = StarkShieldedEngine::prove_for_protocol(
         wallet,
         &[SpendWitness::real(spend_note, path0), dummy_sw],
         &[out0, out1],
@@ -242,6 +252,7 @@ fn build_active_shielded_tx(
         &val_blinding,
         None,
         &pub_inputs,
+        proto,
     )
     .unwrap();
     TxEnvelope {
@@ -374,11 +385,17 @@ async fn r10_a07_gap_repair_and_full_1048576_epoch_rollover_cold_import_witness_
         if !(500..=550).contains(&h) {
             a.import_verified_finality_certificate(cert.clone()).unwrap();
         }
-        b.import_verified_finality_certificate(cert).unwrap();
+        b.import_verified_finality_certificate(cert.clone()).unwrap();
+        c.import_verified_finality_certificate(cert).unwrap();
     }
     let sa = start_sync_server(a.clone(), "127.0.0.1:0".parse().unwrap(), 32).await.unwrap();
     let sb = start_sync_server(b.clone(), "127.0.0.1:0".parse().unwrap(), 32).await.unwrap();
-    let peers = vec![format!("http://{}", sa.local_addr()), format!("http://{}", sb.local_addr())];
+    let sc = start_sync_server(c.clone(), "127.0.0.1:0".parse().unwrap(), 32).await.unwrap();
+    let peers = vec![
+        format!("http://{}", sa.local_addr()),
+        format!("http://{}", sb.local_addr()),
+        format!("http://{}", sc.local_addr()),
+    ];
     for _ in 0..3 {
         bootstrap_from_quorum(&follower, &peers, Some(&roster), 2).await.unwrap();
     }
@@ -387,6 +404,7 @@ async fn r10_a07_gap_repair_and_full_1048576_epoch_rollover_cold_import_witness_
     drop(follower);
     drop(sa);
     drop(sb);
+    drop(sc);
     let _ = std::fs::remove_file(&db_gap);
     let _ = std::fs::remove_file(format!("{}.signer.lock", db_gap.display()));
     let _ = std::fs::remove_file(format!("{}.signer.json", db_gap.display()));
@@ -770,8 +788,8 @@ async fn r10_a10_real_190850b_post_transport_mixed_workload_quorum_finality() {
     let r2 = mk_node(2);
 
     // Fund wallet & deploy compiled counter_contract.wasm OUTSIDE the timed window!
-    let alice = ShieldedWallet::generate().unwrap();
-    let bob = ShieldedWallet::generate().unwrap();
+    let alice = legacy_wallet();
+    let bob = legacy_wallet();
     let solid_bytes = load_counter_solid();
     let prepared = leader.vm().prepare_contract(&solid_bytes).unwrap();
     let contract_addr = Address(prepared.code_hash);

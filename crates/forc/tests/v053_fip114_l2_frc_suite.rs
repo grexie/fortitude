@@ -39,6 +39,10 @@ use std::sync::Arc;
 
 const TEST_CHAIN_ID: u64 = 4314;
 
+fn test_genesis_hash() -> [u8; 32] {
+    fort_node::default_genesis_hash(TEST_CHAIN_ID)
+}
+
 /// Exact client-side depth-20 KoalaBear Poseidon2-16 incremental Merkle tree mirroring
 /// `forc`'s on-chain `shielded mapping` tree bit-for-bit.
 struct ClientShieldedTree {
@@ -127,11 +131,18 @@ fn d_bytes(d: &KoalaDigest) -> [u8; 32] {
     koala_digest_to_bytes32(d)
 }
 
-/// Computes the exact on-chain `domainSeparator = crypto.poseidon2Compress(crypto.poseidon2(this.address), crypto.poseidon2(chainId))`.
-fn compute_domain_sep(addr: Address, chain_id: u64) -> ([u8; 32], KoalaDigest) {
+/// Computes the exact on-chain
+/// `domainSeparator = crypto.poseidon2Compress(crypto.poseidon2Compress(crypto.poseidon2(this.address), crypto.poseidon2(chainId)), crypto.poseidon2(genesisHash))`.
+fn compute_domain_sep(
+    addr: Address,
+    chain_id: u64,
+    genesis_hash: [u8; 32],
+) -> ([u8; 32], KoalaDigest) {
     let a = hash_bytes_to_koala_bytes32(addr.as_bytes());
     let c = hash_bytes_to_koala_bytes32(&chain_id.to_le_bytes());
-    let ds = koala_merkle_hash_bytes32_strict(&a, &c).unwrap();
+    let g = hash_bytes_to_koala_bytes32(&genesis_hash);
+    let base_dom = koala_merkle_hash_bytes32_strict(&a, &c).unwrap();
+    let ds = koala_merkle_hash_bytes32_strict(&base_dom, &g).unwrap();
     (ds, bytes32_to_koala_strict(&ds).unwrap())
 }
 
@@ -265,7 +276,7 @@ fn prove_forlica_circuit(
 
     let compiled = compile_l2_program(&circ.program)?;
     assert_eq!(hex::encode(compiled.verifier_id), circ.verifier_id_hex);
-    compiled.prove_v2(&w, &pub_blocks, TEST_CHAIN_ID, contract_addr.as_bytes(), zk_seed)
+    compiled.prove_v2_for_protocol(&w, &pub_blocks, TEST_CHAIN_ID, contract_addr.as_bytes(), zk_seed, 9)
 }
 
 struct ContractHarness {
@@ -661,7 +672,8 @@ async fn frc34_end_to_end_shielded_maps_privacy_theft_prevention_and_audit_fixes
     let out = compile_for(&read_example("FRC34.for"), Some("FRC34"), StorageTarget::Slots).unwrap();
     let provider = Arc::new(MemoryStateProvider::new());
     let addr = Address([0x34; 32]);
-    let (domain_sep_bytes, domain_sep_d) = compute_domain_sep(addr, TEST_CHAIN_ID);
+    let genesis_hash = test_genesis_hash();
+    let (domain_sep_bytes, domain_sep_d) = compute_domain_sep(addr, TEST_CHAIN_ID, genesis_hash);
     let mut h = ContractHarness::deploy(
         FortVm::with_v9_defaults().unwrap(),
         provider.clone(),
@@ -677,9 +689,9 @@ async fn frc34_end_to_end_shielded_maps_privacy_theft_prevention_and_audit_fixes
     let bob_pk = p2_sponge(DOM_SPEND_PK, &[bob_sk]);
     let zero_d: KoalaDigest = [p3_field::PrimeCharacteristicRing::ZERO; 8];
 
-    // 1. Initialize FRC34 with _chainId = 4314
+    // 1. Initialize FRC34 with _chainId = 4314 and _genesisHash
     let mut init_pl = Vec::from(fip4_selector(
-        "init(string,string,u8,string,bytes32,uint128,u64)",
+        "init(string,string,u8,string,bytes32,uint128,u64,bytes32)",
     ));
     push_fip4_bytes(&mut init_pl, b"Shielded Fortitude Dollar");
     push_fip4_bytes(&mut init_pl, b"sUSD");
@@ -688,6 +700,7 @@ async fn frc34_end_to_end_shielded_maps_privacy_theft_prevention_and_audit_fixes
     init_pl.extend_from_slice(&d_bytes(&minter_comm));
     init_pl.extend_from_slice(&1_000_000_000u128.to_le_bytes());
     init_pl.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+    init_pl.extend_from_slice(&genesis_hash);
     let r_init = h.call(init_pl, [0x01; 32]).await;
     assert!(r_init.status.is_success(), "init failed: {:?}", r_init.status);
     assert_eq!(
@@ -818,7 +831,7 @@ async fn frc34_end_to_end_shielded_maps_privacy_theft_prevention_and_audit_fixes
     );
 
     // `[HIGH-01]` CROSS-CHAIN REPLAY AUDIT: proof generated for chain 9999 MUST REVERT on chain 4314!
-    let (wrong_ds_bytes, wrong_ds_d) = compute_domain_sep(addr, 9999);
+    let (wrong_ds_bytes, wrong_ds_d) = compute_domain_sep(addr, 9999, genesis_hash);
     let wrong_nf = p2_sponge(DOM_FRC34_MINT_NF, &[wrong_ds_d, minter_sk, d_hash(b"wrong-chain-n")]);
     let wrong_mtag = p2_sponge(DOM_FRC34_MAP, &[wrong_ds_d, zero_d, zero_d]);
     let wrong_cm0 = p2_sponge(
@@ -1158,20 +1171,22 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
     let alice_pk = p2_sponge(DOM_SPEND_PK, &[alice_sk]);
     let bob_sk = d_hash(b"suite-bob-sk");
     let bob_pk = p2_sponge(DOM_SPEND_PK, &[bob_sk]);
+    let genesis_hash = test_genesis_hash();
 
     // ======================== 1. FRC-734 (Private NFT) ========================
     {
         let out = compile_for(&read_example("FRC734.for"), Some("FRC734"), StorageTarget::Slots).unwrap();
         let addr = Address([0x73; 32]);
-        let (ds_b, ds_d) = compute_domain_sep(addr, TEST_CHAIN_ID);
+        let (ds_b, ds_d) = compute_domain_sep(addr, TEST_CHAIN_ID, genesis_hash);
         let mut h = ContractHarness::deploy(FortVm::with_v9_defaults().unwrap(), provider.clone(), addr, &out.solid_bytes);
 
-        let mut init = Vec::from(fip4_selector("init(string,string,string,bytes32,u64)"));
+        let mut init = Vec::from(fip4_selector("init(string,string,string,bytes32,u64,bytes32)"));
         push_fip4_bytes(&mut init, b"Shielded Artifacts");
         push_fip4_bytes(&mut init, b"sART");
         push_fip4_bytes(&mut init, b"https://fortitude.grexie.com/nft.svg");
         init.extend_from_slice(&d_bytes(&minter_pk));
         init.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+        init.extend_from_slice(&genesis_hash);
         assert!(h.call(init, [0x10; 32]).await.status.is_success());
 
         let mut tree = ClientShieldedTree::new();
@@ -1335,15 +1350,16 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
     {
         let out = compile_for(&read_example("FRC3455.for"), Some("FRC3455"), StorageTarget::Slots).unwrap();
         let addr = Address([0x35; 32]);
-        let (ds_b, ds_d) = compute_domain_sep(addr, TEST_CHAIN_ID);
+        let (ds_b, ds_d) = compute_domain_sep(addr, TEST_CHAIN_ID, genesis_hash);
         let mut h = ContractHarness::deploy(FortVm::with_v9_defaults().unwrap(), provider.clone(), addr, &out.solid_bytes);
 
-        let mut init = Vec::from(fip4_selector("init(string,string,string,bytes32,u64)"));
+        let mut init = Vec::from(fip4_selector("init(string,string,string,bytes32,u64,bytes32)"));
         push_fip4_bytes(&mut init, b"Shielded Multi-Asset");
         push_fip4_bytes(&mut init, b"sMULTI");
         push_fip4_bytes(&mut init, b"https://fortitude.grexie.com/multi.svg");
         init.extend_from_slice(&d_bytes(&minter_pk));
         init.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+        init.extend_from_slice(&genesis_hash);
         assert!(h.call(init, [0x20; 32]).await.status.is_success());
 
         let mut tree = ClientShieldedTree::new();
@@ -1562,11 +1578,12 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
     {
         let out = compile_for(&read_example("FRC2634.for"), Some("FRC2634"), StorageTarget::Slots).unwrap();
         let addr = Address([0x26; 32]);
-        let (ds_b, ds_d) = compute_domain_sep(addr, TEST_CHAIN_ID);
+        let (ds_b, ds_d) = compute_domain_sep(addr, TEST_CHAIN_ID, genesis_hash);
         let mut h = ContractHarness::deploy(FortVm::with_v9_defaults().unwrap(), provider.clone(), addr, &out.solid_bytes);
 
-        let mut init = Vec::from(fip4_selector("init(u64)"));
+        let mut init = Vec::from(fip4_selector("init(u64,bytes32)"));
         init.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+        init.extend_from_slice(&genesis_hash);
         assert!(h.call(init, [0x30; 32]).await.status.is_success());
 
         let mut tree = ClientShieldedTree::new();
@@ -1688,19 +1705,182 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
         assert!(matches!(
             h.call(pl_c, [0x33; 32]).await.status,
             VmStatus::Reverted(ref s)
-                if s.contains("nullifier already spent") || s.contains("commitment already exists")
+                if s.contains("nullifier already spent")
+                    || s.contains("commitment already exists")
+                    || s.contains("already consumed")
         ));
+
+        // `[FRC-005 / Adv FRC-010]` Register a second permit, revoke via `shieldedRevokePermit`,
+        // verify `consumedSpendCommit(revokeNf) == bytes32(0)` (never mutated by revoke), and
+        // verify subsequent `shieldedConsumePermit` on the revoked permit reverts!
+        let salt2 = d_hash(b"permit-salt-2");
+        let pnonce2 = d_hash(b"permit-nonce-2");
+        let owner_cm2 = p2_sponge(DOM_FRC34_OWNER, &[alice_pk, salt2]);
+        let spender_cm2 = p2_sponge(DOM_FRC2634_SPENDER, &[bob_pk, salt2]);
+        let permit_nf2 = p2_sponge(DOM_FRC2634_NF, &[ds_d, alice_sk, pnonce2]);
+        let permit_cm2 = p2_sponge(
+            DOM_FRC2634_PERMIT,
+            &[
+                ds_d,
+                owner_cm2,
+                spender_cm2,
+                limbs5_pad8(u128_to_limbs5(5_000)),
+                limbs5_pad8(u128_to_limbs5(deadline as u128)),
+                salt2,
+            ],
+        );
+        let aux_p2 = hash_bytes_to_koala_bytes32(b"mlkem768-permit-2");
+        let pf_p2 = prove_forlica_circuit(
+            c_p,
+            addr,
+            &HashMap::from([
+                ("ownerSk", alice_sk),
+                ("permitSalt", salt2),
+                ("spenderPk", bob_pk),
+                ("permitNonce", pnonce2),
+            ]),
+            &HashMap::from([("valueCap", 5_000u128)]),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::from([
+                ("domainSep", ds_b),
+                ("ownerCommit", d_bytes(&owner_cm2)),
+                ("permitNf", d_bytes(&permit_nf2)),
+                ("permitCm", d_bytes(&permit_cm2)),
+                ("auxHash", aux_p2),
+            ]),
+            &HashMap::new(),
+            &HashMap::from([("deadlineHeight", deadline)]),
+            [0x63; 32],
+        )
+        .unwrap();
+        let mut pl_p2 = Vec::from(fip4_selector(
+            "shieldedPermit(bytes32,bytes32,bytes32,bytes32,u64,bytes32,bytes,bytes)",
+        ));
+        pl_p2.extend_from_slice(&ds_b);
+        pl_p2.extend_from_slice(&d_bytes(&owner_cm2));
+        pl_p2.extend_from_slice(&d_bytes(&permit_nf2));
+        pl_p2.extend_from_slice(&d_bytes(&permit_cm2));
+        pl_p2.extend_from_slice(&deadline.to_le_bytes());
+        pl_p2.extend_from_slice(&aux_p2);
+        push_fip4_bytes(&mut pl_p2, b"mlkem768-permit-2");
+        push_l2_proof(&mut pl_p2, &pf_p2);
+        assert!(h.call(pl_p2, [0x34; 32]).await.status.is_success());
+        let idx_p2 = tree.insert(d_bytes(&permit_cm2));
+
+        let root_rev = tree.root();
+        let revoke_nf = p2_sponge(DOM_FRC2634_CONSUME_NF, &[ds_d, permit_cm2, salt2]);
+        let aux_rev = hash_bytes_to_koala_bytes32(b"revoke-permit-2");
+        let c_rev = out.circuits.iter().find(|c| c.function_name == "shieldedRevokePermit").unwrap();
+        let pf_rev = prove_forlica_circuit(
+            c_rev,
+            addr,
+            &HashMap::from([
+                ("ownerSk", alice_sk),
+                ("permitSalt", salt2),
+                ("spenderCommit", spender_cm2),
+            ]),
+            &HashMap::from([("valueCap", 5_000u128), ("deadlineHeight", deadline as u128)]),
+            &HashMap::new(),
+            &HashMap::from([("permitPath", tree.merkle_path(idx_p2))]),
+            &HashMap::from([
+                ("domainSep", ds_b),
+                ("anchorRoot", root_rev),
+                ("revokeNf", d_bytes(&revoke_nf)),
+                ("auxHash", aux_rev),
+            ]),
+            &HashMap::new(),
+            &HashMap::new(),
+            [0x64; 32],
+        )
+        .unwrap();
+        let mut pl_rev = Vec::from(fip4_selector(
+            "shieldedRevokePermit(bytes32,bytes32,bytes32,bytes32,bytes)",
+        ));
+        pl_rev.extend_from_slice(&ds_b);
+        pl_rev.extend_from_slice(&root_rev);
+        pl_rev.extend_from_slice(&d_bytes(&revoke_nf));
+        pl_rev.extend_from_slice(&aux_rev);
+        push_l2_proof(&mut pl_rev, &pf_rev);
+        assert!(h.call(pl_rev, [0x35; 32]).await.status.is_success());
+        assert_eq!(
+            u64::from_le_bytes(h.view(fip4_selector("totalPermitsRevoked()").to_vec()).await.try_into().unwrap()),
+            1
+        );
+        let mut csc_q = Vec::from(fip4_selector("consumedSpendCommit(bytes32)"));
+        csc_q.extend_from_slice(&d_bytes(&revoke_nf));
+        assert_eq!(
+            h.view(csc_q).await,
+            vec![0u8; 32],
+            "consumedSpendCommit(revokeNf) MUST remain bytes32(0) after revoke"
+        );
+        let mut null_q = Vec::from(fip4_selector("isNullified(bytes32)"));
+        null_q.extend_from_slice(&d_bytes(&revoke_nf));
+        assert_eq!(h.view(null_q).await, vec![1u8]);
+
+        // Attempting to consume the revoked permit MUST revert!
+        let spend_blind2 = d_hash(b"spend-blind-2");
+        let spend_cm2 = p2_sponge(
+            DOM_FRC2634_SPEND,
+            &[ds_d, owner_cm2, limbs5_pad8(u128_to_limbs5(1_000)), spend_blind2],
+        );
+        let aux_c2 = hash_bytes_to_koala_bytes32(b"consume-revoked");
+        let pf_c2 = prove_forlica_circuit(
+            c_c,
+            addr,
+            &HashMap::from([
+                ("spenderSk", bob_sk),
+                ("ownerCommit", owner_cm2),
+                ("permitSalt", salt2),
+                ("spendBlind", spend_blind2),
+            ]),
+            &HashMap::from([
+                ("valueCap", 5_000u128),
+                ("spendAmount", 1_000u128),
+                ("remainingCap", 4_000u128),
+                ("deadlineHeight", deadline as u128),
+                ("deadlineSlack", (deadline - min_block) as u128),
+            ]),
+            &HashMap::new(),
+            &HashMap::from([("permitPath", tree.merkle_path(idx_p2))]),
+            &HashMap::from([
+                ("domainSep", ds_b),
+                ("anchorRoot", root_rev),
+                ("consumeNf", d_bytes(&revoke_nf)),
+                ("spendCommit", d_bytes(&spend_cm2)),
+                ("auxHash", aux_c2),
+            ]),
+            &HashMap::new(),
+            &HashMap::from([("minBlock", min_block)]),
+            [0x65; 32],
+        )
+        .unwrap();
+        let mut pl_c2 = Vec::from(fip4_selector(
+            "shieldedConsumePermit(bytes32,bytes32,bytes32,bytes32,u64,bytes32,bytes,bytes)",
+        ));
+        pl_c2.extend_from_slice(&ds_b);
+        pl_c2.extend_from_slice(&root_rev);
+        pl_c2.extend_from_slice(&d_bytes(&revoke_nf));
+        pl_c2.extend_from_slice(&d_bytes(&spend_cm2));
+        pl_c2.extend_from_slice(&min_block.to_le_bytes());
+        pl_c2.extend_from_slice(&aux_c2);
+        push_fip4_bytes(&mut pl_c2, b"consume-revoked");
+        push_l2_proof(&mut pl_c2, &pf_c2);
+        assert!(matches!(
+            h.call(pl_c2, [0x36; 32]).await.status,
+            VmStatus::Reverted(ref s) if s.contains("nullifier already spent")
+        ), "consuming a revoked permit MUST revert on shared lifecycle nullifier");
     }
 
     // ======================== 4. FRC-4634 (Private Tokenized Vault) ========================
     {
         let out = compile_for(&read_example("FRC4634.for"), Some("FRC4634"), StorageTarget::Slots).unwrap();
         let addr = Address([0x46; 32]);
-        let (ds_b, ds_d) = compute_domain_sep(addr, TEST_CHAIN_ID);
+        let (ds_b, ds_d) = compute_domain_sep(addr, TEST_CHAIN_ID, genesis_hash);
         let mut h = ContractHarness::deploy(FortVm::with_v9_defaults().unwrap(), provider.clone(), addr, &out.solid_bytes);
 
         let asset_addr = d_bytes(&d_hash(b"frc34-underlying-asset"));
-        let mut init = Vec::from(fip4_selector("init(string,string,u8,string,bytes32,bytes32,u64)"));
+        let mut init = Vec::from(fip4_selector("init(string,string,u8,string,bytes32,bytes32,u64,bytes32)"));
         push_fip4_bytes(&mut init, b"Shielded Yield Vault");
         push_fip4_bytes(&mut init, b"svFORT");
         init.push(6);
@@ -1708,6 +1888,7 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
         init.extend_from_slice(&asset_addr);
         init.extend_from_slice(&d_bytes(&minter_pk));
         init.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+        init.extend_from_slice(&genesis_hash);
         assert!(h.call(init, [0x40; 32]).await.status.is_success());
 
         // Deposit 10,000 assets -> asymmetric virtual offsets (1000 shares / 1 asset) yield 10,000,000 shares!
@@ -1952,6 +2133,7 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
             &HashMap::new(),
             &HashMap::from([
                 ("domainSep", ds_b),
+                ("redeemNf0", d_bytes(&nf0_r)),
                 ("claimCommitment", d_bytes(&claim_cm)),
                 ("claimNf", d_bytes(&claim_nf)),
                 ("auxHash", aux_cl),
@@ -1962,9 +2144,10 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
         )
         .unwrap();
         let mut pl_cl = Vec::from(fip4_selector(
-            "shieldedClaimRedemption(bytes32,bytes32,bytes32,bytes32,bytes,bytes)",
+            "shieldedClaimRedemption(bytes32,bytes32,bytes32,bytes32,bytes32,bytes,bytes)",
         ));
         pl_cl.extend_from_slice(&ds_b);
+        pl_cl.extend_from_slice(&d_bytes(&nf0_r));
         pl_cl.extend_from_slice(&d_bytes(&claim_cm));
         pl_cl.extend_from_slice(&d_bytes(&claim_nf));
         pl_cl.extend_from_slice(&aux_cl);
@@ -1981,7 +2164,10 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
             VmStatus::Reverted(ref s) if s.contains("unknown claim")
         ));
 
-        // `[REAUDIT-MED-01]` Reusing the already-claimed `claim_cm` in a new `shieldedRedeem` MUST revert!
+        // `[REAUDIT-MED-01]` + `claimKey(claimCommitment, nf0)` anti-frontrun binding:
+        // A different `nf0_r2` with the same `claim_cm` cannot grief `(claim_cm, nf0_r)` because
+        // `claimKey` is scoped to `(claim_cm, nf0)`, and claiming `(claim_cm, nf0_r2)` MUST still
+        // revert because `claim_nf` is bound to `claim_cm` and already nullified!
         let idx_ch = tree.insert(d_bytes(&ch_cm));
         let root_r2 = tree.root();
         let nf0_r2 = p2_sponge(DOM_FRC4634_NF, &[ds_d, alice_sk, ch_cm]);
@@ -2042,10 +2228,42 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
         pl_r2.extend_from_slice(&aux_r);
         push_fip4_bytes(&mut pl_r2, &enc_r);
         push_l2_proof(&mut pl_r2, &pf_r2);
+        assert!(h.call(pl_r2, [0x48; 32]).await.status.is_success());
+
+        // Attempting to claim `(claim_cm, nf0_r2)` MUST revert because `claim_nf` is already spent!
+        let pf_cl2 = prove_forlica_circuit(
+            c_cl,
+            addr,
+            &HashMap::from([("claimSecret", claim_sk), ("claimNonce", claim_nonce)]),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::from([
+                ("domainSep", ds_b),
+                ("redeemNf0", d_bytes(&nf0_r2)),
+                ("claimCommitment", d_bytes(&claim_cm)),
+                ("claimNf", d_bytes(&claim_nf)),
+                ("auxHash", aux_cl),
+            ]),
+            &HashMap::new(),
+            &HashMap::new(),
+            [0x76; 32],
+        )
+        .unwrap();
+        let mut pl_cl2 = Vec::from(fip4_selector(
+            "shieldedClaimRedemption(bytes32,bytes32,bytes32,bytes32,bytes32,bytes,bytes)",
+        ));
+        pl_cl2.extend_from_slice(&ds_b);
+        pl_cl2.extend_from_slice(&d_bytes(&nf0_r2));
+        pl_cl2.extend_from_slice(&d_bytes(&claim_cm));
+        pl_cl2.extend_from_slice(&d_bytes(&claim_nf));
+        pl_cl2.extend_from_slice(&aux_cl);
+        push_fip4_bytes(&mut pl_cl2, &enc_cl);
+        push_l2_proof(&mut pl_cl2, &pf_cl2);
         assert!(matches!(
-            h.call(pl_r2, [0x48; 32]).await.status,
-            VmStatus::Reverted(ref s) if s.contains("claim already used")
-        ), "reusing previously claimed claimCommitment MUST revert");
+            h.call(pl_cl2, [0x49; 32]).await.status,
+            VmStatus::Reverted(ref s) if s.contains("nullifier already spent")
+        ), "claiming reused claimCommitment MUST revert on spent claimNf");
     }
 }
 
@@ -2076,7 +2294,17 @@ async fn fort_node_v8_to_v9_in_place_signaling_upgrade_and_live_frc34_shielded_t
     let provider = Arc::new(MemoryStateProvider::new());
     let node = FortNode::new(cfg, provider.clone(), FortVm::with_defaults().unwrap());
 
-    let wallet = ShieldedWallet::from_master_seed(&[0xA5; 32]).unwrap();
+    let wallet = ShieldedWallet::from_master_seed_with_kem(
+        &[0xA5; 32],
+        fort_crypto::KemAlg::MlKem768,
+    )
+    .unwrap();
+    let decoy_addr = ShieldedWallet::from_master_seed_with_kem(
+        &[0xD0; 32],
+        fort_crypto::KemAlg::MlKem768,
+    )
+    .unwrap()
+    .payment_address();
     let (mut cur_note, mut cur_idx, _) = node
         .mint_genesis_shielded_note(&wallet.payment_address(), 500_000_000_000u128, b"v053-genesis")
         .unwrap();
@@ -2112,7 +2340,8 @@ async fn fort_node_v8_to_v9_in_place_signaling_upgrade_and_live_frc34_shielded_t
                 b"v9-change",
             )
             .unwrap();
-            let (out_decoy, enc_decoy) = EncryptedNote::seal_decoy().unwrap();
+            let (out_decoy, enc_decoy) =
+                EncryptedNote::seal(&decoy_addr, 0, NATIVE_FORT_ASSET_ID, &[]).unwrap();
             let (dummy_sw, nf1) = wallet.dummy_spend().unwrap();
             let nf0 = wallet.nullifier_for(&cur_note);
             let val_blind = [0x42u8; 32];
@@ -2141,8 +2370,10 @@ async fn fort_node_v8_to_v9_in_place_signaling_upgrade_and_live_frc34_shielded_t
                     fee_sponsor: None,
                 }),
             };
-            let pub_inputs = body.shielded_public_inputs(genesis_hash).unwrap();
-            let proof = StarkShieldedEngine::prove(
+            let pub_inputs = body
+                .shielded_public_inputs_for_protocol(genesis_hash, 9)
+                .unwrap();
+            let proof = StarkShieldedEngine::prove_for_protocol(
                 &wallet,
                 &[SpendWitness::real(cur_note.clone(), path), dummy_sw],
                 &[out_change.clone(), out_decoy],
@@ -2150,6 +2381,7 @@ async fn fort_node_v8_to_v9_in_place_signaling_upgrade_and_live_frc34_shielded_t
                 &val_blind,
                 Some(tag_salt),
                 &pub_inputs,
+                9,
             )
             .unwrap();
             let env = TxEnvelope { body, witness: TxWitness::Shielded(proof) };
@@ -2168,11 +2400,11 @@ async fn fort_node_v8_to_v9_in_place_signaling_upgrade_and_live_frc34_shielded_t
     let out = compile_for(&read_example("FRC34.for"), Some("FRC34"), StorageTarget::Slots).unwrap();
     let dep_rcpt = submit_shielded!(None::<Address>, Some([0x99u8; 32]), out.solid_bytes.clone(), 5_000_000u64, 1_000_000_000u128);
     let frc34_addr = dep_rcpt.deployed_contract.unwrap();
-    let (ds_b, ds_d) = compute_domain_sep(frc34_addr, FINAL_TESTNET_CHAIN_ID);
+    let (ds_b, ds_d) = compute_domain_sep(frc34_addr, FINAL_TESTNET_CHAIN_ID, genesis_hash);
 
     let minter_sk = d_hash(b"v9-minter-sk");
     let minter_pk = p2_sponge(DOM_SPEND_PK, &[minter_sk]);
-    let mut init_pl = Vec::from(fip4_selector("init(string,string,u8,string,bytes32,uint128,u64)"));
+    let mut init_pl = Vec::from(fip4_selector("init(string,string,u8,string,bytes32,uint128,u64,bytes32)"));
     push_fip4_bytes(&mut init_pl, b"Shielded Private Token");
     push_fip4_bytes(&mut init_pl, b"sPRV");
     init_pl.push(6);
@@ -2180,6 +2412,7 @@ async fn fort_node_v8_to_v9_in_place_signaling_upgrade_and_live_frc34_shielded_t
     init_pl.extend_from_slice(&d_bytes(&minter_pk));
     init_pl.extend_from_slice(&1_000_000_000u128.to_le_bytes());
     init_pl.extend_from_slice(&FINAL_TESTNET_CHAIN_ID.to_le_bytes());
+    init_pl.extend_from_slice(&genesis_hash);
     let _ = submit_shielded!(Some(frc34_addr), None, init_pl, 3_000_000u64, 1_000_000_000u128);
 
     let alice_sk = d_hash(b"v9-alice-sk");
@@ -2412,5 +2645,360 @@ contract RingRolloverTest {
             vec![0u8],
             "target={target:?} non-final epoch-0 intermediate root must age out of ring buffer"
         );
+    }
+}
+
+#[tokio::test]
+async fn frc005_cross_genesis_replay_rejected_across_all_five_shielded_frc_contracts() {
+    let gh1 = test_genesis_hash();
+    let gh2 = [0x99u8; 32];
+    assert_ne!(gh1, gh2);
+    let zero_d: KoalaDigest = [p3_field::PrimeCharacteristicRing::ZERO; 8];
+    let minter_sk = d_hash(b"cg-minter-sk");
+    let minter_pk = p2_sponge(DOM_SPEND_PK, &[minter_sk]);
+    let alice_sk = d_hash(b"cg-alice-sk");
+    let alice_pk = p2_sponge(DOM_SPEND_PK, &[alice_sk]);
+    let bob_sk = d_hash(b"cg-bob-sk");
+    let bob_pk = p2_sponge(DOM_SPEND_PK, &[bob_sk]);
+
+    // 1. FRC34 cross-genesis replay (same addr, same chainId = 4314, gh1 -> gh2)
+    {
+        let out = compile_for(&read_example("FRC34.for"), Some("FRC34"), StorageTarget::Slots).unwrap();
+        let addr = Address([0xA1; 32]);
+        let (ds1_b, ds1_d) = compute_domain_sep(addr, TEST_CHAIN_ID, gh1);
+        let mut h1 = ContractHarness::deploy(FortVm::with_v9_defaults().unwrap(), Arc::new(MemoryStateProvider::new()), addr, &out.solid_bytes);
+        let mut h2 = ContractHarness::deploy(FortVm::with_v9_defaults().unwrap(), Arc::new(MemoryStateProvider::new()), addr, &out.solid_bytes);
+
+        let build_init = |gh: [u8; 32]| {
+            let mut p = Vec::from(fip4_selector("init(string,string,u8,string,bytes32,uint128,u64,bytes32)"));
+            push_fip4_bytes(&mut p, b"T");
+            push_fip4_bytes(&mut p, b"T");
+            p.push(6);
+            push_fip4_bytes(&mut p, b"https://t");
+            p.extend_from_slice(&d_bytes(&minter_pk));
+            p.extend_from_slice(&1_000_000u128.to_le_bytes());
+            p.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+            p.extend_from_slice(&gh);
+            p
+        };
+        assert!(h1.call(build_init(gh1), [0x01; 32]).await.status.is_success());
+        assert!(h2.call(build_init(gh2), [0x01; 32]).await.status.is_success());
+
+        let mtag = p2_sponge(DOM_FRC34_MAP, &[ds1_d, zero_d, zero_d]);
+        let s0 = p2_sponge(DOM_FRC34_OWNER, &[alice_pk, d_hash(b"cg-34-t0")]);
+        let b0 = d_hash(b"cg-34-b0");
+        let b1 = d_hash(b"cg-34-b1");
+        let cm0 = p2_sponge(DOM_FRC34_ENTRY, &[mtag, s0, limbs5_pad8(u128_to_limbs5(100)), b0]);
+        let cm1 = p2_sponge(DOM_FRC34_ENTRY, &[mtag, zero_d, limbs5_pad8(u128_to_limbs5(0)), b1]);
+        let nf = p2_sponge(DOM_FRC34_MINT_NF, &[ds1_d, minter_sk, d_hash(b"cg-34-n")]);
+        let enc = b"cg-enc".to_vec();
+        let aux = hash_bytes_to_koala_bytes32(&enc);
+        let c = out.circuits.iter().find(|c| c.function_name == "shieldedMint").unwrap();
+        let pf = prove_forlica_circuit(
+            c,
+            addr,
+            &HashMap::from([
+                ("minterSk", minter_sk),
+                ("mintNonce", d_hash(b"cg-34-n")),
+                ("outMap0", zero_d),
+                ("outSlot0", zero_d),
+                ("outStealth0", s0),
+                ("outBlind0", b0),
+                ("outMap1", zero_d),
+                ("outSlot1", zero_d),
+                ("outStealth1", zero_d),
+                ("outBlind1", b1),
+            ]),
+            &HashMap::from([("valOut0", 100u128), ("valOut1", 0u128)]),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::from([
+                ("domainSep", ds1_b),
+                ("minterComm", d_bytes(&minter_pk)),
+                ("mintNf", d_bytes(&nf)),
+                ("outCm0", d_bytes(&cm0)),
+                ("outCm1", d_bytes(&cm1)),
+                ("auxHash", aux),
+            ]),
+            &HashMap::from([("amount", 100u128)]),
+            &HashMap::new(),
+            [0x81; 32],
+        )
+        .unwrap();
+        let mut pl = Vec::from(fip4_selector("shieldedMint(bytes32,uint128,bytes32,bytes32,bytes32,bytes32,bytes32,bytes,bytes)"));
+        pl.extend_from_slice(&ds1_b);
+        pl.extend_from_slice(&100u128.to_le_bytes());
+        pl.extend_from_slice(&d_bytes(&minter_pk));
+        pl.extend_from_slice(&d_bytes(&nf));
+        pl.extend_from_slice(&d_bytes(&cm0));
+        pl.extend_from_slice(&d_bytes(&cm1));
+        pl.extend_from_slice(&aux);
+        push_fip4_bytes(&mut pl, &enc);
+        push_l2_proof(&mut pl, &pf);
+        assert!(h1.call(pl.clone(), [0x02; 32]).await.status.is_success());
+        assert!(matches!(h2.call(pl, [0x02; 32]).await.status, VmStatus::Reverted(ref s) if s.contains("domain mismatch")));
+    }
+
+    // 2. FRC734 cross-genesis replay
+    {
+        let out = compile_for(&read_example("FRC734.for"), Some("FRC734"), StorageTarget::Slots).unwrap();
+        let addr = Address([0xA2; 32]);
+        let (ds1_b, ds1_d) = compute_domain_sep(addr, TEST_CHAIN_ID, gh1);
+        let mut h1 = ContractHarness::deploy(FortVm::with_v9_defaults().unwrap(), Arc::new(MemoryStateProvider::new()), addr, &out.solid_bytes);
+        let mut h2 = ContractHarness::deploy(FortVm::with_v9_defaults().unwrap(), Arc::new(MemoryStateProvider::new()), addr, &out.solid_bytes);
+
+        let build_init = |gh: [u8; 32]| {
+            let mut p = Vec::from(fip4_selector("init(string,string,string,bytes32,u64,bytes32)"));
+            push_fip4_bytes(&mut p, b"N");
+            push_fip4_bytes(&mut p, b"N");
+            push_fip4_bytes(&mut p, b"https://n");
+            p.extend_from_slice(&d_bytes(&minter_pk));
+            p.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+            p.extend_from_slice(&gh);
+            p
+        };
+        assert!(h1.call(build_init(gh1), [0x01; 32]).await.status.is_success());
+        assert!(h2.call(build_init(gh2), [0x01; 32]).await.status.is_success());
+
+        let tok = d_hash(b"cg-734-tok");
+        let meta = d_hash(b"ipfs://cg");
+        let s0 = p2_sponge(DOM_FRC34_OWNER, &[alice_pk, d_hash(b"cg-734-t")]);
+        let b0 = d_hash(b"cg-734-b");
+        let cm = p2_sponge(DOM_FRC734_NFT, &[ds1_d, tok, s0, meta, b0]);
+        let uri = b"ipfs://cg".to_vec();
+        let enc = b"cg-734-enc".to_vec();
+        let aux = koala_merkle_hash_bytes32_strict(&hash_bytes_to_koala_bytes32(&uri), &hash_bytes_to_koala_bytes32(&enc)).unwrap();
+        let c = out.circuits.iter().find(|c| c.function_name == "shieldedMintNFT").unwrap();
+        let pf = prove_forlica_circuit(
+            c,
+            addr,
+            &HashMap::from([("minterSk", minter_sk), ("outStealth", s0), ("metaHash", meta), ("outBlind", b0)]),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::from([
+                ("domainSep", ds1_b),
+                ("minterComm", d_bytes(&minter_pk)),
+                ("tokenIdHash", d_bytes(&tok)),
+                ("outCm", d_bytes(&cm)),
+                ("auxHash", aux),
+            ]),
+            &HashMap::new(),
+            &HashMap::new(),
+            [0x82; 32],
+        )
+        .unwrap();
+        let mut pl = Vec::from(fip4_selector("shieldedMintNFT(bytes32,bytes32,bytes32,bytes32,string,bytes32,bytes,bytes)"));
+        pl.extend_from_slice(&ds1_b);
+        pl.extend_from_slice(&d_bytes(&minter_pk));
+        pl.extend_from_slice(&d_bytes(&tok));
+        pl.extend_from_slice(&d_bytes(&cm));
+        push_fip4_bytes(&mut pl, &uri);
+        pl.extend_from_slice(&aux);
+        push_fip4_bytes(&mut pl, &enc);
+        push_l2_proof(&mut pl, &pf);
+        assert!(h1.call(pl.clone(), [0x02; 32]).await.status.is_success());
+        assert!(matches!(h2.call(pl, [0x02; 32]).await.status, VmStatus::Reverted(ref s) if s.contains("domain mismatch")));
+    }
+
+    // 3. FRC3455 cross-genesis replay
+    {
+        let out = compile_for(&read_example("FRC3455.for"), Some("FRC3455"), StorageTarget::Slots).unwrap();
+        let addr = Address([0xA3; 32]);
+        let (ds1_b, ds1_d) = compute_domain_sep(addr, TEST_CHAIN_ID, gh1);
+        let mut h1 = ContractHarness::deploy(FortVm::with_v9_defaults().unwrap(), Arc::new(MemoryStateProvider::new()), addr, &out.solid_bytes);
+        let mut h2 = ContractHarness::deploy(FortVm::with_v9_defaults().unwrap(), Arc::new(MemoryStateProvider::new()), addr, &out.solid_bytes);
+
+        let build_init = |gh: [u8; 32]| {
+            let mut p = Vec::from(fip4_selector("init(string,string,string,bytes32,u64,bytes32)"));
+            push_fip4_bytes(&mut p, b"M");
+            push_fip4_bytes(&mut p, b"M");
+            push_fip4_bytes(&mut p, b"https://m");
+            p.extend_from_slice(&d_bytes(&minter_pk));
+            p.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+            p.extend_from_slice(&gh);
+            p
+        };
+        assert!(h1.call(build_init(gh1), [0x01; 32]).await.status.is_success());
+        assert!(h2.call(build_init(gh2), [0x01; 32]).await.status.is_success());
+
+        let cls = d_hash(b"cg-3455-cls");
+        let s0 = p2_sponge(DOM_FRC34_OWNER, &[alice_pk, d_hash(b"cg-3455-t")]);
+        let b0 = d_hash(b"cg-3455-b0");
+        let b1 = d_hash(b"cg-3455-b1");
+        let cm0 = p2_sponge(DOM_FRC3455_ENTRY, &[ds1_d, cls, s0, limbs5_pad8(u128_to_limbs5(50)), b0]);
+        let cm1 = p2_sponge(DOM_FRC3455_ENTRY, &[ds1_d, cls, zero_d, limbs5_pad8(u128_to_limbs5(0)), b1]);
+        let nf = p2_sponge(DOM_FRC3455_MINT_NF, &[ds1_d, minter_sk, d_hash(b"cg-3455-n")]);
+        let uri = b"https://m/cls.json".to_vec();
+        let enc = b"cg-3455-enc".to_vec();
+        let aux = koala_merkle_hash_bytes32_strict(&hash_bytes_to_koala_bytes32(&uri), &hash_bytes_to_koala_bytes32(&enc)).unwrap();
+        let c = out.circuits.iter().find(|c| c.function_name == "shieldedMintClass").unwrap();
+        let pf = prove_forlica_circuit(
+            c,
+            addr,
+            &HashMap::from([
+                ("minterSk", minter_sk),
+                ("mintNonce", d_hash(b"cg-3455-n")),
+                ("outStealth0", s0),
+                ("outBlind0", b0),
+                ("outStealth1", zero_d),
+                ("outBlind1", b1),
+            ]),
+            &HashMap::from([("valOut0", 50u128), ("valOut1", 0u128)]),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::from([
+                ("domainSep", ds1_b),
+                ("minterComm", d_bytes(&minter_pk)),
+                ("mintNf", d_bytes(&nf)),
+                ("tokenClassHash", d_bytes(&cls)),
+                ("outCm0", d_bytes(&cm0)),
+                ("outCm1", d_bytes(&cm1)),
+                ("auxHash", aux),
+            ]),
+            &HashMap::from([("amount", 50u128)]),
+            &HashMap::new(),
+            [0x83; 32],
+        )
+        .unwrap();
+        let mut pl = Vec::from(fip4_selector("shieldedMintClass(bytes32,bytes32,bytes32,bytes32,uint128,string,bytes32,bytes32,bytes32,bytes,bytes)"));
+        pl.extend_from_slice(&ds1_b);
+        pl.extend_from_slice(&d_bytes(&minter_pk));
+        pl.extend_from_slice(&d_bytes(&nf));
+        pl.extend_from_slice(&d_bytes(&cls));
+        pl.extend_from_slice(&50u128.to_le_bytes());
+        push_fip4_bytes(&mut pl, &uri);
+        pl.extend_from_slice(&d_bytes(&cm0));
+        pl.extend_from_slice(&d_bytes(&cm1));
+        pl.extend_from_slice(&aux);
+        push_fip4_bytes(&mut pl, &enc);
+        push_l2_proof(&mut pl, &pf);
+        assert!(h1.call(pl.clone(), [0x02; 32]).await.status.is_success());
+        assert!(matches!(h2.call(pl, [0x02; 32]).await.status, VmStatus::Reverted(ref s) if s.contains("domain mismatch")));
+    }
+
+    // 4. FRC2634 cross-genesis replay
+    {
+        let out = compile_for(&read_example("FRC2634.for"), Some("FRC2634"), StorageTarget::Slots).unwrap();
+        let addr = Address([0xA4; 32]);
+        let (ds1_b, ds1_d) = compute_domain_sep(addr, TEST_CHAIN_ID, gh1);
+        let mut h1 = ContractHarness::deploy(FortVm::with_v9_defaults().unwrap(), Arc::new(MemoryStateProvider::new()), addr, &out.solid_bytes);
+        let mut h2 = ContractHarness::deploy(FortVm::with_v9_defaults().unwrap(), Arc::new(MemoryStateProvider::new()), addr, &out.solid_bytes);
+
+        let build_init = |gh: [u8; 32]| {
+            let mut p = Vec::from(fip4_selector("init(u64,bytes32)"));
+            p.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+            p.extend_from_slice(&gh);
+            p
+        };
+        assert!(h1.call(build_init(gh1), [0x01; 32]).await.status.is_success());
+        assert!(h2.call(build_init(gh2), [0x01; 32]).await.status.is_success());
+
+        let salt = d_hash(b"cg-2634-salt");
+        let pnonce = d_hash(b"cg-2634-pn");
+        let owner_cm = p2_sponge(DOM_FRC34_OWNER, &[alice_pk, salt]);
+        let spender_cm = p2_sponge(DOM_FRC2634_SPENDER, &[bob_pk, salt]);
+        let nf = p2_sponge(DOM_FRC2634_NF, &[ds1_d, alice_sk, pnonce]);
+        let deadline = 500u64;
+        let cm = p2_sponge(DOM_FRC2634_PERMIT, &[ds1_d, owner_cm, spender_cm, limbs5_pad8(u128_to_limbs5(100)), limbs5_pad8(u128_to_limbs5(deadline as u128)), salt]);
+        let enc = b"cg-2634-enc".to_vec();
+        let aux = hash_bytes_to_koala_bytes32(&enc);
+        let c = out.circuits.iter().find(|c| c.function_name == "shieldedPermit").unwrap();
+        let pf = prove_forlica_circuit(
+            c,
+            addr,
+            &HashMap::from([("ownerSk", alice_sk), ("permitSalt", salt), ("spenderPk", bob_pk), ("permitNonce", pnonce)]),
+            &HashMap::from([("valueCap", 100u128)]),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::from([("domainSep", ds1_b), ("ownerCommit", d_bytes(&owner_cm)), ("permitNf", d_bytes(&nf)), ("permitCm", d_bytes(&cm)), ("auxHash", aux)]),
+            &HashMap::new(),
+            &HashMap::from([("deadlineHeight", deadline)]),
+            [0x84; 32],
+        )
+        .unwrap();
+        let mut pl = Vec::from(fip4_selector("shieldedPermit(bytes32,bytes32,bytes32,bytes32,u64,bytes32,bytes,bytes)"));
+        pl.extend_from_slice(&ds1_b);
+        pl.extend_from_slice(&d_bytes(&owner_cm));
+        pl.extend_from_slice(&d_bytes(&nf));
+        pl.extend_from_slice(&d_bytes(&cm));
+        pl.extend_from_slice(&deadline.to_le_bytes());
+        pl.extend_from_slice(&aux);
+        push_fip4_bytes(&mut pl, &enc);
+        push_l2_proof(&mut pl, &pf);
+        assert!(h1.call(pl.clone(), [0x02; 32]).await.status.is_success());
+        assert!(matches!(h2.call(pl, [0x02; 32]).await.status, VmStatus::Reverted(ref s) if s.contains("domain mismatch")));
+    }
+
+    // 5. FRC4634 cross-genesis replay
+    {
+        let out = compile_for(&read_example("FRC4634.for"), Some("FRC4634"), StorageTarget::Slots).unwrap();
+        let addr = Address([0xA5; 32]);
+        let (ds1_b, ds1_d) = compute_domain_sep(addr, TEST_CHAIN_ID, gh1);
+        let mut h1 = ContractHarness::deploy(FortVm::with_v9_defaults().unwrap(), Arc::new(MemoryStateProvider::new()), addr, &out.solid_bytes);
+        let mut h2 = ContractHarness::deploy(FortVm::with_v9_defaults().unwrap(), Arc::new(MemoryStateProvider::new()), addr, &out.solid_bytes);
+
+        let asset_addr = d_bytes(&d_hash(b"cg-4634-asset"));
+        let build_init = |gh: [u8; 32]| {
+            let mut p = Vec::from(fip4_selector("init(string,string,u8,string,bytes32,bytes32,u64,bytes32)"));
+            push_fip4_bytes(&mut p, b"V");
+            push_fip4_bytes(&mut p, b"V");
+            p.push(6);
+            push_fip4_bytes(&mut p, b"https://v");
+            p.extend_from_slice(&asset_addr);
+            p.extend_from_slice(&d_bytes(&minter_pk));
+            p.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+            p.extend_from_slice(&gh);
+            p
+        };
+        assert!(h1.call(build_init(gh1), [0x01; 32]).await.status.is_success());
+        assert!(h2.call(build_init(gh2), [0x01; 32]).await.status.is_success());
+
+        let dep_nonce = d_hash(b"cg-4634-dn");
+        let nf = p2_sponge(DOM_FRC4634_DEPOSIT_NF, &[ds1_d, minter_sk, limbs5_pad8(u128_to_limbs5(1_000)), dep_nonce]);
+        let sa = p2_sponge(DOM_FRC34_OWNER, &[alice_pk, d_hash(b"cg-4634-t")]);
+        let ba = d_hash(b"cg-4634-b0");
+        let bd = d_hash(b"cg-4634-b1");
+        let cm0 = p2_sponge(DOM_FRC4634_SHARE, &[ds1_d, zero_d, sa, limbs5_pad8(u128_to_limbs5(1_000_000)), ba]);
+        let cm1 = p2_sponge(DOM_FRC4634_SHARE, &[ds1_d, zero_d, zero_d, limbs5_pad8(u128_to_limbs5(0)), bd]);
+        let enc = b"cg-4634-enc".to_vec();
+        let aux = hash_bytes_to_koala_bytes32(&enc);
+        let c = out.circuits.iter().find(|c| c.function_name == "shieldedDeposit").unwrap();
+        let pf = prove_forlica_circuit(
+            c,
+            addr,
+            &HashMap::from([
+                ("stewardSk", minter_sk),
+                ("depositNonce", dep_nonce),
+                ("outMap0", zero_d),
+                ("outStealth0", sa),
+                ("outBlind0", ba),
+                ("outMap1", zero_d),
+                ("outStealth1", zero_d),
+                ("outBlind1", bd),
+            ]),
+            &HashMap::from([("valOut0", 1_000_000u128), ("valOut1", 0u128)]),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::from([("domainSep", ds1_b), ("stewardComm", d_bytes(&minter_pk)), ("depositNf", d_bytes(&nf)), ("shareCm0", d_bytes(&cm0)), ("shareCm1", d_bytes(&cm1)), ("auxHash", aux)]),
+            &HashMap::from([("assets", 1_000u128), ("sharesOut", 1_000_000u128), ("minSharesOut", 1_000_000u128)]),
+            &HashMap::new(),
+            [0x85; 32],
+        )
+        .unwrap();
+        let mut pl = Vec::from(fip4_selector("shieldedDeposit(bytes32,bytes32,bytes32,uint128,uint128,uint128,bytes32,bytes32,bytes32,bytes,bytes)"));
+        pl.extend_from_slice(&ds1_b);
+        pl.extend_from_slice(&d_bytes(&minter_pk));
+        pl.extend_from_slice(&d_bytes(&nf));
+        pl.extend_from_slice(&1_000u128.to_le_bytes());
+        pl.extend_from_slice(&1_000_000u128.to_le_bytes());
+        pl.extend_from_slice(&1_000_000u128.to_le_bytes());
+        pl.extend_from_slice(&d_bytes(&cm0));
+        pl.extend_from_slice(&d_bytes(&cm1));
+        pl.extend_from_slice(&aux);
+        push_fip4_bytes(&mut pl, &enc);
+        push_l2_proof(&mut pl, &pf);
+        assert!(h1.call(pl.clone(), [0x02; 32]).await.status.is_success());
+        assert!(matches!(h2.call(pl, [0x02; 32]).await.status, VmStatus::Reverted(ref s) if s.contains("domain mismatch")));
     }
 }

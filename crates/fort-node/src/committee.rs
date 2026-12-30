@@ -99,8 +99,14 @@ pub struct SelectedCommittee {
     pub total_weight: u128,
     #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub committee_root: [u8; 32],
-    /// True when `< 10` distinct eligible operators triggered the `FIP-109` bootstrap freeze rule.
+    /// True when `< 10` distinct eligible operators, storage floor, or churn-loss freeze
+    /// kept the prior/bootstrap committee frozen for this epoch.
     pub frozen_fallback: bool,
+    /// True ONLY when this committee is still the pre-handover bootstrap committee (`CONSENSUS-003`).
+    /// Post-handover frozen epochs set `frozen_fallback = true, is_bootstrap_committee = false`
+    /// so weighted leader selection, QC/TC, `committee_root`, and `MAX_CHURN_SEATS` remain intact!
+    #[serde(default)]
+    pub is_bootstrap_committee: bool,
     pub churn_replaced: usize,
 }
 
@@ -146,6 +152,7 @@ impl SelectedCommittee {
             epoch: self.epoch,
             total_weight: self.total_weight.min(u64::MAX as u128) as u64,
             frozen_fallback: self.frozen_fallback,
+            is_bootstrap_committee: self.is_bootstrap_committee,
             seats: self
                 .seats
                 .iter()
@@ -418,27 +425,43 @@ pub fn select_weighted_committee_with_policy(
             .filter(|c| c.equivocated)
             .map(|c| c.validator)
             .collect();
-        let mut frozen: Vec<WeightedSeat> = if !prev_committee.is_empty() {
-            prev_committee
+        let (frozen, is_bootstrap) = if !prev_committee.is_empty() {
+            let kept: Vec<WeightedSeat> = prev_committee
                 .iter()
                 .filter(|s| !equiv_set.contains(&s.validator))
                 .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
-        // If `prev_committee` was empty or completely wiped by equivocations, fall back to `bootstrap_fallback`!
-        if frozen.is_empty() {
-            frozen = bootstrap_fallback
-                .iter()
-                .filter(|a| !equiv_set.contains(a))
-                .map(|&validator| WeightedSeat {
-                    validator,
-                    operator_id: sha3_256(validator.as_bytes()),
-                    weight: 1,
-                })
                 .collect();
-        }
+            if !kept.is_empty() {
+                (kept, false)
+            } else {
+                (
+                    bootstrap_fallback
+                        .iter()
+                        .filter(|a| !equiv_set.contains(a))
+                        .map(|&validator| WeightedSeat {
+                            validator,
+                            operator_id: sha3_256(validator.as_bytes()),
+                            weight: 1,
+                        })
+                        .collect(),
+                    true,
+                )
+            }
+        } else {
+            (
+                bootstrap_fallback
+                    .iter()
+                    .filter(|a| !equiv_set.contains(a))
+                    .map(|&validator| WeightedSeat {
+                        validator,
+                        operator_id: sha3_256(validator.as_bytes()),
+                        weight: 1,
+                    })
+                    .collect(),
+                true,
+            )
+        };
+        let mut frozen = frozen;
         frozen.sort_by_key(|s| s.validator);
         frozen.dedup_by_key(|s| s.validator);
         let total_weight: u128 = frozen.iter().map(|s| u128::from(s.weight)).sum();
@@ -449,6 +472,7 @@ pub fn select_weighted_committee_with_policy(
             total_weight,
             committee_root,
             frozen_fallback: true,
+            is_bootstrap_committee: is_bootstrap,
             churn_replaced: 0,
         }
     };
@@ -595,6 +619,112 @@ pub fn select_weighted_committee_with_policy(
         total_weight,
         committee_root,
         frozen_fallback: false,
+        is_bootstrap_committee: false,
         churn_replaced,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_addr(seed: u8, idx: u16) -> Address {
+        let mut b = [0u8; 32];
+        b[0] = seed;
+        b[1..3].copy_from_slice(&idx.to_le_bytes());
+        Address(sha3_256(&b))
+    }
+
+    #[test]
+    fn consensus_003_post_handover_frozen_epoch_preserves_weighted_committee_and_enforces_churn() {
+        let bootstrap: Vec<Address> = (0..4).map(|i| mk_addr(1, i)).collect();
+        // Epoch 1: 100 weighted incumbent seats across 100 distinct operators (10 sectors each).
+        let incumbents: Vec<StorageCandidate> = (0..100)
+            .map(|i| {
+                let v = mk_addr(2, i);
+                StorageCandidate {
+                    validator: v,
+                    operator_id: sha3_256(v.as_bytes()),
+                    verified_active_sectors: 10,
+                    equivocated: false,
+                }
+            })
+            .collect();
+        let ep1 = select_weighted_committee_with_policy(
+            1,
+            &incumbents,
+            &[],
+            &bootstrap,
+            CommitteeHandoverPolicy::permissive(),
+        );
+        assert!(!ep1.frozen_fallback);
+        assert!(!ep1.is_bootstrap_committee);
+        assert_eq!(ep1.seats.len(), 100);
+        let ep1_persisted = ep1.to_persisted_snapshot();
+        assert!(!ep1_persisted.is_bootstrap_committee);
+
+        // Epoch 2 (settlement at end of E): 11 of 100 incumbents drop to 0 sectors (> max_churn = 10),
+        // while 100 challengers with 50 sectors each are ready.
+        let mut ep2_cands = Vec::new();
+        for (i, c) in incumbents.iter().enumerate() {
+            ep2_cands.push(StorageCandidate {
+                validator: c.validator,
+                operator_id: c.operator_id,
+                verified_active_sectors: if i < 11 { 0 } else { 10 },
+                equivocated: false,
+            });
+        }
+        let challengers: Vec<StorageCandidate> = (0..100)
+            .map(|i| {
+                let v = mk_addr(3, i);
+                StorageCandidate {
+                    validator: v,
+                    operator_id: sha3_256(v.as_bytes()),
+                    verified_active_sectors: 50,
+                    equivocated: false,
+                }
+            })
+            .collect();
+        ep2_cands.extend(challengers.clone());
+
+        let ep2 = select_weighted_committee_with_policy(
+            2,
+            &ep2_cands,
+            &SelectedCommittee::seats_from_persisted(&ep1_persisted),
+            &bootstrap,
+            CommitteeHandoverPolicy::permissive(),
+        );
+        // Freeze triggered, MUST preserve weighted seats & committee_root and NOT mark as bootstrap!
+        assert!(ep2.frozen_fallback);
+        assert!(!ep2.is_bootstrap_committee);
+        assert_eq!(ep2.seats, ep1.seats);
+        assert_eq!(ep2.committee_root, ep1.committee_root);
+        let ep2_persisted = ep2.to_persisted_snapshot();
+        assert!(!ep2_persisted.is_bootstrap_committee);
+
+        // Epoch 3 (E+2): incumbents recover sectors; prev_seats MUST come from ep2 (NOT empty!),
+        // strictly capping challenger admission at churn_replaced <= 10!
+        let mut ep3_cands = incumbents.clone();
+        ep3_cands.extend(challengers);
+        let prev_for_ep3 = if !ep2_persisted.is_bootstrap_committee {
+            SelectedCommittee::seats_from_persisted(&ep2_persisted)
+        } else {
+            Vec::new()
+        };
+        let ep3 = select_weighted_committee_with_policy(
+            3,
+            &ep3_cands,
+            &prev_for_ep3,
+            &bootstrap,
+            CommitteeHandoverPolicy::permissive(),
+        );
+        assert!(!ep3.frozen_fallback);
+        assert!(!ep3.is_bootstrap_committee);
+        assert!(
+            ep3.churn_replaced <= 10,
+            "CONSENSUS-003: churn_replaced {} exceeded 10% cap after frozen epoch",
+            ep3.churn_replaced
+        );
+        assert_eq!(ep3.churn_replaced, 10);
     }
 }

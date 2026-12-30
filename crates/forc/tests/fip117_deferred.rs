@@ -1221,6 +1221,8 @@ contract NamedRetShadow {
             gas_limit: 100_000,
             prepaid_fort: 100_000 * DEFERRED_FEE_PER_FUEL,
             scheduled_height: 3,
+            funded_from_custody: false,
+            v17_entry: false,
         };
         fill_batch.deferred_updates.insert(e.key(), Some(e));
         seq += 1;
@@ -2750,7 +2752,7 @@ async fn fip117_v16_live_node_timer_cancel_phase0_receipts_and_fip104_conservati
     let node = FortNode::new(
         cfg,
         Arc::new(MemoryStateProvider::new()),
-        FortVm::with_v15_defaults().unwrap().with_chain_id(chain_id),
+        FortVm::with_v16_defaults().unwrap().with_chain_id(chain_id),
     );
 
     let wallet = ShieldedWallet::generate().unwrap();
@@ -2856,10 +2858,13 @@ async fn fip117_v16_live_node_timer_cancel_phase0_receipts_and_fip104_conservati
                     fee_sponsor: None,
                 }),
             };
+            let proto_ver = node
+                .active_protocol_params(node.latest_height() + 1)
+                .protocol_version;
             let pub_inputs = body
-                .shielded_public_inputs(node.genesis_hash())
+                .shielded_public_inputs_for_protocol(node.genesis_hash(), proto_ver)
                 .expect("public inputs");
-            let proof = StarkShieldedEngine::prove(
+            let proof = StarkShieldedEngine::prove_for_protocol(
                 &wallet,
                 &[SpendWitness::real(spend_note, path0), dummy_w],
                 &[change_note, dummy_note],
@@ -2867,6 +2872,7 @@ async fn fip117_v16_live_node_timer_cancel_phase0_receipts_and_fip104_conservati
                 &val_blinding,
                 None,
                 &pub_inputs,
+                proto_ver,
             )
             .unwrap();
             node.submit_tx(TxEnvelope {
@@ -3310,6 +3316,381 @@ async fn fip117_timer_bool_comparison_and_ternary_coercion() {
     assert!(!call_bool(&vm, &provider, fip4_selector("neqFalse()").to_vec()).await);
     assert!(call_bool(&vm, &provider, t_false).await);
     assert!(!call_bool(&vm, &provider, t_true).await);
+}
+
+#[tokio::test]
+async fn deferred_001_v17_option1_custody_split_and_v2_commitment() {
+    use fort_crypto::{PqKeypair, SigAlg};
+    use fort_node::{
+        fee::LocalFeeMarket,
+        scheduler::{execute_block_staged_with_seals, ProposerTipPolicy},
+        types::{PublicTxBody, TxBody, TxEnvelope, TxKind},
+    };
+    use fort_state::DeferredExecution;
+
+    let compiled =
+        compile_for(AUTONOMOUS_CONTRACT, Some("AutonomousVault"), StorageTarget::Slots).unwrap();
+    let chain_id = 431417u64;
+    let genesis_hash = fort_node::types::default_genesis_hash(chain_id);
+    let vm_v17 = FortVm::with_v17_defaults().unwrap().with_chain_id(chain_id);
+    let vm_v16 = FortVm::with_v16_defaults().unwrap().with_chain_id(chain_id);
+    let vm_v15 = FortVm::with_v15_defaults().unwrap().with_chain_id(chain_id);
+    let prepared = vm_v17.prepare_contract(&compiled.component_wasm).unwrap();
+
+    // 1. Entry commitment split: pre-V17 (v17_entry=false) preserves legacy v1 hash,
+    //    V17 (v17_entry=true) commits v2 tag + `funded_from_custody` bit.
+    let legacy_entry = DeferredExecution {
+        target_slot: 12,
+        seq: 0,
+        defer_id: fort_state::derive_defer_id(chain_id, &[0x11; 32], &Address([0xAA; 32]), 0),
+        scheduled_timestamp_ms: 12_000,
+        effective_contract: Address([0xAA; 32]),
+        guard_opcode: None,
+        body_opcode: 0x01020304,
+        parameters: vec![1, 2, 3],
+        gas_limit: 200_000,
+        prepaid_fort: 200_000 * DEFERRED_FEE_PER_FUEL,
+        scheduled_height: 1,
+        funded_from_custody: false,
+        v17_entry: false,
+    };
+    let legacy_also_false_v17 = DeferredExecution {
+        v17_entry: true,
+        ..legacy_entry.clone()
+    };
+    let v17_custody_funded = DeferredExecution {
+        funded_from_custody: true,
+        v17_entry: true,
+        ..legacy_entry.clone()
+    };
+    assert_ne!(
+        legacy_entry.entry_commitment(),
+        legacy_also_false_v17.entry_commitment(),
+        "V17 entries must use v2 domain tag"
+    );
+    assert_ne!(
+        legacy_also_false_v17.entry_commitment(),
+        v17_custody_funded.entry_commitment(),
+        "V17 v2 commitment must bind `funded_from_custody`"
+    );
+
+    // 2. Scheduler V17 Option 1 E2E:
+    //    Block 1: wallet calls startRecurring(60_000) -> schedules timer #1 (`funded_from_custody=false`).
+    //    Contract holds pre-funded custody for timer #2 (`funded_from_custody=true`) scheduled inside timer #1.
+    let provider = Arc::new(MemoryStateProvider::new());
+    let sender = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let proposer = Address([0xEE; 32]);
+    let contract_addr = Address([0xAA; 32]);
+    let initial_custody = 1_000_000u128 * DEFERRED_FEE_PER_FUEL;
+    let initial_sender = 100_000_000_000_000_000_000u128;
+
+    let mut init = StateWriteBatch::default();
+    init.code
+        .insert(prepared.code_hash, prepared.component_bytes.clone());
+    init.accounts.insert(
+        contract_addr,
+        Account {
+            nonce: 0,
+            balance: initial_custody,
+            code_hash: Some(prepared.code_hash),
+            storage_root: [0; 32],
+        },
+    );
+    init.custody_updates.insert(
+        contract_addr,
+        ContractCustodyState {
+            custody_balance: initial_custody,
+            ..Default::default()
+        },
+    );
+    init.accounts.insert(
+        sender.address(),
+        Account {
+            nonce: 0,
+            balance: initial_sender,
+            code_hash: None,
+            storage_root: [0; 32],
+        },
+    );
+    provider.commit_batch(init).unwrap();
+
+    let fee_market = LocalFeeMarket::from_persisted(DEFERRED_FEE_PER_FUEL, Default::default());
+    let sign_tx = |nonce: u64, payload: Vec<u8>, gas_limit: u64| {
+        let body = TxBody {
+            chain_id,
+            gas_limit,
+            gas_price: DEFERRED_FEE_PER_FUEL,
+            read_set: vec![],
+            write_set: vec![],
+            kind: TxKind::Public(PublicTxBody {
+                sender: Some(sender.address()),
+                nonce,
+                to: Some(contract_addr),
+                value: 0,
+                data: payload,
+            }),
+        };
+        TxEnvelope::sign_public(body, &sender).unwrap()
+    };
+
+    // Block 1: schedule timer #1 (wallet-funded)
+    let tx1 = sign_tx(0, u64_call("startRecurring(u64)", 60_000), 1_500_000);
+    let (out1, wb1) = execute_block_staged_with_seals(
+        chain_id,
+        genesis_hash,
+        1,
+        10_000,
+        proposer,
+        &[tx1],
+        provider.clone(),
+        &vm_v17,
+        &fee_market,
+        10_000_000,
+        true,
+        false,
+        false,
+        1_000,
+        false,
+        true,
+        ProposerTipPolicy::LegacyPublicAccount,
+        0,
+    )
+    .await
+    .unwrap();
+    assert!(out1.receipts[0].success, "startRecurring failed: {:?}", out1.receipts[0]);
+    provider.commit_batch(wb1).unwrap();
+
+    let e1 = provider
+        .list_pending_deferred(None, 10)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("timer #1 scheduled");
+    assert!(!e1.funded_from_custody, "wallet tx timer MUST have funded_from_custody=false");
+    assert!(e1.v17_entry, "V17 block MUST stamp v17_entry=true");
+    let e1_prepaid = e1.prepaid_fort;
+    let custody_after_b1 = provider
+        .get_custody_state(&contract_addr)
+        .unwrap()
+        .unwrap()
+        .custody_balance;
+    assert_eq!(custody_after_b1, initial_custody);
+
+    // Block 2 (at 70_000ms): Phase 0 executes timer #1 (burns 100% of unused e1_prepaid, does NOT credit custody!)
+    // AND timer #1 body schedules recurring timer #2 (`funded_from_custody=true`, debits 300k * fee from custody).
+    let (out2, wb2) = execute_block_staged_with_seals(
+        chain_id,
+        genesis_hash,
+        2,
+        70_000,
+        proposer,
+        &[],
+        provider.clone(),
+        &vm_v17,
+        &fee_market,
+        10_000_000,
+        true,
+        false,
+        false,
+        1_000,
+        false,
+        true,
+        ProposerTipPolicy::LegacyPublicAccount,
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out2.deferred_receipts.len(), 1);
+    assert!(out2.deferred_receipts[0].body_succeeded);
+    assert_eq!(
+        out2.total_base_fee_burned, e1_prepaid,
+        "V17 Option 1: wallet timer #1's unused FORT + executed fuel fee MUST burn 100%"
+    );
+    provider.commit_batch(wb2).unwrap();
+
+    let e2_prepaid = 300_000u128 * DEFERRED_FEE_PER_FUEL;
+    let custody_after_b2 = provider
+        .get_custody_state(&contract_addr)
+        .unwrap()
+        .unwrap()
+        .custody_balance;
+    assert_eq!(
+        custody_after_b2,
+        initial_custody - e2_prepaid,
+        "V17 Option 1: wallet timer #1 MUST NOT credit unused gas to custody; only timer #2's prepaid custody is debited"
+    );
+
+    let e2 = provider
+        .list_pending_deferred(None, 10)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("timer #2 scheduled");
+    assert!(e2.funded_from_custody, "nested timer scheduled inside deferred body MUST set funded_from_custody=true");
+    assert!(e2.v17_entry);
+
+    // Block 3 (at 130_000ms): timer #2 executes from custody and schedules timer #3 ->
+    // check that unused gas from e2 IS refunded back to contract custody!
+    let (out3, wb3) = execute_block_staged_with_seals(
+        chain_id,
+        genesis_hash,
+        3,
+        130_000,
+        proposer,
+        &[],
+        provider.clone(),
+        &vm_v17,
+        &fee_market,
+        10_000_000,
+        true,
+        false,
+        false,
+        1_000,
+        false,
+        true,
+        ProposerTipPolicy::LegacyPublicAccount,
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out3.deferred_receipts.len(), 1);
+    assert!(out3.deferred_receipts[0].body_succeeded);
+    let used_e2_fort = (out3.deferred_receipts[0].fuel_consumed as u128) * DEFERRED_FEE_PER_FUEL;
+    let expected_unused_e2 = e2_prepaid - used_e2_fort;
+    assert_eq!(out3.total_base_fee_burned, used_e2_fort);
+    provider.commit_batch(wb3).unwrap();
+
+    let custody_after_b3 = provider
+        .get_custody_state(&contract_addr)
+        .unwrap()
+        .unwrap()
+        .custody_balance;
+    assert_eq!(
+        custody_after_b3,
+        custody_after_b2 + expected_unused_e2 - e2_prepaid,
+        "V17 Option 1: custody-funded timer #2 MUST refund unused FORT back to contract custody"
+    );
+
+    // 4. Legacy replay check: pre-V17 (`v17_entry=false`) entry created on V15 and executed on V16
+    //    retains V16 custody refund behavior!
+    let prov_v16 = Arc::new(MemoryStateProvider::new());
+    let mut init16 = StateWriteBatch::default();
+    init16.code.insert(prepared.code_hash, prepared.component_bytes.clone());
+    init16.accounts.insert(
+        contract_addr,
+        Account {
+            nonce: 0,
+            balance: 0,
+            code_hash: Some(prepared.code_hash),
+            storage_root: [0; 32],
+        },
+    );
+    prov_v16.commit_batch(init16).unwrap();
+
+    let mut sched_p = fip4_selector("scheduleWithGas(u64,u64,uint256)").to_vec();
+    sched_p.extend_from_slice(&20_000u64.to_le_bytes());
+    sched_p.extend_from_slice(&100_000u64.to_le_bytes());
+    sched_p.extend_from_slice(&42u128.to_le_bytes());
+    sched_p.extend_from_slice(&0u128.to_le_bytes());
+    let r15 = vm_v15
+        .execute_contract(
+            prepared.code_hash,
+            &prepared.component_bytes,
+            ctx(contract_addr, 1, 1_000, 1),
+            sched_p,
+            1_000_000,
+            StateSnapshot::from_provider(prov_v16.clone()),
+            AccessScope::Unrestricted,
+            0,
+        )
+        .await
+        .unwrap();
+    assert!(r15.status.is_success());
+    prov_v16.commit_batch(r15.write_batch.unwrap()).unwrap();
+
+    let (_out16, wb16) = execute_block_staged_with_seals(
+        chain_id,
+        genesis_hash,
+        2,
+        25_000,
+        proposer,
+        &[],
+        prov_v16.clone(),
+        &vm_v16,
+        &fee_market,
+        10_000_000,
+        true,
+        false,
+        false,
+        1_000,
+        false,
+        true,
+        ProposerTipPolicy::LegacyPublicAccount,
+        0,
+    )
+    .await
+    .unwrap();
+    prov_v16.commit_batch(wb16).unwrap();
+    let c16 = prov_v16
+        .get_custody_state(&contract_addr)
+        .unwrap()
+        .map(|c| c.custody_balance)
+        .unwrap_or(0);
+    assert!(
+        c16 > 0,
+        "V16 replay must keep unused deferred gas custody credit (got {c16})"
+    );
+}
+
+#[tokio::test]
+async fn deferred_002_surcharge_excluded_from_eip3529_refund_cap() {
+    let compiled =
+        compile_for(AUTONOMOUS_CONTRACT, Some("AutonomousVault"), StorageTarget::Slots).unwrap();
+    let vm = FortVm::with_v17_defaults().unwrap().with_chain_id(431417);
+    let prepared = vm.prepare_contract(&compiled.component_wasm).unwrap();
+    let prov = Arc::new(MemoryStateProvider::new());
+    let addr = Address([0xDD; 32]);
+    let mut wb = StateWriteBatch::default();
+    wb.code
+        .insert(prepared.code_hash, prepared.component_bytes.clone());
+    wb.accounts.insert(
+        addr,
+        Account {
+            nonce: 0,
+            balance: 0,
+            code_hash: Some(prepared.code_hash),
+            storage_root: [0; 32],
+        },
+    );
+    prov.commit_batch(wb).unwrap();
+
+    // Schedule deferred timer with non-zero gas_limit (50_000), observe exec_fuel + surcharge = fuel_consumed.
+    let mut payload = fip4_selector("scheduleWithGas(u64,u64,uint256)").to_vec();
+    payload.extend_from_slice(&60_000u64.to_le_bytes());
+    payload.extend_from_slice(&50_000u64.to_le_bytes());
+    payload.extend_from_slice(&7u128.to_le_bytes());
+    payload.extend_from_slice(&0u128.to_le_bytes());
+
+    let res = vm
+        .execute_contract(
+            prepared.code_hash,
+            &prepared.component_bytes,
+            ctx(addr, 1, 10_000, 1),
+            payload,
+            1_000_000,
+            StateSnapshot::from_provider(prov.clone()),
+            AccessScope::Unrestricted,
+            0,
+        )
+        .await
+        .unwrap();
+    assert!(res.status.is_success(), "expected success, got {:?}", res.status);
+    // Deferred schedule must account deferred surcharge separately without inflating EIP-3529 refund.
+    assert!(
+        res.fuel_consumed >= 50_000,
+        "fuel_consumed ({}) must include deferred surcharge >= 50_000",
+        res.fuel_consumed
+    );
 }
 
 

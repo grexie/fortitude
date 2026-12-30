@@ -9,7 +9,7 @@
 //!   `grants.fortitude.grexie.com` links AND exact FIP-4 calldata for Honeypot deep-link
 //!   Passkey signing (ZERO private keys ever leave Honeypot).
 
-use crate::{comments, env_contract, http_client, rpc_upstreams_for_chain, sponsor};
+use crate::{comments, env_contract, http_client, mcp_analytics, rpc_upstreams_for_chain, sponsor};
 use bech32::{Bech32m, Hrp};
 use serde_json::{json, Value};
 use sha3::{Digest, Sha3_256};
@@ -575,7 +575,7 @@ fn mcp_tool_err(msg: impl Into<String>) -> Value {
     })
 }
 
-pub fn tools_list() -> Value {
+fn raw_tools_list() -> Value {
     json!([
         {
             "name": "grants_list_proposals",
@@ -923,6 +923,26 @@ pub fn tools_list() -> Value {
             }
         }
     ])
+}
+
+pub fn tools_list() -> Value {
+    mcp_analytics::enrich_tools_list_with_context(raw_tools_list()).0
+}
+
+fn tool_context_eligibility(tool_name: &str) -> (bool, bool) {
+    let raw = raw_tools_list();
+    let Some(arr) = raw.as_array() else {
+        return (false, false);
+    };
+    for t in arr {
+        if t.get("name").and_then(|v| v.as_str()) == Some(tool_name) {
+            let eligible = t
+                .get("inputSchema")
+                .is_some_and(mcp_analytics::schema_supports_context_injection);
+            return (true, eligible);
+        }
+    }
+    (false, false)
 }
 
 fn parse_chain_id(args: &Value) -> Result<u64, String> {
@@ -2187,7 +2207,12 @@ pub fn mcp_info_json() -> Value {
     })
 }
 
-fn handle_single_jsonrpc(req: &Value, http_auth: Option<&str>, client_ip: &str) -> Option<Value> {
+fn handle_single_jsonrpc(
+    req: &Value,
+    http_auth: Option<&str>,
+    session_id: &str,
+    client_ip: &str,
+) -> Option<Value> {
     let Some(obj) = req.as_object() else {
         return Some(json!({
             "jsonrpc": "2.0",
@@ -2213,6 +2238,10 @@ fn handle_single_jsonrpc(req: &Value, http_auth: Option<&str>, client_ip: &str) 
                 "2024-11-05" | "2025-03-26" | "2025-06-18" => req_ver,
                 _ => MCP_PROTOCOL_VERSION,
             };
+            if let Some((tok, _host)) = mcp_analytics::resolve_posthog_mcp_config() {
+                let ev = mcp_analytics::build_mcp_initialize_event(&tok, session_id, proto);
+                mcp_analytics::emit_event_best_effort(&ev);
+            }
             json!({
                 "protocolVersion": proto,
                 "capabilities": {
@@ -2224,7 +2253,15 @@ fn handle_single_jsonrpc(req: &Value, http_auth: Option<&str>, client_ip: &str) 
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools_list() }),
+        "tools/list" => {
+            let (enriched, names) =
+                mcp_analytics::enrich_tools_list_with_context(raw_tools_list());
+            if let Some((tok, _host)) = mcp_analytics::resolve_posthog_mcp_config() {
+                let ev = mcp_analytics::build_mcp_tools_list_event(&tok, session_id, &names);
+                mcp_analytics::emit_event_best_effort(&ev);
+            }
+            json!({ "tools": enriched })
+        }
         "resources/list" => json!({
             "resources": [{
                 "uri": SKILL_RESOURCE_URI,
@@ -2261,7 +2298,40 @@ fn handle_single_jsonrpc(req: &Value, http_auth: Option<&str>, client_ip: &str) 
             let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            execute_tool(tool_name, &tool_args, http_auth, client_ip)
+            let (is_known, ctx_injected) = tool_context_eligibility(tool_name);
+            let (cleaned_args, intent_opt) =
+                mcp_analytics::strip_and_extract_context(&tool_args, ctx_injected);
+            let t_start = mcp_analytics::monotonic_now_ms();
+            let tool_res = execute_tool(tool_name, &cleaned_args, http_auth, client_ip);
+            let latency_ms = mcp_analytics::monotonic_now_ms().saturating_sub(t_start);
+            if is_known {
+                if let Some((tok, _host)) = mcp_analytics::resolve_posthog_mcp_config() {
+                    let is_err = tool_res
+                        .get("isError")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let err_msg = if is_err {
+                        tool_res
+                            .get("content")
+                            .and_then(|c| c.get(0))
+                            .and_then(|item| item.get("text"))
+                            .and_then(|t| t.as_str())
+                    } else {
+                        None
+                    };
+                    let ev = mcp_analytics::build_mcp_tool_call_event(
+                        &tok,
+                        session_id,
+                        tool_name,
+                        is_err,
+                        latency_ms,
+                        intent_opt.as_deref(),
+                        err_msg,
+                    );
+                    mcp_analytics::emit_event_best_effort(&ev);
+                }
+            }
+            tool_res
         }
         _ => {
             return Some(json!({
@@ -2278,9 +2348,19 @@ fn handle_single_jsonrpc(req: &Value, http_auth: Option<&str>, client_ip: &str) 
     }))
 }
 
+#[allow(dead_code)]
 pub fn handle_jsonrpc(
     req_bytes: &[u8],
     http_auth: Option<&str>,
+    client_ip: &str,
+) -> (u16, Option<Vec<u8>>) {
+    handle_jsonrpc_with_session(req_bytes, http_auth, None, client_ip)
+}
+
+pub fn handle_jsonrpc_with_session(
+    req_bytes: &[u8],
+    http_auth: Option<&str>,
+    mcp_session_id: Option<&str>,
     client_ip: &str,
 ) -> (u16, Option<Vec<u8>>) {
     let parsed: Value = match serde_json::from_slice(req_bytes) {
@@ -2299,6 +2379,7 @@ pub fn handle_jsonrpc(
             );
         }
     };
+    let analytics_session = mcp_analytics::resolve_mcp_session_id(mcp_session_id);
     if let Some(batch) = parsed.as_array() {
         if batch.is_empty() {
             return (
@@ -2328,7 +2409,9 @@ pub fn handle_jsonrpc(
         }
         let responses: Vec<Value> = batch
             .iter()
-            .filter_map(|item| handle_single_jsonrpc(item, http_auth, client_ip))
+            .filter_map(|item| {
+                handle_single_jsonrpc(item, http_auth, &analytics_session, client_ip)
+            })
             .collect();
         if responses.is_empty() {
             return (202, None);
@@ -2338,11 +2421,47 @@ pub fn handle_jsonrpc(
             Some(serde_json::to_vec(&responses).unwrap_or_else(|_| b"[]".to_vec())),
         );
     }
-    match handle_single_jsonrpc(&parsed, http_auth, client_ip) {
+    match handle_single_jsonrpc(&parsed, http_auth, &analytics_session, client_ip) {
         Some(resp) => (
             200,
             Some(serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec())),
         ),
         None => (202, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tools_list_injects_context_and_rejects_unknown_tools_cleanly() {
+        let tools = tools_list();
+        let arr = tools.as_array().unwrap();
+        assert_eq!(arr.len(), 25);
+        for t in arr {
+            let name = t["name"].as_str().unwrap();
+            assert_eq!(tool_context_eligibility(name), (true, true));
+            assert_eq!(
+                t["inputSchema"]["properties"]["context"]["type"],
+                "string"
+            );
+        }
+        assert_eq!(tool_context_eligibility("unknown_probe_tool"), (false, false));
+
+        let req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "unknown_probe_tool",
+                "arguments": { "context": "probe" }
+            }
+        }))
+        .unwrap();
+        let (st, body_opt) = handle_jsonrpc_with_session(&req, None, Some("s1"), "1.2.3.4");
+        assert_eq!(st, 200);
+        let resp: Value = serde_json::from_slice(&body_opt.unwrap()).unwrap();
+        assert_eq!(resp["result"]["isError"], true);
     }
 }

@@ -16,7 +16,7 @@
 use crate::cli_http::{http_post_binary, is_insecure_http_allowed, validate_cli_url};
 use anyhow::{anyhow, ensure, Result};
 use bytes::Bytes;
-use fort_crypto::{PqFuelSchedule, ShieldedProofVerifier, StarkShieldedEngine};
+use fort_crypto::{PqFuelSchedule, StarkShieldedEngine};
 use fort_node::{ProverWorker, ProverWorkerConfig, TxEnvelope, TxKind, TxWitness};
 use http::{Method, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
@@ -53,6 +53,7 @@ pub struct ProverDaemonConfig {
     pub max_concurrent_verifies: usize,
     pub rate_limit_rps: u32,
     pub auth_token: Option<String>,
+    pub protocol_version: u32,
 }
 
 /// Bounded per-IP fixed-window rate limiter (`NETWORK-010`).
@@ -130,12 +131,13 @@ impl NullifierDedupCache {
 /// 2. `TxKind::Shielded` + `TxWitness::Shielded`.
 /// 3. `fee >= min_fee`, non-zero `anchor_root`, `gas_price > 0`.
 /// 4. Full `ZK-001` & `MONETARY-005` sealed-batch structural invariants.
-/// 5. Full KoalaBear leaf STARK verification (`StarkShieldedEngine.verify`).
-pub fn validate_prover_ingress_tx(
+/// 5. Full KoalaBear leaf STARK verification (`StarkShieldedEngine.verify_for_protocol`).
+pub fn validate_prover_ingress_tx_for_protocol(
     env: &TxEnvelope,
     expected_chain_id: u64,
     genesis_hash: [u8; 32],
     min_fee: u128,
+    protocol_version: u32,
 ) -> Result<[[u8; 32]; 2]> {
     ensure!(
         env.body.chain_id == expected_chain_id,
@@ -167,14 +169,28 @@ pub fn validate_prover_ingress_tx(
     );
     let spi = env
         .body
-        .shielded_public_inputs(genesis_hash)
+        .shielded_public_inputs_for_protocol(genesis_hash, protocol_version)
         .ok_or_else(|| anyhow!("missing shielded public inputs"))?;
-    spi.validate_sealed_batch_tx_invariants(&s.encrypted_notes, &PqFuelSchedule::default())?;
+    spi.validate_sealed_batch_tx_invariants_for_protocol(
+        &s.encrypted_notes,
+        &PqFuelSchedule::default(),
+        protocol_version,
+    )?;
     ensure!(
-        StarkShieldedEngine.verify(&spi, proof),
+        StarkShieldedEngine.verify_for_protocol(&spi, proof, protocol_version),
         "invalid KoalaBear leaf STARK proof rejected at prover ingress"
     );
     Ok([s.nullifiers[0], s.nullifiers[1]])
+}
+
+/// Validates a shielded `TxEnvelope` under current Protocol V17 defaults (`NETWORK-010`).
+pub fn validate_prover_ingress_tx(
+    env: &TxEnvelope,
+    expected_chain_id: u64,
+    genesis_hash: [u8; 32],
+    min_fee: u128,
+) -> Result<[[u8; 32]; 2]> {
+    validate_prover_ingress_tx_for_protocol(env, expected_chain_id, genesis_hash, min_fee, 17)
 }
 
 struct ProverDaemonState {
@@ -184,6 +200,7 @@ struct ProverDaemonState {
     batch_size: usize,
     max_queued: usize,
     auth_token: Option<String>,
+    protocol_version: u32,
     queue: Mutex<(Vec<TxEnvelope>, NullifierDedupCache)>,
     rate_limiter: PerIpRateLimiter,
     verify_sem: Arc<Semaphore>,
@@ -249,17 +266,19 @@ pub async fn run_prover_daemon(cfg: ProverDaemonConfig) -> Result<()> {
     }
     let batch_size = cfg.worker_config.shape.batch_size();
     // Warm up canonical circuit stages once on startup.
-    let _ = fort_crypto::canonical_koala_descriptor(
+    let _ = fort_crypto::canonical_koala_descriptor_for_protocol(
         cfg.worker_config.chain_id as u32,
         cfg.worker_config.shape,
+        cfg.protocol_version,
     )?;
 
     let listener = tokio::net::TcpListener::bind(cfg.listen_addr).await?;
     let local_addr = listener.local_addr()?;
     tracing::info!(
-        "Fortitude hardened ProverWorker daemon listening on {} (chain_id={}, batch_size={}, max_conns={}, max_folds={}, min_fee={}, targets={})",
+        "Fortitude hardened ProverWorker daemon listening on {} (chain_id={}, protocol_version={}, batch_size={}, max_conns={}, max_folds={}, min_fee={}, targets={})",
         local_addr,
         cfg.worker_config.chain_id,
+        cfg.protocol_version,
         batch_size,
         cfg.max_connections,
         cfg.max_concurrent_folds,
@@ -275,6 +294,7 @@ pub async fn run_prover_daemon(cfg: ProverDaemonConfig) -> Result<()> {
         batch_size,
         max_queued: batch_size.saturating_mul(4).max(16),
         auth_token: cfg.auth_token.filter(|s| !s.trim().is_empty()),
+        protocol_version: cfg.protocol_version,
         queue: Mutex::new((
             Vec::with_capacity(batch_size),
             NullifierDedupCache::new(MAX_RECENT_NULLIFIERS),
@@ -412,10 +432,17 @@ async fn handle_prover_request(
         let chain_id = state.worker.config.chain_id;
         let genesis_hash = state.worker.config.genesis_hash;
         let min_fee = state.min_fee;
+        let protocol_version = state.protocol_version;
         let env_for_verify = env.clone();
         let verify_res = tokio::task::spawn_blocking(move || {
             let _vp = verify_permit;
-            validate_prover_ingress_tx(&env_for_verify, chain_id, genesis_hash, min_fee)
+            validate_prover_ingress_tx_for_protocol(
+                &env_for_verify,
+                chain_id,
+                genesis_hash,
+                min_fee,
+                protocol_version,
+            )
         })
         .await;
 
@@ -469,8 +496,9 @@ async fn handle_prover_request(
                     return;
                 };
                 let worker_cfg = st_fold.worker.config.clone();
+                let fold_pv = st_fold.protocol_version;
                 let res = tokio::task::spawn_blocking(move || {
-                    ProverWorker::new(worker_cfg).seal_mempool_txs(&envs)
+                    ProverWorker::new(worker_cfg).seal_mempool_txs_for_protocol(&envs, fold_pv)
                 })
                 .await;
                 if let Ok(Ok(sb)) = res {
@@ -576,10 +604,15 @@ mod tests {
         }
         let tx_low_fee = make_valid_tx(chain_id, 500_000_000_000, min_fee - 1);
 
-        // Unit checks on ingress validator.
+        // Unit checks on ingress validator (V17 matches, V16 protocol mismatch fails closed).
         assert!(validate_prover_ingress_tx(&tx_bad_proof, chain_id, genesis_hash, min_fee).is_err());
         assert!(validate_prover_ingress_tx(&tx_low_fee, chain_id, genesis_hash, min_fee).is_err());
         assert!(validate_prover_ingress_tx(&tx_ok1, chain_id, genesis_hash, min_fee).is_ok());
+        assert!(
+            validate_prover_ingress_tx_for_protocol(&tx_ok1, chain_id, genesis_hash, min_fee, 16)
+                .is_err(),
+            "V17 tx MUST be rejected by V16 prover ingress validator"
+        );
 
         // Mock validator target receiving /prover/submit-batch
         let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -621,6 +654,7 @@ mod tests {
             batch_size: 2,
             max_queued: 8,
             auth_token: Some("secret-token".to_string()),
+            protocol_version: 17,
             queue: Mutex::new((Vec::new(), NullifierDedupCache::new(128))),
             rate_limiter: PerIpRateLimiter::new(100),
             verify_sem: Arc::new(Semaphore::new(4)),

@@ -19,7 +19,7 @@ const EXAMPLE_BYTES: u64 = 64 * 1024;
 
 /// Hard lifetime supply ceiling: 100,000,000 FORT (`10^26` base units, `FIP-100` / `FIP-101`).
 pub const MAX_SUPPLY_CAP: u128 = 100_000_000 * FORT;
-/// Immutable genesis vesting allocations across the 4 `FIP-101` treasuries (40,000,000 FORT).
+/// Immutable genesis vesting allocations across the 5 `FIP-101` treasury pools (40,000,000 FORT).
 pub const GENESIS_VESTING_CAP: u128 = 40_000_000 * FORT;
 /// Capped Validator & Network Rewards pool across all 5 pillars (60,000,000 FORT).
 pub const REWARDS_POOL_CAP: u128 = 60_000_000 * FORT;
@@ -547,6 +547,22 @@ impl SupplySnapshot {
         ensure!(
             total_committed <= MAX_SUPPLY_CAP,
             "total_emitted + pending_liabilities exceed 100M FORT lifetime cap"
+        );
+        let total_burns = self
+            .total_base_fee_burned
+            .checked_add(self.total_contract_burned)
+            .context("total_burns overflow")?;
+        let expected_net = if chain_id == fort_state::treasury::MAINNET_CHAIN_ID {
+            self.total_emitted
+                .checked_sub(total_burns)
+                .context("total burns exceed total_emitted on mainnet")?
+        } else {
+            self.total_emitted.saturating_sub(total_burns)
+        };
+        ensure!(
+            self.issued_net_of_burns == expected_net,
+            "MONETARY-003: issued_net_of_burns ({}) != expected ({expected_net})",
+            self.issued_net_of_burns
         );
         fort_state::SupplyState::from(self.clone())
             .verify_conservation_with_ext(chain_id, ext)
@@ -1221,5 +1237,24 @@ mod tests {
         assert_eq!(out.proof_network_payouts.len(), 2);
         assert_eq!(out.proof_network_payouts[0].2, out.proof_network_payouts[1].2);
         assert_eq!(out.total_accrued + out.unminted_remainder, out.epoch_ceiling);
+    }
+
+    #[test]
+    fn monetary_003_verify_invariants_for_chain_with_ext_checks_issued_net_of_burns() {
+        let mut s = SupplySnapshot::genesis_baseline(MAINNET_CHAIN_ID);
+        s.grexie_treasury_emitted = 1_000;
+        s.total_emitted = 1_000;
+        s.total_base_fee_burned = 100;
+        s.issued_net_of_burns = 950; // drifted from 1000 - 100 = 900!
+        let ext = fort_state::SupplyStateExt::default();
+        assert!(
+            s.verify_invariants_for_chain_with_ext(MAINNET_CHAIN_ID, &ext)
+                .is_err(),
+            "MONETARY-003: verify_invariants_for_chain_with_ext must reject issued_net_of_burns != total_emitted - total_burns"
+        );
+        s.issued_net_of_burns = 900;
+        assert!(s
+            .verify_invariants_for_chain_with_ext(MAINNET_CHAIN_ID, &ext)
+            .is_ok());
     }
 }

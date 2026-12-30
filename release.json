@@ -1,9 +1,11 @@
 {
-  "version": "0.8.11",
+  "version": "0.9.0",
   "chain_id": 4314,
-  "protocol_version": 16,
+  "protocol_version": 17,
   "handoff_ref": "FORT-4314-v0.8.11-R1",
   "s3_archive_prefix": "testnet-maranaia",
-  "solid_revision": "3d3c9613ea9266955c42f0cd18fbf7a02c1e31cb",
-  "fort_zk_wasm_sha256": "8062dff48cc7103a81b7cae26366ebaa282ceb16edab8b21a7a80395481cb417"
+  "plonky3_recursion_revision": "a16574e9df6f1e0e5aee8eaa322343016a50d8b7",
+  "solid_revision": "bd66a9e81345536fa7db5b7be795bdf5c35ce6f4",
+  "fort_zk_wasm_sha256": "30f29a771f490966f083a6b1e26636b984deab4a3d94aa49d79dad4823fb6c4d",
+  "fort_zk_wasm_bytes": 2010320
 }

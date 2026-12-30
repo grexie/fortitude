@@ -17,6 +17,32 @@ pub fn parse(src: &str) -> Result<SourceUnit> {
     p.parse_unit()
 }
 
+pub fn parse_type_list(src: &str) -> Result<Vec<Type>> {
+    let trimmed = src.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tokens = tokenize(trimmed)?;
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
+    let mut out = Vec::new();
+    loop {
+        out.push(p.parse_type()?);
+        if *p.peek_kind() == TokenKind::Comma {
+            p.bump();
+        } else {
+            break;
+        }
+    }
+    if *p.peek_kind() != TokenKind::Eof {
+        bail!("unexpected trailing token in ABI signature parameter list: `{}`", trimmed);
+    }
+    Ok(out)
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -316,7 +342,7 @@ impl Parser {
     fn parse_using(&mut self) -> Result<UsingDecl> {
         let _ = self.expect_ident()?; // "using"
         let mut library = String::new();
-        let mut functions = Vec::new();
+        let mut functions: Vec<(Option<String>, String)> = Vec::new();
         if *self.peek_kind() == TokenKind::LBrace {
             self.bump();
             while *self.peek_kind() != TokenKind::RBrace && *self.peek_kind() != TokenKind::Eof {
@@ -325,11 +351,11 @@ impl Parser {
                     self.bump();
                     let func = self.expect_ident()?;
                     if library.is_empty() {
-                        library = first;
+                        library = first.clone();
                     }
-                    functions.push(func);
+                    functions.push((Some(first), func));
                 } else {
-                    functions.push(first);
+                    functions.push((None, first));
                 }
                 if *self.peek_kind() == TokenKind::Comma {
                     self.bump();

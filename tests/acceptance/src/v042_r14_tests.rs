@@ -32,6 +32,28 @@ fn tmp_path(tag: &str, ext: &str) -> PathBuf {
     std::env::temp_dir().join(format!("fort-r14-{tag}-{id}.{ext}"))
 }
 
+fn legacy_wallet() -> ShieldedWallet {
+    let seed = random_bytes::<32>().unwrap();
+    ShieldedWallet::from_master_seed_with_kem(&seed, fort_crypto::KemAlg::MlKem768).unwrap()
+}
+
+fn seal_decoy_for_proto(proto: u32) -> (fort_crypto::ShieldedNote, EncryptedNote) {
+    let alg = fort_crypto::KemAlg::active_for_protocol(proto);
+    if alg == fort_crypto::ACTIVE_KEM_ALG {
+        return EncryptedNote::seal_decoy().unwrap();
+    }
+    let throwaway = fort_crypto::KemKeypair::generate_with_alg(alg).unwrap();
+    let dummy_sk = random_bytes::<32>().unwrap();
+    let dummy_spend_pk = fort_crypto::derive_spend_pk(&dummy_sk);
+    let dummy_addr = fort_crypto::ShieldedPaymentAddress {
+        kem_alg: throwaway.alg,
+        display_id: Address::ZERO,
+        spend_pk: dummy_spend_pk,
+        viewing_ek: throwaway.encapsulation_key.clone(),
+    };
+    EncryptedNote::seal(&dummy_addr, 0, NATIVE_FORT_ASSET_ID, &[]).unwrap()
+}
+
 fn build_shielded_tx_with_path(
     node: &FortNode,
     wallet: &ShieldedWallet,
@@ -46,13 +68,16 @@ fn build_shielded_tx_with_path(
     fee: u128,
     payload: Vec<u8>,
 ) -> TxEnvelope {
+    let proto = node
+        .active_protocol_params(node.latest_height() + 1)
+        .protocol_version;
     let send_val = recipient.map(|(_, v)| v).unwrap_or(0);
     let change = spend_note.value - send_val - fee;
     let (out0, enc0) = match recipient {
         Some((recip_addr, amt)) => {
             EncryptedNote::seal(recip_addr, amt, NATIVE_FORT_ASSET_ID, b"r14-tx").unwrap()
         }
-        None => EncryptedNote::seal_decoy().unwrap(),
+        None => seal_decoy_for_proto(proto),
     };
     let (out1, enc1) = if change > 0 {
         EncryptedNote::seal(
@@ -63,7 +88,7 @@ fn build_shielded_tx_with_path(
         )
         .unwrap()
     } else {
-        EncryptedNote::seal_decoy().unwrap()
+        seal_decoy_for_proto(proto)
     };
     let (dummy_sw, nf1) = wallet.dummy_spend().unwrap();
     let nf0 = wallet.nullifier_for(&spend_note);
@@ -94,8 +119,10 @@ fn build_shielded_tx_with_path(
             fee_sponsor: None,
         }),
     };
-    let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
-    let proof = StarkShieldedEngine::prove(
+    let pub_inputs = body
+        .shielded_public_inputs_for_protocol(node.genesis_hash(), proto)
+        .unwrap();
+    let proof = StarkShieldedEngine::prove_for_protocol(
         wallet,
         &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
         &[out0, out1],
@@ -103,6 +130,7 @@ fn build_shielded_tx_with_path(
         &val_blinding,
         tag_salt,
         &pub_inputs,
+        proto,
     )
     .unwrap();
     TxEnvelope {
@@ -363,8 +391,8 @@ async fn r14_a02_historical_cert_index_import_sync_eviction_and_two_hop() {
 async fn r14_a07_auto_note_rollover_historical_witness_and_wal_compaction_past_4096() {
     let db_path = tmp_path("a07", "sqlite");
     let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
-    let alice = ShieldedWallet::generate().unwrap();
-    let bob = ShieldedWallet::generate().unwrap();
+    let alice = legacy_wallet();
+    let bob = legacy_wallet();
 
     let mk_cfg = || {
         let mut c = NodeConfig::shared_network_default().unwrap();
@@ -801,8 +829,10 @@ async fn r14_a10_actual_octary_tree_disk_reads_multinode_finality_and_unserved_r
     let roster = vec![k1.address(), k2.address(), k3.address()];
     let mk_node = |kp: PqKeypair| {
         let mut c = NodeConfig::shared_network_default().unwrap();
+        c.chain_id = 4099;
+        c.genesis_hash = fort_node::types::default_genesis_hash(4099);
         c.validator_key = kp;
-        c.trusted_validators = roster.clone();
+        c.trusted_validators = vec![k1.address()];
         FortNode::new(c, Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap())
     };
     let n1 = mk_node(k1.clone());
@@ -819,8 +849,8 @@ async fn r14_a10_actual_octary_tree_disk_reads_multinode_finality_and_unserved_r
     for round in 0..10u64 {
         let t = Instant::now();
         let _ = n1.produce_block_now().await.unwrap();
-        bootstrap_from_quorum(&n2, &p1, Some(&roster), 1).await.unwrap();
-        bootstrap_from_quorum(&n3, &p1, Some(&roster), 1).await.unwrap();
+        bootstrap_from_quorum(&n2, &p1, Some(&roster[..1]), 1).await.unwrap();
+        bootstrap_from_quorum(&n3, &p1, Some(&roster[..1]), 1).await.unwrap();
         let _ = (n1.signed_checkpoint().unwrap(), n2.signed_checkpoint().unwrap(), n3.signed_checkpoint().unwrap());
         let elapsed = t.elapsed().as_micros() as u64;
         if round < 5 {
@@ -1220,7 +1250,7 @@ fn r14_a14_timestamp_vesting_and_pinned_beneficiary() {
         assert_eq!(at(u64::MAX), cap);
     }
     let recipient = fort_state::treasury::MainnetTreasury::GrexieTreasury.recipient().unwrap();
-    let expected_display = "fort1g4cksmed4xdl9hlzegpa7c5ns6lwq2cw7qtqe8mcdxytlg8r5nystpsduq";
+    let expected_display = "fort10ukha7h8v58fdj3fp4dyjglaqd9v5zq6ncxswyj8rraf8cvks6xs8lpw5d";
     assert_eq!(recipient.display_id.to_bech32m(), expected_display);
     let parsed = Address::parse(expected_display).unwrap();
     assert_eq!(parsed.to_bech32m(), expected_display);
@@ -1395,9 +1425,9 @@ async fn r14_a16_v5_to_v6_shielded_proposer_tip_transition_and_supply_reconcilia
     let k3 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
     let roster = vec![k1.address(), k2.address(), k3.address()];
 
-    let proposer_wallet = ShieldedWallet::generate().unwrap();
-    let alice = ShieldedWallet::generate().unwrap();
-    let bob = ShieldedWallet::generate().unwrap();
+    let proposer_wallet = legacy_wallet();
+    let alice = legacy_wallet();
+    let bob = legacy_wallet();
     let sched = ProtocolSchedule::v5_to_v6_at(2, true);
 
     let mk_cfg = |kp: PqKeypair, tip_addr: Option<ShieldedPaymentAddress>| {
@@ -1509,8 +1539,8 @@ async fn r14_a16_v5_to_v6_shielded_proposer_tip_transition_and_supply_reconcilia
             .proposer_tip_note
             .as_ref()
             .expect("V6 block with shielded proposer address must mint 1 ProposerTipNote");
-        assert!(tip_note.verify_value(r2.priority_tip));
-        assert!(!tip_note.verify_value(r2.priority_tip + 1));
+        assert!(tip_note.verify_value_for_protocol(r2.priority_tip, b2.header.protocol_version));
+        assert!(!tip_note.verify_value_for_protocol(r2.priority_tip + 1, b2.header.protocol_version));
         let opened = proposer_wallet
             .try_open_note(&tip_note.commitment, &tip_note.encrypted_note)
             .expect("proposer ShieldedWallet must decrypt its earned V6 tip note");

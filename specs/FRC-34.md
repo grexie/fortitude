@@ -4,8 +4,9 @@
 - **Category:** Application / Private Token Standard
 - **Public Analog:** `FRC-20` / `ERC-20` (upgraded to full zero-knowledge privacy with shielded sub-maps)
 - **FRC-165 Interface ID:** `0x8aca7b37`
-- **Requires:** `FIP-114` Level 2 (`FTL2ST02` automatic `(chain_id, this.address)` domain binding in `v0.8.7`; `MAX_L2_PROOF_BYTES = 262,144`)
-- **Status:** Active Reference (`v0.8.7` — `examples/forlica/FRC34.for`)
+- **Requires:** `FIP-114` Level 2 (`FTL2ST02` automatic `(chain_id, this.address)` domain binding in `v0.9.0` / V17; `MAX_L2_PROOF_BYTES = 262,144`)
+- **Status:** Active Reference (`v0.9.0` — `examples/forlica/FRC34.for`)
+- **Normative Conventions:** The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`, `RECOMMENDED`, `MAY`, and `OPTIONAL` in this document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174).
 
 ## Abstract
 **FRC-34** is Fortitude's canonical fully shielded fungible token standard built on **`FIP-114` Level 2**. Unlike `FRC-20`, an `FRC-34` contract **never imports `solid:chain-ctx/context::caller-tag`**, never stores or inspects any wallet address, and hides sender addresses, recipient addresses, transfer amounts, and balances from both the contract and the validation network.
@@ -62,11 +63,11 @@ All proofs bind `domainSeparator = P2Compress(P2Hash(this.address), P2Hash(chain
 | `0x80ada41b` | `supportsInterface(bytes4)` | Read | Returns `true` for `0x80ada41b` and `0x8aca7b37` |
 
 ## Security Invariants
-1. **Zero Wallet Address Exposure:** Reference contract `examples/forlica/FRC34.for` compiles to `28,473 B` `.solid` (`<= 64 KiB`) with zero `caller-tag` Wasm imports.
-2. **Value Conservation:** `shieldedTransfer` proves `valIn0 + valIn1 == valOut0 + valOut1` in exact 128-bit binary-decomposed arithmetic (`U128LinearEq`); inactive dummy inputs are forced to `0` via `require_zero_if_inactive`.
-3. **Replay & Duplicate Protection:** `shieldedMint` consumes a unique `mintNf` derived from `minterSk` + `mintNonce`; all 2-output operations enforce `outCm0 != outCm1` and `nf0 != nf1`.
-4. **Isolated Shielded KV Tree:** `kvEntries` is stored in a completely separate `noteset` tree from `entries`. Creating a KV entry (`shieldedMapCreate`) binds `newStealth` to the creator's `ownerPk` and consumes deterministic `DOM_FRC34_KV_INIT` nullifier; updating (`shieldedMapUpdate`) unconditionally proves Merkle inclusion in `kvEntries`.
-5. **Encrypted Note Integrity:** Every mutating call binds `auxHash == crypto.poseidon2(encryptedNotes)` inside the STARK statement so relayers cannot strip or tamper with ML-KEM-768 encrypted note payloads.
+1. **Zero Wallet Address Exposure:** Reference contract `examples/forlica/FRC34.for` compiles to `28,473 B` `.solid` (`<= 64 KiB`) and MUST NOT import `caller-tag` from Wasm.
+2. **Value Conservation:** `shieldedTransfer` MUST prove `valIn0 + valIn1 == valOut0 + valOut1` in exact 128-bit binary-decomposed arithmetic (`U128LinearEq`); inactive dummy inputs MUST be forced to `0` via `require_zero_if_inactive`.
+3. **Replay & Duplicate Protection:** `shieldedMint` MUST consume a unique `mintNf` derived from `minterSk` + `mintNonce`; all 2-output operations MUST enforce `outCm0 != outCm1` and `nf0 != nf1`.
+4. **Isolated Shielded KV Tree:** `kvEntries` MUST be stored in a completely separate `noteset` tree from `entries`. Creating a KV entry (`shieldedMapCreate`) binds `newStealth` to the creator's `ownerPk` and consumes deterministic `DOM_FRC34_KV_INIT` nullifier; updating (`shieldedMapUpdate`) unconditionally proves Merkle inclusion in `kvEntries`.
+5. **Encrypted Note Integrity:** Every mutating call MUST bind `auxHash == crypto.poseidon2(encryptedNotes)` inside the STARK statement so relayers cannot strip or tamper with `ML-KEM-1024` (`forts3:` V16+; legacy `ML-KEM-768` pre-V16) encrypted note payloads.
 
 > **Canonical `verifier_id` & `FTL2ST02` Note (`FRC-002`, `ZK-010`):** In `forc >= 0.8.7`, `Fip114Program.name` canonicalizes to `IFRC34::<fnName>` regardless of concrete contract name (so every conforming `IFRC34` token shares identical verifier IDs), and `FTL2ST02` automatically binds `(chain_id, this.address)` in the host verification context. The verifier IDs in the table above correspond to historical Protocol V9 (`FTL2ST01`); run `forc --circuits` (`forc >= 0.8.7`) for `v0.8.7` `FTL2ST02` verifier IDs.
 

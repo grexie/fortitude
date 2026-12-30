@@ -9,15 +9,24 @@
 //!   the recipient's Honeypot-compatible `ShieldedWallet` (`NoteScanner` / `EncryptedNote::decrypt`)
 //! - Pool 4 (`5%`) DAO-Approved Smart Contract Sponsorship Registry, non-extractability & expiry clawback
 
-use forc::{compile_for, StorageTarget};
+use forc::{
+    circuit::{PrivateBinding, PublicBinding},
+    compile_for, CompileOutput, StorageTarget,
+};
 use fort_crypto::{
-    fip4_selector, sha3_256, Address, EncryptedNote, PqKeypair, ShieldedWallet, SigAlg,
-    NATIVE_FORT_ASSET_ID,
+    compile_l2_program, compute_fip103_sponsor_pop_digest, derive_fip103_sponsor_id,
+    fip4_selector, hash_bytes_to_koala_bytes32, sha3_256, Address, EncryptedNote,
+    Fip114L2Witness, PqKeypair, ShieldedWallet, SigAlg, NATIVE_FORT_ASSET_ID,
+};
+use fort_zk::koala::{
+    bytes32_to_koala_hashed, bytes32_to_koala_strict, limbs5_pad8, u128_to_limbs5, KoalaDigest,
 };
 use fort_state::{
     AccessScope, Account, MemoryStateProvider, StateProvider, StateSnapshot, StateWriteBatch,
 };
 use fort_vm::{ChainCallContext, FortVm, VmStatus};
+use p3_field::PrimeCharacteristicRing;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 const DAO_SRC: &str = include_str!("../../../contracts/FortitudeGrantsDAO.for");
@@ -50,6 +59,106 @@ fn forts2_checksum(spend_pk: &[u8; 32], viewing_ek: &[u8]) -> [u8; 4] {
     pre.extend_from_slice(viewing_ek);
     let h = sha3_256(&pre);
     [h[0], h[1], h[2], h[3]]
+}
+
+fn encode_register_participant(
+    compiled_out: &CompileOutput,
+    dao_addr: Address,
+    chain_id: u64,
+    wallet: &ShieldedWallet,
+    caller_tag: [u8; 32],
+    handle: &str,
+    uri: &str,
+    disp: [u8; 32],
+    spend_pk: [u8; 32],
+    viewing_ek: &[u8],
+    csum: [u8; 4],
+) -> Vec<u8> {
+    let circ = compiled_out
+        .circuits
+        .iter()
+        .find(|c| c.function_name == "registerParticipant")
+        .expect("registerParticipant circuit missing");
+
+    let mut priv_digests: HashMap<&str, KoalaDigest> = HashMap::new();
+    priv_digests.insert("spendSk", bytes32_to_koala_hashed(&wallet.spend_key));
+    priv_digests.insert("tagSalt", [PrimeCharacteristicRing::ZERO; 8]);
+
+    let mut pub_digests: HashMap<&str, [u8; 32]> = HashMap::new();
+    pub_digests.insert("s", spend_pk);
+    pub_digests.insert("ct", caller_tag);
+    pub_digests.insert("d", disp);
+    let h_dig = hash_bytes_to_koala_bytes32(handle.as_bytes());
+    let u_dig = hash_bytes_to_koala_bytes32(uri.as_bytes());
+    let v_dig = hash_bytes_to_koala_bytes32(viewing_ek);
+    pub_digests.insert("h", h_dig);
+    pub_digests.insert("u", u_dig);
+    pub_digests.insert("v", v_dig);
+
+    let c_u32 = u32::from_le_bytes(csum);
+
+    let max_wd = circ
+        .private_bindings
+        .iter()
+        .filter_map(|b| match b {
+            PrivateBinding::WitnessDigest { witness_idx, .. } => Some(*witness_idx as usize + 1),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let mut w = Fip114L2Witness::default();
+    w.digests = vec![[PrimeCharacteristicRing::ZERO; 8]; max_wd];
+    for pb in &circ.private_bindings {
+        match pb {
+            PrivateBinding::InitReg { name, reg_idx } => {
+                w.init_regs[*reg_idx as usize] = priv_digests[name.as_str()];
+            }
+            PrivateBinding::WitnessDigest { name, witness_idx } => {
+                w.digests[*witness_idx as usize] = priv_digests[name.as_str()];
+            }
+            _ => panic!("unexpected private binding in registerParticipant: {pb:?}"),
+        }
+    }
+
+    let mut pub_blocks = Vec::with_capacity(circ.public_bindings.len());
+    for b in &circ.public_bindings {
+        let dig = match b {
+            PublicBinding::ContractAddress => bytes32_to_koala_hashed(dao_addr.as_bytes()),
+            PublicBinding::CanonicalDigest { param_name } => {
+                bytes32_to_koala_strict(&pub_digests[param_name.as_str()]).unwrap()
+            }
+            PublicBinding::HashedBytes32 { param_name } => {
+                bytes32_to_koala_hashed(&pub_digests[param_name.as_str()])
+            }
+            PublicBinding::HashedDynamic { param_name } => {
+                bytes32_to_koala_strict(&pub_digests[param_name.as_str()]).unwrap()
+            }
+            PublicBinding::ScalarU64Limbs { param_name } if param_name == "c" => {
+                limbs5_pad8(u128_to_limbs5(u128::from(c_u32)))
+            }
+            other => panic!("unexpected public binding in registerParticipant: {other:?}"),
+        };
+        pub_blocks.push(dig);
+    }
+
+    let compiled_l2 = compile_l2_program(&circ.program).unwrap();
+    let zk_proof = compiled_l2
+        .prove_v2_for_protocol(&w, &pub_blocks, chain_id, dao_addr.as_bytes(), [0x5Au8; 32], 16)
+        .expect("prove registerParticipant PoP");
+
+    let mut pl =
+        fip4_selector("registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)")
+            .to_vec();
+    push_str(&mut pl, handle);
+    push_str(&mut pl, uri);
+    pl.extend_from_slice(&disp);
+    pl.extend_from_slice(&spend_pk);
+    push_bytes(&mut pl, viewing_ek);
+    pl.extend_from_slice(&csum);
+    pl.extend_from_slice(&caller_tag);
+    pl.extend_from_slice(&(zk_proof.len() as u32).to_le_bytes());
+    pl.extend_from_slice(&zk_proof);
+    pl
 }
 
 fn encode_claim_sealed(wallet: &ShieldedWallet, pid: u64, amount: u128) -> Vec<u8> {
@@ -151,7 +260,10 @@ async fn fip116_grants_dao_full_lifecycle_vesting_honeypot_payouts_and_sponsorsh
         compiled.component_wasm.len()
     );
 
-    let vm = FortVm::with_v13_defaults().unwrap();
+    let genesis = sha3_256(b"fort:test:fip116:genesis:v1:");
+    let vm = FortVm::with_v16_defaults()
+        .unwrap()
+        .with_chain_context(4314, genesis);
     let prepared = vm.prepare_contract_onchain(&compiled.component_wasm).unwrap();
     let provider = Arc::new(MemoryStateProvider::new());
     let dao_addr = fort_state::dao_treasury_address_for_chain(4314);
@@ -171,15 +283,17 @@ async fn fip116_grants_dao_full_lifecycle_vesting_honeypot_payouts_and_sponsorsh
     provider.commit_batch(deploy_batch).unwrap();
 
     let grexie = [0xAAu8; 32];
-    let alice = [0x11u8; 32];
+    let alice_wallet = ShieldedWallet::generate().expect("generate alice Honeypot wallet");
+    let alice = alice_wallet.derive_caller_tag(&dao_addr, None);
     let bob = [0x22u8; 32];
     let carol = [0x33u8; 32];
     let dave_unranked = [0x44u8; 32];
     let t0: u64 = 1_900_000_000_000;
 
-    // 2. Initialize DAO on Maranaia Chain 4314 with Grexie as Initial Grant Authority
-    let mut init_pl = vec![0u8, 0, 0, 0]; // reserved 0x00000000 init selector
+    // 2. Initialize DAO on Maranaia Chain 4314 with explicit genesisHash via initWithGenesis
+    let mut init_pl = fip4_selector("initWithGenesis(u64,bytes32,u64,u64,u16,u16)").to_vec();
     init_pl.extend_from_slice(&4314u64.to_le_bytes()); // chainId
+    init_pl.extend_from_slice(&genesis); // genesisHash
     init_pl.extend_from_slice(&(7 * DAY_MS).to_le_bytes()); // votingPeriodMs = 7d
     init_pl.extend_from_slice(&(3 * DAY_MS).to_le_bytes()); // timelockMs = 3d
     init_pl.extend_from_slice(&1500u16.to_le_bytes()); // quorumBps = 15%
@@ -220,10 +334,7 @@ async fn fip116_grants_dao_full_lifecycle_vesting_honeypot_payouts_and_sponsorsh
         assert_eq!(r.custody_accepted_amount, amt);
     }
 
-    // 4. Open registration with REAL Honeypot-compatible KoalaBear forts2: wallet for Alice
-    //    `registerParticipant` requires `d == bytes32(0)`; display address is bound separately
-    //    via ML-DSA-65 proof-of-possession `linkDisplayAddress(d, pk, sig)`!
-    let alice_wallet = ShieldedWallet::generate().expect("generate alice Honeypot wallet");
+    // 4. Open registration with REAL Honeypot-compatible KoalaBear forts3: wallet for Alice (`DAO-003` + `DAO-007`)
     let alice_pay = alice_wallet.payment_address();
     let alice_csum = forts2_checksum(&alice_pay.spend_pk, &alice_pay.viewing_ek);
     let alice_kp = PqKeypair::generate(SigAlg::MlDsa65).expect("ML-DSA-65 keypair");
@@ -232,48 +343,91 @@ async fn fip116_grants_dao_full_lifecycle_vesting_honeypot_payouts_and_sponsorsh
     addr_pre.extend_from_slice(&alice_kp.pubkey);
     let alice_display_bytes = sha3_256(&addr_pre);
 
-    // Non-zero display address in registerParticipant MUST revert
-    let mut bad_disp = fip4_selector("registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)").to_vec();
-    push_str(&mut bad_disp, "alice.dev");
-    push_str(&mut bad_disp, "https://github.com/alice");
-    bad_disp.extend_from_slice(&alice_display_bytes);
-    bad_disp.extend_from_slice(&alice_pay.spend_pk);
-    push_bytes(&mut bad_disp, &alice_pay.viewing_ek);
-    bad_disp.extend_from_slice(&alice_csum);
+    // Non-zero canonical display address in registerParticipant MUST revert
+    let mut nonzero_disp = [0u8; 32];
+    nonzero_disp[0] = 1;
+    let bad_disp = encode_register_participant(
+        &compiled,
+        dao_addr,
+        4314,
+        &alice_wallet,
+        alice,
+        "alice.dev",
+        "https://github.com/alice",
+        nonzero_disp,
+        alice_pay.spend_pk,
+        &alice_pay.viewing_ek,
+        alice_csum,
+    );
     let r = vm_call_with_value(
         &vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 9, t0 + 1_500, 0, bad_disp,
     ).await;
     assert!(!r.status.is_success(), "unproven non-zero display address in registerParticipant must revert");
 
     // Bad checksum MUST revert
-    let mut bad_reg = fip4_selector("registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)").to_vec();
-    push_str(&mut bad_reg, "alice.dev");
-    push_str(&mut bad_reg, "https://github.com/alice");
-    bad_reg.extend_from_slice(&[0u8; 32]);
-    bad_reg.extend_from_slice(&alice_pay.spend_pk);
-    push_bytes(&mut bad_reg, &alice_pay.viewing_ek);
-    bad_reg.extend_from_slice(&[alice_csum[0] ^ 0xFF, alice_csum[1], alice_csum[2], alice_csum[3]]);
+    let bad_csum = [alice_csum[0] ^ 0xFF, alice_csum[1], alice_csum[2], alice_csum[3]];
+    let bad_reg = encode_register_participant(
+        &compiled,
+        dao_addr,
+        4314,
+        &alice_wallet,
+        alice,
+        "alice.dev",
+        "https://github.com/alice",
+        [0u8; 32],
+        alice_pay.spend_pk,
+        &alice_pay.viewing_ek,
+        bad_csum,
+    );
     let r = vm_call_with_value(
         &vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 10, t0 + 2_000, 0, bad_reg,
     ).await;
-    assert!(!r.status.is_success(), "bad forts2 checksum must revert");
+    assert!(!r.status.is_success(), "bad forts3 checksum must revert");
 
-    // Valid registration with d == 0 succeeds, followed by ML-DSA-65 PoP linkDisplayAddress!
-    let mut reg_pl = fip4_selector("registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)").to_vec();
-    push_str(&mut reg_pl, "alice.dev");
-    push_str(&mut reg_pl, "https://github.com/alice");
-    reg_pl.extend_from_slice(&[0u8; 32]);
-    reg_pl.extend_from_slice(&alice_pay.spend_pk);
-    push_bytes(&mut reg_pl, &alice_pay.viewing_ek);
-    reg_pl.extend_from_slice(&alice_csum);
+    // Valid registration with d == 0 + STARK PoP succeeds; attacker caller_tag front-run using Alice's proof MUST revert (`DAO-003`)!
+    let reg_pl = encode_register_participant(
+        &compiled,
+        dao_addr,
+        4314,
+        &alice_wallet,
+        alice,
+        "alice.dev",
+        "https://github.com/alice",
+        [0u8; 32],
+        alice_pay.spend_pk,
+        &alice_pay.viewing_ek,
+        alice_csum,
+    );
+    let r = vm_call_with_value(
+        &vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, dave_unranked, 10, t0 + 2_000, 0, reg_pl.clone(),
+    ).await;
+    assert!(!r.status.is_success(), "DAO-003: attacker cannot register Alice's spend_pk under mismatched caller_tag");
     let r = vm_call_with_value(
         &vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 11, t0 + 2_000, 0, reg_pl,
     ).await;
     assert!(r.status.is_success(), "alice registration failed: {:?}", r.status);
 
+    // DAO-007: Legacy v1 PoP without genesisHash MUST revert; v2 PoP bound to `genesisHash` succeeds!
+    let mut pop_v1 = Vec::new();
+    pop_v1.extend_from_slice(b"fort:grants:pop:v1:");
+    pop_v1.extend_from_slice(&4314u64.to_le_bytes());
+    pop_v1.extend_from_slice(dao_addr.as_bytes());
+    pop_v1.extend_from_slice(&alice);
+    pop_v1.extend_from_slice(&alice_display_bytes);
+    let pop_v1_sig = alice_kp.sign(&sha3_256(&pop_v1)).unwrap();
+    let mut bad_link_pl = fip4_selector("linkDisplayAddress(bytes32,bytes,bytes)").to_vec();
+    bad_link_pl.extend_from_slice(&alice_display_bytes);
+    push_bytes(&mut bad_link_pl, &alice_kp.pubkey);
+    push_bytes(&mut bad_link_pl, &pop_v1_sig);
+    assert!(
+        !vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 11, t0 + 2_050, 0, bad_link_pl).await.status.is_success(),
+        "DAO-007: v1 PoP omitting genesisHash MUST revert"
+    );
+
     let mut pop_pre = Vec::new();
-    pop_pre.extend_from_slice(b"fort:grants:pop:v1:");
+    pop_pre.extend_from_slice(b"fort:grants:pop:v2:");
     pop_pre.extend_from_slice(&4314u64.to_le_bytes());
+    pop_pre.extend_from_slice(&genesis);
     pop_pre.extend_from_slice(dao_addr.as_bytes());
     pop_pre.extend_from_slice(&alice);
     pop_pre.extend_from_slice(&alice_display_bytes);
@@ -511,10 +665,35 @@ async fn fip116_grants_dao_full_lifecycle_vesting_honeypot_payouts_and_sponsorsh
     ).await;
     assert!(r.status.is_success());
 
-    let sponsor_id = sha3_256(b"fort:fip116:honeypot-sponsor-1");
-    let mut bridge_pl = fip4_selector("bridgePool4ToL1(bytes32,bytes32)").to_vec();
+    let sponsor_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let sponsor_id = derive_fip103_sponsor_id(&sponsor_kp.pubkey).unwrap();
+    let pop_dg = compute_fip103_sponsor_pop_digest(
+        4314,
+        &genesis,
+        &sponsor_id,
+        dao_addr.as_bytes(),
+        100_000_000_000u128,
+        100 * FORT,
+        Some(Address(dapp_contract)),
+    );
+    let sponsor_pop_sig = sponsor_kp.sign(&pop_dg).unwrap();
+    let mut bad_bridge = fip4_selector("bridgePool4ToL1(bytes32,bytes32,bytes,bytes)").to_vec();
+    bad_bridge.extend_from_slice(&dapp_contract);
+    bad_bridge.extend_from_slice(&sponsor_id);
+    push_bytes(&mut bad_bridge, &[]);
+    push_bytes(&mut bad_bridge, &[]);
+    assert!(
+        !vm_call_with_value(
+            &vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 33, t_end + 5_500, 0, bad_bridge,
+        ).await.status.is_success(),
+        "DAO-001: bridgePool4ToL1 without sponsor_id ML-DSA-65 PoP MUST revert"
+    );
+
+    let mut bridge_pl = fip4_selector("bridgePool4ToL1(bytes32,bytes32,bytes,bytes)").to_vec();
     bridge_pl.extend_from_slice(&dapp_contract);
     bridge_pl.extend_from_slice(&sponsor_id);
+    push_bytes(&mut bridge_pl, &sponsor_kp.pubkey);
+    push_bytes(&mut bridge_pl, &sponsor_pop_sig);
     let r = vm_call_with_value(
         &vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 33, t_end + 6_000, 0, bridge_pl,
     ).await;
@@ -562,7 +741,7 @@ async fn fip116_grants_dao_full_lifecycle_vesting_honeypot_payouts_and_sponsorsh
 async fn fip116_grants_dao_adversarial_veto_quarterly_cap_revocation_and_decay() {
     let compiled = compile_for(DAO_SRC, Some("FortitudeGrantsDAO"), StorageTarget::Slots)
         .expect("compile FortitudeGrantsDAO.for");
-    let vm = FortVm::with_v13_defaults().unwrap();
+    let vm = FortVm::with_v16_defaults().unwrap();
     let prepared = vm.prepare_contract_onchain(&compiled.component_wasm).unwrap();
     let provider = Arc::new(MemoryStateProvider::new());
     let dao_addr = fort_state::dao_treasury_address_for_chain(4314);
@@ -582,7 +761,8 @@ async fn fip116_grants_dao_adversarial_veto_quarterly_cap_revocation_and_decay()
     provider.commit_batch(deploy_batch).unwrap();
 
     let grexie = [0xAAu8; 32];
-    let applicant = [0x55u8; 32];
+    let w = ShieldedWallet::generate().unwrap();
+    let applicant = w.derive_caller_tag(&dao_addr, None);
     let minority_vetoer = [0x66u8; 32];
     let majority_voter = [0x77u8; 32];
     let t0: u64 = 1_900_000_000_000;
@@ -604,17 +784,22 @@ async fn fip116_grants_dao_adversarial_veto_quarterly_cap_revocation_and_decay()
     qcap.extend_from_slice(&(8_000 * FORT).to_le_bytes());
     assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 3, t0, 0, qcap).await.status.is_success());
 
-    // Register applicant (`d == bytes32(0)` required)
-    let w = ShieldedWallet::generate().unwrap();
+    // Register applicant (`d == bytes32(0)` + STARK PoP required)
     let pay = w.payment_address();
     let csum = forts2_checksum(&pay.spend_pk, &pay.viewing_ek);
-    let mut reg = fip4_selector("registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)").to_vec();
-    push_str(&mut reg, "builder");
-    push_str(&mut reg, "https://builder.example");
-    reg.extend_from_slice(&[0u8; 32]);
-    reg.extend_from_slice(&pay.spend_pk);
-    push_bytes(&mut reg, &pay.viewing_ek);
-    reg.extend_from_slice(&csum);
+    let reg = encode_register_participant(
+        &compiled,
+        dao_addr,
+        4314,
+        &w,
+        applicant,
+        "builder",
+        "https://builder.example",
+        [0u8; 32],
+        pay.spend_pk,
+        &pay.viewing_ek,
+        csum,
+    );
     assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, applicant, 4, t0, 0, reg).await.status.is_success());
 
     // Total voting power: grexie (10k) + majority (50k) + minority_vetoer (40k) = 100k (minority = 40% > 1/3!)
@@ -716,7 +901,7 @@ async fn fip116_dao006_400_day_post_genesis_governance_and_milestone_continuity(
         compiled.component_wasm.len(),
         compiled.solid_bytes.len()
     );
-    let vm = FortVm::with_v13_defaults().unwrap();
+    let vm = FortVm::with_v16_defaults().unwrap();
     let prepared = vm.prepare_contract_onchain(&compiled.component_wasm).unwrap();
     let provider = Arc::new(MemoryStateProvider::new());
     let dao_addr = fort_state::dao_treasury_address_for_chain(4314);
@@ -736,7 +921,8 @@ async fn fip116_dao006_400_day_post_genesis_governance_and_milestone_continuity(
     provider.commit_batch(deploy_batch).unwrap();
 
     let grexie = [0xAAu8; 32];
-    let alice = [0x11u8; 32];
+    let alice_wallet = ShieldedWallet::generate().unwrap();
+    let alice = alice_wallet.derive_caller_tag(&dao_addr, None);
     let bob = [0x22u8; 32];
     let carol = [0x33u8; 32];
     let dave = [0x44u8; 32];
@@ -756,16 +942,21 @@ async fn fip116_dao006_400_day_post_genesis_governance_and_milestone_continuity(
     assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 2, t0, 50_000 * FORT, fp).await.status.is_success());
 
     // Register Alice (grantee)
-    let alice_wallet = ShieldedWallet::generate().unwrap();
     let alice_pay = alice_wallet.payment_address();
     let alice_csum = forts2_checksum(&alice_pay.spend_pk, &alice_pay.viewing_ek);
-    let mut reg = fip4_selector("registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)").to_vec();
-    push_str(&mut reg, "alice.longterm");
-    push_str(&mut reg, "https://alice.example");
-    reg.extend_from_slice(&[0u8; 32]);
-    reg.extend_from_slice(&alice_pay.spend_pk);
-    push_bytes(&mut reg, &alice_pay.viewing_ek);
-    reg.extend_from_slice(&alice_csum);
+    let reg = encode_register_participant(
+        &compiled,
+        dao_addr,
+        4314,
+        &alice_wallet,
+        alice,
+        "alice.longterm",
+        "https://alice.example",
+        [0u8; 32],
+        alice_pay.spend_pk,
+        &alice_pay.viewing_ek,
+        alice_csum,
+    );
     assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 3, t0, 0, reg).await.status.is_success());
 
     // Seed Bob, Carol, Dave as active voters + reviewers during bootstrap
@@ -924,7 +1115,7 @@ async fn fip116_dao006_400_day_post_genesis_governance_and_milestone_continuity(
 async fn fip116_dao001_and_dao003_moderator_expiry_queued_gov_clear_voter_cap_and_challenge_cap() {
     let compiled = compile_for(DAO_SRC, Some("FortitudeGrantsDAO"), StorageTarget::Slots)
         .expect("compile FortitudeGrantsDAO.for");
-    let vm = FortVm::with_v13_defaults().unwrap();
+    let vm = FortVm::with_v16_defaults().unwrap();
     let prepared = vm.prepare_contract_onchain(&compiled.component_wasm).unwrap();
     let provider = Arc::new(MemoryStateProvider::new());
     let dao_addr = fort_state::dao_treasury_address_for_chain(4314);
@@ -944,7 +1135,8 @@ async fn fip116_dao001_and_dao003_moderator_expiry_queued_gov_clear_voter_cap_an
     provider.commit_batch(deploy_batch).unwrap();
 
     let grexie = [0xAAu8; 32];
-    let alice = [0x11u8; 32];
+    let w = ShieldedWallet::generate().unwrap();
+    let alice = w.derive_caller_tag(&dao_addr, None);
     let spammer = [0x99u8; 32];
     let boot_mod = [0xB1u8; 32];
     let dao_mod = [0xB2u8; 32];
@@ -1058,16 +1250,21 @@ async fn fip116_dao001_and_dao003_moderator_expiry_queued_gov_clear_voter_cap_an
     assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, dao_mod, 23, t_mod + 7 * DAY_MS, 0, bl).await.status.is_success());
 
     // DAO-003: Milestone challenge cap (at most 1 challenge per challenger AND 1 reset total -> 2nd challenge escalates to DAO vote!)
-    let w = ShieldedWallet::generate().unwrap();
     let pay = w.payment_address();
     let csum = forts2_checksum(&pay.spend_pk, &pay.viewing_ek);
-    let mut reg = fip4_selector("registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)").to_vec();
-    push_str(&mut reg, "alice.ms");
-    push_str(&mut reg, "https://alice.example");
-    reg.extend_from_slice(&[0u8; 32]);
-    reg.extend_from_slice(&pay.spend_pk);
-    push_bytes(&mut reg, &pay.viewing_ek);
-    reg.extend_from_slice(&csum);
+    let reg = encode_register_participant(
+        &compiled,
+        dao_addr,
+        4314,
+        &w,
+        alice,
+        "alice.ms",
+        "https://alice.example",
+        [0u8; 32],
+        pay.spend_pk,
+        &pay.viewing_ek,
+        csum,
+    );
     let t_ms = t_mod + 8 * DAY_MS;
     assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 24, t_ms, 0, reg).await.status.is_success());
 
@@ -1150,4 +1347,445 @@ async fn fip116_dao001_and_dao003_moderator_expiry_queued_gov_clear_voter_cap_an
         panic!("Alice claim after DAO dispute affirmation failed");
     };
     assert_eq!(decode_u128(&out), 10_000 * FORT);
+}
+
+/// `DAO-001`: Pool 4 `award -> bridge -> expire -> reclaim (including lr > rm L1 surplus) -> renewal`
+/// on the SAME `target_contract` and SAME `sponsor_id`.
+#[tokio::test]
+async fn fip116_dao001_pool4_expire_reclaim_surplus_and_same_sponsor_renewal() {
+    let compiled = compile_for(DAO_SRC, Some("FortitudeGrantsDAO"), StorageTarget::Slots)
+        .expect("compile FortitudeGrantsDAO.for");
+    let vm = FortVm::with_v16_defaults().unwrap();
+    let prepared = vm.prepare_contract_onchain(&compiled.component_wasm).unwrap();
+    let provider = Arc::new(MemoryStateProvider::new());
+    let dao_addr = fort_state::dao_treasury_address_for_chain(4314);
+
+    let mut deploy_batch = StateWriteBatch::default();
+    deploy_batch
+        .code
+        .insert(prepared.code_hash, prepared.component_bytes.clone());
+    deploy_batch.accounts.insert(
+        dao_addr,
+        Account {
+            balance: 0,
+            code_hash: Some(prepared.code_hash),
+            ..Default::default()
+        },
+    );
+    provider.commit_batch(deploy_batch).unwrap();
+
+    let grexie = [0xAAu8; 32];
+    let w = ShieldedWallet::generate().unwrap();
+    let alice = w.derive_caller_tag(&dao_addr, None);
+    let t0: u64 = 1_920_000_000_000;
+
+    let mut init_pl = vec![0u8, 0, 0, 0];
+    init_pl.extend_from_slice(&4314u64.to_le_bytes());
+    init_pl.extend_from_slice(&(2 * DAY_MS).to_le_bytes());
+    init_pl.extend_from_slice(&(3 * DAY_MS).to_le_bytes());
+    init_pl.extend_from_slice(&1500u16.to_le_bytes());
+    init_pl.extend_from_slice(&5500u16.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 1, t0, 0, init_pl).await.status.is_success());
+
+    let mut fp = fip4_selector("fundPool(u8)").to_vec();
+    fp.push(4u8);
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 2, t0, 20_000 * FORT, fp).await.status.is_success());
+
+    let pay = w.payment_address();
+    let csum = forts2_checksum(&pay.spend_pk, &pay.viewing_ek);
+    let reg = encode_register_participant(
+        &compiled,
+        dao_addr,
+        4314,
+        &w,
+        alice,
+        "alice.p4",
+        "https://alice.example/p4",
+        [0u8; 32],
+        pay.spend_pk,
+        &pay.viewing_ek,
+        csum,
+    );
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 3, t0, 0, reg).await.status.is_success());
+
+    let dapp_contract = sha3_256(b"dao001-renewable-dapp");
+    let genesis = [0u8; 32];
+    let sponsor_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let sponsor_id = derive_fip103_sponsor_id(&sponsor_kp.pubkey).unwrap();
+    let pop_dg = compute_fip103_sponsor_pop_digest(
+        4314,
+        &genesis,
+        &sponsor_id,
+        dao_addr.as_bytes(),
+        100_000_000_000u128,
+        100 * FORT,
+        Some(Address(dapp_contract)),
+    );
+    let sponsor_pop_sig = sponsor_kp.sign(&pop_dg).unwrap();
+
+    let submit_p4 = |amt: u128| {
+        let mut pl = fip4_selector("submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)").to_vec();
+        pl.push(4u8);
+        push_str(&mut pl, "Pool 4 Sponsored DApp Grant");
+        push_str(&mut pl, "https://grants.fortitude.grexie.com/p4");
+        pl.extend_from_slice(&sha3_256(b"p4-spec"));
+        pl.extend_from_slice(&amt.to_le_bytes());
+        pl.extend_from_slice(&0u16.to_le_bytes());
+        pl.extend_from_slice(&0u64.to_le_bytes());
+        pl.extend_from_slice(&(60 * DAY_MS).to_le_bytes());
+        pl.push(1u8);
+        pl.extend_from_slice(&dapp_contract);
+        pl.extend_from_slice(&(100_000_000_000u128).to_le_bytes());
+        pl.extend_from_slice(&(100 * FORT).to_le_bytes());
+        pl
+    };
+
+    // 1. Cycle 1: award 5,000 FORT -> bridge to L1 under `sponsor_id`
+    let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 4, t0 + 1_000, 0, submit_p4(5_000 * FORT)).await.status else { panic!() };
+    let pid1 = decode_u64(&out);
+    let mut aw1 = fip4_selector("authorityAwardGrant(u64)").to_vec();
+    aw1.extend_from_slice(&pid1.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 5, t0 + 2_000, 0, aw1).await.status.is_success());
+
+    let mut br1 = fip4_selector("bridgePool4ToL1(bytes32,bytes32,bytes,bytes)").to_vec();
+    br1.extend_from_slice(&dapp_contract);
+    br1.extend_from_slice(&sponsor_id);
+    push_bytes(&mut br1, &sponsor_kp.pubkey);
+    push_bytes(&mut br1, &sponsor_pop_sig);
+    let r = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 6, t0 + 3_000, 0, br1).await;
+    assert!(r.status.is_success(), "initial bridgePool4ToL1 failed: {:?}", r.status);
+    assert_eq!(r.sponsor_custody_funded, 5_000 * FORT);
+
+    // 2. Simulate third-party L1 top-up on `sponsor_id` (+1,500 FORT) so `lr = 6,500 > rm = 5,000`
+    let mut bud = provider.get_sponsor_budget(&sponsor_id).unwrap().unwrap();
+    bud.remaining_budget += 1_500 * FORT;
+    let mut topup_batch = StateWriteBatch::default();
+    topup_batch.sponsor_updates.insert(sponsor_id, bud);
+    provider.commit_batch(topup_batch).unwrap();
+
+    // 3. Expire & reclaim: `_p4Rec` must cleanly handle `lr > rm` surplus (+1,500 FORT) without underflow
+    let t_exp = t0 + 61 * DAY_MS;
+    let mut rec = fip4_selector("reclaimExpiredSponsorship(bytes32)").to_vec();
+    rec.extend_from_slice(&dapp_contract);
+    let r = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 7, t_exp, 0, rec).await;
+    let VmStatus::Success(out) = r.status else { panic!("reclaim failed: {:?}", r.status) };
+    assert_eq!(decode_u128(&out), 6_500 * FORT, "reclaim must return rm (5,000) + L1 surplus (1,500)");
+    assert_eq!(r.sponsor_custody_reclaimed, 6_500 * FORT);
+    assert_eq!(provider.get_sponsor_budget(&sponsor_id).unwrap().unwrap().remaining_budget, 0);
+
+    let mut pa = fip4_selector("poolAvailable(u8)").to_vec();
+    pa.push(4u8);
+    let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 8, t_exp, 0, pa.clone()).await.status else { panic!() };
+    assert_eq!(decode_u128(&out), 21_500 * FORT, "Pool 4 available balance must reflect rm + lr surplus");
+
+    // 4. Cycle 2 (Renewal): award 3,000 FORT and bridge to the SAME `dapp_contract` & SAME `sponsor_id`!
+    let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 9, t_exp + 1_000, 0, submit_p4(3_000 * FORT)).await.status else { panic!() };
+    let pid2 = decode_u64(&out);
+    let mut aw2 = fip4_selector("authorityAwardGrant(u64)").to_vec();
+    aw2.extend_from_slice(&pid2.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 10, t_exp + 2_000, 0, aw2).await.status.is_success());
+
+    let mut br2 = fip4_selector("bridgePool4ToL1(bytes32,bytes32,bytes,bytes)").to_vec();
+    br2.extend_from_slice(&dapp_contract);
+    br2.extend_from_slice(&sponsor_id);
+    push_bytes(&mut br2, &sponsor_kp.pubkey);
+    push_bytes(&mut br2, &sponsor_pop_sig);
+    let r = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 11, t_exp + 3_000, 0, br2).await;
+    assert!(r.status.is_success(), "DAO-001: renewal bridgePool4ToL1 on same sponsor_id failed: {:?}", r.status);
+    assert_eq!(r.sponsor_custody_funded, 3_000 * FORT);
+    assert_eq!(provider.get_sponsor_budget(&sponsor_id).unwrap().unwrap().remaining_budget, 3_000 * FORT);
+
+    let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 12, t_exp + 4_000, 0, pa).await.status else { panic!() };
+    assert_eq!(decode_u128(&out), 18_500 * FORT);
+}
+
+/// `DAO-005`:
+/// - `voteRevokeGrant` with decaying third-party voters cannot push past the `2/3` supermajority threshold;
+/// - `< 4%` cumulative milestone challengers succeed without resetting/halting milestone unlock;
+/// - Post-rejection milestone escalation cleanly allows subsequent milestone re-review and claim.
+#[tokio::test]
+async fn fip116_dao005_decaying_vote_revoke_subthreshold_challengers_and_post_rejection_rereview() {
+    let compiled = compile_for(DAO_SRC, Some("FortitudeGrantsDAO"), StorageTarget::Slots)
+        .expect("compile FortitudeGrantsDAO.for");
+    let vm = FortVm::with_v16_defaults().unwrap();
+    let prepared = vm.prepare_contract_onchain(&compiled.component_wasm).unwrap();
+    let provider = Arc::new(MemoryStateProvider::new());
+    let dao_addr = fort_state::dao_treasury_address_for_chain(4314);
+
+    let mut deploy_batch = StateWriteBatch::default();
+    deploy_batch
+        .code
+        .insert(prepared.code_hash, prepared.component_bytes.clone());
+    deploy_batch.accounts.insert(
+        dao_addr,
+        Account {
+            balance: 0,
+            code_hash: Some(prepared.code_hash),
+            ..Default::default()
+        },
+    );
+    provider.commit_batch(deploy_batch).unwrap();
+
+    let grexie = [0xAAu8; 32];
+    let w = ShieldedWallet::generate().unwrap();
+    let alice = w.derive_caller_tag(&dao_addr, None);
+    let voters = [[0x11u8; 32], [0x22u8; 32], [0x33u8; 32], [0x44u8; 32], [0x55u8; 32]];
+    let c1 = [0x66u8; 32];
+    let c2 = [0x77u8; 32];
+    let t0: u64 = 1_930_000_000_000;
+
+    let mut init_pl = vec![0u8, 0, 0, 0];
+    init_pl.extend_from_slice(&4314u64.to_le_bytes());
+    init_pl.extend_from_slice(&(2 * DAY_MS).to_le_bytes());
+    init_pl.extend_from_slice(&(3 * DAY_MS).to_le_bytes());
+    init_pl.extend_from_slice(&1500u16.to_le_bytes());
+    init_pl.extend_from_slice(&5500u16.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 1, t0, 0, init_pl).await.status.is_success());
+
+    let mut fp = fip4_selector("fundPool(u8)").to_vec();
+    fp.push(1u8);
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 2, t0, 50_000 * FORT, fp).await.status.is_success());
+
+    // 5 voters @ 100,000 each + 2 small challengers @ 8,000 each (3.10% combined < 4%, total = 516,000)
+    for (i, v) in voters.iter().enumerate() {
+        let mut sr = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
+        sr.extend_from_slice(v);
+        sr.extend_from_slice(&10_000u16.to_le_bytes());
+        sr.extend_from_slice(&10u64.to_le_bytes());
+        sr.extend_from_slice(&(if i < 2 { 10_000u16 } else { 0u16 }).to_le_bytes());
+        assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 3 + i as u64, t0, 0, sr).await.status.is_success());
+    }
+    for (i, c) in [c1, c2].iter().enumerate() {
+        let mut sr = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
+        sr.extend_from_slice(c);
+        sr.extend_from_slice(&8_000u16.to_le_bytes());
+        sr.extend_from_slice(&1u64.to_le_bytes());
+        sr.extend_from_slice(&0u16.to_le_bytes());
+        assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 8 + i as u64, t0, 0, sr).await.status.is_success());
+    }
+
+    let pay = w.payment_address();
+    let csum = forts2_checksum(&pay.spend_pk, &pay.viewing_ek);
+    let reg = encode_register_participant(
+        &compiled,
+        dao_addr,
+        4314,
+        &w,
+        alice,
+        "alice.dao5",
+        "https://alice.example/dao5",
+        [0u8; 32],
+        pay.spend_pk,
+        &pay.viewing_ek,
+        csum,
+    );
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 10, t0, 0, reg).await.status.is_success());
+
+    // Submit & award 2-milestone grant (10,000 FORT total, 0 upfront, 0 cliff, 0 vest)
+    let mut sub = fip4_selector("submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)").to_vec();
+    sub.push(1u8);
+    push_str(&mut sub, "Two-Milestone DAO-005 Grant");
+    push_str(&mut sub, "https://grants.fortitude.grexie.com/dao5");
+    sub.extend_from_slice(&sha3_256(b"dao5"));
+    sub.extend_from_slice(&(10_000 * FORT).to_le_bytes());
+    sub.extend_from_slice(&0u16.to_le_bytes());
+    sub.extend_from_slice(&0u64.to_le_bytes());
+    sub.extend_from_slice(&0u64.to_le_bytes());
+    sub.push(2u8);
+    sub.extend_from_slice(&[0u8; 32]);
+    sub.extend_from_slice(&0u128.to_le_bytes());
+    sub.extend_from_slice(&0u128.to_le_bytes());
+    let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 11, t0 + 1_000, 0, sub).await.status else { panic!() };
+    let pid = decode_u64(&out);
+    for (j, v) in voters[..3].iter().enumerate() {
+        let mut vp = fip4_selector("castVote(u64,u8)").to_vec();
+        vp.extend_from_slice(&pid.to_le_bytes());
+        vp.push(1u8);
+        assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, *v, 12 + j as u64, t0 + 2_000, 0, vp).await.status.is_success());
+    }
+    let mut qp = fip4_selector("queueProposal(u64)").to_vec();
+    qp.extend_from_slice(&pid.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 15, t0 + 3 * DAY_MS, 0, qp).await.status.is_success());
+    let mut fin = fip4_selector("finalizeAndAward(u64)").to_vec();
+    fin.extend_from_slice(&pid.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 16, t0 + 7 * DAY_MS, 0, fin).await.status.is_success());
+
+    // 1. Sub-threshold (< 4%) cumulative challengers (c1 + c2 = 16,000 / 516,000 = 3.10%) both succeed on tx
+    //    without resetting the challenge window, and Milestone 1 still unlocks cleanly!
+    let t_m1 = t0 + 8 * DAY_MS;
+    let mut app_ms = fip4_selector("approveMilestone(u64)").to_vec();
+    app_ms.extend_from_slice(&pid.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 17, t_m1, 0, app_ms.clone()).await.status.is_success());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[1], 18, t_m1, 0, app_ms.clone()).await.status.is_success());
+
+    let mut ch_ms = fip4_selector("challengeMilestone(u64)").to_vec();
+    ch_ms.extend_from_slice(&pid.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, c1, 19, t_m1 + DAY_MS, 0, ch_ms.clone()).await.status.is_success());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, c2, 20, t_m1 + 2 * DAY_MS, 0, ch_ms.clone()).await.status.is_success());
+
+    let clm1 = encode_claim_sealed(&w, pid, 5_000 * FORT);
+    let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 21, t_m1 + 7 * DAY_MS + 1_000, 0, clm1).await.status else {
+        panic!("DAO-005: < 4% cumulative challengers must not block milestone 1 claim");
+    };
+    assert_eq!(decode_u128(&out), 5_000 * FORT);
+
+    // 2. Decaying third-party voters (v2, v3, v4 at day 126 -> 60% power = 60,000 each -> 180,000 YES)
+    //    vs fresher reviewers (v0, v1 last updated at day 8 -> 62/90 = 68.88% = 68,880 each -> 137,760 NO)
+    //    meet 35% quorum (317,760 >= 180,600) but CANNOT push past > 2/3 (56.6% <= 66.67%) -> grant stays ST_AWARD!
+    let t_dec = t0 + 126 * DAY_MS;
+    let mut vrev = fip4_selector("voteRevokeGrant(u64,bool)").to_vec();
+    vrev.extend_from_slice(&pid.to_le_bytes());
+    vrev.push(0u8);
+    let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[2], 22, t_dec, 0, vrev).await.status else { panic!() };
+    let rev_id = decode_u64(&out);
+    for (j, v) in [voters[2], voters[3], voters[4]].iter().enumerate() {
+        let mut vp = fip4_selector("castVote(u64,u8)").to_vec();
+        vp.extend_from_slice(&rev_id.to_le_bytes());
+        vp.push(1u8);
+        assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, *v, 23 + j as u64, t_dec + 1_000, 0, vp).await.status.is_success());
+    }
+    for (j, v) in [voters[0], voters[1]].iter().enumerate() {
+        let mut vp = fip4_selector("castVote(u64,u8)").to_vec();
+        vp.extend_from_slice(&rev_id.to_le_bytes());
+        vp.push(2u8);
+        assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, *v, 26 + j as u64, t_dec + 2_000, 0, vp).await.status.is_success());
+    }
+    let mut qp = fip4_selector("queueProposal(u64)").to_vec();
+    qp.extend_from_slice(&rev_id.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 28, t_dec + 3 * DAY_MS, 0, qp).await.status.is_success());
+    let mut fin_rev = fip4_selector("finalizeAndAward(u64)").to_vec();
+    fin_rev.extend_from_slice(&rev_id.to_le_bytes());
+    assert!(!vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 29, t_dec + 7 * DAY_MS, 0, fin_rev).await.status.is_success(), "revocation <= 2/3 must reject");
+
+    // 3. Milestone 2: escalated challenge -> DAO vote REJECTS dispute -> post-rejection milestone re-review unlocks final 5,000 FORT!
+    let t_m2 = t_dec + 8 * DAY_MS;
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 30, t_m2, 0, app_ms.clone()).await.status.is_success());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[1], 31, t_m2, 0, app_ms.clone()).await.status.is_success());
+    // Reset #1 (voters[2] has >= 10% of pid's dn = 516,000)
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[2], 32, t_m2 + DAY_MS, 0, ch_ms.clone()).await.status.is_success());
+    // Re-approve
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 33, t_m2 + 2 * DAY_MS, 0, app_ms.clone()).await.status.is_success());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[1], 34, t_m2 + 2 * DAY_MS, 0, app_ms.clone()).await.status.is_success());
+    // Escalate #2 (voters[3])
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[3], 35, t_m2 + 3 * DAY_MS, 0, ch_ms).await.status.is_success());
+    let VmStatus::Success(pc_out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 35, t_m2 + 3 * DAY_MS, 0, fip4_selector("proposalCount()").to_vec()).await.status else { panic!() };
+    let disp_id = decode_u64(&pc_out);
+
+    // DAO votes NO on dispute -> queueProposal moves dispute to ST_REJ & increments `_msRnd[pid]`
+    for (j, v) in voters[..3].iter().enumerate() {
+        let mut vp = fip4_selector("castVote(u64,u8)").to_vec();
+        vp.extend_from_slice(&disp_id.to_le_bytes());
+        vp.push(2u8); // NO
+        assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, *v, 36 + j as u64, t_m2 + 3 * DAY_MS + 1_000, 0, vp).await.status.is_success());
+    }
+    let mut qd = fip4_selector("queueProposal(u64)").to_vec();
+    qd.extend_from_slice(&disp_id.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 39, t_m2 + 6 * DAY_MS, 0, qd).await.status.is_success());
+    let mut fd = fip4_selector("finalizeAndAward(u64)").to_vec();
+    fd.extend_from_slice(&disp_id.to_le_bytes());
+    assert!(!vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 40, t_m2 + 10 * DAY_MS, 0, fd).await.status.is_success());
+
+    // Post-rejection milestone re-review by the same reviewers succeeds & unlocks final 5,000 FORT!
+    let t_rr = t_m2 + 7 * DAY_MS;
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[0], 41, t_rr, 0, app_ms.clone()).await.status.is_success());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, voters[1], 42, t_rr, 0, app_ms).await.status.is_success());
+    let clm2 = encode_claim_sealed(&w, pid, 5_000 * FORT);
+    let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 43, t_rr + 7 * DAY_MS + 1_000, 0, clm2).await.status else {
+        panic!("DAO-005: post-rejection milestone re-review claim failed");
+    };
+    assert_eq!(decode_u128(&out), 5_000 * FORT);
+}
+
+/// `DAO-007`: `claimGrantVested` MUST revert if `sealedEnvelope[0..32] == _pSpk[rec]` (static stealth address reuse).
+#[tokio::test]
+async fn fip116_dao007_claim_rejects_static_registered_stealth_pk() {
+    let compiled = compile_for(DAO_SRC, Some("FortitudeGrantsDAO"), StorageTarget::Slots)
+        .expect("compile FortitudeGrantsDAO.for");
+    let vm = FortVm::with_v16_defaults().unwrap();
+    let prepared = vm.prepare_contract_onchain(&compiled.component_wasm).unwrap();
+    let provider = Arc::new(MemoryStateProvider::new());
+    let dao_addr = fort_state::dao_treasury_address_for_chain(4314);
+
+    let mut deploy_batch = StateWriteBatch::default();
+    deploy_batch
+        .code
+        .insert(prepared.code_hash, prepared.component_bytes.clone());
+    deploy_batch.accounts.insert(
+        dao_addr,
+        Account {
+            balance: 0,
+            code_hash: Some(prepared.code_hash),
+            ..Default::default()
+        },
+    );
+    provider.commit_batch(deploy_batch).unwrap();
+
+    let grexie = [0xAAu8; 32];
+    let w = ShieldedWallet::generate().unwrap();
+    let alice = w.derive_caller_tag(&dao_addr, None);
+    let t0: u64 = 1_940_000_000_000;
+
+    let mut init_pl = vec![0u8, 0, 0, 0];
+    init_pl.extend_from_slice(&4314u64.to_le_bytes());
+    init_pl.extend_from_slice(&(2 * DAY_MS).to_le_bytes());
+    init_pl.extend_from_slice(&(3 * DAY_MS).to_le_bytes());
+    init_pl.extend_from_slice(&1500u16.to_le_bytes());
+    init_pl.extend_from_slice(&5500u16.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 1, t0, 0, init_pl).await.status.is_success());
+
+    let mut fp = fip4_selector("fundPool(u8)").to_vec();
+    fp.push(1u8);
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 2, t0, 10_000 * FORT, fp).await.status.is_success());
+
+    let pay = w.payment_address();
+    let csum = forts2_checksum(&pay.spend_pk, &pay.viewing_ek);
+    let reg = encode_register_participant(
+        &compiled,
+        dao_addr,
+        4314,
+        &w,
+        alice,
+        "alice.dao7",
+        "https://alice.example/dao7",
+        [0u8; 32],
+        pay.spend_pk,
+        &pay.viewing_ek,
+        csum,
+    );
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 3, t0, 0, reg).await.status.is_success());
+
+    let mut sub = fip4_selector("submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)").to_vec();
+    sub.push(1u8);
+    push_str(&mut sub, "Upfront Privacy Check");
+    push_str(&mut sub, "https://grants.fortitude.grexie.com/dao7");
+    sub.extend_from_slice(&sha3_256(b"dao7"));
+    sub.extend_from_slice(&(5_000 * FORT).to_le_bytes());
+    sub.extend_from_slice(&2000u16.to_le_bytes());
+    sub.extend_from_slice(&0u64.to_le_bytes());
+    sub.extend_from_slice(&0u64.to_le_bytes());
+    sub.push(1u8);
+    sub.extend_from_slice(&[0u8; 32]);
+    sub.extend_from_slice(&0u128.to_le_bytes());
+    sub.extend_from_slice(&0u128.to_le_bytes());
+    let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 4, t0 + 1_000, 0, sub).await.status else { panic!() };
+    let pid = decode_u64(&out);
+    let mut aw = fip4_selector("authorityAwardGrant(u64)").to_vec();
+    aw.extend_from_slice(&pid.to_le_bytes());
+    assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 5, t0 + 2_000, 0, aw).await.status.is_success());
+
+    // Mutate `sealedEnvelope[0..32]` to match `_pSpk[alice]` (`pay.spend_pk`) -> MUST revert!
+    let mut bad_clm = encode_claim_sealed(&w, pid, 1_000 * FORT);
+    // payload = selector[4] || pid[8] || amount[16] || len[2] || sealedEnvelope[1813]
+    bad_clm[30..62].copy_from_slice(&pay.spend_pk);
+    assert!(
+        !vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 6, t0 + 3_000, 0, bad_clm).await.status.is_success(),
+        "DAO-007: claimGrantVested MUST revert when sealedEnvelope[0..32] == _pSpk[rec]"
+    );
+
+    // Fresh one-time stealth_pk_hash succeeds cleanly!
+    let good_clm = encode_claim_sealed(&w, pid, 1_000 * FORT);
+    let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, alice, 7, t0 + 4_000, 0, good_clm).await.status else {
+        panic!("fresh one-time sealedEnvelope claim should succeed");
+    };
+    assert_eq!(decode_u128(&out), 1_000 * FORT);
 }

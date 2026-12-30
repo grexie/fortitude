@@ -115,6 +115,11 @@ class ReaderTopology(unittest.TestCase):
                           .replace('${FORT_ROOT_SYNC_PEERS}', 'a,b,c')
                           .replace('${FORT_TRUSTED_VALIDATORS}', 'x,y,z'))
         c, = task['containerDefinitions']
+        # AWS-010: Public RPC task template MUST isolate faucet seeds & --enable-faucet off public nodes.
+        self.assertNotIn("--enable-faucet", c["command"])
+        self.assertFalse(any("FAUCET" in s.get("name", "") for s in c.get("secrets", [])))
+        # Simulate an internal dedicated faucet-writer task definition to verify revision() isolates readers.
+        c['command'] = list(c['command']) + ["--enable-faucet"]
         c['secrets'] = [dict(name="FAUCET",valueFrom="private")]
         c['environment'].append(dict(name="FORT_RPC_API_KEYS", value="leaked:plaintext"))
         image = "example.test/node@sha256:"+"f"*64

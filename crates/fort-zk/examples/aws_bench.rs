@@ -1,4 +1,4 @@
-//! Standalone AWS Graviton4 / AVX-512 Proving Economics Benchmark for Fortitude v0.8.7 (`BENCH-002`).
+//! Standalone AWS Graviton4 / AVX-512 Proving Economics Benchmark for Fortitude (`BENCH-002`, `BENCH-003`).
 //!
 //! Compile on target AWS hardware with:
 //! `RUSTFLAGS="-C target-cpu=native" cargo build --release --example aws_bench`
@@ -255,8 +255,8 @@ fn main() {
     let simd = detect_cpu_simd();
     let model = cpu_model();
     eprintln!(
-        "=== Fortitude v0.8.7 KoalaBear + Poseidon2 Honest Prover Benchmark ({} / {} / compiled={} / runtime={} / {} vCPUs) ===",
-        model, simd.arch, simd.compiled_simd, simd.runtime_simd, simd.logical_cpus
+        "=== Fortitude v{} KoalaBear + Poseidon2 Honest Prover Benchmark ({} / {} / compiled={} / runtime={} / {} vCPUs) ===",
+        env!("CARGO_PKG_VERSION"), model, simd.arch, simd.compiled_simd, simd.runtime_simd, simd.logical_cpus
     );
 
     // 1. REAL end-to-end distinct-leaf `aggregate_koala_batch` on ALL available vCPUs (primary metric!)
@@ -362,7 +362,7 @@ fn main() {
     };
 
     let report = serde_json::json!({
-        "version": "0.8.7",
+        "version": env!("CARGO_PKG_VERSION"),
         "methodology": "BENCH-002 honest end-to-end distinct-leaf aggregate_koala_batch (no proof cloning, no linear vCPU extrapolation, separated uncached-cold vs warm-cached verification)",
         "cpu_model": model,
         "arch": simd.arch,

@@ -39,10 +39,10 @@ async fn maranaia_genesis_vesting_feeds_grants_dao_pools_and_preserves_fip104() 
     cfg.genesis_hash = fort_node::types::default_genesis_hash(MARANAIA_CHAIN_ID);
     cfg.validator_key = val_kp.clone();
     cfg.trusted_validators = vec![val_addr];
-    cfg.protocol_schedule = ProtocolSchedule::v14_083_genesis();
+    cfg.protocol_schedule = ProtocolSchedule::v16_089_genesis();
 
     let provider = Arc::new(MemoryStateProvider::new());
-    let vm = FortVm::with_defaults().unwrap();
+    let vm = FortVm::with_v16_defaults().unwrap();
     let node = FortNode::new(cfg, provider, vm);
 
     let caller_wallet = ShieldedWallet::generate().unwrap();
@@ -144,10 +144,11 @@ async fn maranaia_genesis_vesting_feeds_grants_dao_pools_and_preserves_fip104() 
                     fee_sponsor: None,
                 }),
             };
+            let proto = node.active_protocol_params(height).protocol_version;
             let pub_inputs = body
-                .shielded_public_inputs(node.genesis_hash())
+                .shielded_public_inputs_for_protocol(node.genesis_hash(), proto)
                 .expect("public inputs");
-            let proof = StarkShieldedEngine::prove(
+            let proof = StarkShieldedEngine::prove_for_protocol(
                 &caller_wallet,
                 &[SpendWitness::real(spend_note, path0), dummy_w],
                 &[change_note, dummy_note],
@@ -155,6 +156,7 @@ async fn maranaia_genesis_vesting_feeds_grants_dao_pools_and_preserves_fip104() 
                 &val_blinding,
                 None,
                 &pub_inputs,
+                proto,
             )
             .unwrap();
             let tx = TxEnvelope {
@@ -172,10 +174,15 @@ async fn maranaia_genesis_vesting_feeds_grants_dao_pools_and_preserves_fip104() 
                 "tx reverted: {:?}",
                 staged.block.receipts[0]
             );
-            let vote = BftVote::sign(
+            let comm_root = staged.block.header.committee_root;
+            let profile = node.active_protocol_params(height).consensus_profile_digest();
+            let signer = fort_crypto::LocalKeypairSigner::new(val_kp.clone());
+            let vote = BftVote::sign_with_signer(
                 node.chain_id(),
                 node.genesis_hash(),
                 staged.block.header.protocol_version,
+                comm_root,
+                Some(profile),
                 height,
                 0,
                 BftVoteType::Commit,
@@ -184,7 +191,7 @@ async fn maranaia_genesis_vesting_feeds_grants_dao_pools_and_preserves_fip104() 
                 staged.roots,
                 staged.manifest_hash,
                 None,
-                &val_kp,
+                &signer,
             )
             .unwrap();
             node.commit_finalized_block(staged, QuorumCertificate::from_votes(&[vote]).unwrap())
@@ -380,10 +387,10 @@ async fn dao_001_grants_dao_fort103f_and_fort103r_block_execution_and_conservati
     cfg.genesis_hash = fort_node::types::default_genesis_hash(MARANAIA_CHAIN_ID);
     cfg.validator_key = val_kp.clone();
     cfg.trusted_validators = vec![val_addr];
-    cfg.protocol_schedule = ProtocolSchedule::v14_083_genesis();
+    cfg.protocol_schedule = ProtocolSchedule::v16_089_genesis();
 
     let provider = Arc::new(MemoryStateProvider::new());
-    let vm = FortVm::with_v13_defaults().unwrap();
+    let vm = FortVm::with_v16_defaults().unwrap();
     let comp = build_dao001_bridge_component();
     let prep = vm.prepare_contract_onchain(&comp).unwrap();
     let dao_addr = dao_treasury_address_for_chain(MARANAIA_CHAIN_ID);
@@ -554,8 +561,11 @@ async fn dao_001_grants_dao_fort103f_and_fort103r_block_execution_and_conservati
                     fee_sponsor: None,
                 }),
             };
-            let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
-            let proof = StarkShieldedEngine::prove(
+            let proto = node.active_protocol_params(height).protocol_version;
+            let pub_inputs = body
+                .shielded_public_inputs_for_protocol(node.genesis_hash(), proto)
+                .unwrap();
+            let proof = StarkShieldedEngine::prove_for_protocol(
                 &user_wallet,
                 &[SpendWitness::real(spend_note, path0), dummy_w],
                 &[change_note, dummy_note],
@@ -563,6 +573,7 @@ async fn dao_001_grants_dao_fort103f_and_fort103r_block_execution_and_conservati
                 &val_blinding,
                 None,
                 &pub_inputs,
+                proto,
             )
             .unwrap();
             let env = TxEnvelope {
@@ -575,10 +586,15 @@ async fn dao_001_grants_dao_fort103f_and_fort103r_block_execution_and_conservati
                 .await
                 .unwrap();
             let rcpt_opt = staged.block.receipts.first().cloned();
-            let vote = BftVote::sign(
+            let comm_root = staged.block.header.committee_root;
+            let profile = node.active_protocol_params(height).consensus_profile_digest();
+            let signer = fort_crypto::LocalKeypairSigner::new(val_kp.clone());
+            let vote = BftVote::sign_with_signer(
                 node.chain_id(),
                 node.genesis_hash(),
                 staged.block.header.protocol_version,
+                comm_root,
+                Some(profile),
                 height,
                 0,
                 BftVoteType::Commit,
@@ -587,7 +603,7 @@ async fn dao_001_grants_dao_fort103f_and_fort103r_block_execution_and_conservati
                 staged.roots,
                 staged.manifest_hash,
                 None,
-                &val_kp,
+                &signer,
             )
             .unwrap();
             node.commit_finalized_block(staged, QuorumCertificate::from_votes(&[vote]).unwrap())
@@ -667,10 +683,15 @@ async fn dao_001_grants_dao_fort103f_and_fort103r_block_execution_and_conservati
                 .unwrap();
             assert_eq!(staged.block.receipts.len(), 1);
             let rcpt = staged.block.receipts[0].clone();
-            let vote = BftVote::sign(
+            let comm_root = staged.block.header.committee_root;
+            let profile = node.active_protocol_params(height).consensus_profile_digest();
+            let signer = fort_crypto::LocalKeypairSigner::new(val_kp.clone());
+            let vote = BftVote::sign_with_signer(
                 node.chain_id(),
                 node.genesis_hash(),
                 staged.block.header.protocol_version,
+                comm_root,
+                Some(profile),
                 height,
                 0,
                 BftVoteType::Commit,
@@ -679,7 +700,7 @@ async fn dao_001_grants_dao_fort103f_and_fort103r_block_execution_and_conservati
                 staged.roots,
                 staged.manifest_hash,
                 None,
-                &val_kp,
+                &signer,
             )
             .unwrap();
             node.commit_finalized_block(staged, QuorumCertificate::from_votes(&[vote]).unwrap())
@@ -760,7 +781,7 @@ async fn dao_001_grants_dao_fort103f_and_fort103r_block_execution_and_conservati
         val_addr,
         &[r3_tx.clone()],
         provider.clone(),
-        &FortVm::with_v13_defaults()
+        &FortVm::with_v16_defaults()
             .unwrap()
             .with_chain_context(MARANAIA_CHAIN_ID, node.genesis_hash()),
         &fort_node::LocalFeeMarket::default(),
@@ -816,10 +837,12 @@ async fn dao_001_grants_dao_fort103f_and_fort103r_block_execution_and_conservati
         staged_wt.block.receipts[0]
     );
     assert_eq!(staged_wt.block.receipts[0].base_fee_burned, 0);
-    let vote_wt = BftVote::sign(
+    let vote_wt = BftVote::sign_with_signer(
         node.chain_id(),
         node.genesis_hash(),
         staged_wt.block.header.protocol_version,
+        staged_wt.block.header.committee_root,
+        Some(node.active_protocol_params(5).consensus_profile_digest()),
         5,
         0,
         BftVoteType::Commit,
@@ -828,7 +851,7 @@ async fn dao_001_grants_dao_fort103f_and_fort103r_block_execution_and_conservati
         staged_wt.roots,
         staged_wt.manifest_hash,
         None,
-        &val_kp,
+        &fort_crypto::LocalKeypairSigner::new(val_kp.clone()),
     )
     .unwrap();
     node.commit_finalized_block(staged_wt, QuorumCertificate::from_votes(&[vote_wt]).unwrap())
@@ -927,8 +950,13 @@ async fn dao_001_grants_dao_fort103f_and_fort103r_block_execution_and_conservati
                 fee_sponsor: None,
             }),
         };
-        let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
-        let proof = StarkShieldedEngine::prove(
+        let proto = node
+            .active_protocol_params(node.latest_height() + 1)
+            .protocol_version;
+        let pub_inputs = body
+            .shielded_public_inputs_for_protocol(node.genesis_hash(), proto)
+            .unwrap();
+        let proof = StarkShieldedEngine::prove_for_protocol(
             &user_wallet,
             &[SpendWitness::real(spend_note, path0), dummy_w],
             &[change_note, dummy_note],
@@ -936,6 +964,7 @@ async fn dao_001_grants_dao_fort103f_and_fort103r_block_execution_and_conservati
             &val_blinding,
             None,
             &pub_inputs,
+            proto,
         )
         .unwrap();
         let takeover_tx = TxEnvelope {
@@ -950,7 +979,7 @@ async fn dao_001_grants_dao_fort103f_and_fort103r_block_execution_and_conservati
             val_addr,
             &[takeover_tx],
             provider.clone(),
-            &FortVm::with_v13_defaults()
+            &FortVm::with_v16_defaults()
                 .unwrap()
                 .with_chain_context(MARANAIA_CHAIN_ID, node.genesis_hash()),
             &fort_node::LocalFeeMarket::default(),
@@ -1121,8 +1150,13 @@ async fn dao_001_grants_dao_fort103f_and_fort103r_block_execution_and_conservati
                 fee_sponsor: None,
             }),
         };
-        let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
-        let proof = StarkShieldedEngine::prove(
+        let proto = node
+            .active_protocol_params(node.latest_height() + 1)
+            .protocol_version;
+        let pub_inputs = body
+            .shielded_public_inputs_for_protocol(node.genesis_hash(), proto)
+            .unwrap();
+        let proof = StarkShieldedEngine::prove_for_protocol(
             &user_wallet,
             &[SpendWitness::real(spend_note, path0), dummy_w],
             &[change_note, dummy_note],
@@ -1130,6 +1164,7 @@ async fn dao_001_grants_dao_fort103f_and_fort103r_block_execution_and_conservati
             &val_blinding,
             None,
             &pub_inputs,
+            proto,
         )
         .unwrap();
         TxEnvelope {
@@ -1150,7 +1185,7 @@ async fn dao_001_grants_dao_fort103f_and_fort103r_block_execution_and_conservati
         val_addr,
         &[r9_tx],
         provider.clone(),
-        &FortVm::with_v13_defaults()
+        &FortVm::with_v16_defaults()
             .unwrap()
             .with_chain_context(MARANAIA_CHAIN_ID, node.genesis_hash()),
         &fort_node::LocalFeeMarket::default(),
@@ -1240,10 +1275,10 @@ async fn mainnet_4134_atomic_dao_genesis_and_block1_sponsored_tx() {
     cfg.genesis_hash = fort_node::types::default_genesis_hash(MAINNET_CHAIN_ID);
     cfg.validator_key = val_kp.clone();
     cfg.trusted_validators = vec![val_addr];
-    cfg.protocol_schedule = ProtocolSchedule::v14_083_genesis();
+    cfg.protocol_schedule = ProtocolSchedule::v16_089_genesis();
 
     let provider = Arc::new(MemoryStateProvider::new());
-    let vm = FortVm::with_v13_defaults().unwrap();
+    let vm = FortVm::with_v16_defaults().unwrap();
     let node = FortNode::new(cfg, provider.clone(), vm);
 
     let caller_wallet = ShieldedWallet::generate().unwrap();
@@ -1370,10 +1405,12 @@ async fn mainnet_4134_atomic_dao_genesis_and_block1_sponsored_tx() {
     );
     assert!(rcpt.base_fee_burned > 0);
 
-    let vote = BftVote::sign(
+    let vote = BftVote::sign_with_signer(
         MAINNET_CHAIN_ID,
         node.genesis_hash(),
         staged.block.header.protocol_version,
+        staged.block.header.committee_root,
+        Some(node.active_protocol_params(1).consensus_profile_digest()),
         1,
         0,
         BftVoteType::Commit,
@@ -1382,7 +1419,7 @@ async fn mainnet_4134_atomic_dao_genesis_and_block1_sponsored_tx() {
         staged.roots,
         staged.manifest_hash,
         None,
-        &val_kp,
+        &fort_crypto::LocalKeypairSigner::new(val_kp.clone()),
     )
     .unwrap();
     let expected_state_root = staged.block.header.state_root;
@@ -1520,10 +1557,11 @@ async fn fip116_grants_dao_auto_claims_vesting_transparently_without_manual_rele
                     fee_sponsor: None,
                 }),
             };
+            let proto = node.active_protocol_params(height).protocol_version;
             let pub_inputs = body
-                .shielded_public_inputs(node.genesis_hash())
+                .shielded_public_inputs_for_protocol(node.genesis_hash(), proto)
                 .expect("public inputs");
-            let proof = StarkShieldedEngine::prove(
+            let proof = StarkShieldedEngine::prove_for_protocol(
                 &caller_wallet,
                 &[SpendWitness::real(spend_note, path0), dummy_w],
                 &[change_note, dummy_note],
@@ -1531,6 +1569,7 @@ async fn fip116_grants_dao_auto_claims_vesting_transparently_without_manual_rele
                 &val_blinding,
                 None,
                 &pub_inputs,
+                proto,
             )
             .unwrap();
             node.submit_tx(TxEnvelope {
@@ -1844,30 +1883,82 @@ async fn v0810_maranaia_genesis_doc_and_verifier_ids() {
         hex::encode(doc.canonical_hash()),
         "d3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad"
     );
+    let leaf_v16 = fort_crypto::koala_leaf_verifier_id_for_protocol(16);
+    let leaf_v17 = fort_crypto::koala_leaf_verifier_id_for_protocol(17);
     assert_eq!(
-        hex::encode(fort_crypto::koala_leaf_verifier_id()),
+        hex::encode(leaf_v16),
         "4e1c8d81a1e2bca57c292b146f56ec4e57e3454b49bf7832f3e13890057aa728"
     );
+    assert_eq!(leaf_v17, fort_crypto::koala_leaf_verifier_id());
+    assert_ne!(leaf_v17, leaf_v16);
+
+    let batch1024_v16 = fort_crypto::embedded_koala_verifier_id_for_protocol(
+        4314,
+        fort_crypto::BatchTreeShape::Batch1024,
+        16,
+    )
+    .unwrap();
+    let batch1024_v17 = fort_crypto::embedded_koala_verifier_id_for_protocol(
+        4314,
+        fort_crypto::BatchTreeShape::Batch1024,
+        17,
+    )
+    .unwrap();
     assert_eq!(
-        hex::encode(
-            fort_crypto::embedded_koala_verifier_id(4314, fort_crypto::BatchTreeShape::Batch1024)
-                .unwrap()
-        ),
+        hex::encode(batch1024_v16),
         "69855021a0f58cffeaa7842c7f27d7a98c2ec6346621a6cae65b4407b35d895e"
     );
     assert_eq!(
-        hex::encode(
-            fort_crypto::embedded_koala_verifier_id(4314, fort_crypto::BatchTreeShape::Compact2)
-                .unwrap()
-        ),
+        batch1024_v17,
+        fort_crypto::embedded_koala_verifier_id(4314, fort_crypto::BatchTreeShape::Batch1024)
+            .unwrap()
+    );
+    assert_ne!(batch1024_v17, batch1024_v16);
+
+    let compact2_v16 = fort_crypto::embedded_koala_verifier_id_for_protocol(
+        4314,
+        fort_crypto::BatchTreeShape::Compact2,
+        16,
+    )
+    .unwrap();
+    let compact2_v17 = fort_crypto::embedded_koala_verifier_id_for_protocol(
+        4314,
+        fort_crypto::BatchTreeShape::Compact2,
+        17,
+    )
+    .unwrap();
+    assert_eq!(
+        hex::encode(compact2_v16),
         "c8d55e971a2d8261d1be673ffabdb5719284a767cb93c375b6c1e13cc982c3af"
     );
     assert_eq!(
-        hex::encode(fort_crypto::koala_storage_seal_verifier_id()),
+        compact2_v17,
+        fort_crypto::embedded_koala_verifier_id(4314, fort_crypto::BatchTreeShape::Compact2)
+            .unwrap()
+    );
+    assert_ne!(compact2_v17, compact2_v16);
+    assert_eq!(
+        hex::encode(fort_crypto::koala_storage_seal_verifier_id_for_protocol(16)),
         "b0573a2d35ca24178e6884787dddc943a8344b471452204dbb1ab43aa4262321"
     );
     assert_eq!(
-        hex::encode(fort_crypto::koala_sdr_seal_verifier_id()),
+        fort_crypto::koala_storage_seal_verifier_id(),
+        fort_crypto::koala_storage_seal_verifier_id_for_protocol(17)
+    );
+    assert_ne!(
+        fort_crypto::koala_storage_seal_verifier_id_for_protocol(17),
+        fort_crypto::koala_storage_seal_verifier_id_for_protocol(16)
+    );
+    assert_eq!(
+        hex::encode(fort_crypto::koala_sdr_seal_verifier_id_for_protocol(16)),
         "2f6bff20ec8b277aab9b24f061a1f0d538c2410d9b67a773ccf7e0f1580b5af4"
+    );
+    assert_eq!(
+        fort_crypto::koala_sdr_seal_verifier_id(),
+        fort_crypto::koala_sdr_seal_verifier_id_for_protocol(17)
+    );
+    assert_ne!(
+        fort_crypto::koala_sdr_seal_verifier_id_for_protocol(17),
+        fort_crypto::koala_sdr_seal_verifier_id_for_protocol(16)
     );
 }

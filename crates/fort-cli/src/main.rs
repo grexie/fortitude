@@ -26,10 +26,10 @@ use fort_state::{MemoryStateProvider, SqliteStateProvider, StateProvider};
 use fort_vm::FortVm;
 use http::Method;
 use privacy_sync::{
-    build_randomized_shielded_tx, collect_spent_nullifiers_bulk, load_seed_bytes_secure,
-    open_note_compat, seal_note_for_recipient, seal_recipient_input, sync_and_find_commitment,
-    sync_and_prepare_spend_leaf, sync_note_tree_bulk, ShieldedTxBuildParams,
-    STANDARD_SHIELDED_GAS_PRICE,
+    build_randomized_shielded_tx_for_protocol, collect_spent_nullifiers_bulk,
+    load_seed_bytes_secure, open_note_compat, seal_note_for_recipient, seal_recipient_input,
+    sync_and_find_commitment, sync_and_prepare_spend_leaf, sync_note_tree_bulk,
+    ShieldedTxBuildParams, STANDARD_SHIELDED_GAS_PRICE,
 };
 use serde_json::Value;
 use std::net::SocketAddr;
@@ -144,6 +144,9 @@ enum Commands {
         rpc: String,
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
+        /// Optional path to a canonical `GenesisDocument` JSON file (`PQ-008` / `CONSENSUS-006`).
+        #[arg(long, env = "FORT_GENESIS_FILE")]
+        genesis_file: Option<PathBuf>,
         /// Opt in to chain- & commitment-bound v2 note encryption (`PQ-009`; defaults to v1 for libfortitude/Honeypot wallet compatibility).
         #[arg(long, default_value_t = false)]
         note_v2: bool,
@@ -164,14 +167,21 @@ enum Commands {
         rpc: String,
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
+        /// Optional path to a canonical `GenesisDocument` JSON file (`PQ-008` / `CONSENSUS-006`).
+        #[arg(long, env = "FORT_GENESIS_FILE")]
+        genesis_file: Option<PathBuf>,
         /// Lock `0x00000000` creator-only initialization (`FORTDEP1`) to this wallet's contract-scoped
         /// caller tag so the contract can be initialized after deployment (auto-enabled by `--init-calldata`).
         #[arg(long, default_value_t = false)]
         creator_init: bool,
         /// Optional FIP-4 constructor `init` calldata hex starting with `0x00000000` to automatically
         /// execute immediately after the deploy transaction confirms (implies `--creator-init`).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "init_calldata_file")]
         init_calldata: Option<String>,
+        /// Optional path to raw binary (or 0x-hex) FIP-4 constructor `init` calldata starting with
+        /// `0x00000000` to automatically execute immediately after deploy (implies `--creator-init`).
+        #[arg(long, conflicts_with = "init_calldata")]
+        init_calldata_file: Option<PathBuf>,
         /// Gas limit for the follow-up `--init-calldata` transaction (default 5,000,000).
         #[arg(long, default_value_t = 5_000_000)]
         init_gas_limit: u64,
@@ -247,6 +257,9 @@ enum Commands {
         rpc: String,
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
+        /// Optional path to a canonical `GenesisDocument` JSON file (`PQ-008` / `CONSENSUS-006`).
+        #[arg(long, env = "FORT_GENESIS_FILE")]
+        genesis_file: Option<PathBuf>,
         /// Opt in to v2 note encryption for change notes (`PQ-009`; defaults to v1 for universal wallet compatibility).
         #[arg(long, default_value_t = false)]
         note_v2: bool,
@@ -444,6 +457,9 @@ enum Commands {
         /// binding, genesis-bound `SystemTx`/evidence, FIP-117 overflow slots/surcharges/callee hardening).
         #[arg(long, env = "FORT_PROTOCOL_V16", default_value_t = false)]
         protocol_v16: bool,
+        /// Use Protocol V17 (`0.9.0`) hardened FRI/LogUp/FIP-118/DAO-v090 genesis schedule (`G2.3`).
+        #[arg(long, env = "FORT_PROTOCOL_V17", default_value_t = false)]
+        protocol_v17: bool,
         /// Optional post-quantum `ML-KEM-768` + `ML-DSA-65` TCP P2P bind address (e.g. `0.0.0.0:9665`).
         #[arg(long, env = "FORT_P2P_BIND")]
         p2p_bind: Option<SocketAddr>,
@@ -671,11 +687,14 @@ enum Commands {
         /// Batch tree size for live daemon folding (`2`, `16`, `256`, or `1024`).
         #[arg(long, default_value_t = 256)]
         batch_size: u32,
-        /// Shielded `forts2:...` payout address (preferred, `PRIVACY-002`) or 64-char hex commitment (anti-front-running).
+        /// Shielded `forts3:` / `forts2:` payout address (preferred, `PRIVACY-002` / `PQ-008`) or 64-char hex commitment (anti-front-running).
         #[arg(long, default_value = "0101010101010101010101010101010101010101010101010101010101010101")]
         payout_hex: String,
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
+        /// Optional path to a canonical `GenesisDocument` JSON file (`PQ-008` / `CONSENSUS-006`).
+        #[arg(long, env = "FORT_GENESIS_FILE")]
+        genesis_file: Option<PathBuf>,
         /// Maximum concurrent HTTP connections to the prover daemon (`NETWORK-010`).
         #[arg(long, default_value_t = prover_daemon::DEFAULT_PROVER_MAX_CONNECTIONS)]
         max_connections: usize,
@@ -1051,6 +1070,43 @@ async fn write_secret_file(path: &PathBuf, contents: &str) -> Result<()> {
 
 /// Built-in pinned validator roster & genesis hash for known Fortitude networks (`NETWORK-011`).
 /// Unknown chains MUST supply explicit `--trusted-validators` and `--genesis-hash` pins (fail closed!).
+const PINNED_MARANAIA_4314_GENESIS_HASH: [u8; 32] = [
+    0xd3, 0xea, 0x96, 0xd2, 0x00, 0x30, 0xba, 0x39,
+    0xd0, 0xaf, 0x8a, 0x32, 0xb6, 0xe3, 0x7e, 0xd7,
+    0xfe, 0xca, 0x0c, 0x63, 0xb5, 0x65, 0x99, 0x21,
+    0x20, 0x58, 0x3c, 0x66, 0x69, 0x00, 0x2a, 0xad,
+];
+
+fn load_secret_json_file<T: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+    label: &str,
+) -> Result<T> {
+    use zeroize::Zeroizing;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::symlink_metadata(path)
+            .with_context(|| format!("PRIVACY-004: failed to stat {label} {}", path.display()))?;
+        anyhow::ensure!(
+            meta.file_type().is_file(),
+            "PRIVACY-004: {label} {} must be a regular file (symlinks rejected)",
+            path.display()
+        );
+        let mode = meta.permissions().mode() & 0o777;
+        anyhow::ensure!(
+            mode & 0o077 == 0,
+            "PRIVACY-004: refusing to read {label} {} with permissive mode {mode:04o}; run `chmod 0600 {}`",
+            path.display(),
+            path.display()
+        );
+    }
+    let raw = Zeroizing::new(
+        std::fs::read(path).with_context(|| format!("failed to read {label} {}", path.display()))?,
+    );
+    serde_json::from_slice(&raw)
+        .with_context(|| format!("failed to parse {label} JSON from {}", path.display()))
+}
+
 const PINNED_MARANAIA_4314_VALIDATORS: &[&str] = &[
     "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3",
     "fort12h3t87w2c8rp8e65rcfjdp7c4r422d684wulc9d7ss6r4lwlhy2s7slhwa",
@@ -1138,7 +1194,7 @@ fn resolve_verify_cert_pins(
     }
 
     if target_chain_id == DEFAULT_CHAIN_ID {
-        let genesis_hash = explicit_genesis.unwrap_or_else(|| default_genesis_hash(DEFAULT_CHAIN_ID));
+        let genesis_hash = explicit_genesis.unwrap_or(PINNED_MARANAIA_4314_GENESIS_HASH);
         anyhow::ensure!(
             genesis_hash == rpc_genesis_hash,
             "NETWORK-011: RPC reported genesis_hash {} != pinned Chain {DEFAULT_CHAIN_ID} genesis_hash {}",
@@ -1260,6 +1316,7 @@ fn resolve_protocol_schedule(
     protocol_v14: bool,
     protocol_v15: bool,
     protocol_v16: bool,
+    protocol_v17: bool,
     is_bft: bool,
     dev: bool,
     env_seals_tier: Option<&str>,
@@ -1275,13 +1332,31 @@ fn resolve_protocol_schedule(
             );
         }
     }
-    let flags_set = u8::from(protocol_v14) + u8::from(protocol_v15) + u8::from(protocol_v16);
+    let flags_set = u8::from(protocol_v14)
+        + u8::from(protocol_v15)
+        + u8::from(protocol_v16)
+        + u8::from(protocol_v17);
     if flags_set > 1 && !dev {
         anyhow::bail!(
-            "cannot specify multiple of --protocol-v14, --protocol-v15, --protocol-v16 simultaneously; pick one target genesis protocol"
+            "cannot specify multiple of --protocol-v14, --protocol-v15, --protocol-v16, --protocol-v17 simultaneously; pick one target genesis protocol"
         );
     }
-    if protocol_v16 {
+    if protocol_v17 {
+        let mut sched = fort_node::ProtocolSchedule::v17_090_genesis();
+        if let Some(raw) = non_empty_tier {
+            let tier = raw
+                .parse::<usize>()
+                .with_context(|| format!("invalid FORT_PROTOCOL_V14_SEALS_TIER='{raw}'"))?;
+            let v14 = fort_node::ProtocolSchedule::v14_with_seals_tier(tier).base;
+            sched.base.max_txs_per_block = v14.max_txs_per_block;
+            sched.base.max_block_gas = v14.max_block_gas;
+            for up in &mut sched.upgrades {
+                up.params.max_txs_per_block = v14.max_txs_per_block;
+                up.params.max_block_gas = v14.max_block_gas;
+            }
+        }
+        Ok(sched)
+    } else if protocol_v16 {
         let mut sched = fort_node::ProtocolSchedule::v16_089_genesis();
         if let Some(raw) = non_empty_tier {
             let tier = raw
@@ -1418,6 +1493,74 @@ fn resolve_node_genesis_hash(
     Ok((default_genesis_hash(chain_id), None))
 }
 
+async fn resolve_tx_genesis_and_protocol(
+    chain_id: u64,
+    genesis_file: Option<&std::path::Path>,
+    rpc: &str,
+) -> Result<([u8; 32], u32)> {
+    let status_url = format!("{}/status", rpc.trim_end_matches('/'));
+    let status = http_get_json(&status_url).await.ok();
+    if let Some(ref st) = status {
+        if let Some(rpc_cid) = st["chain_id"].as_u64() {
+            anyhow::ensure!(
+                rpc_cid == chain_id,
+                "RPC /status reported chain_id {rpc_cid} != --chain-id {chain_id}"
+            );
+        }
+    }
+    let live_pv = status
+        .as_ref()
+        .and_then(|st| st["protocol_version"].as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
+    if let Some(path) = genesis_file {
+        let (gh, doc_opt) = resolve_node_genesis_hash(chain_id, Some(path))?;
+        let pv = live_pv
+            .or_else(|| doc_opt.map(|d| d.initial_protocol_version).filter(|&v| v > 0))
+            .unwrap_or(17);
+        return Ok((gh, pv));
+    }
+    if let Some(ref st) = status {
+        if let Some(gh_str) = st["genesis_hash"].as_str() {
+            let clean = gh_str
+                .trim()
+                .trim_start_matches("0x")
+                .trim_start_matches("0X");
+            let bytes = hex::decode(clean).context("invalid genesis_hash hex in RPC /status")?;
+            let arr: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| anyhow!("RPC /status genesis_hash must be 32 bytes (64 hex chars)"))?;
+            return Ok((arr, live_pv.unwrap_or(17)));
+        }
+    }
+    if chain_id == fort_node::MAINNET_CHAIN_ID {
+        anyhow::bail!(
+            "PQ-008 / CONSENSUS-006: Mainnet (chain_id=4134) requires --genesis-file or reachable RPC /status genesis_hash"
+        );
+    }
+    Ok((default_genesis_hash(chain_id), live_pv.unwrap_or(17)))
+}
+
+#[allow(dead_code)]
+async fn resolve_tx_genesis_hash(
+    chain_id: u64,
+    genesis_file: Option<&std::path::Path>,
+    rpc: &str,
+) -> Result<[u8; 32]> {
+    Ok(resolve_tx_genesis_and_protocol(chain_id, genesis_file, rpc).await?.0)
+}
+
+async fn resolve_rpc_protocol_version(rpc: &str) -> u32 {
+    let status_url = format!("{}/status", rpc.trim_end_matches('/'));
+    http_get_json(&status_url)
+        .await
+        .ok()
+        .and_then(|st| st["protocol_version"].as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(17)
+}
+
 /// Late-bound `HistoryTier` adapter (`STORAGE-003` / `STORAGE-012`) that lets
 /// `SqliteStateProvider::open_with_history` validate `id()` and `decode()` at open time, then
 /// binds `Arc<dyn StateProvider>` immediately after open so `cool_history()` uses
@@ -1482,16 +1625,19 @@ impl fort_state::provider::HistoryTier for LateBoundHistoryTier {
 
 fn parse_prover_payout(payout: &str) -> Result<[u8; 32]> {
     let trimmed = payout.trim();
-    if trimmed.starts_with("forts2:") || trimmed.starts_with("forts1:") {
+    if trimmed.starts_with("forts3:")
+        || trimmed.starts_with("forts2:")
+        || trimmed.starts_with("forts1:")
+    {
         let addr = ShieldedPaymentAddress::from_shielded_str(trimmed)?;
         addr.validate_koala_spend_pk()?;
         return Ok(addr.spend_pk);
     }
     let raw = hex::decode(trimmed.trim_start_matches("0x").trim_start_matches("0X"))
-        .context("invalid --payout-hex (expected forts2:... address or 64-char hex)")?;
+        .context("invalid --payout-hex (expected forts3:... / forts2:... address or 64-char hex)")?;
     let arr: [u8; 32] = raw
         .try_into()
-        .map_err(|_| anyhow!("--payout-hex must be 32 bytes (64 hex chars) or a forts2:... address"))?;
+        .map_err(|_| anyhow!("--payout-hex must be 32 bytes (64 hex chars) or a forts3:/forts2: address"))?;
     anyhow::ensure!(arr != [0u8; 32], "prover payout commitment must be non-zero");
     Ok(arr)
 }
@@ -1561,14 +1707,16 @@ async fn async_main() -> Result<()> {
             };
             let addr = kp.address();
             if let Some(path) = out {
-                write_secret_file(&path, &serde_json::to_string_pretty(&kp)?).await?;
+                let kp_json = zeroize::Zeroizing::new(serde_json::to_string_pretty(&kp)?);
+                write_secret_file(&path, &kp_json).await?;
                 println!(
                     "Saved {} keypair (mode 0600) to {}",
                     sig_alg.as_str(),
                     path.display()
                 );
             } else {
-                println!("{}", serde_json::to_string_pretty(&kp)?);
+                let kp_json = zeroize::Zeroizing::new(serde_json::to_string_pretty(&kp)?);
+                println!("{}", &*kp_json);
             }
             println!("Address: {}", addr.to_bech32m());
         }
@@ -1601,7 +1749,8 @@ async fn async_main() -> Result<()> {
             };
             let pay_addr = wallet.payment_address();
             if let Some(path) = out {
-                write_secret_file(&path, &serde_json::to_string_pretty(&wallet)?).await?;
+                let w_json = zeroize::Zeroizing::new(serde_json::to_string_pretty(&wallet)?);
+                write_secret_file(&path, &w_json).await?;
                 let pub_path = path.with_extension("pub.json");
                 std::fs::write(&pub_path, serde_json::to_string_pretty(&pay_addr)?)?;
                 println!(
@@ -1610,7 +1759,8 @@ async fn async_main() -> Result<()> {
                 );
                 println!("Saved shareable PaymentAddress to {}", pub_path.display());
             } else {
-                println!("{}", serde_json::to_string_pretty(&wallet)?);
+                let w_json = zeroize::Zeroizing::new(serde_json::to_string_pretty(&wallet)?);
+                println!("{}", &*w_json);
             }
             println!("Payment Display ID: {}", pay_addr.display_id.to_bech32m());
             if let Ok(forts3) = pay_addr.to_forts3() {
@@ -1619,10 +1769,11 @@ async fn async_main() -> Result<()> {
         }
 
         Commands::AliasKey { wallet, alias, out } => {
-            let w: ShieldedWallet = serde_json::from_slice(&std::fs::read(&wallet)?)?;
+            let w: ShieldedWallet = load_secret_json_file(&wallet, "wallet file")?;
             let alias_kp = w.derive_alias_identity_key(alias.as_bytes())?;
             if let Some(path) = out {
-                write_secret_file(&path, &serde_json::to_string_pretty(&alias_kp)?).await?;
+                let kp_json = zeroize::Zeroizing::new(serde_json::to_string_pretty(&alias_kp)?);
+                write_secret_file(&path, &kp_json).await?;
                 println!(
                     "Saved unlinkable FRC-135 alias keypair (mode 0600) to {}",
                     path.display()
@@ -1645,7 +1796,7 @@ async fn async_main() -> Result<()> {
             chain_id,
             check_spent,
         } => {
-            let w: ShieldedWallet = serde_json::from_slice(&std::fs::read(&wallet)?)?;
+            let w: ShieldedWallet = load_secret_json_file(&wallet, "wallet file")?;
             let (_tree, records) = sync_note_tree_bulk(&rpc).await?;
             let spent_nfs = if check_spent {
                 let st = http_get_json(&format!("{}/status", rpc.trim_end_matches('/'))).await?;
@@ -1694,10 +1845,13 @@ async fn async_main() -> Result<()> {
             memo,
             rpc,
             chain_id,
+            genesis_file,
             note_v2,
         } => {
-            let w: ShieldedWallet = serde_json::from_slice(&std::fs::read(&wallet)?)?;
+            let w: ShieldedWallet = load_secret_json_file(&wallet, "wallet file")?;
             let use_v2 = note_v2;
+            let (genesis_hash, protocol_version) =
+                resolve_tx_genesis_and_protocol(chain_id, genesis_file.as_deref(), &rpc).await?;
             // PRIVACY-001: Sync all notes in bulk pages and compute Merkle path strictly locally!
             let (spend_note, merkle_path, anchor_root) =
                 sync_and_prepare_spend_leaf(&rpc, &w, chain_id, leaf_index).await?;
@@ -1730,23 +1884,26 @@ async fn async_main() -> Result<()> {
 
             let (dummy_sw, _) = w.dummy_spend()?;
             let tag_salt = random_bytes::<32>()?;
-            let env = build_randomized_shielded_tx(ShieldedTxBuildParams {
-                wallet: &w,
-                chain_id,
-                genesis_hash: default_genesis_hash(chain_id),
-                anchor_root,
-                spend_inputs: [SpendWitness::real(spend_note, merkle_path), dummy_sw],
-                outputs: [(out_recip, enc_recip), (out_change, enc_change)],
-                attached_value: 0,
-                disclosed_value: None,
-                fee,
-                gas_limit: 200_000,
-                gas_price: STANDARD_SHIELDED_GAS_PRICE,
-                target_contract: None,
-                deploy_salt: None,
-                tag_salt: Some(tag_salt),
-                payload: vec![],
-            })?;
+            let env = build_randomized_shielded_tx_for_protocol(
+                ShieldedTxBuildParams {
+                    wallet: &w,
+                    chain_id,
+                    genesis_hash,
+                    anchor_root,
+                    spend_inputs: [SpendWitness::real(spend_note, merkle_path), dummy_sw],
+                    outputs: [(out_recip, enc_recip), (out_change, enc_change)],
+                    attached_value: 0,
+                    disclosed_value: None,
+                    fee,
+                    gas_limit: 200_000,
+                    gas_price: STANDARD_SHIELDED_GAS_PRICE,
+                    target_contract: None,
+                    deploy_salt: None,
+                    tag_salt: Some(tag_salt),
+                    payload: vec![],
+                },
+                protocol_version,
+            )?;
             let resp = http_post_json(&format!("{}/tx", rpc.trim_end_matches('/')), &env).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
@@ -1759,8 +1916,10 @@ async fn async_main() -> Result<()> {
             gas_limit,
             rpc,
             chain_id,
+            genesis_file,
             creator_init,
             init_calldata,
+            init_calldata_file,
             init_gas_limit,
             init_fee,
             deploy_salt: deploy_salt_hex,
@@ -1778,29 +1937,51 @@ async fn async_main() -> Result<()> {
             fortscan_api_key,
             note_v2,
         } => {
-            let w: ShieldedWallet = serde_json::from_slice(&std::fs::read(&wallet)?)?;
+            let w: ShieldedWallet = load_secret_json_file(&wallet, "wallet file")?;
             let use_v2 = note_v2;
+            let (genesis_hash, protocol_version) =
+                resolve_tx_genesis_and_protocol(chain_id, genesis_file.as_deref(), &rpc).await?;
             let raw = std::fs::read(&contract)?;
             // Pre-validate locally via FortVm integer-only gate (Protocol V13 feature set) before paying gas!
             let vm = FortVm::with_v13_defaults()?
-                .with_chain_context(chain_id, default_genesis_hash(chain_id));
+                .with_chain_context(chain_id, genesis_hash);
             let prepared = vm.prepare_contract(&raw)?;
             println!(
                 "Validated integer-only contract (code_hash={})",
                 hex::encode(prepared.code_hash)
             );
 
-            let init_calldata_bytes: Option<Vec<u8>> = match init_calldata.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(h) => {
-                    let clean = h.trim_start_matches("0x").trim_start_matches("0X");
-                    let bytes = hex::decode(clean).context("invalid hex in --init-calldata")?;
-                    anyhow::ensure!(
-                        bytes.len() >= 4 && bytes[..4] == fort_crypto::INIT_SELECTOR,
-                        "--init-calldata must start with the 4-byte FIP-4 init selector 0x00000000"
-                    );
-                    Some(bytes)
+            let init_calldata_bytes: Option<Vec<u8>> = if let Some(ref icd_path) = init_calldata_file {
+                let raw_icd = std::fs::read(icd_path).with_context(|| {
+                    format!("failed to read --init-calldata-file {}", icd_path.display())
+                })?;
+                let bytes = if raw_icd.starts_with(&fort_crypto::INIT_SELECTOR) {
+                    raw_icd
+                } else if let Ok(txt) = std::str::from_utf8(&raw_icd) {
+                    let t = txt.trim();
+                    let clean = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+                    hex::decode(clean).context("invalid hex in --init-calldata-file")?
+                } else {
+                    raw_icd
+                };
+                anyhow::ensure!(
+                    bytes.len() >= 4 && bytes[..4] == fort_crypto::INIT_SELECTOR,
+                    "--init-calldata-file must start with the 4-byte FIP-4 init selector 0x00000000"
+                );
+                Some(bytes)
+            } else {
+                match init_calldata.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(h) => {
+                        let clean = h.trim_start_matches("0x").trim_start_matches("0X");
+                        let bytes = hex::decode(clean).context("invalid hex in --init-calldata")?;
+                        anyhow::ensure!(
+                            bytes.len() >= 4 && bytes[..4] == fort_crypto::INIT_SELECTOR,
+                            "--init-calldata must start with the 4-byte FIP-4 init selector 0x00000000"
+                        );
+                        Some(bytes)
+                    }
+                    None => None,
                 }
-                None => None,
             };
             let use_creator_init = creator_init || init_calldata_bytes.is_some();
 
@@ -1854,23 +2035,26 @@ async fn async_main() -> Result<()> {
                 prepared.component_bytes
             };
 
-            let env = build_randomized_shielded_tx(ShieldedTxBuildParams {
-                wallet: &w,
-                chain_id,
-                genesis_hash: default_genesis_hash(chain_id),
-                anchor_root,
-                spend_inputs: [SpendWitness::real(spend_note, merkle_path), dummy_sw],
-                outputs: [(out_change, enc_change), (out_decoy, enc_decoy)],
-                attached_value: 0,
-                disclosed_value: None,
-                fee,
-                gas_limit,
-                gas_price: STANDARD_SHIELDED_GAS_PRICE,
-                target_contract: None,
-                deploy_salt: Some(deploy_salt),
-                tag_salt: Some(tag_salt),
-                payload: deploy_payload,
-            })?;
+            let env = build_randomized_shielded_tx_for_protocol(
+                ShieldedTxBuildParams {
+                    wallet: &w,
+                    chain_id,
+                    genesis_hash,
+                    anchor_root,
+                    spend_inputs: [SpendWitness::real(spend_note, merkle_path), dummy_sw],
+                    outputs: [(out_change, enc_change), (out_decoy, enc_decoy)],
+                    attached_value: 0,
+                    disclosed_value: None,
+                    fee,
+                    gas_limit,
+                    gas_price: STANDARD_SHIELDED_GAS_PRICE,
+                    target_contract: None,
+                    deploy_salt: Some(deploy_salt),
+                    tag_salt: Some(tag_salt),
+                    payload: deploy_payload,
+                },
+                protocol_version,
+            )?;
             let resp = http_post_json(&format!("{}/tx", rpc.trim_end_matches('/')), &env).await?;
             let deployed_addr_str = resp["deployed_contract"]
                 .as_str()
@@ -1943,23 +2127,26 @@ async fn async_main() -> Result<()> {
                 let (idummy, _) = w.dummy_spend()?;
                 let target_addr = Address::from_bech32m(&deployed_addr_str).unwrap_or(derived_addr);
 
-                let init_env = build_randomized_shielded_tx(ShieldedTxBuildParams {
-                    wallet: &w,
-                    chain_id,
-                    genesis_hash: default_genesis_hash(chain_id),
-                    anchor_root: init_anchor,
-                    spend_inputs: [SpendWitness::real(init_spend_note, init_merkle), idummy],
-                    outputs: [(io0, ie0), (io1, ie1)],
-                    attached_value: 0,
-                    disclosed_value: None,
-                    fee: init_fee,
-                    gas_limit: init_gas_limit,
-                    gas_price: STANDARD_SHIELDED_GAS_PRICE,
-                    target_contract: Some(target_addr),
-                    deploy_salt: None,
-                    tag_salt: None, // Scoped tag!
-                    payload: icd.clone(),
-                })?;
+                let init_env = build_randomized_shielded_tx_for_protocol(
+                    ShieldedTxBuildParams {
+                        wallet: &w,
+                        chain_id,
+                        genesis_hash,
+                        anchor_root: init_anchor,
+                        spend_inputs: [SpendWitness::real(init_spend_note, init_merkle), idummy],
+                        outputs: [(io0, ie0), (io1, ie1)],
+                        attached_value: 0,
+                        disclosed_value: None,
+                        fee: init_fee,
+                        gas_limit: init_gas_limit,
+                        gas_price: STANDARD_SHIELDED_GAS_PRICE,
+                        target_contract: Some(target_addr),
+                        deploy_salt: None,
+                        tag_salt: None, // Scoped tag!
+                        payload: icd.clone(),
+                    },
+                    protocol_version,
+                )?;
                 let init_resp = http_post_json(&format!("{}/tx", rpc.trim_end_matches('/')), &init_env).await?;
                 println!("Creator init submitted:");
                 println!("{}", serde_json::to_string_pretty(&init_resp)?);
@@ -2013,10 +2200,13 @@ async fn async_main() -> Result<()> {
             gas_limit,
             rpc,
             chain_id,
+            genesis_file,
             note_v2,
         } => {
-            let w: ShieldedWallet = serde_json::from_slice(&std::fs::read(&wallet)?)?;
+            let w: ShieldedWallet = load_secret_json_file(&wallet, "wallet file")?;
             let use_v2 = note_v2;
+            let (genesis_hash, protocol_version) =
+                resolve_tx_genesis_and_protocol(chain_id, genesis_file.as_deref(), &rpc).await?;
             let contract_addr = Address::parse(&contract)?;
             let payload = if let Some(pf) = payload_file {
                 std::fs::read(&pf).with_context(|| format!("failed to read --payload-file {}", pf.display()))?
@@ -2056,23 +2246,26 @@ async fn async_main() -> Result<()> {
                 Some(random_bytes::<32>()?)
             };
 
-            let env = build_randomized_shielded_tx(ShieldedTxBuildParams {
-                wallet: &w,
-                chain_id,
-                genesis_hash: default_genesis_hash(chain_id),
-                anchor_root,
-                spend_inputs: [SpendWitness::real(spend_note, merkle_path), dummy_sw],
-                outputs: [(out_change, enc_change), (out_decoy, enc_decoy)],
-                attached_value: value,
-                disclosed_value: None,
-                fee,
-                gas_limit,
-                gas_price: STANDARD_SHIELDED_GAS_PRICE,
-                target_contract: Some(contract_addr),
-                deploy_salt: None,
-                tag_salt,
-                payload,
-            })?;
+            let env = build_randomized_shielded_tx_for_protocol(
+                ShieldedTxBuildParams {
+                    wallet: &w,
+                    chain_id,
+                    genesis_hash,
+                    anchor_root,
+                    spend_inputs: [SpendWitness::real(spend_note, merkle_path), dummy_sw],
+                    outputs: [(out_change, enc_change), (out_decoy, enc_decoy)],
+                    attached_value: value,
+                    disclosed_value: (value > 0).then_some(value),
+                    fee,
+                    gas_limit,
+                    gas_price: STANDARD_SHIELDED_GAS_PRICE,
+                    target_contract: Some(contract_addr),
+                    deploy_salt: None,
+                    tag_salt,
+                    payload,
+                },
+                protocol_version,
+            )?;
             let resp = http_post_json(&format!("{}/tx", rpc.trim_end_matches('/')), &env).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
@@ -2143,6 +2336,7 @@ async fn async_main() -> Result<()> {
             mut protocol_v14,
             mut protocol_v15,
             mut protocol_v16,
+            mut protocol_v17,
             p2p_bind,
             p2p_advertise,
             p2p_peers,
@@ -2169,12 +2363,13 @@ async fn async_main() -> Result<()> {
                 consensus = "bft".to_string();
                 protocol_v14 = false;
                 protocol_v15 = false;
-                protocol_v16 = true;
+                protocol_v16 = false;
+                protocol_v17 = true;
                 bft_produce_empty = false;
                 min_quorum = 1;
                 let eff_tier = fort_node::prover_network::MAX_BATCH_SEALS_PER_BLOCK;
                 tracing::info!(
-                    "Devnet preset (--dev) active: role=full, consensus=bft, protocol=V16 (v0.8.9), bft_produce_empty=false, seals_tier={eff_tier}"
+                    "Devnet preset (--dev) active: role=full, consensus=bft, protocol=V17 (0.9.0), bft_produce_empty=false, seals_tier={eff_tier}"
                 );
             }
             if std::env::args().any(|a| {
@@ -2378,7 +2573,9 @@ async fn async_main() -> Result<()> {
                     }
                 }
                 if doc.initial_protocol_version > 0 {
-                    let cli_explicit = if protocol_v16 {
+                    let cli_explicit = if protocol_v17 {
+                        Some(17)
+                    } else if protocol_v16 {
                         Some(16)
                     } else if protocol_v15 {
                         Some(15)
@@ -2395,6 +2592,7 @@ async fn async_main() -> Result<()> {
                         );
                     } else {
                         match doc.initial_protocol_version {
+                            17 => protocol_v17 = true,
                             16 => protocol_v16 = true,
                             15 => protocol_v15 = true,
                             14 => protocol_v14 = true,
@@ -2409,6 +2607,7 @@ async fn async_main() -> Result<()> {
                 protocol_v14,
                 protocol_v15,
                 protocol_v16,
+                protocol_v17,
                 is_bft,
                 dev,
                 env_seals_tier.as_deref(),
@@ -2988,6 +3187,13 @@ async fn async_main() -> Result<()> {
                     include_bytes!("../../../contracts/TreasuryVesting.wasm");
                 const EMBEDDED_GRANTS_DAO_WASM: &[u8] =
                     include_bytes!("../../../contracts/FortitudeGrantsDAO.wasm");
+                const EMBEDDED_GRANTS_DAO_V090_WASM: &[u8] =
+                    include_bytes!("../../../contracts/FortitudeGrantsDAO.v090.wasm");
+                let grants_dao_wasm = if chain_id == fort_node::MAINNET_CHAIN_ID || protocol_v17 {
+                    EMBEDDED_GRANTS_DAO_V090_WASM
+                } else {
+                    EMBEDDED_GRANTS_DAO_WASM
+                };
                 let effective_vesting_input = vesting_genesis_ms.or_else(|| {
                     genesis_doc_opt
                         .as_ref()
@@ -3057,7 +3263,7 @@ async fn async_main() -> Result<()> {
                     node.install_monetary_policy_genesis_with_bootstrap_sponsor(
                         effective_vesting_ms,
                         EMBEDDED_TREASURY_VESTING_WASM,
-                        EMBEDDED_GRANTS_DAO_WASM,
+                        grants_dao_wasm,
                         authority_tag,
                         sid,
                         amt,
@@ -3071,7 +3277,7 @@ async fn async_main() -> Result<()> {
                     node.install_monetary_policy_genesis(
                         effective_vesting_ms,
                         EMBEDDED_TREASURY_VESTING_WASM,
-                        EMBEDDED_GRANTS_DAO_WASM,
+                        grants_dao_wasm,
                         authority_tag,
                     )
                     .await?
@@ -3284,10 +3490,13 @@ async fn async_main() -> Result<()> {
                                 fee_sponsor: None,
                             }),
                         };
+                        let pv = node
+                            .active_protocol_params(node.latest_height())
+                            .protocol_version;
                         let pub_inputs = body
-                            .shielded_public_inputs(node.genesis_hash())
+                            .shielded_public_inputs_for_protocol(node.genesis_hash(), pv)
                             .ok_or_else(|| anyhow!("missing shielded public inputs"))?;
-                        let proof = StarkShieldedEngine::prove(
+                        let proof = StarkShieldedEngine::prove_for_protocol(
                             &faucet_shielded,
                             &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
                             &[out0, out1],
@@ -3295,6 +3504,7 @@ async fn async_main() -> Result<()> {
                             &val_blinding,
                             tag_salt,
                             &pub_inputs,
+                            pv,
                         )?;
                         Ok(TxEnvelope {
                             body,
@@ -4413,15 +4623,7 @@ async fn async_main() -> Result<()> {
                 other => anyhow::bail!("unsupported --batch-size {other} (use 2, 16, 256, or 1024)"),
             };
             let prover_payout: [u8; 32] = match payout {
-                Some(ref s) if s.starts_with("forts1:") || s.starts_with("forts2:") => {
-                    let addr = ShieldedPaymentAddress::from_shielded_str(s)?;
-                    addr.spend_pk
-                }
-                Some(ref s) => {
-                    let raw = hex::decode(s.trim().trim_start_matches("0x"))?;
-                    raw.try_into()
-                        .map_err(|_| anyhow!("--payout hex must be exactly 32 bytes"))?
-                }
+                Some(ref s) => parse_prover_payout(s)?,
                 None => [0x77; 32],
             };
 
@@ -4653,23 +4855,20 @@ async fn async_main() -> Result<()> {
             secrets_dir,
         } => {
             use fort_state::treasury::{
-                verify_koala_treasury_manifest, KoalaTreasuryManifest, KoalaTreasuryPin,
+                Fip101DaoV2DaoPool, Fip101DaoV2GrexiePool, Fip101DaoV2Manifest,
+                Fip101DaoV2Pools,
             };
+            const FIP101_TEMPLATE_MANIFEST: &str =
+                include_str!("../../../specs/FIP-101-treasuries.json");
+            use fort_state::vesting::{TERM_MS_10Y, TERM_MS_20Y};
             use zeroize::Zeroizing;
-            let roles = [
-                ("grexie_treasury", 10_000_000u64),
-                ("ecosystem_grants", 15_000_000u64),
-                ("community_adoption", 10_000_000u64),
-                ("security_research", 5_000_000u64),
-            ];
-            for (role_name, _) in roles {
-                let existing = secrets_dir.join(format!("{role_name}.wallet.json"));
-                anyhow::ensure!(
-                    !existing.exists(),
-                    "refusing to overwrite existing treasury secret file {}",
-                    existing.display()
-                );
-            }
+
+            let secret_path = secrets_dir.join("grexie_treasury.wallet.json");
+            anyhow::ensure!(
+                !secret_path.exists(),
+                "refusing to overwrite existing treasury secret file {}",
+                secret_path.display()
+            );
             #[cfg(unix)]
             {
                 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -4683,39 +4882,77 @@ async fn async_main() -> Result<()> {
             {
                 std::fs::create_dir_all(&secrets_dir)?;
             }
-            let mut pins = Vec::with_capacity(4);
-            for (role_name, cap) in roles {
-                let wallet = ShieldedWallet::generate()?;
-                let addr = wallet.payment_address();
-                addr.validate_koala_spend_pk()?;
-                let forts3 = addr.to_forts3()?;
-                let secret_path = secrets_dir.join(format!("{role_name}.wallet.json"));
-                let secret_json = Zeroizing::new(serde_json::to_string_pretty(&wallet)?);
-                write_secret_file(&secret_path, &secret_json).await?;
-                // Self-verify private restore from disk before publishing the public record!
-                let restored_raw = Zeroizing::new(std::fs::read_to_string(&secret_path)?);
-                let restored: ShieldedWallet = serde_json::from_str(&restored_raw)?;
-                anyhow::ensure!(
-                    restored.payment_address().to_forts3()? == forts3,
-                    "ceremony self-restore mismatch for {role_name}"
-                );
-                pins.push(KoalaTreasuryPin {
-                    allocation_fort: cap,
-                    address_sha3_256: hex::encode(fort_crypto::sha3_256(forts3.as_bytes())),
-                    display_id: addr.display_id.to_bech32m(),
-                    spend_pk: hex::encode(addr.spend_pk),
-                    address: forts3,
-                });
-            }
-            let manifest = KoalaTreasuryManifest {
-                grexie_treasury: pins[0].clone(),
-                ecosystem_grants: pins[1].clone(),
-                community_adoption: pins[2].clone(),
-                security_research: pins[3].clone(),
+
+            let wallet = ShieldedWallet::generate()?;
+            let addr = wallet.payment_address();
+            addr.validate_active_v16_keys()?;
+            let forts3 = addr.to_forts3()?;
+            let secret_json = Zeroizing::new(serde_json::to_string_pretty(&wallet)?);
+            write_secret_file(&secret_path, &secret_json).await?;
+            // Self-verify private restore from disk (with PRIVACY-004 0600 + zeroizing guard)
+            let restored: ShieldedWallet =
+                load_secret_json_file(&secret_path, "treasury secret file")?;
+            anyhow::ensure!(
+                restored.payment_address().to_forts3()? == forts3,
+                "ceremony self-restore mismatch for grexie_treasury"
+            );
+
+            let template: Fip101DaoV2Manifest = serde_json::from_str(FIP101_TEMPLATE_MANIFEST)
+                .context("parse embedded canonical FIP-101 DAO v2 template")?;
+            let manifest = Fip101DaoV2Manifest {
+                schedule_version: "fip101-dao-v2".to_string(),
+                total_allocation_fort: 40_000_000,
+                pools: Fip101DaoV2Pools {
+                    grexie_treasury: Fip101DaoV2GrexiePool {
+                        role_index: 0,
+                        allocation_fort: 10_000_000,
+                        vesting_years: 10,
+                        term_ms: TERM_MS_10Y.to_string(),
+                        beneficiary_kind: "shielded_wallet".to_string(),
+                        dao_pool_id: None,
+                        address_sha3_256: hex::encode(fort_crypto::sha3_256(forts3.as_bytes())),
+                        display_id: addr.display_id.to_bech32m(),
+                        spend_pk: hex::encode(addr.spend_pk),
+                        address: forts3.clone(),
+                    },
+                    ecosystem_grants: Fip101DaoV2DaoPool {
+                        role_index: 1,
+                        allocation_fort: 15_000_000,
+                        vesting_years: 20,
+                        term_ms: TERM_MS_20Y.to_string(),
+                        beneficiary_kind: "grants_dao_pool".to_string(),
+                        dao_pool_id: 1,
+                    },
+                    community_adoption: Fip101DaoV2DaoPool {
+                        role_index: 2,
+                        allocation_fort: 6_000_000,
+                        vesting_years: 20,
+                        term_ms: TERM_MS_20Y.to_string(),
+                        beneficiary_kind: "grants_dao_pool".to_string(),
+                        dao_pool_id: 2,
+                    },
+                    security_research: Fip101DaoV2DaoPool {
+                        role_index: 3,
+                        allocation_fort: 7_000_000,
+                        vesting_years: 20,
+                        term_ms: TERM_MS_20Y.to_string(),
+                        beneficiary_kind: "grants_dao_pool".to_string(),
+                        dao_pool_id: 3,
+                    },
+                    sponsored_transactions: Fip101DaoV2DaoPool {
+                        role_index: 4,
+                        allocation_fort: 2_000_000,
+                        vesting_years: 20,
+                        term_ms: TERM_MS_20Y.to_string(),
+                        beneficiary_kind: "grants_dao_pool".to_string(),
+                        dao_pool_id: 4,
+                    },
+                },
+                legacy_pre_dao_v07_recipients: template.legacy_pre_dao_v07_recipients,
             };
             let manifest_json = serde_json::to_string_pretty(&manifest)?;
-            // Fail closed if any invariant fails before writing public manifest
-            let _ = verify_koala_treasury_manifest(&manifest_json)?;
+            let parsed_check: Fip101DaoV2Manifest = serde_json::from_str(&manifest_json)?;
+            anyhow::ensure!(parsed_check == manifest, "manifest JSON roundtrip mismatch");
             if let Some(parent) = out_manifest.parent() {
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent)?;
@@ -4726,34 +4963,42 @@ async fn async_main() -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "ok": true,
+                    "schedule_version": manifest.schedule_version,
+                    "total_allocation_fort": manifest.total_allocation_fort,
                     "manifest": out_manifest.display().to_string(),
                     "secrets_dir": secrets_dir.display().to_string(),
-                    "grexie_treasury": manifest.grexie_treasury.display_id,
-                    "ecosystem_grants": manifest.ecosystem_grants.display_id,
-                    "community_adoption": manifest.community_adoption.display_id,
-                    "security_research": manifest.security_research.display_id,
+                    "pools": {
+                        "grexie_treasury": manifest.pools.grexie_treasury.display_id,
+                        "ecosystem_grants_dao_pool": manifest.pools.ecosystem_grants.dao_pool_id,
+                        "community_adoption_dao_pool": manifest.pools.community_adoption.dao_pool_id,
+                        "security_research_dao_pool": manifest.pools.security_research.dao_pool_id,
+                        "sponsored_transactions_dao_pool": manifest.pools.sponsored_transactions.dao_pool_id,
+                    }
                 }))?
             );
         }
         Commands::TreasuryVerify { manifest } => {
             let raw = std::fs::read_to_string(&manifest)?;
-            let resolved = fort_state::treasury::verify_koala_treasury_manifest(&raw)?;
+            let (parsed, grexie_addr) = fort_state::treasury::verify_fip101_dao_v2_manifest(&raw)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "ok": true,
-                    "roles": {
-                        "grexie_treasury": resolved[0].display_id.to_bech32m(),
-                        "ecosystem_grants": resolved[1].display_id.to_bech32m(),
-                        "community_adoption": resolved[2].display_id.to_bech32m(),
-                        "security_research": resolved[3].display_id.to_bech32m(),
+                    "schedule_version": parsed.schedule_version,
+                    "total_allocation_fort": parsed.total_allocation_fort,
+                    "pools": {
+                        "grexie_treasury": grexie_addr.display_id.to_bech32m(),
+                        "ecosystem_grants": format!("grants_dao_pool:{}", parsed.pools.ecosystem_grants.dao_pool_id),
+                        "community_adoption": format!("grants_dao_pool:{}", parsed.pools.community_adoption.dao_pool_id),
+                        "security_research": format!("grants_dao_pool:{}", parsed.pools.security_research.dao_pool_id),
+                        "sponsored_transactions": format!("grants_dao_pool:{}", parsed.pools.sponsored_transactions.dao_pool_id),
                     }
                 }))?
             );
         }
         Commands::Sponsor { action } => match action {
             SponsorCommands::Id { key } => {
-                let kp: PqKeypair = serde_json::from_str(&std::fs::read_to_string(&key)?)?;
+                let kp: PqKeypair = load_secret_json_file(&key, "sponsor key file")?;
                 if kp.alg != SigAlg::MlDsa65 {
                     return Err(anyhow!(
                         "FIP-103 sponsor key must use ML-DSA-65, got {}",
@@ -4783,7 +5028,7 @@ async fn async_main() -> Result<()> {
                 target,
                 out,
             } => {
-                let kp: PqKeypair = serde_json::from_str(&std::fs::read_to_string(&key)?)?;
+                let kp: PqKeypair = load_secret_json_file(&key, "sponsor key file")?;
                 let mut tx: TxEnvelope =
                     serde_json::from_str(&std::fs::read_to_string(&tx_file)?)?;
                 let ghash: [u8; 32] = if let Some(gh_hex) = genesis_hash {
@@ -4865,8 +5110,7 @@ async fn async_main() -> Result<()> {
                         clean
                     }
                     (None, Some(kpath)) => {
-                        let kp: PqKeypair =
-                            serde_json::from_str(&std::fs::read_to_string(&kpath)?)?;
+                        let kp: PqKeypair = load_secret_json_file(&kpath, "sponsor key file")?;
                         hex::encode(fort_node::FeeSponsorAuth::derive_sponsor_id(&kp.pubkey))
                     }
                     _ => {
@@ -4925,6 +5169,7 @@ async fn async_main() -> Result<()> {
             batch_size,
             payout_hex,
             chain_id,
+            genesis_file,
             max_connections,
             max_concurrent_folds,
             min_fee,
@@ -4939,7 +5184,10 @@ async fn async_main() -> Result<()> {
                     .map(|s| s.trim().trim_end_matches('/').to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
-                let genesis_hash = default_genesis_hash(chain_id);
+                let status_rpc = target_urls.first().map(String::as_str).unwrap_or(&rpc);
+                let (genesis_hash, protocol_version) =
+                    resolve_tx_genesis_and_protocol(chain_id, genesis_file.as_deref(), status_rpc)
+                        .await?;
                 let workers = std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(4);
@@ -4958,6 +5206,7 @@ async fn async_main() -> Result<()> {
                     max_concurrent_verifies: workers.clamp(2, 16),
                     rate_limit_rps,
                     auth_token,
+                    protocol_version,
                 })
                 .await?;
             } else if let Some(block_path) = block_json {
@@ -4971,17 +5220,21 @@ async fn async_main() -> Result<()> {
                     .filter(|t| matches!(t.kind, TxKind::Shielded(_)))
                     .count();
                 let shape = fort_node::prover_network::shape_for_batch_size(shielded_cnt as u32)?;
+                let (genesis_hash, protocol_version) =
+                    resolve_tx_genesis_and_protocol(chain_id, genesis_file.as_deref(), &rpc)
+                        .await?;
                 let worker = fort_node::ProverWorker::new(fort_node::ProverWorkerConfig {
                     chain_id,
-                    genesis_hash: default_genesis_hash(chain_id),
+                    genesis_hash,
                     shape,
                     prover_payout,
                 });
-                let (desc_bytes, seal) = worker.seal_block_txs(
+                let (desc_bytes, seal) = worker.seal_block_txs_for_protocol(
                     block.header.height,
                     block.header.parent_hash,
                     &block.txs,
                     &block.witnesses,
+                    protocol_version,
                 )?;
                 let seal_root = fort_node::compute_batch_seal_root(&seal);
                 println!(
@@ -5052,9 +5305,18 @@ async fn async_main() -> Result<()> {
                 let anchor_root = tree.root();
                 let tree_secs = t_tree.elapsed().as_secs_f64();
 
+                let protocol_version = if let Some(first_rpc) = rpc_list.first() {
+                    resolve_rpc_protocol_version(first_rpc).await
+                } else {
+                    17
+                };
                 // Warm up canonical recursive circuit stages once
                 let t_warm = std::time::Instant::now();
-                let _ = fort_crypto::canonical_koala_descriptor(chain_id as u32, shape)?;
+                let _ = fort_crypto::canonical_koala_descriptor_for_protocol(
+                    chain_id as u32,
+                    shape,
+                    protocol_version,
+                )?;
                 let warm_secs = t_warm.elapsed().as_secs_f64();
 
                 if let Some(ref d) = dir {
@@ -5151,8 +5413,10 @@ async fn async_main() -> Result<()> {
                                     fee_sponsor: None,
                                 }),
                             };
-                            let pub_inputs = body.shielded_public_inputs(genesis_hash).unwrap();
-                            let proof = StarkShieldedEngine::prove(
+                            let pub_inputs = body
+                                .shielded_public_inputs_for_protocol(genesis_hash, protocol_version)
+                                .unwrap();
+                            let proof = StarkShieldedEngine::prove_for_protocol(
                                 &w,
                                 &[SpendWitness::real(spend_note, mp), dummy_sw],
                                 &[out0, out1],
@@ -5160,6 +5424,7 @@ async fn async_main() -> Result<()> {
                                 &val_blinding,
                                 Some(tag_salt),
                                 &pub_inputs,
+                                protocol_version,
                             )?;
                             Ok(TxEnvelope {
                                 body,
@@ -5170,7 +5435,7 @@ async fn async_main() -> Result<()> {
                     total_leaf_secs += t_leaf.elapsed().as_secs_f64();
 
                     let t_fold = std::time::Instant::now();
-                    let sb = worker.seal_mempool_txs(&envs)?;
+                    let sb = worker.seal_mempool_txs_for_protocol(&envs, protocol_version)?;
                     total_fold_secs += t_fold.elapsed().as_secs_f64();
                     let bid = fort_node::compute_block_batch_id(
                         chain_id,
@@ -5423,6 +5688,7 @@ async fn async_main() -> Result<()> {
                 .try_into()
                 .map_err(|_| anyhow!("--bulk-seed-hex must be 32 bytes (64 hex chars)"))?;
             let genesis_hash = default_genesis_hash(chain_id);
+            let protocol_version = resolve_rpc_protocol_version(&rpc).await;
             let mode_l = mode.to_ascii_lowercase();
 
             // PRIVACY-001: Sync bulk notes once and compute Merkle paths strictly client-side (zero /note-path/ probes!).
@@ -5650,8 +5916,10 @@ async fn async_main() -> Result<()> {
                         fee_sponsor: None,
                     }),
                 };
-                let pub_inputs = body.shielded_public_inputs(prove_genesis).unwrap();
-                let mut proof = StarkShieldedEngine::prove(
+                let pub_inputs = body
+                    .shielded_public_inputs_for_protocol(prove_genesis, protocol_version)
+                    .unwrap();
+                let mut proof = StarkShieldedEngine::prove_for_protocol(
                     &w,
                     &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
                     &[out0, out1],
@@ -5659,6 +5927,7 @@ async fn async_main() -> Result<()> {
                     &val_blinding,
                     if target_contract.is_some() { None } else { Some(tag_salt) },
                     &pub_inputs,
+                    protocol_version,
                 )?;
                 if tamper_proof && !proof.stark_proof.is_empty() {
                     let mid = proof.stark_proof.len() / 2;
@@ -5726,6 +5995,7 @@ async fn async_main() -> Result<()> {
                 .try_into()
                 .map_err(|_| anyhow!("--bulk-seed-hex must be 32 bytes (64 hex chars)"))?;
             let genesis_hash = default_genesis_hash(chain_id);
+            let protocol_version = resolve_rpc_protocol_version(&rpc_list[0]).await;
             let workers = if prover_workers == 0 {
                 std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
             } else {
@@ -5841,8 +6111,10 @@ async fn async_main() -> Result<()> {
                                     fee_sponsor: None,
                                 }),
                             };
-                            let pub_inputs = body.shielded_public_inputs(genesis_hash).unwrap();
-                            let proof = StarkShieldedEngine::prove(
+                            let pub_inputs = body
+                                .shielded_public_inputs_for_protocol(genesis_hash, protocol_version)
+                                .unwrap();
+                            let proof = StarkShieldedEngine::prove_for_protocol(
                                 &w,
                                 &[SpendWitness::real(spend_note, merkle_path.clone()), dummy_sw],
                                 &[out0, out1],
@@ -5850,6 +6122,7 @@ async fn async_main() -> Result<()> {
                                 &val_blinding,
                                 Some(tag_salt),
                                 &pub_inputs,
+                                protocol_version,
                             )?;
                             let env = TxEnvelope {
                                 body,
@@ -6573,7 +6846,7 @@ mod tests {
             None,
             None,
             4314,
-            default_genesis_hash(4314),
+            PINNED_MARANAIA_4314_GENESIS_HASH,
             false,
         )
         .unwrap();
@@ -6724,38 +6997,101 @@ mod tests {
     fn consensus008_rejects_seals_tier_override_on_canonical_4134_and_4314() {
         // Canonical Mainnet (4134) & Maranaia (4314) MUST reject FORT_PROTOCOL_V14_SEALS_TIER env override!
         assert!(
-            resolve_protocol_schedule(fort_node::MAINNET_CHAIN_ID, true, false, false, true, false, Some("64"))
+            resolve_protocol_schedule(fort_node::MAINNET_CHAIN_ID, true, false, false, false, true, false, Some("64"))
                 .unwrap_err()
                 .to_string()
                 .contains("CONSENSUS-008")
         );
         assert!(
-            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, true, false, false, true, false, Some("16"))
+            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, true, false, false, false, true, false, Some("16"))
                 .unwrap_err()
                 .to_string()
                 .contains("CONSENSUS-008")
         );
         // Without override, canonical chains resolve cleanly.
         assert!(
-            resolve_protocol_schedule(fort_node::MAINNET_CHAIN_ID, true, false, false, true, false, None).is_ok()
+            resolve_protocol_schedule(fort_node::MAINNET_CHAIN_ID, true, false, false, false, true, false, None).is_ok()
         );
         assert!(
-            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, true, false, false, true, false, None)
+            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, true, false, false, false, true, false, None)
                 .is_ok()
         );
         // Non-canonical dev/chaos chain 431404 MAY pass the flag cleanly (clamped by protocol params).
         let dev_sched =
-            resolve_protocol_schedule(431404, true, false, false, true, false, Some("64")).unwrap();
+            resolve_protocol_schedule(431404, true, false, false, false, true, false, Some("64")).unwrap();
         assert_eq!(dev_sched.base.protocol_version, 14);
         assert!(dev_sched.base.effective_max_batch_seals() >= 1);
         let v15_sched =
-            resolve_protocol_schedule(431404, false, true, false, true, true, None).unwrap();
+            resolve_protocol_schedule(431404, false, true, false, false, true, true, None).unwrap();
         assert_eq!(v15_sched.base.protocol_version, 15);
         assert!(v15_sched.base.allow_deferred_execution);
         let v16_sched =
-            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, false, false, true, true, false, None).unwrap();
+            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, false, false, true, false, true, false, None).unwrap();
         assert_eq!(v16_sched.base.protocol_version, 16);
         assert!(v16_sched.base.allow_deferred_execution);
+        let v17_sched =
+            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, false, false, false, true, true, false, None).unwrap();
+        assert_eq!(v17_sched.base.protocol_version, 17);
+        assert!(v17_sched.base.allow_deferred_execution);
+    }
+
+    #[test]
+    fn privacy004_wallet_and_key_loader_rejects_permissive_mode_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "fort-priv004-test-{}",
+            hex::encode(random_bytes::<8>().unwrap())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = ShieldedWallet::generate().unwrap();
+        let p = dir.join("wallet.json");
+        std::fs::write(&p, serde_json::to_string_pretty(&w).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(load_secret_json_file::<ShieldedWallet>(&p, "wallet file").is_err());
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let loaded: ShieldedWallet = load_secret_json_file(&p, "wallet file").unwrap();
+            assert_eq!(loaded.spend_key, w.spend_key);
+
+            let link = dir.join("wallet.link.json");
+            std::os::unix::fs::symlink(&p, &link).unwrap();
+            assert!(load_secret_json_file::<ShieldedWallet>(&link, "wallet file").is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pq008_prover_payout_accepts_forts3_and_deploy_init_calldata_file_flag() {
+        let w = ShieldedWallet::generate().unwrap();
+        let f3 = w.payment_address().to_forts3().unwrap();
+        assert_eq!(parse_prover_payout(&f3).unwrap(), w.payment_address().spend_pk);
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let parsed = Cli::try_parse_from([
+                    "fort",
+                    "deploy",
+                    "--wallet",
+                    "/tmp/w.json",
+                    "--contract",
+                    "/tmp/c.wasm",
+                    "--leaf-index",
+                    "0",
+                    "--init-calldata-file",
+                    "/tmp/init.bin",
+                ])
+                .unwrap();
+                match parsed.command {
+                    Commands::Deploy { init_calldata_file, .. } => {
+                        assert_eq!(init_calldata_file.unwrap(), PathBuf::from("/tmp/init.bin"));
+                    }
+                    _ => panic!("expected Commands::Deploy"),
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

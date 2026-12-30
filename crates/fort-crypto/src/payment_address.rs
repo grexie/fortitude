@@ -93,18 +93,27 @@ impl ShieldedPaymentAddress {
     /// Validates a legacy v0.4 Goldilocks (or KoalaBear) ML-KEM-768 payment address ONLY for reading
     /// archived historical Chain 4080 / draft FIP-101 records. Never use for sealing new V16 notes!
     pub fn validate_legacy_goldilocks_public_keys(&self) -> Result<()> {
+        const GOLDILOCKS_MODULUS: u64 = 0xFFFF_FFFF_0000_0001;
         ensure!(
             self.kem_alg == KemAlg::MlKem768,
             "legacy Goldilocks address must use ML-KEM-768"
         );
         let valid_koala = fort_zk::koala::bytes32_to_koala_strict(&self.spend_pk).is_ok();
-        let valid_legacy = fort_zk::bytes32_to_felts_strict(&self.spend_pk).is_ok();
+        let valid_legacy = self
+            .spend_pk
+            .chunks_exact(8)
+            .all(|c| u64::from_le_bytes(c.try_into().unwrap()) < GOLDILOCKS_MODULUS);
         ensure!(valid_koala || valid_legacy, "noncanonical legacy spend key");
         self.validate_viewing_and_display()
     }
 
-    /// Strictly checks that `spend_pk` is a canonical v0.5.1 KoalaBear 8×31-bit digest.
+    /// Strictly checks that `spend_pk` is a non-zero canonical v0.5.1 KoalaBear 8×31-bit digest
+    /// (`FIP-118` §4 Rule 4, `PQ-009`).
     pub fn validate_koala_spend_pk(&self) -> Result<()> {
+        ensure!(
+            self.spend_pk != [0u8; 32],
+            "PQ-009: canonical KoalaBear spend_pk cannot be all-zero"
+        );
         let _ = fort_zk::koala::bytes32_to_koala_strict(&self.spend_pk)
             .map_err(|_| anyhow::anyhow!("noncanonical v0.5.1 KoalaBear spend key"))?;
         Ok(())
@@ -304,6 +313,24 @@ mod tests {
         raw[FORTS3_PUBLIC_LEN..].copy_from_slice(&bad_ck);
         let bad_alg_s3 = format!("forts3:{}", URL_SAFE_NO_PAD.encode(&raw));
         assert!(ShieldedPaymentAddress::from_forts3(&bad_alg_s3).is_err());
+
+        // PQ-009: all-zero spend_pk = [0u8; 32] with valid viewing_ek and valid checksum MUST be rejected!
+        let mut zero_spk_raw = URL_SAFE_NO_PAD.decode(&s3[7..]).unwrap();
+        zero_spk_raw[1..33].fill(0);
+        let zero_ck = forts3_checksum(&zero_spk_raw[..FORTS3_PUBLIC_LEN]);
+        zero_spk_raw[FORTS3_PUBLIC_LEN..].copy_from_slice(&zero_ck);
+        let zero_spk_s3 = format!("forts3:{}", URL_SAFE_NO_PAD.encode(&zero_spk_raw));
+        assert!(
+            ShieldedPaymentAddress::from_forts3(&zero_spk_s3).is_err(),
+            "PQ-009: from_forts3 must reject all-zero spend_pk"
+        );
+        let mut zero_addr = a.clone();
+        zero_addr.spend_pk = [0u8; 32];
+        zero_addr.display_id = Address::from_pubkey(&zero_addr.canonical_public_payload());
+        assert!(
+            zero_addr.validate_koala_spend_pk().is_err(),
+            "PQ-009: validate_koala_spend_pk must reject all-zero spend_pk"
+        );
 
         // Legacy forts2: / forts1: ML-KEM-768 wallet addresses MUST be rejected by from_shielded_str!
         let w_legacy = crate::ShieldedWallet::from_master_seed_with_kem(&[19; 32], KemAlg::MlKem768).unwrap();

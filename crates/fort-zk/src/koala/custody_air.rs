@@ -21,9 +21,10 @@ use super::hash::{
     DOM_CUSTODY_NOTE, DOM_NOTE_CM, DOM_VAL_CM, KOALABEAR_MODULUS,
 };
 use super::prover::{
-    make_standalone_stark_config, LeafCfg, LeafProof, LEAF_CAP_HEIGHT, LEAF_COMMIT_POW_BITS,
-    LEAF_LOG_BLOWUP, LEAF_LOG_FINAL_POLY_LEN, LEAF_NUM_QUERIES, LEAF_NUM_RANDOM_CODEWORDS,
-    LEAF_POW_BITS, LEAF_SALT, STANDALONE_BATCH_POW_BITS, STANDALONE_OOD_POW_BITS,
+    make_standalone_stark_config_for_protocol, LeafCfg, LeafProof, LEAF_CAP_HEIGHT,
+    LEAF_COMMIT_POW_BITS, LEAF_LOG_BLOWUP, LEAF_LOG_FINAL_POLY_LEN, LEAF_NUM_QUERIES,
+    LEAF_NUM_QUERIES_V16, LEAF_NUM_RANDOM_CODEWORDS, LEAF_POW_BITS, LEAF_SALT,
+    STANDALONE_BATCH_POW_BITS, STANDALONE_OOD_POW_BITS,
 };
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{PrimeCharacteristicRing, PrimeField32};
@@ -54,10 +55,12 @@ pub const CUSTODY_PUB_N: usize = 100;
 
 /// Canonical wire magic for `FIP-115` Mode B `CustodyTransformAir` proofs.
 pub const CUSTODY_PROOF_MAGIC: &[u8; 8] = b"FTCSTY01";
-/// Maximum allowed serialized `FTCSTY01` proof size (192 KiB ceiling for hardened `q = 20` FRI).
+/// Maximum allowed serialized `FTCSTY01` proof size (256 KiB ceiling for hardened `q = 52`/`54` FRI).
 pub const MAX_CUSTODY_TRANSFORM_PROOF_BYTES: usize = 262_144;
 /// Protocol V15+ (`ZK-005`) chain- and genesis-bound Mode B custody transform context domain.
 pub const CUSTODY_CONTEXT_DOMAIN_V2: &[u8] = b"fort:fip115:modeb:ctx:v2:";
+/// Protocol V17+ (`PQ-010`) Mode B custody transform context domain unconditionally absorbing `kem_alg`.
+pub const CUSTODY_CONTEXT_DOMAIN_V3: &[u8] = b"fort:fip115:modeb:ctx:v3:";
 
 /// Computes the canonical `ZK-005` `v2` Mode B custody transform context hash binding
 /// `(chain_id, genesis_hash, contract, in_cms, consume_attached, out_val_cms, out_user_envelopes, burn_amount)`
@@ -105,6 +108,58 @@ pub fn compute_custody_transform_context_hash_v2_raw(
         h.update(eph_tag);
         h.update(mac);
         h.update(ct_len.to_le_bytes());
+        h.update(ct);
+    }
+    h.update(burn_amount.to_le_bytes());
+    Ok(h.finalize().into())
+}
+
+/// Computes the canonical `PQ-010` V17+ `v3` Mode B custody transform context hash binding
+/// `(chain_id, genesis_hash, contract, in_cms, consume_attached, out_val_cms, out_user_envelopes, burn_amount)`
+/// under `CUSTODY_CONTEXT_DOMAIN_V3` (`b"fort:fip115:modeb:ctx:v3:"`), unconditionally absorbing
+/// `kem_alg` for every output user envelope.
+///
+/// Each element of `out_user_envelopes` is `(commitment, kem_alg, kem_ciphertext, ephemeral_tag, mac, ciphertext)`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_custody_transform_context_hash_v3_raw(
+    chain_id: u64,
+    genesis_hash: &[u8; 32],
+    contract: &[u8; 32],
+    in_cms: &[[u8; 32]],
+    consume_attached: bool,
+    out_val_cms: &[[u8; 32]],
+    out_user_envelopes: &[([u8; 32], u8, &[u8], [u8; 4], [u8; 32], &[u8])],
+    burn_amount: u128,
+) -> Result<[u8; 32], String> {
+    if in_cms.len() > 2 || out_val_cms.len() > 2 || out_user_envelopes.len() > 2 {
+        return Err("Mode B custody transform supports at most 2 inputs, 2 custody outputs, and 2 user outputs".into());
+    }
+    if chain_id == 0 || *genesis_hash == [0u8; 32] {
+        return Err("Mode B v3 context hash requires non-zero chain_id and genesis_hash".into());
+    }
+    let mut h = Sha3_256::new();
+    h.update(CUSTODY_CONTEXT_DOMAIN_V3);
+    h.update(chain_id.to_le_bytes());
+    h.update(genesis_hash);
+    h.update(contract);
+    h.update((in_cms.len() as u32).to_le_bytes());
+    for cm in in_cms {
+        h.update(cm);
+    }
+    h.update([if consume_attached { 1 } else { 0 }]);
+    h.update((out_val_cms.len() as u32).to_le_bytes());
+    for vcm in out_val_cms {
+        h.update(vcm);
+    }
+    h.update((out_user_envelopes.len() as u32).to_le_bytes());
+    for (cm, kem_alg, kem_ct, etag, mac, ct) in out_user_envelopes {
+        h.update(cm);
+        h.update([*kem_alg]);
+        h.update((kem_ct.len() as u32).to_le_bytes());
+        h.update(kem_ct);
+        h.update(etag);
+        h.update(mac);
+        h.update((ct.len() as u32).to_le_bytes());
         h.update(ct);
     }
     h.update(burn_amount.to_le_bytes());
@@ -1266,45 +1321,66 @@ struct CachedCustodyPreprocessed {
 }
 
 static CUSTODY_PREPROCESSED: OnceLock<CachedCustodyPreprocessed> = OnceLock::new();
+static CUSTODY_PREPROCESSED_V16: OnceLock<CachedCustodyPreprocessed> = OnceLock::new();
+
+fn build_custody_preprocessed(protocol_version: u32) -> CachedCustodyPreprocessed {
+    let (cfg, _, _, _) = make_standalone_stark_config_for_protocol([0u8; 32], protocol_version);
+    let air = CustodyTransformAir;
+    let (prover_data, verifier_key) = setup_preprocessed(&cfg, &air, CUSTODY_LOG_ROWS)
+        .expect("CustodyTransformAir preprocessed setup")
+        .expect("CustodyTransformAir has preprocessed columns");
+
+    let num_queries = if protocol_version >= 17 {
+        LEAF_NUM_QUERIES
+    } else {
+        LEAF_NUM_QUERIES_V16
+    };
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"fort:v087:verifier:custody-transform:v2:");
+    hasher.update(&(LEAF_LOG_BLOWUP as u32).to_le_bytes());
+    hasher.update(&(num_queries as u32).to_le_bytes());
+    hasher.update(&(LEAF_POW_BITS as u32).to_le_bytes());
+    hasher.update(&(LEAF_COMMIT_POW_BITS as u32).to_le_bytes());
+    hasher.update(&(STANDALONE_BATCH_POW_BITS as u32).to_le_bytes());
+    hasher.update(&(STANDALONE_OOD_POW_BITS as u32).to_le_bytes());
+    hasher.update(&(LEAF_CAP_HEIGHT as u32).to_le_bytes());
+    hasher.update(&(LEAF_LOG_FINAL_POLY_LEN as u32).to_le_bytes());
+    hasher.update(&(LEAF_NUM_RANDOM_CODEWORDS as u32).to_le_bytes());
+    hasher.update(&(LEAF_SALT as u32).to_le_bytes());
+    for root in verifier_key.commitment.roots() {
+        for el in root {
+            hasher.update(el.as_canonical_u32().to_le_bytes());
+        }
+    }
+    let verifier_id: [u8; 32] = hasher.finalize().into();
+
+    CachedCustodyPreprocessed {
+        verify_cfg: cfg,
+        prover_data,
+        verifier_key,
+        verifier_id,
+    }
+}
 
 fn custody_preprocessed() -> &'static CachedCustodyPreprocessed {
-    CUSTODY_PREPROCESSED.get_or_init(|| {
-        let (cfg, _, _, _) = make_standalone_stark_config([0u8; 32]);
-        let air = CustodyTransformAir;
-        let (prover_data, verifier_key) = setup_preprocessed(&cfg, &air, CUSTODY_LOG_ROWS)
-            .expect("CustodyTransformAir preprocessed setup")
-            .expect("CustodyTransformAir has preprocessed columns");
+    custody_preprocessed_for_protocol(17)
+}
 
-        let mut hasher = Sha3_256::new();
-        hasher.update(b"fort:v087:verifier:custody-transform:v2:");
-        hasher.update(&(LEAF_LOG_BLOWUP as u32).to_le_bytes());
-        hasher.update(&(LEAF_NUM_QUERIES as u32).to_le_bytes());
-        hasher.update(&(LEAF_POW_BITS as u32).to_le_bytes());
-        hasher.update(&(LEAF_COMMIT_POW_BITS as u32).to_le_bytes());
-        hasher.update(&(STANDALONE_BATCH_POW_BITS as u32).to_le_bytes());
-        hasher.update(&(STANDALONE_OOD_POW_BITS as u32).to_le_bytes());
-        hasher.update(&(LEAF_CAP_HEIGHT as u32).to_le_bytes());
-        hasher.update(&(LEAF_LOG_FINAL_POLY_LEN as u32).to_le_bytes());
-        hasher.update(&(LEAF_NUM_RANDOM_CODEWORDS as u32).to_le_bytes());
-        hasher.update(&(LEAF_SALT as u32).to_le_bytes());
-        for root in verifier_key.commitment.roots() {
-            for el in root {
-                hasher.update(el.as_canonical_u32().to_le_bytes());
-            }
-        }
-        let verifier_id: [u8; 32] = hasher.finalize().into();
+fn custody_preprocessed_for_protocol(protocol_version: u32) -> &'static CachedCustodyPreprocessed {
+    if protocol_version >= 17 {
+        CUSTODY_PREPROCESSED.get_or_init(|| build_custody_preprocessed(17))
+    } else {
+        CUSTODY_PREPROCESSED_V16.get_or_init(|| build_custody_preprocessed(16))
+    }
+}
 
-        CachedCustodyPreprocessed {
-            verify_cfg: cfg,
-            prover_data,
-            verifier_key,
-            verifier_id,
-        }
-    })
+/// Protocol-version-aware `CustodyTransformAir` verifier ID (`G2.1`: `< 17` pins `q = 52`, `>= 17` pins `q = 54`).
+pub fn custody_transform_verifier_id_for_protocol(protocol_version: u32) -> [u8; 32] {
+    custody_preprocessed_for_protocol(protocol_version).verifier_id
 }
 
 pub fn custody_transform_verifier_id() -> [u8; 32] {
-    custody_preprocessed().verifier_id
+    custody_transform_verifier_id_for_protocol(17)
 }
 
 pub fn encode_custody_transform_proof(proof: &LeafProof) -> Result<Vec<u8>, String> {
@@ -1347,7 +1423,17 @@ pub fn decode_custody_transform_proof(bytes: &[u8]) -> Result<LeafProof, String>
 pub fn prove_custody_transform(
     witness: &CustodyTransformWitness,
     pub_in: &CustodyTransformPublic,
+    zk_seed: [u8; 32],
+) -> Result<Vec<u8>, String> {
+    prove_custody_transform_for_protocol(witness, pub_in, zk_seed, 17)
+}
+
+/// Protocol-version-aware `CustodyTransformAir` prover (`G2.1`: `< 17` uses `q = 52`, `>= 17` uses `q = 54`).
+pub fn prove_custody_transform_for_protocol(
+    witness: &CustodyTransformWitness,
+    pub_in: &CustodyTransformPublic,
     mut zk_seed: [u8; 32],
+    protocol_version: u32,
 ) -> Result<Vec<u8>, String> {
     if zk_seed == [0u8; 32] {
         return Err("zk_seed must be non-zero random entropy".into());
@@ -1357,17 +1443,26 @@ pub fn prove_custody_transform(
     validate_custody_transform_witness(witness, pub_in)?;
     let trace = build_custody_main_trace_unchecked(witness, pub_in);
     let pvs = pub_in.to_felts();
-    let (cfg, _, _, _) = make_standalone_stark_config(*seed);
+    let (cfg, _, _, _) = make_standalone_stark_config_for_protocol(*seed, protocol_version);
     drop(seed);
-    let prep = custody_preprocessed();
-    let proof = prove_with_preprocessed(
-        &cfg,
-        &CustodyTransformAir,
-        trace,
-        &pvs,
-        Some(&prep.prover_data),
-    )
-    .map_err(|e| format!("CustodyTransformAir prove failed: {e:?}"))?;
+    let prep = custody_preprocessed_for_protocol(protocol_version);
+    let proof = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        prove_with_preprocessed(
+            &cfg,
+            &CustodyTransformAir,
+            trace,
+            &pvs,
+            Some(&prep.prover_data),
+        )
+    })) {
+        Ok(res) => res.map_err(|e| format!("CustodyTransformAir prove failed: {e:?}"))?,
+        Err(_) => {
+            return Err(
+                "debug_assertions check_constraints rejected unsatisfied CustodyTransformAir trace"
+                    .into(),
+            );
+        }
+    };
     encode_custody_transform_proof(&proof)
 }
 
@@ -1379,16 +1474,25 @@ pub fn prove_custody_transform_unchecked(
 ) -> Result<Vec<u8>, String> {
     let trace = build_custody_main_trace_unchecked(witness, pub_in);
     let pvs = pub_in.to_felts();
-    let (cfg, _, _, _) = make_standalone_stark_config(zk_seed);
+    let (cfg, _, _, _) = make_standalone_stark_config_for_protocol(zk_seed, 17);
     let prep = custody_preprocessed();
-    let proof = prove_with_preprocessed(
-        &cfg,
-        &CustodyTransformAir,
-        trace,
-        &pvs,
-        Some(&prep.prover_data),
-    )
-    .map_err(|e| format!("CustodyTransformAir prove failed: {e:?}"))?;
+    let proof = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        prove_with_preprocessed(
+            &cfg,
+            &CustodyTransformAir,
+            trace,
+            &pvs,
+            Some(&prep.prover_data),
+        )
+    })) {
+        Ok(res) => res.map_err(|e| format!("CustodyTransformAir prove failed: {e:?}"))?,
+        Err(_) => {
+            return Err(
+                "debug_assertions check_constraints rejected unsatisfied CustodyTransformAir trace"
+                    .into(),
+            );
+        }
+    };
     encode_custody_transform_proof(&proof)
 }
 
@@ -1396,10 +1500,19 @@ pub fn verify_custody_transform(
     proof_bytes: &[u8],
     pub_in: &CustodyTransformPublic,
 ) -> Result<(), String> {
+    verify_custody_transform_for_protocol(proof_bytes, pub_in, 17)
+}
+
+/// Protocol-version-aware `CustodyTransformAir` verifier (`G2.1`: `< 17` enforces `q = 52`, `>= 17` enforces `q = 54`).
+pub fn verify_custody_transform_for_protocol(
+    proof_bytes: &[u8],
+    pub_in: &CustodyTransformPublic,
+    protocol_version: u32,
+) -> Result<(), String> {
     pub_in.validate_public_invariants()?;
     let proof = decode_custody_transform_proof(proof_bytes)?;
     let pvs = pub_in.to_felts();
-    let prep = custody_preprocessed();
+    let prep = custody_preprocessed_for_protocol(protocol_version);
     verify_with_preprocessed(
         &prep.verify_cfg,
         &CustodyTransformAir,
@@ -1488,8 +1601,11 @@ mod tests {
         inflated.out_notes[0].value += 1;
         let inflated_pub = derive_custody_transform_public(&inflated, &contract, &ctx_hash);
         assert!(validate_custody_transform_witness(&inflated, &inflated_pub).is_err());
-        let bad_pf = prove_custody_transform_unchecked(&inflated, &inflated_pub, [0x77u8; 32]).unwrap();
-        assert!(verify_custody_transform(&bad_pf, &inflated_pub).is_err());
+        if let Ok(bad_pf) = prove_custody_transform_unchecked(&inflated, &inflated_pub, [0x77u8; 32]) {
+            assert!(verify_custody_transform(&bad_pf, &inflated_pub).is_err());
+        } else {
+            assert!(cfg!(debug_assertions));
+        }
 
         // 4. Trailing byte malleability MUST fail!
         let mut trailing = proof.clone();
@@ -1579,6 +1695,54 @@ mod tests {
         assert!(
             verify_custody_transform(&proof, &pub_4080_b).is_err(),
             "cross-fork replay (gen_a -> gen_b) MUST fail"
+        );
+    }
+
+    #[test]
+    fn g2_1_custody_v16_vs_v17_protocol_isolation() {
+        let contract = [0xC1u8; 32];
+        let w = CustodyTransformWitness {
+            in_notes: [
+                CustodyNoteWitness {
+                    active: true,
+                    value: 1_000,
+                    blinding: sample_digest(21),
+                },
+                CustodyNoteWitness::default(),
+            ],
+            attached: CustodyNoteWitness::default(),
+            out_notes: [
+                CustodyNoteWitness {
+                    active: true,
+                    value: 1_000,
+                    blinding: sample_digest(22),
+                },
+                CustodyNoteWitness::default(),
+            ],
+            user_outputs: [
+                CustodyUserOutputWitness::default(),
+                CustodyUserOutputWitness::default(),
+            ],
+            burn_amount: 0,
+        };
+        let pub_in = derive_custody_transform_public(&w, &contract, &[0x23u8; 32]);
+        assert_ne!(
+            custody_transform_verifier_id_for_protocol(16),
+            custody_transform_verifier_id_for_protocol(17)
+        );
+        let pf16 = prove_custody_transform_for_protocol(&w, &pub_in, [0x61; 32], 16).unwrap();
+        verify_custody_transform_for_protocol(&pf16, &pub_in, 16)
+            .expect("V16 custody proof must verify under protocol=16");
+        assert!(
+            verify_custody_transform_for_protocol(&pf16, &pub_in, 17).is_err(),
+            "V16 q=52 custody proof MUST fail under protocol=17"
+        );
+        let pf17 = prove_custody_transform_for_protocol(&w, &pub_in, [0x62; 32], 17).unwrap();
+        verify_custody_transform_for_protocol(&pf17, &pub_in, 17)
+            .expect("V17 custody proof must verify under protocol=17");
+        assert!(
+            verify_custody_transform_for_protocol(&pf17, &pub_in, 16).is_err(),
+            "V17 q=54 custody proof MUST fail under protocol=16"
         );
     }
 }

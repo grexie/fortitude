@@ -21,7 +21,8 @@ fn load_frc134_wasm() -> Vec<u8> {
 fn encode_sealed_envelope(buf: &mut Vec<u8>, note: &ShieldedNote, enc: &EncryptedNote) {
     buf.extend_from_slice(&note.stealth_pk_hash);
     buf.extend_from_slice(&note.blinding);
-    buf.extend_from_slice(&(enc.kem_ciphertext.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&((1 + enc.kem_ciphertext.len()) as u16).to_le_bytes());
+    buf.push(enc.kem_alg);
     buf.extend_from_slice(&enc.kem_ciphertext);
     let mut aead = Vec::with_capacity(4 + 32 + enc.ciphertext.len());
     aead.extend_from_slice(&enc.ephemeral_tag);
@@ -84,11 +85,11 @@ async fn frc134_settlement_full_lifecycle_and_security_guards() {
     let wasm = load_frc134_wasm();
     assert!(wasm.len() <= 65_536, "FRC-134 Wasm {} exceeds 64 KiB cap", wasm.len());
 
-    let vm = FortVm::with_defaults().unwrap().for_protocol(12);
-    let prepared = vm.prepare_contract_onchain(&wasm).expect("valid V12 component");
-    let contract = Address([0x34u8; 32]);
     let chain_id: u64 = 4314;
     let genesis = default_genesis_hash(chain_id);
+    let vm = FortVm::with_v16_defaults().unwrap().with_chain_context(chain_id, genesis);
+    let prepared = vm.prepare_contract_onchain(&wasm).expect("valid V16 component");
+    let contract = Address([0x34u8; 32]);
     let provider = Arc::new(MemoryStateProvider::new());
     let mut init_batch = StateWriteBatch::default();
     init_batch.accounts.insert(
@@ -156,19 +157,47 @@ async fn frc134_settlement_full_lifecycle_and_security_guards() {
         VmStatus::Success(expected_prov_hash.to_vec())
     );
 
-    // 5. openBucket rejects mismatched attached custody and succeeds on exact match
+    // 5. openBucket requires owner ML-DSA-65 PoP + exact attached custody match (`FRC-004`)
     let bucket_id = sha3_256(b"frc134-test-bucket-1");
     let amt: u128 = 50_000_000_000_000;
     let expiry: u64 = 200;
     let grace: u64 = 10;
-    let mut open_pl = fip4_selector("openBucket(bytes32,bytes32,bytes32,uint128,u64,u64)").to_vec();
-    open_pl.extend_from_slice(&bucket_id);
-    open_pl.extend_from_slice(&expected_owner_hash);
-    open_pl.extend_from_slice(&expected_prov_hash);
-    open_pl.extend_from_slice(&amt.to_le_bytes());
-    open_pl.extend_from_slice(&expiry.to_le_bytes());
-    open_pl.extend_from_slice(&grace.to_le_bytes());
+    let open_digest = sha3_256(
+        &[
+            b"fort:frc134:sig:open-bucket:v1:".as_slice(),
+            &chain_id.to_le_bytes(),
+            &genesis,
+            contract.as_bytes(),
+            &bucket_id,
+            &expected_owner_hash,
+            &expected_prov_hash,
+            &amt.to_le_bytes(),
+            &expiry.to_le_bytes(),
+            &grace.to_le_bytes(),
+        ]
+        .concat(),
+    );
+    let owner_open_sig = owner_kp.sign(&open_digest).unwrap();
+    let bad_open_sig = attacker_kp.sign(&open_digest).unwrap();
 
+    let mk_open = |sig: &[u8]| {
+        let mut pl = fip4_selector("openBucket(bytes32,bytes32,bytes32,uint128,u64,u64)").to_vec();
+        pl.extend_from_slice(&bucket_id);
+        pl.extend_from_slice(&expected_owner_hash);
+        pl.extend_from_slice(&expected_prov_hash);
+        pl.extend_from_slice(&amt.to_le_bytes());
+        pl.extend_from_slice(&expiry.to_le_bytes());
+        pl.extend_from_slice(&grace.to_le_bytes());
+        pl.extend_from_slice(&(sig.len() as u16).to_le_bytes());
+        pl.extend_from_slice(sig);
+        pl
+    };
+    let open_pl = mk_open(&owner_open_sig);
+
+    assert!(matches!(
+        vm_call(&vm, &provider, contract, prepared.code_hash, &prepared.component_bytes, 110, Some(amt), mk_open(&bad_open_sig)).await.status,
+        VmStatus::Reverted(_)
+    ), "openBucket without valid owner PoP MUST revert");
     assert!(matches!(
         vm_call(&vm, &provider, contract, prepared.code_hash, &prepared.component_bytes, 110, None, open_pl.clone()).await.status,
         VmStatus::Reverted(_)
@@ -242,6 +271,26 @@ async fn frc134_settlement_full_lifecycle_and_security_guards() {
     preimage.push(0u8); // routing_fee_on_veto (285)
     assert_eq!(preimage.len(), 286);
     let ticket_id = sha3_256(&[b"fort:frc134:ticket:v1:".as_slice(), &preimage].concat());
+    let ticket_digest = sha3_256(
+        &[
+            b"fort:frc134:sig:ticket:v1:".as_slice(),
+            &ticket_id,
+            &claim_amt.to_le_bytes(),
+        ]
+        .concat(),
+    );
+    let payer_ticket_sig = owner_kp.sign(&ticket_digest).unwrap();
+    let mut held_ticket = Vec::with_capacity(286 + 16 + payer_ticket_sig.len());
+    held_ticket.extend_from_slice(&preimage);
+    held_ticket.extend_from_slice(&claim_amt.to_le_bytes());
+    held_ticket.extend_from_slice(&payer_ticket_sig);
+
+    let bad_payer_sig = attacker_kp.sign(&ticket_digest).unwrap();
+    let mut bad_held_ticket = Vec::with_capacity(286 + 16 + bad_payer_sig.len());
+    bad_held_ticket.extend_from_slice(&preimage);
+    bad_held_ticket.extend_from_slice(&claim_amt.to_le_bytes());
+    bad_held_ticket.extend_from_slice(&bad_payer_sig);
+
     let veto_digest = sha3_256(
         &[
             b"fort:frc134:sig:veto:v2:".as_slice(),
@@ -257,7 +306,7 @@ async fn frc134_settlement_full_lifecycle_and_security_guards() {
 
     // Attacker trying to veto with throwaway keypair MUST be rejected!
     let attacker_sig = attacker_kp.sign(&veto_digest).unwrap();
-    let mk_veto = |pk: &[u8], sig: &[u8]| {
+    let mk_veto_with_held = |pk: &[u8], sig: &[u8], held: &[u8]| {
         let mut pl = fip4_selector("vetoTicket(bytes32,bytes,bytes,bytes32,bytes32)").to_vec();
         pl.extend_from_slice(&ticket_id);
         pl.extend_from_slice(&(pk.len() as u16).to_le_bytes());
@@ -266,10 +315,11 @@ async fn frc134_settlement_full_lifecycle_and_security_guards() {
         pl.extend_from_slice(sig);
         pl.extend_from_slice(&bucket_id);
         pl.extend_from_slice(&[0u8; 32]);
-        pl.extend_from_slice(&(preimage.len() as u16).to_le_bytes());
-        pl.extend_from_slice(&preimage);
+        pl.extend_from_slice(&(held.len() as u16).to_le_bytes());
+        pl.extend_from_slice(held);
         pl
     };
+    let mk_veto = |pk: &[u8], sig: &[u8]| mk_veto_with_held(pk, sig, &held_ticket);
     assert!(
         matches!(
             vm_call(&vm, &provider, contract, prepared.code_hash, &prepared.component_bytes, 206, None, mk_veto(&attacker_kp.pubkey, &attacker_sig)).await.status,
@@ -279,6 +329,14 @@ async fn frc134_settlement_full_lifecycle_and_security_guards() {
     );
 
     let veto_sig = consumer_kp.sign(&veto_digest).unwrap();
+    // Synthetic HeldTicket with forged payer_sig MUST be rejected (`FRC-001`)!
+    assert!(
+        matches!(
+            vm_call(&vm, &provider, contract, prepared.code_hash, &prepared.component_bytes, 206, None, mk_veto_with_held(&consumer_kp.pubkey, &veto_sig, &bad_held_ticket)).await.status,
+            VmStatus::Reverted(_)
+        ),
+        "forged payer signature in HeldTicket MUST be rejected"
+    );
     // Past cutoff height (216 > 215) MUST be rejected!
     assert!(matches!(
         vm_call(&vm, &provider, contract, prepared.code_hash, &prepared.component_bytes, 216, None, mk_veto(&consumer_kp.pubkey, &veto_sig)).await.status,

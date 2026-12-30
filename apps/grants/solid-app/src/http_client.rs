@@ -2,7 +2,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use wasi::http::outgoing_handler;
-use wasi::http::types::{Fields, Method, OutgoingBody, OutgoingRequest, Scheme};
+use wasi::http::types::{Fields, Method, OutgoingBody, OutgoingRequest, RequestOptions, Scheme};
 use wasi::io::streams::StreamError;
 
 pub const MAX_HTTP_RESP_BYTES: usize = 4 * 1024 * 1024;
@@ -168,6 +168,17 @@ pub fn send_request(
     body: Option<&[u8]>,
     max_resp: usize,
 ) -> Result<(u16, Vec<u8>), String> {
+    send_request_with_timeout(method_str, url, headers_kv, body, max_resp, None)
+}
+
+pub fn send_request_with_timeout(
+    method_str: &str,
+    url: &str,
+    headers_kv: &[(&str, &str)],
+    body: Option<&[u8]>,
+    max_resp: usize,
+    timeout_ms: Option<u64>,
+) -> Result<(u16, Vec<u8>), String> {
     let parsed = parse_url(url)?;
     let fields = Fields::new();
     let _ = fields.set(
@@ -212,7 +223,19 @@ pub fn send_request(
         None
     };
 
-    let fut = outgoing_handler::handle(req, None)
+    let req_opts = match timeout_ms {
+        Some(ms) => {
+            let ns = ms.saturating_mul(1_000_000);
+            let opts = RequestOptions::new();
+            let _ = opts.set_connect_timeout(Some(ns));
+            let _ = opts.set_first_byte_timeout(Some(ns));
+            let _ = opts.set_between_bytes_timeout(Some(ns));
+            Some(opts)
+        }
+        None => None,
+    };
+
+    let fut = outgoing_handler::handle(req, req_opts)
         .map_err(|e| format!("egress tunnel error: {e:?}"))?;
 
     if let (Some(b), Some(ob)) = (body, ob) {

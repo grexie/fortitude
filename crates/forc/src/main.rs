@@ -363,24 +363,33 @@ fn main() -> Result<()> {
                 new_contract.as_deref(),
                 forc::StorageTarget::Slots,
             )?;
-            let conflicts = forc::layout::check_upgrade_layout(&old_c.layout, &new_c.layout);
+            let conflicts = forc::layout::check_upgrade_abi_and_layout(
+                &old_c.layout,
+                &old_c.abi,
+                &new_c.layout,
+                &new_c.abi,
+            );
             if conflicts.is_empty() {
                 println!(
-                    "OK: `{}` ({} slots/fields) -> `{}` ({} slots/fields) is storage-layout compatible",
+                    "OK: `{}` ({} slots/fields, {} defer(s), {} circuit(s)) -> `{}` ({} slots/fields, {} defer(s), {} circuit(s)) is upgrade compatible",
                     old_c.contract_name,
                     old_c.layout.len(),
+                    old_c.abi.deferred_opcodes.len(),
+                    old_c.abi.circuits.len(),
                     new_c.contract_name,
-                    new_c.layout.len()
+                    new_c.layout.len(),
+                    new_c.abi.deferred_opcodes.len(),
+                    new_c.abi.circuits.len(),
                 );
             } else {
                 eprintln!(
-                    "ERROR: storage-layout upgrade conflict(s) detected ({} -> {}):",
+                    "ERROR: upgrade compatibility conflict(s) detected ({} -> {}):",
                     old_c.contract_name, new_c.contract_name
                 );
                 for c in &conflicts {
                     eprintln!("  - {}: {}", c.field, c.reason);
                 }
-                anyhow::bail!("storage-layout upgrade check failed ({} conflict(s))", conflicts.len());
+                anyhow::bail!("upgrade compatibility check failed ({} conflict(s))", conflicts.len());
             }
         }
         Commands::Verify {

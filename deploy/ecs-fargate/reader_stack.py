@@ -25,6 +25,7 @@ def template():
         params[name] = {"Type": "AWS::EC2::" + typ + "::Id"}
     params["Image"]["AllowedPattern"] = r"[^\s@]+@sha256:[0-9a-f]{64}"
     params["ChainId"] = {"Type": "String", "Default": "4314", "AllowedPattern": r"^[0-9]+$"}
+    params["SyncAuthToken"] = {"Type": "String", "Default": "", "NoEcho": True}
     params["RpcApiKeyHashes"] = {"Type": "String", "Default": ""}
     params["RpcApiKeyRps"] = {"Type": "String", "Default": "500", "AllowedPattern": r"^[0-9]+$"}
     params["RpcApiKeyMaxInflight"] = {"Type": "String", "Default": "64", "AllowedPattern": r"^[0-9]+$"}
@@ -62,6 +63,8 @@ def template():
         env = {"FORT_IMAGE_DIGEST": {"Fn::Select": [1, {"Fn::Split": ["@", ref("Image")]}]},
                "FORT_TRUSTED_PROXY_CIDRS": ref("TrustedProxyCidrs"),
                "FORT_BOOTSTRAP_PEERS": ref("Peers"), "FORT_TRUSTED_VALIDATORS": ref("Roster"),
+               "FORT_GENESIS_FILE": "/etc/fortitude/genesis/maranaia-v0.8.10.json",
+               "FORT_SYNC_AUTH_TOKEN": ref("SyncAuthToken"),
                "FORT_ARCHIVE_S3_BUCKET": ref("ArchiveBucket"), "FORT_ARCHIVE_S3_PREFIX": ref("ArchivePrefix"),
                "FORT_RPC_API_KEY_HASHES": ref("RpcApiKeyHashes"),
                "FORT_RPC_API_KEY_RPS": ref("RpcApiKeyRps"),
@@ -69,17 +72,17 @@ def template():
                "FORT_RPC_API_KEY_MAX_WS": ref("RpcApiKeyMaxWs"),
                "AWS_REGION": ref("AWS::Region")}
         container = dict(Name="reader", Image=ref("Image"), Essential=True, User="65532:65532",
-                         # Fargate empty bind volumes mount root:root 0755 (unwritable by uid 65532);
-                         # keep ReadonlyRootFilesystem=False so image /tmp (mode 1777) stays writable
-                         # while enforcing non-root 65532:65532 and dropping ALL capabilities (`[RA-06]`).
-                         ReadonlyRootFilesystem=False,
+                         ReadonlyRootFilesystem=True,
                          LinuxParameters=dict(Capabilities=dict(Drop=["ALL"])),
-                         Command=["node", "--role", "rpc", "--consensus", "bft", "--db", "/data/fort.sqlite",
+                         Command=["node", "--role", "rpc", "--consensus", "bft",
+                                  "--genesis-file", "/etc/fortitude/genesis/maranaia-v0.8.10.json",
+                                  "--db", "/data/fort.sqlite",
                                   "--chain-id", ref("ChainId"), "--min-quorum", "3", "--require-quorum-readiness",
                                   "--max-inflight", "128", "--max-per-client", "8",
                                   "--rpc-requests-per-second", "40"],
                          Environment=[dict(Name=k, Value=v) for k, v in env.items()]
-                                     + [dict(Name="SQLITE_TMPDIR", Value="/data")],
+                                     + [dict(Name="SQLITE_TMPDIR", Value="/data"),
+                                        dict(Name="TMPDIR", Value="/data")],
                          MountPoints=[dict(ContainerPath="/data", SourceVolume="reader")],
                          PortMappings=[dict(ContainerPort=8545, Protocol="tcp")],
                          HealthCheck=dict(Command=["CMD", "curl", "-fsS", "http://127.0.0.1:8545/healthz"],

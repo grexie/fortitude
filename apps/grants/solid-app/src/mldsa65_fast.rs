@@ -421,7 +421,8 @@ fn decompose_gamma2(a: i32) -> (i32, i32) {
 }
 
 #[inline(always)]
-fn check_norm_poly(p: &[i32; 256], bound: i32) -> bool {
+fn check_norm_poly_ct(p: &[i32; 256], bound: i32) -> u32 {
+    let mut reject = 0u32;
     let mut i = 0;
     while i < 256 {
         let mut t = p[i];
@@ -429,13 +430,18 @@ fn check_norm_poly(p: &[i32; 256], bound: i32) -> bool {
         t = reduce32(t);
         t += (t >> 31) & Q;
         t -= (((Q / 2) - t) >> 31) & Q;
-        let abs = if t < 0 { -t } else { t };
-        if abs >= bound {
-            return false;
-        }
+        let sign = t >> 31;
+        let abs = (t ^ sign) - sign;
+        // Sign bit is 1 iff abs >= bound (for bound > 0 and |t| <= Q/2).
+        reject |= (((bound - 1) - abs) >> 31) as u32;
         i += 1;
     }
-    true
+    reject
+}
+
+#[inline(always)]
+fn check_norm_poly(p: &[i32; 256], bound: i32) -> bool {
+    check_norm_poly_ct(p, bound) == 0
 }
 
 fn expand_mask_poly(rhopp: &[u8; 64], nonce: u16) -> [i32; 256] {
@@ -703,9 +709,13 @@ impl FastSigner {
             let mut c_hat = Zeroizing::new(sample_in_ball(&c_tilde));
             ntt_inplace(&mut c_hat);
 
-            // 18 & 20 & EARLY EXIT: z = y + InvNTT(c_hat * s1_hat_mont), check ||z||_inf < GAMMA1 - BETA
+            // `[PQ-007]` Execute all 4 rejection checks (z, r0, ct0, MakeHint) unconditionally
+            // without secret-dependent early exits (`break` / `continue` / early `return`) so
+            // rejected attempts never leak rejection stage or polynomial/coefficient indices.
+            let mut reject: u32 = 0;
+
+            // 18 & 20. z = y + InvNTT(c_hat * s1_hat_mont), check ||z||_inf < GAMMA1 - BETA
             let mut z = Zeroizing::new([[0i32; 256]; L]);
-            let mut z_ok = true;
             for l in 0..L {
                 let mut cs1 = Zeroizing::new([0i32; 256]);
                 let s1l = &self.s1_hat_mont[l];
@@ -716,18 +726,11 @@ impl FastSigner {
                 for n in 0..256 {
                     z[l][n] = y[l][n] + cs1[n];
                 }
-                if !check_norm_poly(&z[l], GAMMA1 - BETA) {
-                    z_ok = false;
-                    break;
-                }
-            }
-            if !z_ok {
-                continue;
+                reject |= check_norm_poly_ct(&z[l], GAMMA1 - BETA);
             }
 
-            // 19 & 21 & EARLY EXIT: w_cs2 = w - InvNTT(c_hat * s2_hat_mont), check ||r0||_inf < GAMMA2 - BETA
+            // 19 & 21. w_cs2 = w - InvNTT(c_hat * s2_hat_mont), check ||r0||_inf < GAMMA2 - BETA
             let mut w_cs2 = Zeroizing::new([[0i32; 256]; K]);
-            let mut r0_ok = true;
             for k in 0..K {
                 let mut cs2 = Zeroizing::new([0i32; 256]);
                 let s2k = &self.s2_hat_mont[k];
@@ -739,24 +742,15 @@ impl FastSigner {
                     let diff = w[k][n] - cs2[n];
                     w_cs2[k][n] = diff;
                     let (_, r0) = decompose_gamma2(diff);
-                    let abs_r0 = if r0 < 0 { -r0 } else { r0 };
-                    if abs_r0 >= GAMMA2 - BETA {
-                        r0_ok = false;
-                        break;
-                    }
+                    let r0_sign = r0 >> 31;
+                    let abs_r0 = (r0 ^ r0_sign) - r0_sign;
+                    reject |= ((((GAMMA2 - BETA) - 1) - abs_r0) >> 31) as u32;
                 }
-                if !r0_ok {
-                    break;
-                }
-            }
-            if !r0_ok {
-                continue;
             }
 
             // 25-28. ct0 = InvNTT(c_hat * t0_hat_mont), check ||ct0||_inf < GAMMA2 & MakeHint <= OMEGA
-            let mut hint_indices = [0u8; OMEGA + K];
+            let mut hint_flags = Zeroizing::new([[0u8; 256]; K]);
             let mut hint_pos = 0usize;
-            let mut ct0_ok = true;
             for k in 0..K {
                 let mut ct0 = Zeroizing::new([0i32; 256]);
                 let t0k = &self.t0_hat_mont[k];
@@ -764,56 +758,57 @@ impl FastSigner {
                     ct0[n] = mont_reduce((c_hat[n] as i64) * (t0k[n] as i64));
                 }
                 inv_ntt_inplace(&mut ct0);
-                if !check_norm_poly(&ct0, GAMMA2) {
-                    ct0_ok = false;
-                    break;
-                }
+                reject |= check_norm_poly_ct(&ct0, GAMMA2);
                 for n in 0..256 {
                     let (r1, _) = decompose_gamma2(w_cs2[k][n] + ct0[n]);
                     let (v1, _) = decompose_gamma2(w_cs2[k][n]);
-                    if r1 != v1 {
-                        if hint_pos >= OMEGA {
-                            ct0_ok = false;
-                            break;
+                    let d = (r1 - v1) as u32;
+                    let is_hint = ((d | d.wrapping_neg()) >> 31) & 1;
+                    hint_flags[k][n] = is_hint as u8;
+                    hint_pos += is_hint as usize;
+                }
+            }
+            reject |= (((OMEGA as i32) - (hint_pos as i32)) >> 31) as u32;
+
+            if reject == 0 {
+                let mut hint_indices = [0u8; OMEGA + K];
+                let mut out_pos = 0usize;
+                for k in 0..K {
+                    for n in 0..256 {
+                        if hint_flags[k][n] != 0 {
+                            hint_indices[out_pos] = n as u8;
+                            out_pos += 1;
                         }
-                        hint_indices[hint_pos] = n as u8;
-                        hint_pos += 1;
+                    }
+                    hint_indices[OMEGA + k] = out_pos as u8;
+                }
+
+                // Encode signature: c_tilde (48) || z (5 * 640) || hints (61) = 3309 bytes
+                let mut sig = [0u8; SIG_LEN];
+                sig[0..LAMBDA_DIV4].copy_from_slice(&c_tilde);
+                for l in 0..L {
+                    let dst = &mut sig[LAMBDA_DIV4 + l * 640..LAMBDA_DIV4 + (l + 1) * 640];
+                    let zl = &z[l];
+                    for i in 0..128 {
+                        let mut z0 = reduce32(zl[2 * i]);
+                        z0 += (z0 >> 31) & Q;
+                        z0 -= (((Q / 2) - z0) >> 31) & Q;
+                        let mut z1 = reduce32(zl[2 * i + 1]);
+                        z1 += (z1 >> 31) & Q;
+                        z1 -= (((Q / 2) - z1) >> 31) & Q;
+                        let t0 = (GAMMA1 - z0) as u32;
+                        let t1 = (GAMMA1 - z1) as u32;
+                        let off = i * 5;
+                        dst[off] = t0 as u8;
+                        dst[off + 1] = (t0 >> 8) as u8;
+                        dst[off + 2] = ((t0 >> 16) | (t1 << 4)) as u8;
+                        dst[off + 3] = (t1 >> 4) as u8;
+                        dst[off + 4] = (t1 >> 12) as u8;
                     }
                 }
-                if !ct0_ok {
-                    break;
-                }
-                hint_indices[OMEGA + k] = hint_pos as u8;
+                sig[LAMBDA_DIV4 + L * 640..].copy_from_slice(&hint_indices);
+                return Ok(Some(sig));
             }
-            if !ct0_ok {
-                continue;
-            }
-
-            // Encode signature: c_tilde (48) || z (5 * 640) || hints (61) = 3309 bytes
-            let mut sig = [0u8; SIG_LEN];
-            sig[0..LAMBDA_DIV4].copy_from_slice(&c_tilde);
-            for l in 0..L {
-                let dst = &mut sig[LAMBDA_DIV4 + l * 640..LAMBDA_DIV4 + (l + 1) * 640];
-                let zl = &z[l];
-                for i in 0..128 {
-                    let mut z0 = reduce32(zl[2 * i]);
-                    z0 += (z0 >> 31) & Q;
-                    z0 -= (((Q / 2) - z0) >> 31) & Q;
-                    let mut z1 = reduce32(zl[2 * i + 1]);
-                    z1 += (z1 >> 31) & Q;
-                    z1 -= (((Q / 2) - z1) >> 31) & Q;
-                    let t0 = (GAMMA1 - z0) as u32;
-                    let t1 = (GAMMA1 - z1) as u32;
-                    let off = i * 5;
-                    dst[off] = t0 as u8;
-                    dst[off + 1] = (t0 >> 8) as u8;
-                    dst[off + 2] = ((t0 >> 16) | (t1 << 4)) as u8;
-                    dst[off + 3] = (t1 >> 4) as u8;
-                    dst[off + 4] = (t1 >> 12) as u8;
-                }
-            }
-            sig[LAMBDA_DIV4 + L * 640..].copy_from_slice(&hint_indices);
-            return Ok(Some(sig));
         }
 
         Ok(None)
@@ -1104,5 +1099,45 @@ mod tests {
             .expect("sig found");
         assert_eq!(Sha3_256::digest(&signer2.pk), pk_hash);
         assert_eq!(Sha3_256::digest(&sig2), sig_hash);
+    }
+
+    #[test]
+    fn pq007_branchless_norm_and_single_attempt_equivalence() {
+        let mut p_ok = [0i32; 256];
+        p_ok[0] = GAMMA1 - BETA - 1;
+        p_ok[255] = -(GAMMA1 - BETA - 1);
+        assert_eq!(check_norm_poly_ct(&p_ok, GAMMA1 - BETA), 0);
+
+        let mut p_fail_first = p_ok;
+        p_fail_first[0] = GAMMA1 - BETA;
+        assert_ne!(check_norm_poly_ct(&p_fail_first, GAMMA1 - BETA), 0);
+
+        let mut p_fail_last = p_ok;
+        p_fail_last[255] = -(GAMMA1 - BETA);
+        assert_ne!(check_norm_poly_ct(&p_fail_last, GAMMA1 - BETA), 0);
+
+        // Single-attempt rejections should never error or short-circuit invalid candidates,
+        // and multi-attempt signing must still find the exact valid signature across rejection loops.
+        let seed = [0x5Au8; 32];
+        let rho = derive_rho_from_seed(&seed);
+        let a_mat = PublicAMatrix::expand(&rho);
+        let signer = FastSigner::from_seed_with_a(&seed, &a_mat).expect("matching rho");
+        let mut saw_none = false;
+        for k in 0u16..32 {
+            if signer
+                .sign_bounded(&a_mat, b"pq007-probe", b"ctx", &[0x11u8; 32], k * L as u16, 1)
+                .expect("attempt")
+                .is_none()
+            {
+                saw_none = true;
+                break;
+            }
+        }
+        assert!(saw_none, "expected at least one rejected attempt within 32 nonces");
+        let sig = signer
+            .sign_bounded(&a_mat, b"pq007-probe", b"ctx", &[0x11u8; 32], 0, 64)
+            .expect("bounded sign")
+            .expect("valid sig");
+        assert!(verify_mldsa65(&signer.pk, b"pq007-probe", b"ctx", &sig));
     }
 }

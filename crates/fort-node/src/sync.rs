@@ -150,6 +150,52 @@ const PEER_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const SYNC_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DELTA_BLOCKS: usize = 64;
 const MAX_CONCURRENT_SNAPSHOT_EXPORTS: usize = 2;
+const SYNC_IP_RATE_WINDOW_SECS: u64 = 10;
+const SYNC_IP_MAX_REQS_PER_WINDOW: u32 = 120;
+const SYNC_IP_TRACKER_CAP: usize = 4096;
+
+struct SyncIpRateLimiter {
+    window_secs: u64,
+    max_reqs: u32,
+    entries: std::sync::Mutex<HashMap<std::net::IpAddr, (u64, u32)>>,
+}
+
+impl SyncIpRateLimiter {
+    fn new(window_secs: u64, max_reqs: u32) -> Self {
+        Self {
+            window_secs: window_secs.max(1),
+            max_reqs: max_reqs.max(1),
+            entries: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn allow(&self, ip: std::net::IpAddr) -> bool {
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let bucket = now_sec / self.window_secs;
+        let mut guard = self.entries.lock().unwrap();
+        if guard.len() >= SYNC_IP_TRACKER_CAP && !guard.contains_key(&ip) {
+            guard.retain(|_, (b, _)| *b == bucket);
+            if guard.len() >= SYNC_IP_TRACKER_CAP {
+                if let Some(evict_ip) = guard.keys().next().copied() {
+                    guard.remove(&evict_ip);
+                }
+            }
+        }
+        let entry = guard.entry(ip).or_insert((bucket, 0));
+        if entry.0 != bucket {
+            *entry = (bucket, 1);
+            true
+        } else if entry.1 < self.max_reqs {
+            entry.1 += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// Validator-signed canonical consensus checkpoint committing to live state roots, protocol version,
 /// and immutable `manifest_hash` covering code blobs, encrypted notes, note-root history & fee state (`[P0-04]`).
@@ -408,6 +454,10 @@ async fn start_sync_server_internal(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(Arc::new);
+    let ip_rate_limiter = Arc::new(SyncIpRateLimiter::new(
+        SYNC_IP_RATE_WINDOW_SECS,
+        SYNC_IP_MAX_REQS_PER_WINDOW,
+    ));
     let pinned_snapshots = if readonly_history_only {
         None
     } else {
@@ -458,6 +508,7 @@ async fn start_sync_server_internal(
                     let cert_c = cert_import_sem.clone();
                     let auth_c = sync_auth_token.clone();
                     let pin_c = pinned_snapshots.clone();
+                    let rl_c = ip_rate_limiter.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
                         let svc = service_fn(move |req: Request<Incoming>| {
@@ -469,7 +520,31 @@ async fn start_sync_server_internal(
                             let cert = cert_c.clone();
                             let auth = auth_c.clone();
                             let pin = pin_c.clone();
-                            async move { Ok::<_, hyper::Error>(handle_sync_req(req, peer, node, up, pipe, snap, delta, cert, auth, pin, readonly_history_only).await) }
+                            let rl = rl_c.clone();
+                            async move {
+                                if !rl.allow(peer.ip()) {
+                                    return Ok::<_, hyper::Error>(json_resp(
+                                        StatusCode::TOO_MANY_REQUESTS,
+                                        json!({ "error": "sync rate limit exceeded" }),
+                                    ));
+                                }
+                                Ok::<_, hyper::Error>(
+                                    handle_sync_req(
+                                        req,
+                                        peer,
+                                        node,
+                                        up,
+                                        pipe,
+                                        snap,
+                                        delta,
+                                        cert,
+                                        auth,
+                                        pin,
+                                        readonly_history_only,
+                                    )
+                                    .await,
+                                )
+                            }
                         });
                         let mut builder = http1::Builder::new();
                         builder.timer(hyper_util::rt::TokioTimer::new());
@@ -953,25 +1028,45 @@ async fn handle_sync_req(
     }
 
     if method == Method::POST && path == "/sync/tx" {
-        let body = match read_sync_body(
+        let (body, elevated) = match crate::rpc::collect_tx_body_with_porep_allowance(
             req.into_body(),
             crate::types::MAX_TX_JSON_BYTES_V9,
+            crate::types::MAX_POREP_TX_JSON_BYTES,
+            SYNC_BODY_READ_TIMEOUT,
+            false,
             "tx payload too large",
         )
         .await
         {
-            Ok(b) => b,
-            Err(resp) => return resp,
+            Ok(v) => v,
+            Err((status, msg)) => return json_resp(status, json!({ "error": msg })),
         };
         let env: TxEnvelope = match serde_json::from_slice(&body) {
             Ok(v) => v,
             Err(e) => {
+                if elevated {
+                    return json_resp(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        json!({ "error": "tx payload too large" }),
+                    );
+                }
                 return json_resp(
                     StatusCode::BAD_REQUEST,
                     json!({ "error": format!("invalid tx: {e}") }),
                 );
             }
         };
+        if elevated
+            && !matches!(
+                &env.body.kind,
+                crate::types::TxKind::System(sys) if sys.action.is_porep()
+            )
+        {
+            return json_resp(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({ "error": "non-PoRep tx payload too large" }),
+            );
+        }
         if !upstream_leader_peers.is_empty() {
             // Pre-verify size cap, policy, PQ sig / STARK proof, fee floor, and nullifiers BEFORE forwarding (`[NODE-M04]`, `[SYNC-02]`)!
             let node_c = node.clone();
@@ -1743,21 +1838,12 @@ pub fn record_sync_certificate(node: &FortNode, cert: FinalityCertificate) -> Re
             node.chain_id()
         );
     }
-    if !node.trusted_validators().is_empty() {
-        let min_q = node.quorum_threshold_for_height(cert.height).max(1);
-        let roster: Vec<Address> = if node
-            .active_protocol_params(cert.height)
-            .enable_bft_consensus()
-        {
-            node.active_committee()
-        } else {
-            node.trusted_validators().to_vec()
-        };
-        match cert.check_quorum(node.chain_id(), node.genesis_hash(), Some(&roster), min_q) {
-            Ok(()) => (),
-            Err("insufficient_distinct_votes") if min_q >= 2 => return Ok(()),
-            Err(reason) => bail!("invalid sync certificate: {reason}"),
-        }
+    if !node.trusted_validators().is_empty()
+        || node.active_protocol_params(cert.height).enable_bft_consensus()
+    {
+        // STORAGE-003: Always enforce immutable D(e) weighted > 2/3 supermajority on weighted V13+
+        // committees (and strict BFT quorum otherwise) before persisting synced FinalityCertificates!
+        node.verify_finality_certificate_for_height(&cert)?;
     }
     node.record_finality_certificate(cert)
 }
@@ -2189,5 +2275,113 @@ mod sync_tls_tests {
 
         assert!(parse_sync_peer_uri("ftp://example.com/sync").is_err());
         assert!(sync_tls_connector().is_ok());
+    }
+
+    #[test]
+    fn network_005_sync_ip_rate_limiter_enforces_cap_and_bounds_entries() {
+        let limiter = SyncIpRateLimiter::new(60, 120);
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        for _ in 0..120 {
+            assert!(limiter.allow(ip));
+        }
+        assert!(
+            !limiter.allow(ip),
+            "NETWORK-005: 121st request in same window must be throttled"
+        );
+    }
+
+    #[test]
+    fn storage_003_record_sync_certificate_enforces_weighted_committee_quorum() {
+        use fort_state::StateProvider;
+        let kps: Vec<PqKeypair> = (0..10)
+            .map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap())
+            .collect();
+        let mut weights = std::collections::BTreeMap::new();
+        // 3 large validators: 240 each = 720 (72% > 2/3 of 1000)
+        // 7 small validators: 40 each  = 280 (28% < 2/3 of 1000)
+        let mut seats = Vec::new();
+        for (idx, kp) in kps.iter().enumerate() {
+            let w: u64 = if idx < 3 { 240 } else { 40 };
+            weights.insert(kp.address(), w);
+            seats.push(crate::committee::WeightedSeat {
+                validator: kp.address(),
+                operator_id: kp.address().0,
+                weight: w,
+            });
+        }
+        let roster: Vec<Address> = kps.iter().map(|k| k.address()).collect();
+        let genesis = [0x91u8; 32];
+        let mut cfg = crate::node::NodeConfig::devnet_default().unwrap();
+        cfg.chain_id = crate::FINAL_TESTNET_CHAIN_ID;
+        cfg.genesis_hash = genesis;
+        cfg.validator_key = kps[0].clone();
+        cfg.trusted_validators = roster;
+        cfg.protocol_schedule = crate::upgrade::ProtocolSchedule::v16_089_genesis();
+        let provider = Arc::new(fort_state::MemoryStateProvider::new());
+        let mut ext = fort_state::ChainMetaExt::default();
+        let persisted = crate::committee::SelectedCommittee {
+            epoch: 1,
+            committee_root: crate::committee::compute_weighted_committee_root(&seats),
+            seats,
+            total_weight: 1000,
+            churn_replaced: 0,
+            frozen_fallback: false,
+            is_bootstrap_committee: false,
+        }
+        .to_persisted_snapshot();
+        ext.active_committee = Some(persisted);
+        let mut b = fort_state::StateWriteBatch::default();
+        b.chain_meta_ext = Some(ext);
+        provider.commit_batch(b).unwrap();
+        let node = FortNode::new(cfg, provider, fort_vm::FortVm::with_defaults().unwrap());
+
+        let mk_cert = |signers: &[PqKeypair]| {
+            let bh = [0x55u8; 32];
+            let mh = [0x66u8; 32];
+            let roots = StateRoots::default();
+            let atts = signers
+                .iter()
+                .map(|kp| {
+                    StateCheckpoint {
+                        chain_id: crate::FINAL_TESTNET_CHAIN_ID,
+                        genesis_hash: genesis,
+                        protocol_version: crate::upgrade::PROTOCOL_VERSION_V16_089,
+                        height: 5,
+                        timestamp_ms: 0,
+                        block_hash: bh,
+                        roots,
+                        manifest_hash: mh,
+                        validator: kp.address(),
+                        sig_alg: kp.alg,
+                        pubkey: kp.pubkey.clone(),
+                        signature: Vec::new(),
+                    }
+                    .sign(kp)
+                    .unwrap()
+                })
+                .collect();
+            FinalityCertificate {
+                chain_id: crate::FINAL_TESTNET_CHAIN_ID,
+                genesis_hash: genesis,
+                height: 5,
+                block_hash: bh,
+                roots,
+                manifest_hash: mh,
+                attestations: atts,
+            }
+        };
+
+        // 7 small validators (280/1000 = 28%) MUST be rejected despite count 7 >= 7!
+        let weak_cert = mk_cert(&kps[3..10]);
+        assert!(
+            record_sync_certificate(&node, weak_cert).is_err(),
+            "STORAGE-003: 7 small validators (28% weight) must NOT satisfy 2/3 weighted quorum"
+        );
+
+        // 3 large validators (720/1000 = 72%) MUST succeed despite count 3 < 7!
+        let strong_cert = mk_cert(&kps[0..3]);
+        record_sync_certificate(&node, strong_cert)
+            .expect("STORAGE-003: 3 large validators (72% weight) must satisfy 2/3 weighted quorum");
+        assert!(node.get_finality_certificate(5).is_some());
     }
 }

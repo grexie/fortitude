@@ -133,14 +133,49 @@ fn consensus_002_and_003_multi_round_unlock_and_per_height_locks() {
             .is_err(),
         "CONSENSUS-009: replacing durable lock without verified higher-round high_qc_json must fail closed"
     );
-    // Higher round (round 1) unlock WITH verified higher-round Prepare QC MUST succeed (no false CONSENSUS-002 stall!)
-    let unlock_vote = fort_node::bft::BftVote::sign(
+    // CONSENSUS-001: Higher round unlock MUST reject a bare 1-phase Prepare QC when replacing a
+    // durable Commit-stage lock, and require a PreCommit (or Commit) QC instead!
+    let bare_prepare_vote = fort_node::bft::BftVote::sign(
         431490,
         default_genesis_hash(431490),
         fort_node::upgrade::PROTOCOL_VERSION_V14_083,
         1,
         1,
         BftVoteType::Prepare,
+        h1_r1,
+        0,
+        fort_state::StateRoots::default(),
+        [0x23u8; 32],
+        None,
+        &kp,
+    )
+    .unwrap();
+    let bare_prepare_qc = fort_node::bft::QuorumCertificate::from_votes(&[bare_prepare_vote]).unwrap();
+    let lock_h1_r1_bad = BftLockState {
+        height: 1,
+        highest_round: 1,
+        locked_round: Some(1),
+        locked_block_hash: Some(h1_r1),
+        valid_round: Some(1),
+        valid_block_hash: Some(h1_r1),
+        high_qc_json: Some(serde_json::to_string(&bare_prepare_qc).unwrap()),
+        locked_block_json: None,
+        last_tc_json: None,
+    };
+    assert!(
+        node.record_bft_commit_vote_with_lock(1, 1, h1_r1, &lock_h1_r1_bad)
+            .is_err(),
+        "CONSENSUS-001: bare 1-phase Prepare QC must NOT overwrite a durable Commit-stage lock"
+    );
+
+    // Higher round (round 1) unlock WITH verified higher-round PreCommit QC MUST succeed!
+    let unlock_vote = fort_node::bft::BftVote::sign(
+        431490,
+        default_genesis_hash(431490),
+        fort_node::upgrade::PROTOCOL_VERSION_V14_083,
+        1,
+        1,
+        BftVoteType::PreCommit,
         h1_r1,
         0,
         fort_state::StateRoots::default(),
@@ -782,6 +817,7 @@ fn storage_001_006_007_and_grok_storage_004_porep_archive_and_snapshot_pins() {
         chunks_merkle_root: [0x33; 32],
         checkpoint: dummy_ckpt,
         finality_cert: None,
+        epoch_handover_chain: Vec::new(),
         manifest_sig: vec![1; 64],
     };
     assert!(

@@ -523,6 +523,7 @@ fn rest_route_permit_cost(method: &Method, path: &str) -> usize {
             || path.starts_with("/block/hash/")
             || path == "/logs"
             || path.starts_with("/proof/")
+            || path == "/storage/status"
             || path == "/storage/sectors"
             || path == "/archive/segments"
             || path == "/prover/status"
@@ -592,6 +593,9 @@ struct RpcRuntimePolicy {
     prover_verify_sem: Arc<Semaphore>,
     /// Negative reject cache for deterministically invalid `SealedBatch` payloads (`NETWORK-006`).
     prover_reject_cache: Arc<Mutex<(VecDeque<[u8; 32]>, HashSet<[u8; 32]>)>>,
+    /// 1-block response cache for heavy `/storage/status` and `/storage/sectors` queries (`NETWORK-006`).
+    storage_status_cache: Arc<Mutex<Option<(u64, Value)>>>,
+    storage_sectors_cache: Arc<Mutex<Option<(u64, usize, usize, Value)>>>,
 }
 
 impl RpcRuntimePolicy {
@@ -663,6 +667,83 @@ impl Drop for WsBucketGuard {
             }
         }
     }
+}
+
+fn bytes_contain_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn looks_like_porep_tx_prefix(prefix: &[u8], is_jsonrpc: bool) -> bool {
+    let trimmed = prefix
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|i| &prefix[i..])
+        .unwrap_or(&[]);
+    if is_jsonrpc && trimmed.first() == Some(&b'[') {
+        return false;
+    }
+    if is_jsonrpc && !bytes_contain_subslice(prefix, b"\"fort_submitTx\"") {
+        return false;
+    }
+    bytes_contain_subslice(prefix, b"\"System\"")
+        && (bytes_contain_subslice(prefix, b"\"PreCommitSector\"")
+            || bytes_contain_subslice(prefix, b"\"ProveCommitSector\""))
+}
+
+pub(crate) async fn collect_tx_body_with_porep_allowance(
+    mut body: Incoming,
+    standard_limit: usize,
+    porep_limit: usize,
+    timeout: std::time::Duration,
+    is_jsonrpc: bool,
+    too_large_msg: &str,
+) -> std::result::Result<(Bytes, bool), (StatusCode, String)> {
+    let effective_porep_limit = porep_limit.max(standard_limit);
+    let mut buf: Vec<u8> = Vec::with_capacity(standard_limit.min(64 * 1024));
+    let mut elevated = false;
+    let read_fut = async {
+        while let Some(frame_res) = body.frame().await {
+            let frame = frame_res
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("body read failed: {e}")))?;
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            let next_len = buf.len().saturating_add(data.len());
+            if !elevated && next_len > standard_limit {
+                let take = standard_limit.saturating_sub(buf.len()).min(data.len());
+                buf.extend_from_slice(&data[..take]);
+                if looks_like_porep_tx_prefix(&buf, is_jsonrpc) {
+                    elevated = true;
+                    let after_elev_len = buf.len().saturating_add(data.len() - take);
+                    if after_elev_len > effective_porep_limit {
+                        return Err((StatusCode::PAYLOAD_TOO_LARGE, too_large_msg.to_string()));
+                    }
+                    buf.extend_from_slice(&data[take..]);
+                    continue;
+                } else {
+                    return Err((StatusCode::PAYLOAD_TOO_LARGE, too_large_msg.to_string()));
+                }
+            }
+            let cap = if elevated {
+                effective_porep_limit
+            } else {
+                standard_limit
+            };
+            if next_len > cap {
+                return Err((StatusCode::PAYLOAD_TOO_LARGE, too_large_msg.to_string()));
+            }
+            buf.extend_from_slice(&data);
+        }
+        Ok((Bytes::from(buf), elevated))
+    };
+    tokio::time::timeout(timeout, read_fut)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::REQUEST_TIMEOUT,
+                "request body read timed out".to_string(),
+            )
+        })?
 }
 
 async fn collect_body_bounded(
@@ -2927,6 +3008,10 @@ fn raw_json_response(status: StatusCode, bytes: Vec<u8>) -> Response<Full<Bytes>
         .header("content-type", "application/json")
         .header("x-content-type-options", "nosniff")
         .header("cache-control", "no-store")
+        .header(
+            "strict-transport-security",
+            "max-age=31536000; includeSubDomains",
+        )
         .header("access-control-allow-origin", "*")
         .header("access-control-allow-methods", "GET, POST, OPTIONS")
         .header(
@@ -2937,12 +3022,18 @@ fn raw_json_response(status: StatusCode, bytes: Vec<u8>) -> Response<Full<Bytes>
             "access-control-expose-headers",
             "Retry-After, X-RateLimit-Tier, X-RateLimit-Limit",
         )
-        .header(
-            "x-powered-by",
-            concat!("fort-node/v", env!("CARGO_PKG_VERSION")),
-        )
         .body(Full::new(Bytes::from(bytes)))
         .unwrap()
+}
+
+fn stream_json_hex_capped<T: Serialize>(
+    val: &T,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    let mut w = LimitedWriter::new(max_bytes);
+    let ser = StreamingHexJsonSerializer::new(&mut w, HexFieldMode::Normal);
+    val.serialize(ser).map_err(|e| e.to_string())?;
+    Ok(w.into_vec())
 }
 
 fn json_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
@@ -3082,6 +3173,8 @@ pub async fn start_rpc_server(
         ws_block_cache_fill_lock: Arc::new(tokio::sync::Mutex::new(())),
         prover_verify_sem: Arc::new(Semaphore::new(2)),
         prover_reject_cache: Arc::new(Mutex::new((VecDeque::with_capacity(4096), HashSet::with_capacity(4096)))),
+        storage_status_cache: Arc::new(Mutex::new(None)),
+        storage_sectors_cache: Arc::new(Mutex::new(None)),
     });
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
@@ -3631,7 +3724,6 @@ async fn handle_http_route(
     }
 
     if method == Method::GET && (path == "/storage/status" || path == "/storage/sectors") {
-        let node_c = node.clone();
         let want_sectors = path == "/storage/sectors";
         let q_offset: usize = query
             .split('&')
@@ -3642,6 +3734,21 @@ async fn handle_http_route(
             .find_map(|p| p.strip_prefix("limit=").and_then(|v| v.parse().ok()))
             .unwrap_or(100)
             .clamp(1, 200);
+        let tip_h = node.latest_height();
+        if want_sectors {
+            if let Some((cached_h, cached_off, cached_lim, ref cached_val)) =
+                *policy.storage_sectors_cache.lock().unwrap()
+            {
+                if cached_h == tip_h && cached_off == q_offset && cached_lim == q_limit {
+                    return json_response(StatusCode::OK, cached_val.clone());
+                }
+            }
+        } else if let Some((cached_h, ref cached_val)) = *policy.storage_status_cache.lock().unwrap() {
+            if cached_h == tip_h {
+                return json_response(StatusCode::OK, cached_val.clone());
+            }
+        }
+        let node_c = node.clone();
         return match run_blocking_rpc(&policy, move || {
             let provider = node_c.provider().clone();
             let beacon_eng = crate::beacon::BeaconEngine::new(provider.clone(), node_c.genesis_hash());
@@ -3718,7 +3825,15 @@ async fn handle_http_route(
         })
         .await
         {
-            Ok(v) => json_response(StatusCode::OK, v),
+            Ok(v) => {
+                if want_sectors {
+                    *policy.storage_sectors_cache.lock().unwrap() =
+                        Some((tip_h, q_offset, q_limit, v.clone()));
+                } else {
+                    *policy.storage_status_cache.lock().unwrap() = Some((tip_h, v.clone()));
+                }
+                json_response(StatusCode::OK, v)
+            }
             Err((_, e)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
         };
     }
@@ -4248,7 +4363,7 @@ async fn handle_http_route(
         };
     }
 
-    // All receipts for a block: `GET /block/{height|tag}/receipts`
+    // All receipts for a block: `GET /block/{height|tag}/receipts` (streamed directly to capped JSON, `NETWORK-006`)
     if method == Method::GET && path.starts_with("/block/") && path.ends_with("/receipts") {
         let mid = &path["/block/".len()..path.len() - "/receipts".len()];
         let req_quorum = policy.require_quorum_readiness;
@@ -4258,29 +4373,45 @@ async fn handle_http_route(
         };
         let node_c = node.clone();
         return match run_blocking_rpc(&policy, move || {
-            Ok(get_visible_block(&node_c, req_quorum, height).map(|blk| {
-                let block_hash = hex::encode(blk.header.block_hash());
-                let logs = collect_block_and_deferred_logs(&node_c, &blk, &LogFilter::default());
-                let deferred_receipts = node_c
-                    .provider()
-                    .get_deferred_receipts_for_height(blk.header.height)
-                    .unwrap_or_default();
-                json!({
-                    "block_height": blk.header.height,
-                    "block_hash": block_hash,
-                    "timestamp_ms": blk.header.timestamp_ms,
-                    "finalized": blk.header.height <= node_c.finalized_height(),
-                    "count": blk.receipts.len(),
-                    "receipts": blk.receipts,
-                    "deferred_receipts": deferred_receipts,
-                    "decoded_logs": logs,
-                })
-            }))
+            let Some(blk) = get_visible_block(&node_c, req_quorum, height) else {
+                return Ok(None);
+            };
+            #[derive(Serialize)]
+            struct RestBlockReceipts<'a> {
+                block_height: u64,
+                block_hash: String,
+                timestamp_ms: u64,
+                finalized: bool,
+                count: usize,
+                receipts: &'a [crate::types::TxReceipt],
+                deferred_receipts: &'a [fort_state::DeferredExecutionReceipt],
+                decoded_logs: Vec<DecodedLog>,
+            }
+            let block_hash = hex::encode(blk.header.block_hash());
+            let decoded_logs = collect_block_and_deferred_logs(&node_c, &blk, &LogFilter::default());
+            let deferred_receipts = node_c
+                .provider()
+                .get_deferred_receipts_for_height(blk.header.height)
+                .unwrap_or_default();
+            let payload = RestBlockReceipts {
+                block_height: blk.header.height,
+                block_hash,
+                timestamp_ms: blk.header.timestamp_ms,
+                finalized: blk.header.height <= node_c.finalized_height(),
+                count: blk.receipts.len(),
+                receipts: &blk.receipts,
+                deferred_receipts: &deferred_receipts,
+                decoded_logs,
+            };
+            stream_json_hex_capped(&payload, MAX_RPC_RESPONSE_BYTES)
+                .map(Some)
+                .map_err(|e| (-32001, e))
         })
         .await
         {
-            Ok(Some(v)) => json_response(StatusCode::OK, v),
+            Ok(Some(raw_bytes)) => raw_json_response(StatusCode::OK, raw_bytes),
             Ok(None) => json_response(StatusCode::NOT_FOUND, json!({ "error": "block not found" })),
+            Err((-32001, msg)) => json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({ "error": msg })),
             Err((_, msg)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": msg })),
         };
     }
@@ -5358,7 +5489,7 @@ async fn handle_http_route(
                 }
             }
         }
-        let Ok(_prover_permit) = policy.prover_verify_sem.clone().try_acquire_owned() else {
+        let Ok(prover_permit) = policy.prover_verify_sem.clone().try_acquire_owned() else {
             return json_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 json!({ "error": "prover verification concurrency limit reached; retry shortly" }),
@@ -5366,7 +5497,10 @@ async fn handle_http_route(
         };
         let node_c = node.clone();
         let reject_cache = policy.prover_reject_cache.clone();
+        // `NETWORK-006`: Move `prover_permit` INSIDE the blocking closure so an HTTP timeout
+        // never releases the permit while STARK verification continues burning a blocking thread!
         return match run_blocking_rpc(&policy, move || {
+            let _held_prover = prover_permit;
             node_c
                 .submit_sealed_batch(sb)
                 .map_err(|e| (-32000, format!("{e:#}")))
@@ -5403,25 +5537,45 @@ async fn handle_http_route(
     }
 
     if method == Method::POST && path == "/system-tx" {
-        let collected = match collect_body_bounded(
+        let (collected, elevated) = match collect_tx_body_with_porep_allowance(
             req.into_body(),
             policy.max_body_bytes,
+            crate::types::MAX_POREP_TX_JSON_BYTES,
+            RPC_BODY_READ_TIMEOUT,
+            false,
             "request body exceeds max_body_bytes",
         )
         .await
         {
-            Ok(b) => b,
-            Err(resp) => return resp,
+            Ok(v) => v,
+            Err((status, msg)) => return json_response(status, json!({ "error": msg })),
         };
         let env: TxEnvelope = match serde_json::from_slice(&collected) {
             Ok(v) => v,
             Err(e) => {
+                if elevated {
+                    return json_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        json!({ "error": "request body exceeds max_body_bytes" }),
+                    );
+                }
                 return json_response(
                     StatusCode::BAD_REQUEST,
                     json!({ "error": format!("invalid system tx json: {e}") }),
                 );
             }
         };
+        if elevated
+            && !matches!(
+                &env.body.kind,
+                TxKind::System(sys) if sys.action.is_porep()
+            )
+        {
+            return json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({ "error": "non-PoRep payload exceeds max_body_bytes" }),
+            );
+        }
         if !matches!(env.body.kind, TxKind::System(_)) {
             return json_response(
                 StatusCode::BAD_REQUEST,
@@ -5438,27 +5592,48 @@ async fn handle_http_route(
     }
 
     if method == Method::POST && (path == "/tx" || path == "/rpc" || path == "/") {
-        let collected = match collect_body_bounded(
+        let is_jsonrpc = path != "/tx";
+        let (collected, elevated) = match collect_tx_body_with_porep_allowance(
             req.into_body(),
             policy.max_body_bytes,
+            crate::types::MAX_POREP_TX_JSON_BYTES,
+            RPC_BODY_READ_TIMEOUT,
+            is_jsonrpc,
             "request body exceeds max_body_bytes",
         )
         .await
         {
-            Ok(b) => b,
-            Err(resp) => return resp,
+            Ok(v) => v,
+            Err((status, msg)) => return json_response(status, json!({ "error": msg })),
         };
 
         if path == "/tx" {
             let env: TxEnvelope = match serde_json::from_slice(&collected) {
                 Ok(v) => v,
                 Err(e) => {
+                    if elevated {
+                        return json_response(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            json!({ "error": "request body exceeds max_body_bytes" }),
+                        );
+                    }
                     return json_response(
                         StatusCode::BAD_REQUEST,
                         json!({ "error": format!("invalid tx json: {e}") }),
                     );
                 }
             };
+            if elevated
+                && !matches!(
+                    &env.body.kind,
+                    TxKind::System(sys) if sys.action.is_porep()
+                )
+            {
+                return json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({ "error": "non-PoRep payload exceeds max_body_bytes" }),
+                );
+            }
             return match submit_or_relay_tx(&node, &policy, env).await {
                 Ok((hash, relayed)) => json_response(
                     StatusCode::ACCEPTED,
@@ -5472,6 +5647,12 @@ async fn handle_http_route(
         let parsed: Value = match serde_json::from_slice(&collected) {
             Ok(v) => v,
             Err(e) => {
+                if elevated {
+                    return json_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        json!({ "error": "request body exceeds max_body_bytes" }),
+                    );
+                }
                 return json_response(
                     StatusCode::BAD_REQUEST,
                     json!({
@@ -5482,6 +5663,30 @@ async fn handle_http_route(
                 );
             }
         };
+        if elevated {
+            let valid_elevated_porep = match &parsed {
+                Value::Object(map)
+                    if map.get("method").and_then(|v| v.as_str()) == Some("fort_submitTx") =>
+                {
+                    let params = map.get("params").cloned().unwrap_or(Value::Null);
+                    let tx_val = if params.is_array() {
+                        params.get(0).cloned().unwrap_or(Value::Null)
+                    } else {
+                        params
+                    };
+                    serde_json::from_value::<TxEnvelope>(tx_val)
+                        .map(|env| matches!(&env.body.kind, TxKind::System(sys) if sys.action.is_porep()))
+                        .unwrap_or(false)
+                }
+                _ => false,
+            };
+            if !valid_elevated_porep {
+                return json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({ "error": "non-PoRep payload exceeds max_body_bytes" }),
+                );
+            }
+        }
 
         if let Value::Array(items) = parsed {
             let max_batch = if tier.is_partner() {
@@ -5624,7 +5829,11 @@ async fn execute_json_rpc_bytes(
     let id = rpc.id.unwrap_or(Value::Null);
     if matches!(
         rpc.method.as_str(),
-        "fort_getBlock" | "fort_getBlockByNumber" | "fort_getBlockByHash" | "fort_getBlocks"
+        "fort_getBlock"
+            | "fort_getBlockByNumber"
+            | "fort_getBlockByHash"
+            | "fort_getBlocks"
+            | "fort_getBlockReceipts"
     ) {
         let streamed = tokio::time::timeout(
             RPC_CALL_TIMEOUT,
@@ -5754,6 +5963,41 @@ async fn dispatch_json_rpc_block_stream(
                             .to_string(),
                     )
                 })
+            })
+            .await
+        }
+        "fort_getBlockReceipts" => {
+            let h_val = param_at(&params, "block", 0)
+                .or_else(|| params.get("height"))
+                .ok_or_else(|| (-32602, "missing block number or tag".to_string()))?;
+            let h = resolve_block_tag_value(node, req_quorum, h_val).map_err(|e| (-32602, e))?;
+            let node_c = node.clone();
+            run_blocking_rpc(policy, move || {
+                let Some(blk) = get_visible_block(&node_c, req_quorum, h) else {
+                    return Ok(None);
+                };
+                #[derive(Serialize)]
+                struct RpcBlockReceipts<'a> {
+                    block_height: u64,
+                    block_hash: String,
+                    timestamp_ms: u64,
+                    finalized: bool,
+                    receipts: &'a [crate::types::TxReceipt],
+                    decoded_logs: Vec<DecodedLog>,
+                }
+                let bh = hex::encode(blk.header.block_hash());
+                let decoded_logs = collect_block_logs(&blk, &LogFilter::default());
+                let payload = RpcBlockReceipts {
+                    block_height: blk.header.height,
+                    block_hash: bh,
+                    timestamp_ms: blk.header.timestamp_ms,
+                    finalized: blk.header.height <= node_c.finalized_height(),
+                    receipts: &blk.receipts,
+                    decoded_logs,
+                };
+                stream_json_hex_capped(&payload, MAX_RPC_RESPONSE_BYTES)
+                    .map(Some)
+                    .map_err(|e| (-32001, e))
             })
             .await
         }
@@ -7983,6 +8227,8 @@ fn partner_api_key_hash_authentication_is_strict() {
         ws_block_cache_fill_lock: Arc::new(tokio::sync::Mutex::new(())),
         prover_verify_sem: Arc::new(Semaphore::new(2)),
         prover_reject_cache: Arc::new(Mutex::new((VecDeque::new(), HashSet::new()))),
+        storage_status_cache: Arc::new(Mutex::new(None)),
+        storage_sectors_cache: Arc::new(Mutex::new(None)),
     };
 
     let expected1 = Some(("routescan".to_string(), hex::encode(&digest1[..8])));
@@ -8153,4 +8399,261 @@ async fn rpc09_tx_and_receipt_visibility_clamped_to_ready_head() {
     assert_eq!(effective_tip_height(&node, true), 0);
     assert!(get_visible_tx_by_hash(&node, true, &tx_hash).is_none());
     assert!(get_visible_receipt(&node, true, &tx_hash).is_none());
+}
+
+#[test]
+fn network_005_rpc_headers_strip_x_powered_by_and_emit_hsts() {
+    let resp = raw_json_response(StatusCode::OK, b"{\"ok\":true}".to_vec());
+    assert!(
+        resp.headers().get("x-powered-by").is_none(),
+        "NETWORK-005: X-Powered-By header must be stripped"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("strict-transport-security")
+            .and_then(|v| v.to_str().ok()),
+        Some("max-age=31536000; includeSubDomains")
+    );
+}
+
+#[tokio::test]
+async fn network_006_prover_permit_held_inside_blocking_closure_across_timeout_and_receipts_capped() {
+    // 1. Verify /storage/status costs 4 permits cleanly
+    assert_eq!(rest_route_permit_cost(&Method::GET, "/storage/status"), 4);
+
+    // 2. Verify stream_json_hex_capped aborts cleanly before exceeding limit
+    let big = serde_json::json!({ "data": "a".repeat(2048) });
+    assert!(stream_json_hex_capped(&big, 512).is_err());
+
+    // 3. Verify OwnedSemaphorePermit moved into spawn_blocking remains held until closure exits
+    // even if an outer caller timeout fires early!
+    let prover_sem = Arc::new(Semaphore::new(1));
+    let permit = prover_sem.clone().try_acquire_owned().unwrap();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::task::spawn_blocking(move || {
+        let _held = permit;
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let _ = done_tx.send(());
+    });
+    // Caller timeout fires before 80ms; dropping the timeout future MUST NOT release permit!
+    let timed_out = tokio::time::timeout(std::time::Duration::from_millis(15), done_rx).await;
+    assert!(timed_out.is_err());
+    assert!(
+        prover_sem.clone().try_acquire_owned().is_err(),
+        "NETWORK-006: permit must remain held by active blocking thread after caller timeout"
+    );
+    handle.await.unwrap();
+    assert!(
+        prover_sem.try_acquire_owned().is_ok(),
+        "permit releases once blocking thread actually exits"
+    );
+}
+
+#[tokio::test]
+async fn zk_004_rpc_and_sync_ingress_allow_10mib_porep_but_reject_3mib_normal_tx() {
+    use fort_crypto::{PqKeypair, SigAlg};
+    use fort_state::MemoryStateProvider;
+    use fort_vm::FortVm;
+
+    let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let mut cfg = crate::node::NodeConfig::devnet_default().unwrap();
+    cfg.validator_key = kp.clone();
+    cfg.protocol_schedule = crate::upgrade::ProtocolSchedule::v17_090_genesis();
+    let provider = Arc::new(MemoryStateProvider::new());
+    let node = crate::node::FortNode::new(cfg, provider, FortVm::with_defaults().unwrap());
+
+    let rpc_handle = start_rpc_server(
+        node.clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        RpcQueueConfig::default(),
+    )
+    .await
+    .unwrap();
+    let sync_handle = crate::sync::start_sync_server(
+        node.clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        64,
+    )
+    .await
+    .unwrap();
+
+    // 1. 3 MiB non-PoRep JSON tx MUST be rejected with 413 Payload Too Large on /tx, /system-tx, /rpc, and /sync/tx!
+    let three_mib = 3 * 1024 * 1024;
+    let normal_tx = crate::types::TxEnvelope {
+        body: crate::types::TxBody {
+            chain_id: node.chain_id(),
+            gas_limit: 100_000,
+            gas_price: 0,
+            read_set: vec![],
+            write_set: vec![],
+            kind: crate::types::TxKind::Shielded(crate::types::ShieldedTxBody {
+                anchor_root: [0u8; 32],
+                nullifiers: vec![],
+                output_commitments: vec![],
+                encrypted_notes: vec![],
+                attached_value_commitment: [0u8; 32],
+                disclosed_value: None,
+                has_mode_b_deposit: false,
+                fee: 0,
+                caller_tag: [0u8; 32],
+                target_contract: Some(kp.address()),
+                deploy_salt: None,
+                payload: vec![0xAAu8; three_mib],
+                fee_sponsor: None,
+            }),
+        },
+        witness: crate::types::TxWitness::Shielded(fort_crypto::ShieldedProof {
+            version: 3,
+            stark_proof: vec![],
+        }),
+    };
+    let normal_bytes = serde_json::to_vec(&normal_tx).unwrap();
+    assert!(normal_bytes.len() > 2 * 1024 * 1024);
+
+    let send_post = |url: String, body: Vec<u8>| async move {
+        let resp = crate::sync::send_sync_http_request(
+            Method::POST,
+            &url,
+            Some(Bytes::from(body)),
+            Some("application/json"),
+        )
+        .await
+        .unwrap();
+        let status = resp.status().as_u16();
+        let resp_bytes = http_body_util::Limited::new(resp.into_body(), 1024 * 1024)
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        (status, String::from_utf8_lossy(&resp_bytes).into_owned())
+    };
+
+    for path in ["/tx", "/system-tx"] {
+        let (status, text) = send_post(
+            format!("http://{}{}", rpc_handle.local_addr(), path),
+            normal_bytes.clone(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            413,
+            "ZK-004: 3 MiB non-PoRep tx on {path} must return 413: {text}"
+        );
+    }
+    let rpc_normal_body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "fort_submitTx",
+        "params": [normal_tx],
+    }))
+    .unwrap();
+    let (status, text) = send_post(
+        format!("http://{}/rpc", rpc_handle.local_addr()),
+        rpc_normal_body,
+    )
+    .await;
+    assert_eq!(
+        status,
+        413,
+        "ZK-004: 3 MiB non-PoRep fort_submitTx on /rpc must return 413: {text}"
+    );
+    let (status, text) = send_post(
+        format!("http://{}/sync/tx", sync_handle.local_addr()),
+        normal_bytes,
+    )
+    .await;
+    assert_eq!(
+        status,
+        413,
+        "ZK-004: 3 MiB non-PoRep tx on /sync/tx must return 413: {text}"
+    );
+
+    // 2. >10 MiB JSON PreCommitSector PoRep tx MUST pass body cap checks on /system-tx, /tx, /rpc, and /sync/tx
+    //    (reaching validation and failing validation, NOT 413)!
+    let raw_porep_bytes = 5 * 1024 * 1024; // ~15+ MiB JSON serialization (>10 MiB JSON!)
+    let porep_tx = crate::types::TxEnvelope {
+        body: crate::types::TxBody {
+            chain_id: node.chain_id(),
+            gas_limit: 500_000,
+            gas_price: 0,
+            read_set: vec![],
+            write_set: vec![],
+            kind: crate::types::TxKind::System(crate::types::SystemTxBody {
+                sender: kp.address(),
+                epoch: 0,
+                seq: 0,
+                genesis_hash: Some(node.genesis_hash()),
+                action: crate::types::SystemTxAction::PreCommitSector {
+                    record: crate::porep::Fip106SectorRecord {
+                        chain_id: node.chain_id(),
+                        genesis_hash: node.genesis_hash(),
+                        profile: [0x11u8; 32],
+                        provider_pubkey: kp.pubkey.clone(),
+                        sector_number: 1,
+                        reg_epoch: 0,
+                        reg_anchor: [0x22u8; 32],
+                        beacon_0: [0x33u8; 32],
+                        kind: 0,
+                        assignment_id: [0u8; 32],
+                        comm_d: [0x44u8; 32],
+                        comm_c: [0x55u8; 32],
+                        comm_r: [0x66u8; 32],
+                        replaces_pc_id: [0u8; 32],
+                        precommit_height: 1,
+                        min_delay: 10,
+                        prove_window: 100,
+                    },
+                    claimed_pc_id: [0x77u8; 32],
+                    openings: vec![],
+                    proof_bytes: vec![0xBBu8; raw_porep_bytes],
+                    porep_signature: vec![0u8; 64],
+                },
+            }),
+        },
+        witness: crate::types::TxWitness::PqSig {
+            sig_alg: kp.alg,
+            pubkey: kp.pubkey.clone(),
+            signature: vec![0u8; 64],
+        },
+    };
+    let porep_bytes = serde_json::to_vec(&porep_tx).unwrap();
+    assert!(
+        porep_bytes.len() > 10 * 1024 * 1024,
+        "serialized PoRep JSON must exceed 10 MiB (got {})",
+        porep_bytes.len()
+    );
+
+    for path in ["/system-tx", "/tx"] {
+        let (status, text) = send_post(
+            format!("http://{}{}", rpc_handle.local_addr(), path),
+            porep_bytes.clone(),
+        )
+        .await;
+        assert_ne!(status, 413, "ZK-004: >10 MiB PoRep tx on {path} must NOT be 413: {text}");
+        assert_eq!(status, 400, "ZK-004: expected 400 validation error on {path}: {text}");
+    }
+    let rpc_porep_body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "fort_submitTx",
+        "params": [porep_tx],
+    }))
+    .unwrap();
+    let (status, text) = send_post(
+        format!("http://{}/rpc", rpc_handle.local_addr()),
+        rpc_porep_body,
+    )
+    .await;
+    assert_ne!(status, 413, "ZK-004: >10 MiB PoRep fort_submitTx on /rpc must NOT be 413: {text}");
+
+    let (status, text) = send_post(
+        format!("http://{}/sync/tx", sync_handle.local_addr()),
+        porep_bytes,
+    )
+    .await;
+    assert_ne!(status, 413, "ZK-004: >10 MiB PoRep tx on /sync/tx must NOT be 413: {text}");
+    assert_eq!(status, 400, "ZK-004: expected 400 validation error on /sync/tx: {text}");
+
+    rpc_handle.shutdown().await;
+    sync_handle.shutdown().await;
 }

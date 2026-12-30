@@ -1,26 +1,37 @@
 //! Reference FIP-115 General Shielded Custody & Exclusive Reservation Bucket test contract
 //! exercising every `solid:chain-ctx/custody@0.1.0` host primitive for `v0.7.0` adversarial testing.
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 extern crate alloc;
 
+#[cfg(not(test))]
 use alloc::string::{String, ToString};
+#[cfg(not(test))]
 use alloc::vec::Vec;
+#[cfg(not(test))]
 use core::alloc::{GlobalAlloc, Layout};
+#[cfg(not(test))]
 use core::cell::UnsafeCell;
 
+#[cfg(test)]
+use std::{string::String, string::ToString, vec::Vec};
+
+#[cfg(not(test))]
 #[repr(align(16))]
 struct BumpAlloc {
     buf: UnsafeCell<[u8; 256 * 1024]>,
     pos: UnsafeCell<usize>,
 }
+#[cfg(not(test))]
 unsafe impl Sync for BumpAlloc {}
 
+#[cfg(not(test))]
 #[global_allocator]
 static ALLOC: BumpAlloc = BumpAlloc {
     buf: UnsafeCell::new([0u8; 256 * 1024]),
     pos: UnsafeCell::new(0),
 };
 
+#[cfg(not(test))]
 unsafe impl GlobalAlloc for BumpAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let p = self.pos.get();
@@ -36,11 +47,13 @@ unsafe impl GlobalAlloc for BumpAlloc {
     unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     core::arch::wasm32::unreachable()
 }
 
+#[cfg(not(test))]
 #[no_mangle]
 pub unsafe extern "C" fn cabi_realloc(
     old_ptr: *mut u8,
@@ -63,14 +76,87 @@ pub unsafe extern "C" fn cabi_realloc(
     new_ptr
 }
 
+#[cfg(not(test))]
 wit_bindgen::generate!({
     path: "../../wit",
     world: "fort:contract/contract-custody@0.1.0",
     generate_all,
 });
 
+#[cfg(test)]
+#[allow(dead_code)]
+mod host_mock {
+    use std::cell::RefCell;
+
+    thread_local! {
+        pub static LAST_EMITTED_EK_LEN: RefCell<usize> = const { RefCell::new(0) };
+    }
+
+    pub trait Guest {
+        fn execute(input: Vec<u8>) -> Result<Vec<u8>, String>;
+    }
+
+    pub mod solid {
+        pub mod chain_ctx {
+            pub mod context {
+                pub fn delegate_call(_impl_addr: &[u8], _payload: &[u8]) -> Result<Vec<u8>, String> {
+                    Err("mock".into())
+                }
+                pub fn emit_shielded_output(
+                    ek: &[u8],
+                    _spk: &[u8],
+                    _val: &[u8],
+                    _memo: &[u8],
+                ) -> Result<Vec<u8>, String> {
+                    if ek.len() != 1569 || ek.first().copied() != Some(0x02) {
+                        return Err("host expects 1569-byte 0x02 || ML-KEM-1024 ek".into());
+                    }
+                    crate::host_mock::LAST_EMITTED_EK_LEN.with(|l| *l.borrow_mut() = ek.len());
+                    Ok(vec![0xAAu8; 32])
+                }
+            }
+            pub mod custody {
+                pub struct RebalanceOp {
+                    pub bucket_id: Vec<u8>,
+                    pub is_expand: bool,
+                    pub delta_le: Vec<u8>,
+                    pub new_acceptance_expiry: Option<u64>,
+                }
+                pub struct SealedNoteEnvelope {
+                    pub spend_pk: Vec<u8>,
+                    pub blinding: Vec<u8>,
+                    pub kem_ciphertext: Vec<u8>,
+                    pub aead_ciphertext: Vec<u8>,
+                }
+                pub fn accept_custody() -> Result<Vec<u8>, String> { Ok(0u128.to_le_bytes().to_vec()) }
+                pub fn custody_balances() -> (Vec<u8>, Vec<u8>, Vec<u8>) { (vec![0;16], vec![0;16], vec![0;16]) }
+                pub fn reserve_bucket(_b: &[u8], _o: &[u8], _ben: &[u8], _a: &[u8], _e: u64) -> Result<u64, String> { Ok(1) }
+                pub fn encumber_bucket(_b: &[u8], _a: &[u8], _f: u64) -> Result<(), String> { Ok(()) }
+                pub fn release_bucket_to_free(_b: &[u8], _v: &[u8]) -> Result<(), String> { Ok(()) }
+                pub fn expire_encumbrance(_b: &[u8]) -> Result<Vec<u8>, String> { Ok(vec![0;16]) }
+                pub fn close_bucket(_b: &[u8]) -> Result<(), String> { Ok(()) }
+                pub fn recycle_bucket(_b: &[u8], _o: &[u8], _ben: &[u8], _a: &[u8], _e: u64) -> Result<u64, String> { Ok(2) }
+                pub fn payout_from_bucket_sealed(_b: &[u8], _v: &[u8], _fe: &[u8], _env: &SealedNoteEnvelope) -> Result<Vec<u8>, String> { Ok(vec![0;32]) }
+                pub fn burn_from_bucket(_b: &[u8], _v: &[u8], _fe: &[u8]) -> Result<(), String> { Ok(()) }
+                pub fn burn_custody(_v: &[u8]) -> Result<(), String> { Ok(()) }
+                pub fn emit_sealed_output(_v: &[u8], _env: &SealedNoteEnvelope) -> Result<Vec<u8>, String> { Ok(vec![0;32]) }
+                pub fn rebalance_buckets_batch(_ops: &[RebalanceOp]) -> Result<(), String> { Ok(()) }
+            }
+        }
+    }
+}
+
+#[cfg(not(test))]
 use solid::chain_ctx::context;
+#[cfg(not(test))]
 use solid::chain_ctx::custody::{self, RebalanceOp, SealedNoteEnvelope};
+
+#[cfg(test)]
+use host_mock::solid::chain_ctx::context;
+#[cfg(test)]
+use host_mock::solid::chain_ctx::custody::{self, RebalanceOp, SealedNoteEnvelope};
+#[cfg(test)]
+use host_mock::Guest;
 
 fn read_slice<'a>(inp: &'a [u8], off: &mut usize, n: usize) -> Result<&'a [u8], String> {
     let end = off.checked_add(n).ok_or("input overflow")?;
@@ -230,10 +316,18 @@ impl Guest for CustodyVault {
                 custody::emit_sealed_output(val, &env)
             }
             // 0x12: legacy emit-shielded-output(ek, spk, val_le) — must NEVER spend reserved_total!
+            // `[FRC-009]` Updated for FIP-118: requires 1,569-byte `0x02 || ML-KEM-1024 ek`
+            // and rejects retired 1,184-byte ML-KEM-768 keys.
             0x12 => {
-                let ek = read_slice(&input, &mut off, 1184)?;
+                let ek = read_slice(&input, &mut off, 1569)?;
+                if ek[0] != 0x02 {
+                    return Err("unsupported kem_alg (expected 0x02 ML-KEM-1024)".into());
+                }
                 let spk = read_slice(&input, &mut off, 32)?;
                 let val = read_slice(&input, &mut off, 16)?;
+                if off != input.len() {
+                    return Err("trailing input".into());
+                }
                 context::emit_shielded_output(ek, spk, val, b"legacy")
             }
             // 0x13: rebalance-buckets-batch(count: u8, [bid(32), is_expand(1), delta(16)]...)
@@ -275,4 +369,35 @@ impl Guest for CustodyVault {
     }
 }
 
+#[cfg(not(test))]
 export!(CustodyVault);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frc009_op12_rejects_1184_and_accepts_1569_mlkem1024() {
+        let mut legacy = vec![0x12u8];
+        legacy.extend_from_slice(&vec![0xAAu8; 1184]);
+        legacy.extend_from_slice(&[0x11u8; 32]);
+        legacy.extend_from_slice(&100u128.to_le_bytes());
+        assert!(CustodyVault::execute(legacy).is_err(), "1,184-byte ML-KEM-768 ek must be rejected");
+
+        let mut bad_alg = vec![0x12u8];
+        bad_alg.push(0x01);
+        bad_alg.extend_from_slice(&vec![0xBBu8; 1568]);
+        bad_alg.extend_from_slice(&[0x11u8; 32]);
+        bad_alg.extend_from_slice(&100u128.to_le_bytes());
+        assert!(CustodyVault::execute(bad_alg).is_err(), "non-0x02 kem_alg must be rejected");
+
+        let mut valid = vec![0x12u8];
+        valid.push(0x02);
+        valid.extend_from_slice(&vec![0xCCu8; 1568]);
+        valid.extend_from_slice(&[0x11u8; 32]);
+        valid.extend_from_slice(&100u128.to_le_bytes());
+        let res = CustodyVault::execute(valid).expect("1,569-byte 0x02 ML-KEM-1024 ek must succeed");
+        assert_eq!(res.len(), 32);
+        assert_eq!(host_mock::LAST_EMITTED_EK_LEN.with(|l| *l.borrow()), 1569);
+    }
+}

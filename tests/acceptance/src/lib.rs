@@ -119,6 +119,27 @@ mod tests {
         p
     }
 
+    fn random_legacy_wallet() -> ShieldedWallet {
+        let seed = random_bytes::<32>().unwrap();
+        ShieldedWallet::from_master_seed_with_kem(&seed, fort_crypto::KemAlg::MlKem768).unwrap()
+    }
+
+    fn seal_decoy_for_kem(alg: fort_crypto::KemAlg) -> (fort_crypto::ShieldedNote, EncryptedNote) {
+        if alg == fort_crypto::ACTIVE_KEM_ALG {
+            return EncryptedNote::seal_decoy().unwrap();
+        }
+        let throwaway = fort_crypto::KemKeypair::generate_with_alg(alg).unwrap();
+        let dummy_sk = random_bytes::<32>().unwrap();
+        let dummy_spend_pk = fort_crypto::derive_spend_pk(&dummy_sk);
+        let dummy_addr = fort_crypto::ShieldedPaymentAddress {
+            kem_alg: throwaway.alg,
+            display_id: Address::ZERO,
+            spend_pk: dummy_spend_pk,
+            viewing_ek: throwaway.encapsulation_key.clone(),
+        };
+        EncryptedNote::seal(&dummy_addr, 0, NATIVE_FORT_ASSET_ID, &[]).unwrap()
+    }
+
     fn make_shielded_transfer(
         node: &FortNode,
         sender: &ShieldedWallet,
@@ -129,6 +150,9 @@ mod tests {
         fee: u128,
         memo: &[u8],
     ) -> TxEnvelope {
+        let proto = node
+            .active_protocol_params(node.latest_height() + 1)
+            .protocol_version;
         let anchor_root = node.state_roots().unwrap().note_root;
         let merkle_path = node.note_merkle_path(leaf_index).unwrap().unwrap();
         let change = spend_note.value - amount - fee;
@@ -139,7 +163,7 @@ mod tests {
             EncryptedNote::seal(&sender.payment_address(), change, NATIVE_FORT_ASSET_ID, b"chg")
                 .unwrap()
         } else {
-            EncryptedNote::seal_decoy().unwrap()
+            seal_decoy_for_kem(fort_crypto::KemAlg::active_for_protocol(proto))
         };
 
         let (dummy_sw, nf1) = sender.dummy_spend().unwrap();
@@ -150,7 +174,7 @@ mod tests {
         let caller_tag = sender.derive_caller_tag(&Address::ZERO, Some(tag_salt));
 
         let body = TxBody {
-            chain_id: DEFAULT_CHAIN_ID,
+            chain_id: node.chain_id(),
             gas_limit: 200_000,
             gas_price: 100,
             read_set: vec![],
@@ -171,8 +195,10 @@ mod tests {
                 fee_sponsor: None,
             }),
         };
-        let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
-        let proof = StarkShieldedEngine::prove(
+        let pub_inputs = body
+            .shielded_public_inputs_for_protocol(node.genesis_hash(), proto)
+            .unwrap();
+        let proof = StarkShieldedEngine::prove_for_protocol(
             sender,
             &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
             &[out_recip, out_change],
@@ -180,6 +206,7 @@ mod tests {
             &val_blind,
             Some(tag_salt),
             &pub_inputs,
+            proto,
         )
         .unwrap();
 
@@ -203,6 +230,9 @@ mod tests {
         fee: u128,
         scoped: bool,
     ) -> TxEnvelope {
+        let proto = node
+            .active_protocol_params(node.latest_height() + 1)
+            .protocol_version;
         let anchor_root = node.state_roots().unwrap().note_root;
         let merkle_path = node.note_merkle_path(leaf_index).unwrap().unwrap();
         let change = spend_note.value - fee;
@@ -210,7 +240,8 @@ mod tests {
         let (out_change, enc_change) =
             EncryptedNote::seal(&caller.payment_address(), change, NATIVE_FORT_ASSET_ID, b"chg")
                 .unwrap();
-        let (out_decoy, enc_decoy) = EncryptedNote::seal_decoy().unwrap();
+        let (out_decoy, enc_decoy) =
+            seal_decoy_for_kem(fort_crypto::KemAlg::active_for_protocol(proto));
 
         let (dummy_sw, nf1) = caller.dummy_spend().unwrap();
         let nf = caller.nullifier_for(&spend_note);
@@ -224,7 +255,7 @@ mod tests {
         let caller_tag = caller.derive_caller_tag(&contract, tag_salt);
 
         let body = TxBody {
-            chain_id: DEFAULT_CHAIN_ID,
+            chain_id: node.chain_id(),
             gas_limit,
             gas_price: 100,
             read_set: read_keys
@@ -251,8 +282,10 @@ mod tests {
                 fee_sponsor: None,
             }),
         };
-        let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
-        let proof = StarkShieldedEngine::prove(
+        let pub_inputs = body
+            .shielded_public_inputs_for_protocol(node.genesis_hash(), proto)
+            .unwrap();
+        let proof = StarkShieldedEngine::prove_for_protocol(
             caller,
             &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
             &[out_change, out_decoy],
@@ -260,6 +293,7 @@ mod tests {
             &val_blind,
             tag_salt,
             &pub_inputs,
+            proto,
         )
         .unwrap();
 
@@ -322,7 +356,7 @@ mod tests {
         let node = FortNode::new(cfg.clone(), provider1.clone(), vm1);
 
         let deployer = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
-        let alice = ShieldedWallet::from_master_seed(&[0x11; 32]).unwrap();
+        let alice = ShieldedWallet::from_master_seed_with_kem(&[0x11; 32], fort_crypto::KemAlg::MlKem768).unwrap();
         node.credit_genesis_account(deployer.address(), 100_000_000_000)
             .unwrap();
         let (alice_note, alice_leaf, _) = node
@@ -529,15 +563,15 @@ mod tests {
         node.credit_genesis_account(deployer.address(), 100_000_000_000)
             .unwrap();
 
-        let alice = ShieldedWallet::generate().unwrap();
-        let bob = ShieldedWallet::generate().unwrap();
-        let carol = ShieldedWallet::generate().unwrap();
+        let alice = random_legacy_wallet();
+        let bob = random_legacy_wallet();
+        let carol = random_legacy_wallet();
 
         // Mint 4 private notes for 4 independent concurrent shielded contract calls.
         let mut wallets = Vec::new();
         let mut notes = Vec::new();
         for i in 0..4u8 {
-            let w = ShieldedWallet::generate().unwrap();
+            let w = random_legacy_wallet();
             let (n, idx, _) = node
                 .mint_genesis_shielded_note(&w.payment_address(), 20_000_000_000, &[i])
                 .unwrap();
@@ -804,8 +838,8 @@ mod tests {
         cfg.slot_interval = Duration::from_millis(250);
         let node = FortNode::new(cfg, provider, FortVm::with_defaults().unwrap());
 
-        let alice = ShieldedWallet::generate().unwrap();
-        let bob = ShieldedWallet::generate().unwrap();
+        let alice = random_legacy_wallet();
+        let bob = random_legacy_wallet();
         let (alice_note, alice_leaf, _) = node
             .mint_genesis_shielded_note(&alice.payment_address(), 50_000_000, b"rpc-init")
             .unwrap();
@@ -1045,7 +1079,7 @@ mod tests {
         let node = FortNode::new(legacy_v4_devnet_config(), provider, vm);
 
         let deployer = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
-        let alice = ShieldedWallet::generate().unwrap();
+        let alice = random_legacy_wallet();
         node.credit_genesis_account(deployer.address(), 100_000_000_000)
             .unwrap();
         let (alice_note, alice_leaf, _) = node
@@ -1104,7 +1138,7 @@ mod tests {
         let node = FortNode::new(legacy_v4_devnet_config(), provider, vm);
 
         let deployer = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
-        let alice = ShieldedWallet::generate().unwrap();
+        let alice = random_legacy_wallet();
         node.credit_genesis_account(deployer.address(), 100_000_000_000)
             .unwrap();
         let (n1, i1, _) = node
@@ -1256,8 +1290,8 @@ mod tests {
         let provider = Arc::new(MemoryStateProvider::new());
         let node = FortNode::new(legacy_v4_devnet_config(), provider, vm);
 
-        let alice = ShieldedWallet::generate().unwrap();
-        let bob = ShieldedWallet::generate().unwrap();
+        let alice = random_legacy_wallet();
+        let bob = random_legacy_wallet();
         let (n, i, _) = node
             .mint_genesis_shielded_note(&alice.payment_address(), 50_000_000, b"h04")
             .unwrap();
@@ -1722,51 +1756,191 @@ mod tests {
             .to_bytes()
             .unwrap();
 
-        // 2. Spin up 2 stateless root consensus nodes (public RPC OFF, max_retained_blocks = 0!)
-        let mut cfg1 = legacy_v4_devnet_config();
-        cfg1.max_retained_blocks = 0; // Stateless runtime: 0 historical blocks kept in RAM!
+        // 2. Spin up 2 stateless root consensus nodes on V17 (`max_retained_blocks = 0`!)
+        let k1 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let k2 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let trusted = vec![k1.address(), k2.address()];
+        let mk_v17_cfg = |kp: PqKeypair| {
+            let mut cfg = NodeConfig::devnet_default().unwrap();
+            cfg.validator_key = kp;
+            cfg.trusted_validators = trusted.clone();
+            cfg.protocol_schedule = ProtocolSchedule::v17_090_genesis();
+            cfg.max_retained_blocks = 0; // Stateless runtime: 0 historical blocks kept in RAM!
+            cfg
+        };
+        let cfg1 = mk_v17_cfg(k1.clone());
         let root1 = FortNode::new(
             cfg1.clone(),
             Arc::new(MemoryStateProvider::new()),
-            FortVm::with_defaults().unwrap(),
+            FortVm::with_v17_defaults().unwrap(),
         );
         let deployer = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let faucet_seed32: [u8; 32] = deployer.seed.as_slice().try_into().unwrap();
         let faucet_wallet = ShieldedWallet::from_master_seed(&faucet_seed32).unwrap();
-        root1
-            .credit_genesis_account(deployer.address(), 1_000_000_000_000)
-            .unwrap();
+        let admin_wallet = ShieldedWallet::generate().unwrap();
+        let mut admin_notes = Vec::new();
+        for i in 0..10u8 {
+            let (n, idx, _) = root1
+                .mint_genesis_shielded_note(
+                    &admin_wallet.payment_address(),
+                    fort_state::vesting::FORT,
+                    &[i],
+                )
+                .unwrap();
+            admin_notes.push((n, idx));
+        }
         // Seed faucet shielded treasury at height 0 (`MONETARY-006`/`MONETARY-011` forbid genesis mint after height 0).
         root1
             .mint_genesis_shielded_note(
                 &faucet_wallet.payment_address(),
-                2 * 10u128.pow(18),
+                2 * fort_state::vesting::FORT,
                 b"faucet-treasury",
             )
             .unwrap();
 
-        // Deploy & initialize FIR1 token ("Fortitude Test Token", "tFIR1", 18 dec, drip=1000, cd=1)
-        let deploy_tx = TxEnvelope::sign_public(
-            TxBody {
-                chain_id: DEFAULT_CHAIN_ID,
+        let signers = [k1.clone(), k2.clone()];
+        let commit_v17 = |node: &FortNode| {
+            let node = node.clone();
+            let signers = signers.clone();
+            async move {
+                let next_h = node.latest_height() + 1;
+                let parent_qc = node.expected_parent_qc_hash(next_h);
+                let ts = 1_700_000_000_000 + next_h * 1_000;
+                let mut picked_round = 0u32;
+                let mut staged_opt = None;
+                for r in 0..64u32 {
+                    if let Ok(staged) = node.build_block_proposal(r, ts, parent_qc, vec![]).await {
+                        picked_round = r;
+                        staged_opt = Some(staged);
+                        break;
+                    }
+                }
+                let staged = staged_opt.expect("local validator should be deterministic proposer for some round in 0..64");
+                let prof = node
+                    .active_protocol_params(staged.block.header.height)
+                    .consensus_profile_digest();
+                let votes: Vec<_> = signers
+                    .iter()
+                    .map(|kp| {
+                        fort_node::bft::BftVote::sign_with_signer(
+                            node.chain_id(),
+                            node.genesis_hash(),
+                            staged.block.header.protocol_version,
+                            staged.block.header.committee_root,
+                            Some(prof),
+                            staged.block.header.height,
+                            picked_round,
+                            fort_node::bft::BftVoteType::Commit,
+                            staged.block.header.block_hash(),
+                            staged.block.header.timestamp_ms,
+                            staged.roots,
+                            staged.manifest_hash,
+                            None,
+                            &fort_crypto::LocalKeypairSigner::new(kp.clone()),
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                let blk = staged.block.clone();
+                node.commit_finalized_block(
+                    staged,
+                    fort_node::bft::QuorumCertificate::from_votes(&votes).unwrap(),
+                )
+                .await
+                .unwrap();
+                blk
+            }
+        };
+
+        let make_shielded_deploy = |node: &FortNode,
+                                    wallet: &ShieldedWallet,
+                                    spend_note: fort_crypto::ShieldedNote,
+                                    leaf_index: u64,
+                                    salt: [u8; 32],
+                                    payload: Vec<u8>,
+                                    fee: u128| {
+            let proto = node
+                .active_protocol_params(node.latest_height() + 1)
+                .protocol_version;
+            let anchor_root = node.state_roots().unwrap().note_root;
+            let merkle_path = node.note_merkle_path(leaf_index).unwrap().unwrap();
+            let change = spend_note.value - fee;
+            let (out_change, enc_change) =
+                EncryptedNote::seal(&wallet.payment_address(), change, NATIVE_FORT_ASSET_ID, b"chg")
+                    .unwrap();
+            let (out_decoy, enc_decoy) =
+                seal_decoy_for_kem(fort_crypto::KemAlg::active_for_protocol(proto));
+            let (dummy_sw, nf1) = wallet.dummy_spend().unwrap();
+            let nf = wallet.nullifier_for(&spend_note);
+            let val_blind = random_bytes::<32>().unwrap();
+            let val_cm = compute_value_commitment(0, &val_blind);
+            let caller_tag = wallet.derive_caller_tag(&Address::ZERO, None);
+            let body = TxBody {
+                chain_id: node.chain_id(),
                 gas_limit: 5_000_000,
                 gas_price: 100,
                 read_set: vec![],
                 write_set: vec![],
-                kind: TxKind::Public(PublicTxBody {
-                    sender: None,
-                    nonce: 0,
-                    to: None,
-                    value: 0,
-                    data: fir1_solid,
+                kind: TxKind::Shielded(ShieldedTxBody {
+                    anchor_root,
+                    nullifiers: vec![nf, nf1],
+                    output_commitments: vec![out_change.commitment(), out_decoy.commitment()],
+                    encrypted_notes: vec![enc_change, enc_decoy],
+                    attached_value_commitment: val_cm,
+                    disclosed_value: None,
+                    has_mode_b_deposit: false,
+                    fee,
+                    caller_tag,
+                    target_contract: None,
+                    deploy_salt: Some(salt),
+                    payload,
+                    fee_sponsor: None,
                 }),
+            };
+            let pub_inputs = body
+                .shielded_public_inputs_for_protocol(node.genesis_hash(), proto)
+                .unwrap();
+            let proof = StarkShieldedEngine::prove_for_protocol(
+                wallet,
+                &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
+                &[out_change, out_decoy],
+                0,
+                &val_blind,
+                None,
+                &pub_inputs,
+                proto,
+            )
+            .unwrap();
+            TxEnvelope {
+                body,
+                witness: TxWitness::Shielded(proof),
+            }
+        };
+
+        // Deploy & initialize FIR1 token via FORTDEP1 creator-locked shielded deploy
+        let fir1_salt = sha3_256(b"v012:fir1:salt");
+        let fir1_prepared = root1.vm().prepare_contract_onchain(&fir1_solid).unwrap();
+        let admin_deploy_tag = admin_wallet.derive_caller_tag(&Address::ZERO, None);
+        let expected_fir1_addr =
+            Address::derive_contract(&admin_deploy_tag, &fir1_salt, &fir1_prepared.code_hash);
+        let admin_creator_tag = admin_wallet.derive_caller_tag(&expected_fir1_addr, None);
+        let mut fir1_dep_payload = Vec::with_capacity(40 + fir1_solid.len());
+        fir1_dep_payload.extend_from_slice(b"FORTDEP1");
+        fir1_dep_payload.extend_from_slice(&admin_creator_tag);
+        fir1_dep_payload.extend_from_slice(&fir1_solid);
+        let deploy_fee = fort_node::economics::fixed_base_fee(
+            fort_node::economics::Operation::ContractDeploy {
+                code_bytes: fir1_dep_payload.len() as u64,
             },
-            &deployer,
         )
-        .unwrap();
+        .unwrap()
+            + 1_000_000;
+        let (dn, di) = admin_notes.remove(0);
+        let deploy_tx =
+            make_shielded_deploy(&root1, &admin_wallet, dn, di, fir1_salt, fir1_dep_payload, deploy_fee);
         root1.submit_tx(deploy_tx).unwrap();
-        let b1 = root1.produce_block_now().await.unwrap();
-        assert_eq!(b1.header.protocol_version, fort_node::PROTOCOL_VERSION_V4_030);
+        let b1 = commit_v17(&root1).await;
+        assert_eq!(b1.header.protocol_version, fort_node::upgrade::PROTOCOL_VERSION_V17_090);
         assert!(root1.get_block(1).is_none(), "stateless root node retains 0 historical blocks in RAM");
         let fir1_addr = b1.receipts[0].deployed_contract.expect("FIR1 deployed");
 
@@ -1819,11 +1993,9 @@ mod tests {
             [0xb0, 0x3c, 0x30, 0x88]
         );
 
-        // Initialize core FRC-20 contract (FIP-4 selector `init(string,string,u8,string,uint256,tag32)`)
+        // Initialize core FRC-20 contract using Protocol V12+ reserved INIT_SELECTOR (`0x00000000`)
         let mut init_pl = Vec::new();
-        init_pl.extend_from_slice(&fort_crypto::fip4_selector(
-            "init(string,string,u8,string,uint256,tag32)",
-        ));
+        init_pl.extend_from_slice(&fort_crypto::INIT_SELECTOR);
         let name = b"Fortitude Test Token";
         init_pl.extend_from_slice(&(name.len() as u16).to_le_bytes());
         init_pl.extend_from_slice(name);
@@ -1839,94 +2011,85 @@ mod tests {
         init_pl.extend_from_slice(&supply.to_le_bytes());
         init_pl.extend_from_slice(&[0u8; 16]); // uint256 LE (32 bytes)
         init_pl.extend_from_slice(&holder);
-        let init_tx = TxEnvelope::sign_public(
-            TxBody {
-                chain_id: DEFAULT_CHAIN_ID,
-                gas_limit: 2_000_000,
-                gas_price: 100,
-                read_set: vec![],
-                write_set: vec![],
-                kind: TxKind::Public(PublicTxBody {
-                    sender: None,
-                    nonce: 1,
-                    to: Some(fir1_addr),
-                    value: 0,
-                    data: init_pl,
-                }),
+        let call_fee = fort_node::economics::fixed_base_fee(
+            fort_node::economics::Operation::ContractCall {
+                fuel_limit: 2_000_000,
             },
-            &deployer,
         )
-        .unwrap();
+        .unwrap()
+            + 1_000_000;
+        let (in_n, in_i) = admin_notes.remove(0);
+        let init_tx = make_shielded_contract_call(
+            &root1,
+            &admin_wallet,
+            in_n,
+            in_i,
+            fir1_addr,
+            init_pl,
+            vec![],
+            vec![],
+            2_000_000,
+            call_fee,
+            true,
+        );
         root1.submit_tx(init_tx).unwrap();
-        let b2 = root1.produce_block_now().await.unwrap();
+        let b2 = commit_v17(&root1).await;
         assert!(b2.receipts[0].success, "FRC-20 init failed: {}", b2.receipts[0].status);
 
         // Verify FRC-165 supportsInterface(0xb03c3088) == true and iconUrl() returns SVG URL!
         let mut sup_pl = Vec::from(fort_crypto::fip4_selector("supportsInterface(bytes4)"));
         sup_pl.extend_from_slice(&[0xb0, 0x3c, 0x30, 0x88]);
-        let sup_tx = TxEnvelope::sign_public(
-            TxBody {
-                chain_id: DEFAULT_CHAIN_ID,
-                gas_limit: 1_000_000,
-                gas_price: 100,
-                read_set: vec![],
-                write_set: vec![],
-                kind: TxKind::Public(PublicTxBody {
-                    sender: None,
-                    nonce: 2,
-                    to: Some(fir1_addr),
-                    value: 0,
-                    data: sup_pl,
-                }),
-            },
-            &deployer,
-        )
-        .unwrap();
-        let icon_tx = TxEnvelope::sign_public(
-            TxBody {
-                chain_id: DEFAULT_CHAIN_ID,
-                gas_limit: 1_000_000,
-                gas_price: 100,
-                read_set: vec![],
-                write_set: vec![],
-                kind: TxKind::Public(PublicTxBody {
-                    sender: None,
-                    nonce: 3,
-                    to: Some(fir1_addr),
-                    value: 0,
-                    data: Vec::from(fort_crypto::fip4_selector("iconUrl()")),
-                }),
-            },
-            &deployer,
-        )
-        .unwrap();
+        let (sn, si) = admin_notes.remove(0);
+        let sup_tx = make_shielded_contract_call(
+            &root1,
+            &admin_wallet,
+            sn,
+            si,
+            fir1_addr,
+            sup_pl,
+            vec![],
+            vec![],
+            2_000_000,
+            call_fee,
+            true,
+        );
+        let (icn, ici) = admin_notes.remove(0);
+        let icon_tx = make_shielded_contract_call(
+            &root1,
+            &admin_wallet,
+            icn,
+            ici,
+            fir1_addr,
+            Vec::from(fort_crypto::fip4_selector("iconUrl()")),
+            vec![],
+            vec![],
+            2_000_000,
+            call_fee,
+            true,
+        );
         // Configure separate non-standard Testnet Faucet extension (`configureFaucet(uint256,u64)`)
         let mut cfg_pl = Vec::from(fort_crypto::fip4_selector("configureFaucet(uint256,u64)"));
         cfg_pl.extend_from_slice(&1_000u128.to_le_bytes());
         cfg_pl.extend_from_slice(&[0u8; 16]); // uint256 LE (32 bytes)
         cfg_pl.extend_from_slice(&1u64.to_le_bytes());
-        let cfg_tx = TxEnvelope::sign_public(
-            TxBody {
-                chain_id: DEFAULT_CHAIN_ID,
-                gas_limit: 1_000_000,
-                gas_price: 100,
-                read_set: vec![],
-                write_set: vec![],
-                kind: TxKind::Public(PublicTxBody {
-                    sender: None,
-                    nonce: 4,
-                    to: Some(fir1_addr),
-                    value: 0,
-                    data: cfg_pl,
-                }),
-            },
-            &deployer,
-        )
-        .unwrap();
+        let (cfn, cfi) = admin_notes.remove(0);
+        let cfg_tx = make_shielded_contract_call(
+            &root1,
+            &admin_wallet,
+            cfn,
+            cfi,
+            fir1_addr,
+            cfg_pl,
+            vec![],
+            vec![],
+            2_000_000,
+            call_fee,
+            true,
+        );
         root1.submit_tx(sup_tx).unwrap();
         root1.submit_tx(icon_tx).unwrap();
         root1.submit_tx(cfg_tx).unwrap();
-        let b_meta = root1.produce_block_now().await.unwrap();
+        let b_meta = commit_v17(&root1).await;
         assert_eq!(b_meta.receipts[0].output, vec![1u8], "FRC-165 must report FRC-20 support");
         assert_eq!(&b_meta.receipts[1].output[2..], icon_url, "iconUrl() must return SVG URL");
         assert!(b_meta.receipts[2].success, "configureFaucet failed");
@@ -1956,7 +2119,7 @@ mod tests {
             .await
             .unwrap();
         assert!(drip_resp.ok);
-        let b3 = root1.produce_block_now().await.unwrap();
+        let b3 = commit_v17(&root1).await;
         assert!(b3.receipts[0].success, "FRC-20 faucet drip failed: {}", b3.receipts[0].status);
         assert_eq!(drip_resp.amount, "10000000000000000000");
         assert_eq!(b3.receipts[0].output, [1]);
@@ -1971,30 +2134,29 @@ mod tests {
         check(&[&b"b:"[..], &holder].concat(), supply - 10 * 10u128.pow(18));
 
         // 4. Verify Consensus Upgradeability strict > 2/3 distinct-validator signaling quorum (`CONSENSUS-005`, `[P1-10]`)!
+        let next_ver = fort_node::upgrade::PROTOCOL_VERSION_V17_090 + 1;
         let mut hdrs = vec![b1.header.clone(), b2.header.clone(), b3.header.clone()];
         let val_set = [hdrs[0].proposer, Address([2u8; 32]), Address([3u8; 32])];
-        hdrs[0].upgrade_signal = Some(5);
-        hdrs[1].upgrade_signal = Some(5);
+        hdrs[0].upgrade_signal = Some(next_ver);
+        hdrs[1].upgrade_signal = Some(next_ver);
         // Same proposer signaling twice counts as 1/3 -> MUST NOT reach > 2/3 quorum!
-        assert!(!ProtocolSchedule::signaling_quorum_reached(&hdrs, 5, Some(&val_set), 2, 3));
+        assert!(!ProtocolSchedule::signaling_quorum_reached(&hdrs, next_ver, Some(&val_set), 2, 3));
         // Distinct 2nd validator signaling -> exact 2/3 (2*3 == 3*2) STILL MUST NOT reach strict > 2/3 quorum!
         hdrs[1].proposer = Address([2u8; 32]);
-        assert!(!ProtocolSchedule::signaling_quorum_reached(&hdrs, 5, Some(&val_set), 2, 3));
+        assert!(!ProtocolSchedule::signaling_quorum_reached(&hdrs, next_ver, Some(&val_set), 2, 3));
         // Distinct 3rd validator signaling -> 3/3 (3*3 > 3*2) REACHES strict > 2/3 quorum!
         hdrs[2].proposer = Address([3u8; 32]);
-        hdrs[2].upgrade_signal = Some(5);
-        assert!(ProtocolSchedule::signaling_quorum_reached(&hdrs, 5, Some(&val_set), 2, 3));
+        hdrs[2].upgrade_signal = Some(next_ver);
+        assert!(ProtocolSchedule::signaling_quorum_reached(&hdrs, next_ver, Some(&val_set), 2, 3));
         hdrs[2].upgrade_signal = None;
-        assert!(!ProtocolSchedule::signaling_quorum_reached(&hdrs, 5, Some(&val_set), 2, 3));
+        assert!(!ProtocolSchedule::signaling_quorum_reached(&hdrs, next_ver, Some(&val_set), 2, 3));
 
         // 5. Boot a 2nd root validator hydrated identically and verify 2/3+ Quorum State-Sync
         // boots a brand-new 3rd node WITHOUT replaying a single historical block!
-        let mut cfg2 = legacy_v4_devnet_config();
-        cfg2.max_retained_blocks = 0;
         let root2 = FortNode::new(
-            cfg2,
+            mk_v17_cfg(k2.clone()),
             Arc::new(MemoryStateProvider::new()),
-            FortVm::with_defaults().unwrap(),
+            FortVm::with_v17_defaults().unwrap(),
         );
         let bundle = root1.export_sync_bundle().unwrap();
         root2
@@ -2009,15 +2171,14 @@ mod tests {
             .unwrap();
 
         let joiner = FortNode::new(
-            legacy_v4_devnet_config(),
+            mk_v17_cfg(k1.clone()),
             Arc::new(MemoryStateProvider::new()),
-            FortVm::with_defaults().unwrap(),
+            FortVm::with_v17_defaults().unwrap(),
         );
         let peers = vec![
             format!("http://{}", sync1.local_addr()),
             format!("http://{}", sync2.local_addr()),
         ];
-        let trusted = vec![root1.validator_address(), root2.validator_address()];
         let synced_ckpt = bootstrap_from_quorum(&joiner, &peers, Some(&trusted), 2)
             .await
             .unwrap();
@@ -2028,8 +2189,8 @@ mod tests {
             root1.state_roots().unwrap()
         );
 
-        // Joiner can IMMEDIATELY start producing block #5 from quorum state!
-        let b4 = joiner.produce_block_now().await.unwrap();
+        // Joiner can IMMEDIATELY commit block #5 from quorum state!
+        let b4 = commit_v17(&joiner).await;
         assert_eq!(b4.header.height, 5);
 
         // The other asset is independent even from the same client. Open
@@ -2040,7 +2201,7 @@ mod tests {
             shielded_address: Some(recipient.payment_address()),
         }).await.unwrap();
         assert_eq!(native.amount, "500000000000000000");
-        let paid = root1.produce_block_now().await.unwrap();
+        let paid = commit_v17(&root1).await;
         assert!(paid.receipts[0].success, "{}", paid.receipts[0].status);
         let values: Vec<_> = root1.list_notes(0, 100).unwrap().iter()
             .filter_map(|r| recipient.try_open_note(&r.commitment, &r.encrypted_note))
@@ -2054,16 +2215,23 @@ mod tests {
         disable.extend(2u64.to_le_bytes());
         let mut old_drip = fort_crypto::fip4_selector("faucetDrip(tag32)").to_vec();
         old_drip.extend(alice_tag);
-        for (nonce, data, success) in [(5, disable, true), (6, old_drip, false)] {
-            let call = TxEnvelope::sign_public(TxBody {
-                chain_id: DEFAULT_CHAIN_ID, gas_limit: 1_000_000, gas_price: 100,
-                read_set: vec![], write_set: vec![],
-                kind: TxKind::Public(PublicTxBody {
-                    sender: None, nonce, to: Some(fir1_addr), value: 0, data,
-                }),
-            }, &deployer).unwrap();
+        for (data, success) in [(disable, true), (old_drip, false)] {
+            let (an, ai) = admin_notes.remove(0);
+            let call = make_shielded_contract_call(
+                &root1,
+                &admin_wallet,
+                an,
+                ai,
+                fir1_addr,
+                data,
+                vec![],
+                vec![],
+                2_000_000,
+                call_fee,
+                true,
+            );
             root1.submit_tx(call).unwrap();
-            let block = root1.produce_block_now().await.unwrap();
+            let block = commit_v17(&root1).await;
             assert_eq!(block.receipts[0].success, success, "{}", block.receipts[0].status);
         }
         check(b"f:amt", 0);
@@ -2095,8 +2263,8 @@ mod tests {
                 Arc::new(MemoryStateProvider::new()),
                 FortVm::with_defaults().unwrap(),
             );
-            let alice = ShieldedWallet::generate().unwrap();
-            let bob = ShieldedWallet::generate().unwrap();
+            let alice = random_legacy_wallet();
+            let bob = random_legacy_wallet();
             let (note, idx, _) = shared
                 .mint_genesis_shielded_note(&alice.payment_address(), 1_000_000_000, b"dev")
                 .unwrap();
@@ -2269,6 +2437,7 @@ mod tests {
             let follower_cfg = {
                 let mut c = legacy_v4_shared_config();
                 c.validator_key = val_kp.clone();
+                c.trusted_validators = vec![val_kp.address()];
                 c
             };
             let follower = FortNode::new(
@@ -2306,13 +2475,19 @@ mod tests {
 
         // --- [P0/02] & [P1/06] Trusted finality certificate + incremental delta sync gives follower headers & receipts ---
         {
+            const DELTA_CHAIN_ID: u64 = 4099;
             let mut leader_cfg = legacy_v4_shared_config();
+            leader_cfg.chain_id = DELTA_CHAIN_ID;
+            leader_cfg.genesis_hash = fort_node::types::default_genesis_hash(DELTA_CHAIN_ID);
             let v1 = leader_cfg.validator_key.address();
             let mut replica_cfg = legacy_v4_shared_config();
+            replica_cfg.chain_id = DELTA_CHAIN_ID;
+            replica_cfg.genesis_hash = fort_node::types::default_genesis_hash(DELTA_CHAIN_ID);
             let v2 = replica_cfg.validator_key.address();
-            let trusted = vec![v1, v2];
-            leader_cfg.trusted_validators = trusted.clone();
-            replica_cfg.trusted_validators = trusted.clone();
+            let trusted_sync = vec![v1];
+            let trusted_pair = vec![v1, v2];
+            leader_cfg.trusted_validators = trusted_sync.clone();
+            replica_cfg.trusted_validators = trusted_sync.clone();
 
             let leader = FortNode::new(
                 leader_cfg,
@@ -2329,7 +2504,7 @@ mod tests {
             leader.credit_genesis_account(sender.address(), 100_000_000_000).unwrap();
             let tx1 = TxEnvelope::sign_public(
                 TxBody {
-                    chain_id: DEFAULT_CHAIN_ID,
+                    chain_id: DELTA_CHAIN_ID,
                     gas_limit: 100_000,
                     gas_price: 100,
                     read_set: vec![],
@@ -2356,7 +2531,7 @@ mod tests {
 
             let tx2 = TxEnvelope::sign_public(
                 TxBody {
-                    chain_id: DEFAULT_CHAIN_ID,
+                    chain_id: DELTA_CHAIN_ID,
                     gas_limit: 100_000,
                     gas_price: 100,
                     read_set: vec![],
@@ -2381,7 +2556,7 @@ mod tests {
             let _ = bootstrap_from_quorum(
                 &replica,
                 &[format!("http://{}", sync_leader.local_addr())],
-                Some(&trusted),
+                Some(&trusted_sync),
                 1,
             )
             .await
@@ -2397,7 +2572,7 @@ mod tests {
             let c1 = leader.signed_checkpoint().unwrap();
             let c2 = replica.signed_checkpoint().unwrap();
             let cert = FinalityCertificate {
-                chain_id: DEFAULT_CHAIN_ID,
+                chain_id: DELTA_CHAIN_ID,
                 genesis_hash: leader.genesis_hash(),
                 height: 2,
                 block_hash: b2.header.block_hash(),
@@ -2405,7 +2580,7 @@ mod tests {
                 manifest_hash: c1.manifest_hash,
                 attestations: vec![c1, c2],
             };
-            assert!(cert.verify(DEFAULT_CHAIN_ID, leader.genesis_hash(), Some(&trusted), 2));
+            assert!(cert.verify(DELTA_CHAIN_ID, leader.genesis_hash(), Some(&trusted_pair), 2));
             sync_leader.shutdown().await;
         }
 
@@ -2522,7 +2697,7 @@ mod tests {
         let k1 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let k2 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let k3 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
-        let roster = vec![k1.address(), k2.address(), k3.address()];
+        let roster = vec![k1.address(), k2.address()];
 
         let mk_cfg = |kp: PqKeypair| {
             let mut c = legacy_v4_shared_config();
@@ -2537,6 +2712,7 @@ mod tests {
         let alice = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let bob = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         n1.credit_genesis_account(alice.address(), 10_000_000_000).unwrap();
+        n2.credit_genesis_account(alice.address(), 10_000_000_000).unwrap();
 
         let tx1 = TxEnvelope::sign_public(
             TxBody {
@@ -2559,10 +2735,10 @@ mod tests {
         let tx1_hash = n1.submit_tx(tx1).unwrap();
         let b1 = n1.produce_block_now().await.unwrap();
 
-        // Sync replica n2 from leader n1 so both n1 & n2 attest height 1
+        // Replicate block 1 to replica n2 so both roster validators attest height 1
+        n2.apply_verified_block(b1.clone()).await.unwrap();
         let s1 = start_sync_server(n1.clone(), "127.0.0.1:0".parse().unwrap(), 32).await.unwrap();
         let u1 = format!("http://{}", s1.local_addr());
-        bootstrap_from_quorum(&n2, &[u1.clone()], Some(&roster), 1).await.unwrap();
         let s2 = start_sync_server(n2.clone(), "127.0.0.1:0".parse().unwrap(), 32).await.unwrap();
         let u2 = format!("http://{}", s2.local_addr());
 
@@ -2780,6 +2956,8 @@ mod tests {
 
         let mk_cfg = |kp: PqKeypair| {
             let mut c = NodeConfig::shared_network_default().unwrap();
+            c.chain_id = 4099;
+            c.genesis_hash = fort_node::default_genesis_hash(4099);
             c.validator_key = kp;
             c.trusted_validators = roster.clone();
             c.protocol_schedule = sched.clone();
@@ -2792,39 +2970,45 @@ mod tests {
         ));
 
         // Phase A: Leader produces block 1 (v5), records Vote #1 from k1 bound to genesis_hash (`CONSENSUS-005`/`CONSENSUS-010`), then restarts!
-        let genesis_hash = fort_node::default_genesis_hash(DEFAULT_CHAIN_ID);
+        let genesis_hash = fort_node::default_genesis_hash(4099);
         let vote1 = SignedReadinessVote::sign_with_genesis(
-            DEFAULT_CHAIN_ID,
+            4099,
             Some(genesis_hash),
             6,
             1,
             &k1,
         )
         .unwrap();
-        {
+        let b1 = {
             let prov = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
             let leader = FortNode::new(mk_cfg(k1.clone()), prov, FortVm::with_defaults().unwrap());
             let b1 = leader.produce_block_now().await.unwrap();
             assert_eq!(b1.header.protocol_version, 5);
             leader.record_readiness_vote(vote1).unwrap();
-        }
+            b1
+        };
 
         // Phase B: Reopen leader SQLite -> Vote #1 MUST survive; k2 submits Vote #2 over HTTP `/sync/upgrade-vote`!
         let prov2 = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
         let leader = FortNode::new(mk_cfg(k1.clone()), prov2, FortVm::with_defaults().unwrap());
         assert_eq!(leader.pending_readiness_votes().len(), 1, "Vote #1 MUST survive SQLite restart!");
 
+        let n3 = FortNode::new(mk_cfg(k3.clone()), Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap());
+        n3.apply_verified_block(b1).await.unwrap();
+
         let srv = start_sync_server(leader.clone(), "127.0.0.1:0".parse().unwrap(), 32).await.unwrap();
         let peer_url = format!("http://{}", srv.local_addr());
+        let srv3 = start_sync_server(n3.clone(), "127.0.0.1:0".parse().unwrap(), 32).await.unwrap();
+        let peer_url_3 = format!("http://{}", srv3.local_addr());
 
         // Replica syncs block 1 + Vote #1 before Vote #2 arrives
         let replica = FortNode::new(mk_cfg(k2.clone()), Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap());
-        bootstrap_from_quorum(&replica, &[peer_url.clone()], Some(&roster), 1).await.unwrap();
+        bootstrap_from_quorum(&replica, &[peer_url.clone(), peer_url_3.clone()], Some(&roster), 2).await.unwrap();
         assert_eq!(replica.pending_readiness_votes().len(), 1, "replica pulled Vote #1 over /sync/upgrade-votes");
 
         // k2 sends Vote #2 to leader over HTTP `/sync/upgrade-vote` (exact 2/3: NOT yet strict > 2/3 per CONSENSUS-005!)
         let vote2 = SignedReadinessVote::sign_with_genesis(
-            DEFAULT_CHAIN_ID,
+            4099,
             Some(genesis_hash),
             6,
             1,
@@ -2837,7 +3021,7 @@ mod tests {
 
         // k3 sends Vote #3 to leader over HTTP `/sync/upgrade-vote` (strict > 2/3 = 3/3!)
         let vote3 = SignedReadinessVote::sign_with_genesis(
-            DEFAULT_CHAIN_ID,
+            4099,
             Some(genesis_hash),
             6,
             1,
@@ -2850,14 +3034,19 @@ mod tests {
         // Leader produces block 2 -> MUST activate protocol version 6!
         let b2 = leader.produce_block_now().await.unwrap();
         assert_eq!(b2.header.protocol_version, 6, "strict > 2/3 signed votes across restart MUST activate version 6!");
+        n3.record_readiness_vote(SignedReadinessVote::sign_with_genesis(4099, Some(genesis_hash), 6, 1, &k1).unwrap()).unwrap();
+        n3.record_readiness_vote(vote2).unwrap();
+        n3.record_readiness_vote(vote3).unwrap();
+        n3.apply_verified_block(b2).await.unwrap();
 
-        // Replica syncs via bootstrap_from_quorum (pulls Vote #2 + block 2) and agrees on version 6!
-        bootstrap_from_quorum(&replica, &[peer_url], Some(&roster), 1).await.unwrap();
+        // Replica syncs via bootstrap_from_quorum (pulls Vote #2/#3 + block 2) and agrees on version 6!
+        bootstrap_from_quorum(&replica, &[peer_url, peer_url_3], Some(&roster), 2).await.unwrap();
         assert_eq!(replica.latest_height(), 2);
         assert_eq!(replica.get_block(2).unwrap().header.protocol_version, 6);
         assert_eq!(replica.state_roots().unwrap(), leader.state_roots().unwrap());
 
         srv.shutdown().await;
+        srv3.shutdown().await;
         let _ = std::fs::remove_file(&db_path);
     }
 
@@ -3543,8 +3732,8 @@ mod tests {
 
         let alice_pub = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let bob_pub = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
-        let alice_sh = ShieldedWallet::generate().unwrap();
-        let bob_sh = ShieldedWallet::generate().unwrap();
+        let alice_sh = random_legacy_wallet();
+        let bob_sh = random_legacy_wallet();
 
         leader.credit_genesis_account(alice_pub.address(), 100_000_000_000).unwrap();
         follower.credit_genesis_account(alice_pub.address(), 100_000_000_000).unwrap();
@@ -3762,9 +3951,11 @@ mod tests {
     async fn v040_p0_02_isolated_signer_watermark_survives_snapshot_and_db_replacement() {
         let leader_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let follower_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let alt_leader_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
 
         let mut lcfg = NodeConfig::shared_network_default().unwrap();
         lcfg.validator_key = leader_kp.clone();
+        lcfg.trusted_validators = vec![leader_kp.address()];
         let leader = FortNode::new(lcfg, Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap());
         let b1 = leader.produce_block_with_timestamp(1_700_000_001_000).await.unwrap();
         let b2 = leader.produce_block_with_timestamp(1_700_000_002_000).await.unwrap();
@@ -3780,6 +3971,7 @@ mod tests {
         let mk_follower = |prov: Arc<SqliteStateProvider>| {
             let mut fc = NodeConfig::shared_network_default().unwrap();
             fc.validator_key = follower_kp.clone();
+            fc.trusted_validators = vec![leader_kp.address(), alt_leader_kp.address()];
             FortNode::new(fc, prov, FortVm::with_defaults().unwrap())
         };
 
@@ -3844,7 +4036,6 @@ mod tests {
                 "signer sidecar MUST survive complete SQLite database replacement!"
             );
             let f_replaced = mk_follower(fresh_prov);
-            let alt_leader_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
             let mut acfg = NodeConfig::shared_network_default().unwrap();
             acfg.validator_key = alt_leader_kp;
             let alt = FortNode::new(acfg, Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap());

@@ -1,4 +1,4 @@
-# Fortitude v0.8.9 Validator + Isolated Public RPC Stack
+# Fortitude v0.9.0 Validator + Isolated Public RPC Stack
 #
 # SECURITY (NETWORK-008):
 # - `fort-validator` loads ONLY `./validator.env` (chmod 0600, contains FORT_VALIDATOR_SEED_HEX).
@@ -7,7 +7,7 @@
 
 services:
   fort-validator:
-    image: ${FORT_IMAGE:-ghcr.io/grexie/fortitude:v0.8.9}
+    image: ${FORT_IMAGE:-ghcr.io/grexie/fortitude:v0.9.0}
     user: "65532:65532"
     read_only: true
     tmpfs:
@@ -26,6 +26,8 @@ services:
       - validator
       - --consensus
       - bft
+      - --genesis-file
+      - /etc/fortitude/genesis/maranaia-v0.8.10.json
       - --db
       - /data/state.sqlite
       - --require-durable-signer
@@ -57,7 +59,7 @@ services:
       start_period: 30s
 
   fort-rpc:
-    image: ${FORT_IMAGE:-ghcr.io/grexie/fortitude:v0.8.9}
+    image: ${FORT_IMAGE:-ghcr.io/grexie/fortitude:v0.9.0}
     user: "65532:65532"
     read_only: true
     tmpfs:
@@ -74,12 +76,15 @@ services:
       - ./rpc.env
     environment:
       FORT_P2P_PEERS: "fort-validator:9665"
+      FORT_GENESIS_FILE: "/etc/fortitude/genesis/maranaia-v0.8.10.json"
     command:
       - node
       - --role
       - rpc
       - --consensus
       - bft
+      - --genesis-file
+      - /etc/fortitude/genesis/maranaia-v0.8.10.json
       - --db
       - /data/rpc.sqlite
       - --bind

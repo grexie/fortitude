@@ -16,16 +16,19 @@
 use anyhow::{bail, ensure, Result};
 use fort_crypto::{
     fip106_replica_id, sha3_256, shake256_xof, validate_fip106_sector_comm_d,
-    verify_koala_sdr_seal, verify_koala_sdr_seal_batch, verify_signature, Address,
-    KoalaSdrBatchProof,
-    KoalaStorageSealSampleOpening, SigAlg, StorageSealSampleOpening, KOALA_SDR_MIN_ADMISSION_SAMPLES,
-    KOALA_SDR_SAMPLES_PER_PROOF, KOALA_SEAL_SAMPLES, MAX_SEAL_INDEX_DRAWS,
-    MAX_STORAGE_SEAL_PROOF_BYTES, STORAGE_SEAL_SAMPLES,
+    verify_koala_sdr_seal_batch_for_protocol, verify_koala_sdr_seal_for_protocol, verify_signature,
+    Address, KoalaSdrBatchProof, KoalaStorageSealSampleOpening, SigAlg,
+    KOALA_SDR_MIN_ADMISSION_SAMPLES, KOALA_SDR_SAMPLES_PER_PROOF, KOALA_SEAL_SAMPLES,
 };
 use fort_state::{StateProvider, StateWriteBatch};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
+
+/// Maximum SHAKE256 index draws used by FIP-106 §3.2 PoRep challenge derivation (`Grok ZK-001`).
+pub const MAX_POREP_INDEX_DRAWS: usize = 8_192;
+/// Maximum serialized byte size allowed for a signed `PreCommitSector` / `ProveCommitSector` proof payload (`ZK-004`).
+pub const MAX_POREP_PROOF_BYTES: usize = crate::types::MAX_POREP_TX_SERIALIZED_BYTES;
 
 /// Canonical state namespace for durable FIP-106 v2 admission records.
 pub fn fip106_registry_address() -> Address {
@@ -90,7 +93,7 @@ pub fn derive_fip106_challenge_indices_masked(
     let mut pre = Vec::with_capacity(22 + 32);
     pre.extend_from_slice(b"fort:porep:indices:v2:");
     pre.extend_from_slice(seed);
-    let words = shake256_xof(&pre, MAX_SEAL_INDEX_DRAWS * 4);
+    let words = shake256_xof(&pre, MAX_POREP_INDEX_DRAWS * 4);
     let mut out = Vec::with_capacity(count);
     for w in words.chunks_exact(4) {
         let idx = u32::from_le_bytes([w[0], w[1], w[2], w[3]]) & mask;
@@ -205,7 +208,7 @@ pub fn encode_precommit_unsigned_body(
     comm_r: &[u8; 32],
     proof_bytes: &[u8],
 ) -> Result<Vec<u8>> {
-    if context281.len() != 281 || pubkey.len() != 1952 || proof_bytes.len() > MAX_STORAGE_SEAL_PROOF_BYTES {
+    if context281.len() != 281 || pubkey.len() != 1952 || proof_bytes.len() > MAX_POREP_PROOF_BYTES {
         bail!("invalid PreCommitSector field lengths");
     }
     let mut b = Vec::with_capacity(1 + 281 + 1952 + 64 + 4 + proof_bytes.len());
@@ -227,7 +230,7 @@ pub fn encode_provecommit_unsigned_body(
     pc_id: &[u8; 32],
     proof_bytes: &[u8],
 ) -> Result<Vec<u8>> {
-    if proof_bytes.len() > MAX_STORAGE_SEAL_PROOF_BYTES {
+    if proof_bytes.len() > MAX_POREP_PROOF_BYTES {
         bail!("invalid ProveCommitSector proof length");
     }
     let mut b = Vec::with_capacity(1 + 40 + 64 + 4 + proof_bytes.len());
@@ -323,6 +326,14 @@ impl Fip106AdmissionEngine {
     pub fn with_min_sdr_samples(mut self, min_samples: usize) -> Self {
         self.min_sdr_samples = min_samples.max(KOALA_SDR_SAMPLES_PER_PROOF);
         self
+    }
+
+    pub fn sector_depth(&self) -> usize {
+        self.sector_depth
+    }
+
+    pub fn min_sdr_samples(&self) -> usize {
+        self.min_sdr_samples
     }
 
     fn key(prefix: &[u8], id: &[u8; 32]) -> Vec<u8> {
@@ -477,20 +488,6 @@ impl Fip106AdmissionEngine {
             .unwrap_or(0))
     }
 
-    /// Legacy Winterfell `StorageSealAir` admission is permanently disabled (`STORAGE-001`).
-    pub fn precommit(
-        &self,
-        _rec: &Fip106SectorRecord,
-        _claimed_pc_id: [u8; 32],
-        _openings: [StorageSealSampleOpening; STORAGE_SEAL_SAMPLES],
-        _proof_bytes: &[u8],
-        _signature: &[u8],
-    ) -> Result<Fip106SectorEntry> {
-        bail!(
-            "STORAGE-001: legacy Winterfell PoRep admission is disabled; submit a 11-layer KoalaSdrSealAir (FTSEAL03) proof via precommit_koala_sdr"
-        )
-    }
-
     /// Expires a pending precommit past its deadline while PERMANENTLY retaining `hw` and `res_r`.
     pub fn expire_pending(&self, pc_id: [u8; 32], current_height: u64) -> Result<Fip106SectorEntry> {
         let Some(mut entry) = self.get_entry(&pc_id)? else {
@@ -516,21 +513,6 @@ impl Fip106AdmissionEngine {
         }
         self.provider.commit_batch(batch)?;
         Ok(entry)
-    }
-
-    /// Legacy Winterfell `ProveCommitSector` is permanently disabled (`STORAGE-001`).
-    pub fn prove_commit(
-        &self,
-        _pc_id: [u8; 32],
-        _inclusion_height: u64,
-        _beacon_1: [u8; 32],
-        _openings: [StorageSealSampleOpening; STORAGE_SEAL_SAMPLES],
-        _proof_bytes: &[u8],
-        _signature: &[u8],
-    ) -> Result<Fip106SectorEntry> {
-        bail!(
-            "STORAGE-001: legacy Winterfell ProveCommitSector is disabled; use prove_commit_koala_sdr (FTSEAL03)"
-        )
     }
 
     /// Legacy 2-layer 1D `KoalaStorageSealAir` (`FTSEAL02`) is permanently disabled (`STORAGE-001`).
@@ -570,6 +552,7 @@ impl Fip106AdmissionEngine {
         expected_stage_seed: [u8; 32],
         expected_challenge_height: u64,
         batch_proof: &KoalaSdrBatchProof,
+        protocol_version: u32,
     ) -> Result<()> {
         let (_, _, ticket, pc_id) = rec.derive_ids()?;
         let replica_id = rec.replica_id()?;
@@ -579,9 +562,14 @@ impl Fip106AdmissionEngine {
             derive_fip106_challenge_indices_masked(&expected_stage_seed, needed_samples, mask)
                 .ok_or_else(|| anyhow::anyhow!("FIP-106 SDR challenge index derivation exhausted"))?;
 
+        let expected_chunks = needed_samples.div_ceil(KOALA_SDR_SAMPLES_PER_PROOF);
         ensure!(
-            !batch_proof.chunks.is_empty(),
-            "STORAGE-001: FTSEAL03 KoalaSdrBatchProof cannot be empty"
+            !batch_proof.chunks.is_empty()
+                && batch_proof.chunks.len() == expected_chunks
+                && batch_proof.chunks.len() <= crate::types::MAX_POREP_BATCH_CHUNKS,
+            "ZK-004: FTSEAL03 KoalaSdrBatchProof chunk count {} != expected {expected_chunks} (cap {})",
+            batch_proof.chunks.len(),
+            crate::types::MAX_POREP_BATCH_CHUNKS
         );
         let mut cursor = 0usize;
         let mut seen = HashSet::new();
@@ -623,7 +611,7 @@ impl Fip106AdmissionEngine {
             }
         }
         if needed_samples >= KOALA_SDR_MIN_ADMISSION_SAMPLES {
-            verify_koala_sdr_seal_batch(batch_proof, needed_samples)
+            verify_koala_sdr_seal_batch_for_protocol(batch_proof, needed_samples, protocol_version)
                 .map_err(|e| anyhow::anyhow!("STORAGE-001: KoalaSdrSealAir (FTSEAL03) rejected: {e}"))?;
         } else {
             // Bounded-depth fixture override (explicit `with_min_sdr_samples`): still enforces
@@ -637,22 +625,20 @@ impl Fip106AdmissionEngine {
                 "STORAGE-001: SDR batch has only {total_samples} samples, minimum required is {needed_samples}"
             );
             for (ci, (pi, proof_bytes)) in batch_proof.chunks.iter().enumerate() {
-                verify_koala_sdr_seal(proof_bytes, pi).map_err(|e| {
-                    anyhow::anyhow!(
-                        "STORAGE-001: KoalaSdrSealAir (FTSEAL03) chunk {ci} rejected: {e}"
-                    )
-                })?;
+                verify_koala_sdr_seal_for_protocol(proof_bytes, pi, protocol_version).map_err(
+                    |e| {
+                        anyhow::anyhow!(
+                            "STORAGE-001: KoalaSdrSealAir (FTSEAL03) chunk {ci} rejected: {e}"
+                        )
+                    },
+                )?;
             }
         }
         Ok(())
     }
 
     /// Stages a canonical `STORAGE-001` / `STORAGE-007` / `ZK-004` `PreCommitSector` admission
-    /// using 11-layer `KoalaSdrSealAir` (`FTSEAL03`) into a `StateWriteBatch`.
-    ///
-    /// When `chain_context` is `Some((current_height, current_epoch, expected_beacon_0))`,
-    /// strictly binds `rec.precommit_height`, `rec.reg_epoch`, and `rec.beacon_0` to chain state
-    /// (`STORAGE-007`) and enforces single-use `AcAssignmentRecord` consumption.
+    /// using 11-layer `KoalaSdrSealAir` (`FTSEAL03`) into a `StateWriteBatch` (defaults to V17).
     #[allow(clippy::too_many_arguments)]
     pub fn stage_precommit_koala_sdr(
         &self,
@@ -662,6 +648,37 @@ impl Fip106AdmissionEngine {
         proof_commitment_bytes: &[u8],
         signature: &[u8],
         chain_context: Option<(u64, u64, [u8; 32])>,
+    ) -> Result<(Fip106SectorEntry, StateWriteBatch)> {
+        self.stage_precommit_koala_sdr_for_protocol(
+            rec,
+            claimed_pc_id,
+            batch_proof,
+            proof_commitment_bytes,
+            signature,
+            chain_context,
+            0,
+            false,
+            crate::upgrade::PROTOCOL_VERSION_V17_090,
+        )
+    }
+
+    /// Protocol-version-aware `PreCommitSector` admission (`STORAGE-001` / `G2.1`): when
+    /// `v17_hardening` is `true` and `chain_context` is supplied, enforces
+    /// `rec.min_delay >= blocks_per_epoch.max(1)` so `beacon_1` strictly originates from a
+    /// post-challenge finalized epoch (`> reg_epoch`), and binds `FTSEAL03` FRI verification
+    /// strictly to `protocol_version`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_precommit_koala_sdr_for_protocol(
+        &self,
+        rec: &Fip106SectorRecord,
+        claimed_pc_id: [u8; 32],
+        batch_proof: &KoalaSdrBatchProof,
+        proof_commitment_bytes: &[u8],
+        signature: &[u8],
+        chain_context: Option<(u64, u64, [u8; 32])>,
+        blocks_per_epoch: u64,
+        v17_hardening: bool,
+        protocol_version: u32,
     ) -> Result<(Fip106SectorEntry, StateWriteBatch)> {
         if rec.chain_id == 0 || rec.genesis_hash == [0u8; 32] {
             bail!("FIP-106 requires non-zero (chain_id, genesis_hash)");
@@ -708,6 +725,14 @@ impl Fip106AdmissionEngine {
         }
         if rec.min_delay == 0 || rec.prove_window == 0 {
             bail!("FIP-106 requires strictly positive min_delay and prove_window");
+        }
+        if v17_hardening && chain_context.is_some() {
+            let min_required_delay = blocks_per_epoch.max(1);
+            ensure!(
+                rec.min_delay >= min_required_delay,
+                "STORAGE-001: PoRep min_delay ({}) must be >= blocks_per_epoch ({min_required_delay}) for unpredictable beacon_1",
+                rec.min_delay
+            );
         }
         if rec.profile != fip106_koala_sdr_seal_profile_v3()
             || !self.is_profile_registered(&rec.profile)?
@@ -817,7 +842,15 @@ impl Fip106AdmissionEngine {
         };
 
         let screen_seed = rec.screen_seed()?;
-        self.verify_sdr_batch_against_record(rec, 0, rec.beacon_0, screen_seed, h_chal, batch_proof)?;
+        self.verify_sdr_batch_against_record(
+            rec,
+            0,
+            rec.beacon_0,
+            screen_seed,
+            h_chal,
+            batch_proof,
+            protocol_version,
+        )?;
 
         let entry = Fip106SectorEntry {
             record: rec.clone(),
@@ -885,7 +918,7 @@ impl Fip106AdmissionEngine {
 
     /// Stages a canonical `STORAGE-001` `ProveCommitSector` admission using 11-layer
     /// `KoalaSdrSealAir` (`FTSEAL03`), atomically activating the sector (and indexing `ac_active:`
-    /// for `STORAGE-006` archive shard confirmation).
+    /// for `STORAGE-006` archive shard confirmation) under V17 protocol semantics.
     #[allow(clippy::too_many_arguments)]
     pub fn stage_prove_commit_koala_sdr(
         &self,
@@ -895,6 +928,29 @@ impl Fip106AdmissionEngine {
         batch_proof: &KoalaSdrBatchProof,
         proof_commitment_bytes: &[u8],
         signature: &[u8],
+    ) -> Result<(Fip106SectorEntry, StateWriteBatch)> {
+        self.stage_prove_commit_koala_sdr_for_protocol(
+            pc_id,
+            inclusion_height,
+            beacon_1,
+            batch_proof,
+            proof_commitment_bytes,
+            signature,
+            crate::upgrade::PROTOCOL_VERSION_V17_090,
+        )
+    }
+
+    /// Protocol-version-aware `ProveCommitSector` admission (`STORAGE-001` / `G2.1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_prove_commit_koala_sdr_for_protocol(
+        &self,
+        pc_id: [u8; 32],
+        inclusion_height: u64,
+        beacon_1: [u8; 32],
+        batch_proof: &KoalaSdrBatchProof,
+        proof_commitment_bytes: &[u8],
+        signature: &[u8],
+        protocol_version: u32,
     ) -> Result<(Fip106SectorEntry, StateWriteBatch)> {
         let Some(mut entry) = self.get_entry(&pc_id)? else {
             bail!("unknown precommit_id");
@@ -940,6 +996,7 @@ impl Fip106AdmissionEngine {
             chal_seed,
             entry.challenge_height,
             batch_proof,
+            protocol_version,
         )?;
 
         let mut batch = StateWriteBatch::default();
@@ -991,7 +1048,7 @@ impl Fip106AdmissionEngine {
         Ok((entry, batch))
     }
 
-    /// Commits a `STORAGE-001` 11-layer `KoalaSdrSealAir` (`FTSEAL03`) `ProveCommitSector`.
+    /// Commits a `STORAGE-001` 11-layer `KoalaSdrSealAir` (`FTSEAL03`) `ProveCommitSector` (defaults to V17).
     pub fn prove_commit_koala_sdr(
         &self,
         pc_id: [u8; 32],
@@ -1001,13 +1058,37 @@ impl Fip106AdmissionEngine {
         proof_commitment_bytes: &[u8],
         signature: &[u8],
     ) -> Result<Fip106SectorEntry> {
-        let (entry, batch) = self.stage_prove_commit_koala_sdr(
+        self.prove_commit_koala_sdr_for_protocol(
             pc_id,
             inclusion_height,
             beacon_1,
             batch_proof,
             proof_commitment_bytes,
             signature,
+            crate::upgrade::PROTOCOL_VERSION_V17_090,
+        )
+    }
+
+    /// Protocol-version-aware `ProveCommitSector` commit helper (`G2.1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_commit_koala_sdr_for_protocol(
+        &self,
+        pc_id: [u8; 32],
+        inclusion_height: u64,
+        beacon_1: [u8; 32],
+        batch_proof: &KoalaSdrBatchProof,
+        proof_commitment_bytes: &[u8],
+        signature: &[u8],
+        protocol_version: u32,
+    ) -> Result<Fip106SectorEntry> {
+        let (entry, batch) = self.stage_prove_commit_koala_sdr_for_protocol(
+            pc_id,
+            inclusion_height,
+            beacon_1,
+            batch_proof,
+            proof_commitment_bytes,
+            signature,
+            protocol_version,
         )?;
         self.provider.commit_batch(batch)?;
         Ok(entry)
@@ -1077,5 +1158,250 @@ mod tests {
         // Legacy profiles MUST fail closed (STORAGE-001).
         assert!(eng.register_profile(fip106_storage_seal_profile_v2()).is_err());
         assert!(eng.register_profile(fip106_koala_storage_seal_profile_v2()).is_err());
+    }
+
+    #[test]
+    fn storage_001_v17_rejects_short_min_delay_and_zk004_rejects_excess_chunks() {
+        let provider = Arc::new(MemoryStateProvider::new());
+        let eng = Fip106AdmissionEngine::new_for_network(provider, 4314, [0x42; 32]);
+        let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let profile = fip106_koala_sdr_seal_profile_v3();
+        let short_rec = Fip106SectorRecord {
+            chain_id: 4314,
+            genesis_hash: [0x42; 32],
+            profile,
+            provider_pubkey: kp.pubkey.clone(),
+            sector_number: 1,
+            reg_epoch: 1,
+            reg_anchor: [1; 32],
+            beacon_0: [2; 32],
+            kind: 0,
+            assignment_id: [0; 32],
+            comm_d: fip106_koala_reserved_comm_d(eng.sector_depth()),
+            comm_c: [4; 32],
+            comm_r: [5; 32],
+            replaces_pc_id: [0; 32],
+            precommit_height: 10,
+            min_delay: 1,
+            prove_window: 10,
+        };
+        let (_, _, _, pc_id) = short_rec.derive_ids().unwrap();
+        let err = eng
+            .stage_precommit_koala_sdr_for_protocol(
+                &short_rec,
+                pc_id,
+                &KoalaSdrBatchProof { chunks: vec![] },
+                &[1],
+                &[1],
+                Some((10, 1, [2; 32])),
+                10,
+                true,
+                crate::upgrade::PROTOCOL_VERSION_V17_090,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("STORAGE-001") && err.to_string().contains("min_delay"));
+
+        // ZK-004: 176 samples -> exact 44 chunks; non-44 chunk count MUST be rejected before STARK verify!
+        let bad_chunks = KoalaSdrBatchProof { chunks: vec![] };
+        let chunk_err = eng
+            .verify_sdr_batch_against_record(
+                &short_rec,
+                0,
+                short_rec.beacon_0,
+                short_rec.screen_seed().unwrap(),
+                20,
+                &bad_chunks,
+                crate::upgrade::PROTOCOL_VERSION_V17_090,
+            )
+            .unwrap_err();
+        assert!(chunk_err.to_string().contains("ZK-004"));
+        assert_eq!(crate::types::MAX_POREP_BATCH_CHUNKS, 44);
+    }
+
+    #[test]
+    fn g2_1_v16_q52_ftseal03_porep_passes_under_v16_and_fails_under_v17() {
+        use fort_crypto::{
+            prove_koala_sdr_seal_for_protocol, seal_koala_sdr_sector, KoalaSdrPublicInputs,
+        };
+
+        let provider = Arc::new(MemoryStateProvider::new());
+        let depth = 6usize;
+        let chain_id = 4314u64;
+        let genesis_hash = [0x42; 32];
+        let eng = Fip106AdmissionEngine::new_for_network(provider.clone(), chain_id, genesis_hash)
+            .with_sector_depth(depth)
+            .with_min_sdr_samples(KOALA_SDR_SAMPLES_PER_PROOF);
+        let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let profile = fip106_koala_sdr_seal_profile_v3();
+        eng.register_profile(profile).unwrap();
+
+        let rc_comm_d = fip106_koala_reserved_comm_d(depth);
+        let mut rec = Fip106SectorRecord {
+            chain_id,
+            genesis_hash,
+            profile,
+            provider_pubkey: kp.pubkey.clone(),
+            sector_number: 1,
+            reg_epoch: 1,
+            reg_anchor: [0x11; 32],
+            beacon_0: [0x22; 32],
+            kind: 0,
+            assignment_id: [0; 32],
+            comm_d: rc_comm_d,
+            comm_c: [0; 32],
+            comm_r: [0; 32],
+            replaces_pc_id: [0; 32],
+            precommit_height: 10,
+            min_delay: 5,
+            prove_window: 10,
+        };
+        let replica_id = rec.replica_id().unwrap();
+        let sealed = seal_koala_sdr_sector(replica_id, vec![[0u8; 32]; 1usize << depth]).unwrap();
+        rec.comm_d = sealed.comm_d;
+        rec.comm_c = sealed.comm_c;
+        rec.comm_r = sealed.comm_r;
+        let (_, pre_ctx, ticket, pc_id) = rec.derive_ids().unwrap();
+        let screen_seed = rec.screen_seed().unwrap();
+        let mask = ((1u64 << depth) - 1) as u32;
+        let s_idx =
+            derive_fip106_challenge_indices_masked(&screen_seed, KOALA_SDR_SAMPLES_PER_PROOF, mask)
+                .unwrap();
+        let screen_indices: [u32; KOALA_SDR_SAMPLES_PER_PROOF] =
+            std::array::from_fn(|i| s_idx[i]);
+        let screen_openings = std::array::from_fn(|i| sealed.opening_for(screen_indices[i]).unwrap());
+        let screen_pi = KoalaSdrPublicInputs {
+            stage: 0,
+            profile,
+            pc_id,
+            ticket,
+            replica_id,
+            comm_d: rec.comm_d,
+            comm_c: rec.comm_c,
+            comm_r: rec.comm_r,
+            stage_seed: screen_seed,
+            beacon: rec.beacon_0,
+            precommit_height: rec.precommit_height,
+            challenge_height: rec.precommit_height + rec.min_delay,
+            indices: screen_indices,
+            openings: screen_openings,
+        };
+
+        // Prove Stage-0 with V16 q=52 FRI parameters
+        let pf16 = prove_koala_sdr_seal_for_protocol(
+            &screen_pi,
+            [0x61; 32],
+            crate::upgrade::PROTOCOL_VERSION_V16_089,
+        )
+        .unwrap();
+        let batch16 = KoalaSdrBatchProof {
+            chunks: vec![(screen_pi.clone(), pf16.clone())],
+        };
+        let pre_unsigned = encode_precommit_unsigned_body(
+            &pre_ctx,
+            &rec.provider_pubkey,
+            &rec.comm_c,
+            &rec.comm_r,
+            &pf16,
+        )
+        .unwrap();
+        let pre_sig = kp.sign(&porep_hash("message", &pre_unsigned)).unwrap();
+
+        // Must FAIL under V17 (q=54)
+        let err_v17 = eng
+            .stage_precommit_koala_sdr_for_protocol(
+                &rec,
+                pc_id,
+                &batch16,
+                &pf16,
+                &pre_sig,
+                Some((rec.precommit_height, rec.reg_epoch, rec.beacon_0)),
+                0,
+                false,
+                crate::upgrade::PROTOCOL_VERSION_V17_090,
+            )
+            .unwrap_err();
+        assert!(
+            err_v17.to_string().contains("KoalaSdrSealAir"),
+            "V16 q=52 PoRep must be rejected under V17, got: {err_v17}"
+        );
+
+        // Must PASS under V16 (q=52) and advance to ProveCommitSector verification
+        let (_, pre_batch) = eng
+            .stage_precommit_koala_sdr_for_protocol(
+                &rec,
+                pc_id,
+                &batch16,
+                &pf16,
+                &pre_sig,
+                Some((rec.precommit_height, rec.reg_epoch, rec.beacon_0)),
+                0,
+                false,
+                crate::upgrade::PROTOCOL_VERSION_V16_089,
+            )
+            .expect("V16 q=52 PreCommitSector PoRep must pass under protocol 16");
+        provider.commit_batch(pre_batch).unwrap();
+
+        let beacon_1 = [0x33; 32];
+        let chal_seed = rec.challenge_seed(&beacon_1).unwrap();
+        let c_idx =
+            derive_fip106_challenge_indices_masked(&chal_seed, KOALA_SDR_SAMPLES_PER_PROOF, mask)
+                .unwrap();
+        let chal_indices: [u32; KOALA_SDR_SAMPLES_PER_PROOF] =
+            std::array::from_fn(|i| c_idx[i]);
+        let chal_openings = std::array::from_fn(|i| sealed.opening_for(chal_indices[i]).unwrap());
+        let chal_pi = KoalaSdrPublicInputs {
+            stage: 1,
+            profile,
+            pc_id,
+            ticket,
+            replica_id,
+            comm_d: rec.comm_d,
+            comm_c: rec.comm_c,
+            comm_r: rec.comm_r,
+            stage_seed: chal_seed,
+            beacon: beacon_1,
+            precommit_height: rec.precommit_height,
+            challenge_height: rec.precommit_height + rec.min_delay,
+            indices: chal_indices,
+            openings: chal_openings,
+        };
+        let chal_pf16 = prove_koala_sdr_seal_for_protocol(
+            &chal_pi,
+            [0x62; 32],
+            crate::upgrade::PROTOCOL_VERSION_V16_089,
+        )
+        .unwrap();
+        let chal_batch16 = KoalaSdrBatchProof {
+            chunks: vec![(chal_pi, chal_pf16.clone())],
+        };
+        let prove_unsigned =
+            encode_provecommit_unsigned_body(chain_id, &genesis_hash, &profile, &pc_id, &chal_pf16)
+                .unwrap();
+        let prove_sig = kp.sign(&porep_hash("message", &prove_unsigned)).unwrap();
+
+        // Stage-1 V16 q=52 ProveCommitSector MUST fail under V17 and PASS under V16!
+        assert!(eng
+            .stage_prove_commit_koala_sdr_for_protocol(
+                pc_id,
+                20,
+                beacon_1,
+                &chal_batch16,
+                &chal_pf16,
+                &prove_sig,
+                crate::upgrade::PROTOCOL_VERSION_V17_090,
+            )
+            .is_err());
+        let (active, _) = eng
+            .stage_prove_commit_koala_sdr_for_protocol(
+                pc_id,
+                20,
+                beacon_1,
+                &chal_batch16,
+                &chal_pf16,
+                &prove_sig,
+                crate::upgrade::PROTOCOL_VERSION_V16_089,
+            )
+            .expect("V16 q=52 ProveCommitSector PoRep must pass under protocol 16");
+        assert_eq!(active.status, Fip106SectorStatus::Active);
     }
 }

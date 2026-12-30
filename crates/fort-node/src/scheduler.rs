@@ -19,8 +19,8 @@ use crate::types::{
 };
 use anyhow::Result;
 use fort_crypto::{
-    verify_signature, Address, PqFuelSchedule, ShieldedPaymentAddress, ShieldedProofVerifier,
-    SigAlg, StarkShieldedEngine,
+    verify_signature, Address, PqFuelSchedule, ShieldedPaymentAddress, SigAlg,
+    StarkShieldedEngine,
 };
 use fort_state::{
     block_timestamp_to_due_slot, AccessScope, BlockOverlay, ContractCustodyState,
@@ -42,6 +42,10 @@ enum ResourceKey {
     Nullifier([u8; 32]),
     /// Serializes concurrent FIP-103 transactions sharing the same sponsor across waves (`[NODE-C02]`).
     Sponsor([u8; 32]),
+    /// Global sponsor-table lock (`MONETARY-001`): writes acquired whenever a tx can mutate
+    /// `L1_SPONSOR_REG` (via `FORT103F`/`FORT103R` or `FortitudeGrantsDAO`) so no `Restricted`
+    /// sponsored tx (`reads: AllSponsors`) can execute in the same wave.
+    AllSponsors,
     /// Serializes contract deployments against contract calls and `delegate-call` account reads (`[VM-01]`).
     DeploymentBarrier,
 }
@@ -72,6 +76,28 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
             let (sys_addr, sys_key) = fort_state::pending_creator_init_key(&wk.contract);
             reads.insert(ResourceKey::ContractStorage(sys_addr, sys_key));
         }
+        // `MONETARY-001`: Any declared write touching `L1_SPONSOR_REG` or `FortitudeGrantsDAO`
+        // MUST acquire global `DeploymentBarrier` + `AllSponsors` write locks (and Pool 1..=4
+        // `FORT101V` vesting locks for `GrantsDAO`), closing cross-contract `FORT103R`/`FORT103F`
+        // wave races under `Restricted`/`RestrictedMulti` scopes!
+        if fort_state::is_fip103_sponsor_registry(&wk.contract) {
+            writes.insert(ResourceKey::DeploymentBarrier);
+            writes.insert(ResourceKey::AllSponsors);
+        }
+        if fort_state::treasury::is_monetary_policy_chain(tx.body.chain_id)
+            && fort_state::is_fip116_grants_dao_address(tx.body.chain_id, &wk.contract)
+        {
+            writes.insert(ResourceKey::DeploymentBarrier);
+            writes.insert(ResourceKey::AllSponsors);
+            for role in 1u8..=4 {
+                let v_addr = fort_state::treasury::vesting_contract_address_for_chain(
+                    tx.body.chain_id,
+                    role,
+                );
+                writes.insert(ResourceKey::Account(v_addr));
+                writes.insert(ResourceKey::ContractWhole(v_addr));
+            }
+        }
     }
 
     match &tx.body.kind {
@@ -81,6 +107,10 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
             }
             if let Some(ref sp) = s.fee_sponsor {
                 writes.insert(ResourceKey::Sponsor(sp.sponsor_id));
+                // `MONETARY-001`: Sponsored txs read-lock global `AllSponsors` so they still
+                // parallelize with each other across distinct sponsors while serializing strictly
+                // behind any tx mutating `L1_SPONSOR_REG` or `GrantsDAO`.
+                reads.insert(ResourceKey::AllSponsors);
             }
             if s.deploy_salt.is_some() {
                 // Contract deployment serializes cleanly against any delegate-call / contract call (`[VM-01]`).
@@ -89,10 +119,13 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
             if let Some(target) = s.target_contract {
                 reads.insert(ResourceKey::DeploymentBarrier);
                 // `FIP-101` / `FIP-116`: Canonical `FortitudeGrantsDAO` auto-claims outstanding
-                // vesting from Pools 1..=4, so serialize against direct `TreasuryVesting` calls.
+                // vesting from Pools 1..=4, and can bridge into `L1_SPONSOR_REG`, so serialize against
+                // direct `TreasuryVesting` calls and sponsored transactions (`MONETARY-001`).
                 if fort_state::treasury::is_monetary_policy_chain(tx.body.chain_id)
                     && fort_state::is_fip116_grants_dao_address(tx.body.chain_id, &target)
                 {
+                    writes.insert(ResourceKey::DeploymentBarrier);
+                    writes.insert(ResourceKey::AllSponsors);
                     for role in 1u8..=4 {
                         let v_addr = fort_state::treasury::vesting_contract_address_for_chain(
                             tx.body.chain_id,
@@ -103,6 +136,8 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
                     }
                 }
                 if fort_state::is_fip103_sponsor_registry(&target) {
+                    writes.insert(ResourceKey::DeploymentBarrier);
+                    writes.insert(ResourceKey::AllSponsors);
                     if let Ok(parsed) = fort_state::parse_fip103_sponsor_fund_payload_v2(&s.payload)
                     {
                         writes.insert(ResourceKey::Sponsor(parsed.sponsor_id));
@@ -603,7 +638,34 @@ pub fn parallel_pre_verify_full(
     allow_fee_sponsorship: bool,
     allow_fip115_custody: bool,
 ) -> Vec<PreVerifyOutcome> {
-    parallel_pre_verify_with_seals(
+    parallel_pre_verify_full_for_protocol(
+        txs,
+        expected_chain_id,
+        expected_genesis_hash,
+        pq_fuel,
+        max_tx_gas,
+        allow_shielded,
+        shielded_only,
+        allow_fee_sponsorship,
+        allow_fip115_custody,
+        16,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn parallel_pre_verify_full_for_protocol(
+    txs: &[TxEnvelope],
+    expected_chain_id: u64,
+    expected_genesis_hash: [u8; 32],
+    pq_fuel: &PqFuelSchedule,
+    max_tx_gas: u64,
+    allow_shielded: bool,
+    shielded_only: bool,
+    allow_fee_sponsorship: bool,
+    allow_fip115_custody: bool,
+    protocol_version: u32,
+) -> Vec<PreVerifyOutcome> {
+    parallel_pre_verify_with_seals_for_protocol(
         txs,
         expected_chain_id,
         expected_genesis_hash,
@@ -614,6 +676,7 @@ pub fn parallel_pre_verify_full(
         allow_fee_sponsorship,
         allow_fip115_custody,
         0,
+        protocol_version,
     )
 }
 
@@ -629,6 +692,35 @@ pub fn parallel_pre_verify_with_seals(
     allow_fee_sponsorship: bool,
     allow_fip115_custody: bool,
     batch_sealed_shielded_count: usize,
+) -> Vec<PreVerifyOutcome> {
+    parallel_pre_verify_with_seals_for_protocol(
+        txs,
+        expected_chain_id,
+        expected_genesis_hash,
+        pq_fuel,
+        max_tx_gas,
+        allow_shielded,
+        shielded_only,
+        allow_fee_sponsorship,
+        allow_fip115_custody,
+        batch_sealed_shielded_count,
+        16,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn parallel_pre_verify_with_seals_for_protocol(
+    txs: &[TxEnvelope],
+    expected_chain_id: u64,
+    expected_genesis_hash: [u8; 32],
+    pq_fuel: &PqFuelSchedule,
+    max_tx_gas: u64,
+    allow_shielded: bool,
+    shielded_only: bool,
+    allow_fee_sponsorship: bool,
+    allow_fip115_custody: bool,
+    batch_sealed_shielded_count: usize,
+    protocol_version: u32,
 ) -> Vec<PreVerifyOutcome> {
     let verifier = StarkShieldedEngine;
     let gas_cap = max_tx_gas.min(MAX_TX_GAS).max(1);
@@ -896,8 +988,12 @@ pub fn parallel_pre_verify_with_seals(
                                         public_sender: None,
                                     };
                                 }
-                                let Some(pub_inputs) =
-                                    env.body.shielded_public_inputs(expected_genesis_hash)
+                                let Some(pub_inputs) = env
+                                    .body
+                                    .shielded_public_inputs_for_protocol(
+                                        expected_genesis_hash,
+                                        protocol_version,
+                                    )
                                 else {
                                     return PreVerifyOutcome {
                                         valid: false,
@@ -906,7 +1002,11 @@ pub fn parallel_pre_verify_with_seals(
                                         public_sender: None,
                                     };
                                 };
-                                let ok = verifier.verify_caller_tag(&pub_inputs, proof);
+                                let ok = verifier.verify_caller_tag_for_protocol(
+                                    &pub_inputs,
+                                    proof,
+                                    protocol_version,
+                                );
                                 return PreVerifyOutcome {
                                     valid: ok,
                                     reason: if ok {
@@ -951,16 +1051,17 @@ pub fn parallel_pre_verify_with_seals(
                             public_sender: None,
                         };
                     }
-                    // FIP-118 §3 Single-KEM-Per-Epoch Anonymity-Set Rule: every newly created
-                    // shielded note MUST carry the sole active epoch KEM (`0x02` = ML-KEM-1024,
-                    // 1,568-byte CT, 144-byte payload) so ciphertext sizes never partition the
-                    // anonymity set.
+                    // `PQ-006` / `FIP-118` §3 Single-KEM-Per-Epoch Anonymity-Set Rule: every newly
+                    // created shielded note MUST carry the sole active KEM permitted for
+                    // `protocol_version` (`ML-KEM-768` for `< 16`, `ML-KEM-1024` for `>= 16`).
                     for (idx, enc) in s.encrypted_notes.iter().enumerate() {
-                        if let Err(e) = enc.validate_canonical_wire_sizes() {
+                        if let Err(e) =
+                            enc.validate_canonical_wire_sizes_for_protocol(protocol_version)
+                        {
                             return PreVerifyOutcome {
                                 valid: false,
                                 reason: Some(format!(
-                                    "FIP-118: encrypted_notes[{idx}] rejected: {e}"
+                                    "FIP-118/PQ-006: encrypted_notes[{idx}] rejected: {e}"
                                 )),
                                 pq_fuel: shielded_pq_cost,
                                 public_sender: None,
@@ -990,7 +1091,9 @@ pub fn parallel_pre_verify_with_seals(
                             };
                         }
                     }
-                    let Some(pub_inputs) = env.body.shielded_public_inputs(expected_genesis_hash)
+                    let Some(pub_inputs) = env
+                        .body
+                        .shielded_public_inputs_for_protocol(expected_genesis_hash, protocol_version)
                     else {
                         return PreVerifyOutcome {
                             valid: false,
@@ -1003,10 +1106,29 @@ pub fn parallel_pre_verify_with_seals(
                         // ZK-001: Enforce sealed-batch invariants even for stripped leaf witnesses!
                         proof.version == 3
                             && pub_inputs
-                                .validate_sealed_batch_tx_invariants(&s.encrypted_notes, pq_fuel)
+                                .validate_sealed_batch_tx_invariants_for_protocol(
+                                    &s.encrypted_notes,
+                                    pq_fuel,
+                                    protocol_version,
+                                )
                                 .is_ok()
                     } else {
-                        verifier.verify(&pub_inputs, proof)
+                        proof.version == fort_crypto::SHIELDED_STARK_PROOF_VERSION
+                            && pub_inputs.nullifiers.len() == 2
+                            && pub_inputs.output_commitments.len() == 2
+                            && fort_crypto::validate_shielded_tx_commitments(
+                                &pub_inputs.nullifiers,
+                                &pub_inputs.output_commitments,
+                            )
+                            .is_ok()
+                            && pub_inputs.to_koala_inputs().ok().is_some_and(|koala_pub| {
+                                fort_crypto::verify_koala_shielded_leaf_for_protocol(
+                                    &proof.stark_proof,
+                                    &koala_pub,
+                                    protocol_version,
+                                )
+                                .is_ok()
+                            })
                     };
                     // FORLICA-016: Always return `shielded_pq_cost` (including `ml_dsa_65_verify` for sponsored txs)!
                     PreVerifyOutcome {
@@ -1248,6 +1370,29 @@ impl StateProvider for SnapshotStateProvider {
     }
     fn get_sponsor_budget(&self, sponsor_id: &[u8; 32]) -> Result<Option<fort_state::SponsorBudget>> {
         self.snapshot.get_sponsor_budget(sponsor_id)
+    }
+    fn get_sponsor_budget_meta(
+        &self,
+        sponsor_id: &[u8; 32],
+    ) -> Result<Option<fort_state::SponsorBudgetMeta>> {
+        self.snapshot.get_sponsor_budget_meta(sponsor_id)
+    }
+    fn get_custody_state(&self, contract: &Address) -> Result<Option<fort_state::ContractCustodyState>> {
+        self.snapshot.get_custody_state(contract)
+    }
+    fn get_custody_bucket(
+        &self,
+        contract: &Address,
+        bucket_id: &[u8; 32],
+    ) -> Result<Option<fort_state::ReservedBucket>> {
+        self.snapshot.get_custody_bucket(contract, bucket_id)
+    }
+    fn get_custody_note(
+        &self,
+        contract: &Address,
+        note_cm: &[u8; 32],
+    ) -> Result<Option<fort_state::CustodyNoteRecord>> {
+        self.snapshot.get_custody_note(contract, note_cm)
     }
     fn has_sponsor_nonce(&self, _sponsor_id: &[u8; 32], _nonce: u64) -> Result<bool> {
         Ok(false)
@@ -1648,9 +1793,14 @@ pub async fn execute_block_staged_with_seals_and_hashes(
         let pq_fuel = vm.pq_fuel().clone();
         let base_fee = fee_market.base_fee_for(None);
         let provider_c = provider.clone();
+        let pre_verify_proto = if vm.protocol_version() == 0 {
+            16
+        } else {
+            vm.protocol_version()
+        };
         return tokio::task::spawn_blocking(move || -> Result<(BlockExecutionOutput, StateWriteBatch)> {
             use rayon::prelude::*;
-            let pre_verified = parallel_pre_verify_with_seals(
+            let pre_verified = parallel_pre_verify_with_seals_for_protocol(
                 &txs_owned,
                 chain_id,
                 genesis_hash,
@@ -1661,6 +1811,7 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                 allow_fee_sponsorship,
                 allow_fip115_custody,
                 batch_sealed_shielded_count,
+                pre_verify_proto,
             );
             let tx_hashes: Vec<[u8; 32]> = match precomputed_tx_hashes {
                 Some(h) if h.len() == txs_owned.len() => h,
@@ -1866,9 +2017,9 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                             );
                         }
                     } else if let Some(tip_note) = maybe_tip_note {
-                        if !tip_note.verify_value(total_priority_tips) {
+                        if !tip_note.verify_value_for_protocol(total_priority_tips, pre_verify_proto) {
                             anyhow::bail!(
-                                "protocol v6 block {block_height} proposer_tip_note commitment does not bind exact total_priority_tips ({total_priority_tips})"
+                                "protocol v6+ block {block_height} proposer_tip_note invalid or violates active KEM (total_priority_tips={total_priority_tips})"
                             );
                         }
                         batch
@@ -1913,7 +2064,12 @@ pub async fn execute_block_staged_with_seals_and_hashes(
     }
 
     // Stage 1: Parallel PQ signature & KoalaBear FRI STARK proof pre-verification on host threads.
-    let pre_verified = parallel_pre_verify_with_seals(
+    let pre_verify_proto = if vm.protocol_version() == 0 {
+        16
+    } else {
+        vm.protocol_version()
+    };
+    let pre_verified = parallel_pre_verify_with_seals_for_protocol(
         txs,
         chain_id,
         genesis_hash,
@@ -1924,6 +2080,7 @@ pub async fn execute_block_staged_with_seals_and_hashes(
         allow_fee_sponsorship,
         allow_fip115_custody,
         batch_sealed_shielded_count,
+        pre_verify_proto,
     );
 
     // Stage 2: Partition into conflict-free parallel execution waves.
@@ -2194,9 +2351,20 @@ pub async fn execute_block_staged_with_seals_and_hashes(
             // Apply entry consumption + (if succeeded) body mutations BEFORE crediting unused prepaid FORT!
             overlay.apply_tx_batch(entry_batch);
 
-            // Credit unused prepaid FORT to effective contract's FIP-115 free custody balance
-            // (or burn if immutable FIP-101 vesting contract / missing code).
-            let (fee_burned, unused_credited_custody) = if unused_fort > 0
+            // Credit unused prepaid FORT (`DEFERRED-001` Option 1):
+            // - Under V17+ hardening (`vm.v17_features()`):
+            //   * Wallet/sponsor-funded outer timers (`!entry.funded_from_custody`) ALWAYS burn
+            //     100% of `entry.prepaid_fort` into `total_base_fee_burned` (`unused_credited_custody = 0`).
+            //   * Nested timers funded from contract custody (`entry.funded_from_custody == true`)
+            //     refund `unused_fort` back into the non-vesting FIP-115 contract's free custody.
+            // - Under V15/V16 historical replay (`!vm.v17_features()`): preserve pre-V17 behavior.
+            let allow_unused_custody_refund = if vm.v17_features() {
+                entry.funded_from_custody
+            } else {
+                true
+            };
+            let (fee_burned, unused_credited_custody) = if allow_unused_custody_refund
+                && unused_fort > 0
                 && !fort_state::is_fip101_vesting_contract(&entry.effective_contract)
             {
                 let mut acct = overlay.get_account(&entry.effective_contract)?;
@@ -2475,6 +2643,7 @@ pub async fn execute_block_staged_with_seals_and_hashes(
             .map(|(idx, err, excl)| (idx, (err, excl)))
             .collect();
         let mut wave_deferred_dirty = false;
+        let mut wave_mutated_sponsors: HashMap<[u8; 32], usize> = HashMap::new();
 
         for mut executed in outcomes {
             // FIP-117 Parallel Wave Race Elimination + MONETARY-007 Same-Wave Note Collision Guard:
@@ -2598,6 +2767,18 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                 total_priority_tips.saturating_add(outcome.receipt.priority_tip);
 
             if let Some(mut batch) = outcome.write_batch {
+                // `MONETARY-001`: Defense-in-depth post-wave check rejecting concurrent mutations to
+                // the same `sponsor_id` across two txs executing inside the same parallel wave.
+                for sponsor_id in batch.sponsor_updates.keys() {
+                    if let Some(prev_tx) = wave_mutated_sponsors.insert(*sponsor_id, outcome.tx_index)
+                    {
+                        anyhow::bail!(
+                            "MONETARY-001: parallel wave serialized invariant violated — duplicate sponsor_updates {} across tx #{prev_tx} and tx #{}",
+                            hex::encode(sponsor_id),
+                            outcome.tx_index
+                        );
+                    }
+                }
                 // STORAGE-003 + MONETARY-007: Defer `new_notes` until after all waves finish so notes
                 // append in strict ascending canonical `tx_index` order, while recording every accepted
                 // commitment into `overlay` immediately so subsequent waves & re-executions see them!
@@ -2861,9 +3042,9 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                     );
                 }
             } else if let Some(tip_note) = maybe_tip_note {
-                if !tip_note.verify_value(total_priority_tips) {
+                if !tip_note.verify_value_for_protocol(total_priority_tips, pre_verify_proto) {
                     anyhow::bail!(
-                        "protocol v6 block {block_height} proposer_tip_note commitment does not bind exact total_priority_tips ({total_priority_tips})"
+                        "protocol v6+ block {block_height} proposer_tip_note invalid or violates active KEM (total_priority_tips={total_priority_tips})"
                     );
                 }
                 let mut tip_batch = StateWriteBatch::default();
@@ -3047,7 +3228,9 @@ async fn execute_single_tx(
                 chain_id,
                 genesis_hash,
                 block_height,
+                vm.protocol_version(),
                 vm.v16_features(),
+                vm.v17_features(),
                 sys,
                 pubkey,
                 snapshot,
@@ -3110,7 +3293,9 @@ fn execute_system_tx(
     chain_id: u64,
     genesis_hash: [u8; 32],
     block_height: u64,
+    protocol_version: u32,
     v16_hardening: bool,
+    v17_hardening: bool,
     sys: &crate::types::SystemTxBody,
     sender_pubkey: &[u8],
     snapshot: StateSnapshot,
@@ -3290,10 +3475,18 @@ fn execute_system_tx(
                         )
                         .ok()
                     })
-                    .filter(|a| a.validate_active_v16_keys().is_ok());
+                    .filter(|a| {
+                        if v16_hardening {
+                            a.validate_active_v16_keys().is_ok()
+                        } else {
+                            a.kem_alg == fort_crypto::KemAlg::MlKem768
+                                && a.validate_public_keys().is_ok()
+                        }
+                    });
                 anyhow::ensure!(
                     valid_addr.is_some(),
-                    "RegisterValidator reward_payment_address must be a valid FIP-118 ML-KEM-1024 forts3: or ShieldedPaymentAddress"
+                    "RegisterValidator reward_payment_address must be a valid FIP-118 {} address",
+                    if v16_hardening { "ML-KEM-1024 forts3:" } else { "ML-KEM-768" }
                 );
                 // `Grok NETWORK-001`: Enforce strict per-epoch cap on new unregistered provider registrations
                 // to stop 0-FORT Sybil provider table bloat!
@@ -3340,10 +3533,21 @@ fn execute_system_tx(
                         anyhow::anyhow!("STORAGE-001: PreCommitSector requires FTSEAL03 KoalaSdrBatchProof postcard payload: {e}")
                     })?;
                 let beacon_summary = beacon_eng.load_summary()?;
-                anyhow::ensure!(
-                    !beacon_summary.latest_stalled && beacon_summary.latest_beacon != [0u8; 32],
-                    "STORAGE-007: PreCommitSector requires a finalized non-stalled chain beacon"
-                );
+                let expected_b0 = if v17_hardening {
+                    let b_ep = beacon_eng.load_epoch(current_epoch)?;
+                    anyhow::ensure!(
+                        b_ep.status == crate::beacon::BeaconStatus::Finalized
+                            && b_ep.beacon_value != [0u8; 32],
+                        "STORAGE-001: PreCommitSector requires a finalized epoch {current_epoch} chain beacon"
+                    );
+                    b_ep.beacon_value
+                } else {
+                    anyhow::ensure!(
+                        !beacon_summary.latest_stalled && beacon_summary.latest_beacon != [0u8; 32],
+                        "STORAGE-007: PreCommitSector requires a finalized non-stalled chain beacon"
+                    );
+                    beacon_summary.latest_beacon
+                };
                 let meta_now = snap_provider.get_chain_meta().unwrap_or_default();
                 anyhow::ensure!(
                     record.reg_anchor != [0u8; 32]
@@ -3352,13 +3556,16 @@ fn execute_system_tx(
                             || snap_provider.is_known_note_root(&record.reg_anchor).unwrap_or(false)),
                     "STORAGE-007: PreCommitSector reg_anchor does not bind to a known chain state anchor"
                 );
-                let (_entry, b) = porep_eng.stage_precommit_koala_sdr(
+                let (_entry, b) = porep_eng.stage_precommit_koala_sdr_for_protocol(
                     record,
                     *claimed_pc_id,
                     &batch_proof,
                     proof_bytes,
                     porep_signature,
-                    Some((block_height, current_epoch, beacon_summary.latest_beacon)),
+                    Some((block_height, current_epoch, expected_b0)),
+                    bpe,
+                    v17_hardening,
+                    protocol_version,
                 )?;
                 Ok(b)
             }
@@ -3373,18 +3580,43 @@ fn execute_system_tx(
                     postcard::from_bytes(proof_bytes).map_err(|e| {
                         anyhow::anyhow!("STORAGE-001: ProveCommitSector requires FTSEAL03 KoalaSdrBatchProof postcard payload: {e}")
                     })?;
-                let beacon_summary = beacon_eng.load_summary()?;
-                anyhow::ensure!(
-                    *beacon_1 == beacon_summary.latest_beacon && !beacon_summary.latest_stalled,
-                    "ProveCommitSector beacon_1 does not match finalized chain randomness beacon"
-                );
-                let (entry, mut b) = porep_eng.stage_prove_commit_koala_sdr(
+                if v17_hardening {
+                    let pre_entry = porep_eng
+                        .get_entry(pc_id)?
+                        .ok_or_else(|| anyhow::anyhow!("unknown precommit_id"))?;
+                    let challenge_epoch = epoch_for_block_height(pre_entry.challenge_height, bpe);
+                    anyhow::ensure!(
+                        challenge_epoch > pre_entry.record.reg_epoch,
+                        "STORAGE-001: ProveCommitSector challenge_epoch {challenge_epoch} must strictly follow reg_epoch {}",
+                        pre_entry.record.reg_epoch
+                    );
+                    let chal_beacon = beacon_eng.load_epoch(challenge_epoch)?;
+                    anyhow::ensure!(
+                        chal_beacon.status == crate::beacon::BeaconStatus::Finalized
+                            && chal_beacon.beacon_value != [0u8; 32],
+                        "STORAGE-001: ProveCommitSector post-challenge epoch {challenge_epoch} beacon is {:?}, must be Finalized",
+                        chal_beacon.status
+                    );
+                    anyhow::ensure!(
+                        *beacon_1 == chal_beacon.beacon_value
+                            && *beacon_1 != pre_entry.record.beacon_0,
+                        "STORAGE-001: ProveCommitSector beacon_1 must match finalized challenge-epoch {challenge_epoch} beacon and differ from beacon_0"
+                    );
+                } else {
+                    let beacon_summary = beacon_eng.load_summary()?;
+                    anyhow::ensure!(
+                        *beacon_1 == beacon_summary.latest_beacon && !beacon_summary.latest_stalled,
+                        "ProveCommitSector beacon_1 does not match finalized chain randomness beacon"
+                    );
+                }
+                let (entry, mut b) = porep_eng.stage_prove_commit_koala_sdr_for_protocol(
                     *pc_id,
                     block_height,
                     *beacon_1,
                     &batch_proof,
                     proof_bytes,
                     porep_signature,
+                    protocol_version,
                 )?;
                 let (_sec, ep_b) = epoch_eng.stage_activate_sector(
                     entry.pc_id,
@@ -3412,7 +3644,7 @@ fn execute_system_tx(
                     crate::epoch::derive_post_challenge_seed(&brec.beacon_value, *epoch, *cohort, pc_id);
                 let idxs = crate::post_pipeline::derive_fip107_region_indices(&seed, 0x7F_FFFF)
                     .ok_or_else(|| anyhow::anyhow!("FIP-107 region index derivation failed"))?;
-                epoch_eng.stage_submit_post_verified(
+                epoch_eng.stage_submit_post_verified_for_protocol(
                     *pc_id,
                     *epoch,
                     *cohort,
@@ -3420,6 +3652,7 @@ fn execute_system_tx(
                     &idxs,
                     Some(genesis_hash),
                     Some(brec.beacon_value),
+                    v17_hardening,
                 )
             }
             SystemTxAction::DeclareRecovery { pc_id, .. } => {
@@ -3464,8 +3697,18 @@ fn execute_system_tx(
                     *challenger == sys.sender,
                     "SubmitArchiveAppeal challenger must match system tx sender"
                 );
-                let (_appeal, b) =
-                    por_eng.stage_submit_appeal(*segment_id, *shard_index, *challenger, reason.clone())?;
+                let committee_set: std::collections::BTreeSet<Address> =
+                    active_committee_addrs.iter().copied().collect();
+                let (_appeal, b) = por_eng.stage_submit_appeal_verified(
+                    *segment_id,
+                    *shard_index,
+                    *challenger,
+                    reason.clone(),
+                    &archive_svc,
+                    &epoch_eng,
+                    current_epoch,
+                    &committee_set,
+                )?;
                 Ok(b)
             }
             SystemTxAction::RegisterArchiveSegment {
@@ -4475,6 +4718,7 @@ async fn execute_shielded_tx(
                         parsed.sponsor_id,
                         Some(fort_state::SponsorBudgetMeta {
                             funder_contract: None,
+                            last_funder_contract: None,
                             admin_tag: Some(s.caller_tag),
                             target_contract: parsed.target_contract,
                             expires_at_ms: parsed.expires_at_ms,
@@ -4538,6 +4782,9 @@ async fn execute_shielded_tx(
                             parsed.sponsor_id,
                             Some(fort_state::SponsorBudgetMeta {
                                 funder_contract: None,
+                                last_funder_contract: existing_meta
+                                    .as_ref()
+                                    .and_then(|m| m.last_funder_contract),
                                 admin_tag: Some(s.caller_tag),
                                 target_contract: parsed.target_contract,
                                 expires_at_ms: parsed.expires_at_ms,
@@ -4588,6 +4835,7 @@ async fn execute_shielded_tx(
                     parsed.sponsor_id,
                     Some(fort_state::SponsorBudgetMeta {
                         funder_contract: None,
+                        last_funder_contract: None,
                         admin_tag: Some(s.caller_tag),
                         target_contract: parsed.target_contract,
                         expires_at_ms: parsed.expires_at_ms,
@@ -5773,5 +6021,136 @@ mod vm01_scheduler_tests {
         assert_eq!(waves.len(), 2);
         assert_eq!(waves[0], vec![0]);
         assert_eq!(waves[1], vec![1]);
+    }
+
+    #[test]
+    fn monetary_001_l1_sponsor_reg_write_and_sponsored_tx_partition_into_distinct_waves() {
+        let contract_c0 = Address([0xC0; 32]);
+        let sponsor_id = [0x55; 32];
+        let l1_reg = fort_state::fip103_sponsor_registry_address();
+        let tx0_reclaim = TxEnvelope {
+            body: TxBody {
+                chain_id: 4314,
+                gas_limit: 500_000,
+                gas_price: 0,
+                read_set: vec![],
+                write_set: vec![
+                    crate::types::StateKey {
+                        contract: contract_c0,
+                        key: vec![],
+                    },
+                    crate::types::StateKey {
+                        contract: l1_reg,
+                        key: vec![],
+                    },
+                ],
+                kind: TxKind::Shielded(crate::types::ShieldedTxBody {
+                    nullifiers: vec![[0x01; 32]],
+                    output_commitments: vec![[0x02; 32]],
+                    encrypted_notes: vec![],
+                    anchor_root: [0x03; 32],
+                    fee: 0,
+                    caller_tag: [0; 32],
+                    target_contract: Some(contract_c0),
+                    deploy_salt: None,
+                    payload: vec![1, 2, 3, 4],
+                    attached_value_commitment: [0; 32],
+                    disclosed_value: None,
+                    has_mode_b_deposit: false,
+                    fee_sponsor: None,
+                }),
+            },
+            witness: TxWitness::Shielded(fort_crypto::ShieldedProof {
+                version: 1,
+                stark_proof: vec![],
+            }),
+        };
+        let tx1_sponsored = TxEnvelope {
+            body: TxBody {
+                chain_id: 4314,
+                gas_limit: 500_000,
+                gas_price: 0,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Shielded(crate::types::ShieldedTxBody {
+                    nullifiers: vec![],
+                    output_commitments: vec![[0x04; 32]],
+                    encrypted_notes: vec![],
+                    anchor_root: [0; 32],
+                    fee: 0,
+                    caller_tag: [0; 32],
+                    target_contract: None,
+                    deploy_salt: None,
+                    payload: vec![],
+                    attached_value_commitment: [0; 32],
+                    disclosed_value: None,
+                    has_mode_b_deposit: false,
+                    fee_sponsor: Some(crate::types::FeeSponsorAuth {
+                        sponsor_id,
+                        profile: [0; 32],
+                        sponsor_nonce: 1,
+                        max_sponsored_fee: 1000,
+                        expiry_height: 10,
+                        target_scope: None,
+                        sig_alg: fort_crypto::SigAlg::MlDsa65,
+                        sponsor_pubkey: vec![],
+                        sponsor_signature: vec![],
+                    }),
+                }),
+            },
+            witness: TxWitness::Shielded(fort_crypto::ShieldedProof {
+                version: 1,
+                stark_proof: vec![],
+            }),
+        };
+        let tx2_other_sponsor = TxEnvelope {
+            body: TxBody {
+                chain_id: 4314,
+                gas_limit: 500_000,
+                gas_price: 0,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Shielded(crate::types::ShieldedTxBody {
+                    nullifiers: vec![],
+                    output_commitments: vec![[0x05; 32]],
+                    encrypted_notes: vec![],
+                    anchor_root: [0; 32],
+                    fee: 0,
+                    caller_tag: [0; 32],
+                    target_contract: None,
+                    deploy_salt: None,
+                    payload: vec![],
+                    attached_value_commitment: [0; 32],
+                    disclosed_value: None,
+                    has_mode_b_deposit: false,
+                    fee_sponsor: Some(crate::types::FeeSponsorAuth {
+                        sponsor_id: [0x66; 32],
+                        profile: [0; 32],
+                        sponsor_nonce: 1,
+                        max_sponsored_fee: 1000,
+                        expiry_height: 10,
+                        target_scope: None,
+                        sig_alg: fort_crypto::SigAlg::MlDsa65,
+                        sponsor_pubkey: vec![],
+                        sponsor_signature: vec![],
+                    }),
+                }),
+            },
+            witness: TxWitness::Shielded(fort_crypto::ShieldedProof {
+                version: 1,
+                stark_proof: vec![],
+            }),
+        };
+
+        // tx0 (writing L1_SPONSOR_REG under RestrictedMulti) and tx1 (sponsored by S) MUST NOT share a wave!
+        let waves = partition_parallel_waves(&[tx0_reclaim, tx1_sponsored.clone()]);
+        assert_eq!(
+            waves.len(),
+            2,
+            "MONETARY-001: RestrictedMulti L1_SPONSOR_REG write and sponsored tx must be in separate waves"
+        );
+        // Meanwhile two txs using DIFFERENT sponsors still run concurrently in Wave 0!
+        let parallel_waves = partition_parallel_waves(&[tx1_sponsored, tx2_other_sponsor]);
+        assert_eq!(parallel_waves.len(), 1);
     }
 }

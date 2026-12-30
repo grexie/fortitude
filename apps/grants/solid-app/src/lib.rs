@@ -12,6 +12,7 @@
 mod comments;
 mod http_client;
 mod mcp;
+mod mcp_analytics;
 mod mldsa65_fast;
 mod sponsor;
 
@@ -64,7 +65,7 @@ const MAINNET_VESTING_CONTRACTS: &[&str] = &[
     "fort1ws36qfsnf78605j2g70kwqxrsy7868j9tkzm094l449f8yacvfeszalr78",
 ];
 
-const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://honeypot.grexie.com wss://honeypot.grexie.com https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self' https://p.grexie.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://p.grexie.com https://honeypot.grexie.com wss://honeypot.grexie.com https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 struct GrantsServer;
 
@@ -147,8 +148,19 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
                 .first()
                 .and_then(|v| std::str::from_utf8(v).ok())
                 .map(|s| s.trim().to_string());
+            let mcp_session_hdr = request
+                .headers()
+                .get(&"mcp-session-id".to_string())
+                .first()
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .map(|s| s.trim().to_string());
             let client_ip = extract_client_ip(&request);
-            let (st, resp_opt) = mcp::handle_jsonrpc(&body, auth_hdr.as_deref(), &client_ip);
+            let (st, resp_opt) = mcp::handle_jsonrpc_with_session(
+                &body,
+                auth_hdr.as_deref(),
+                mcp_session_hdr.as_deref(),
+                &client_ip,
+            );
             match resp_opt {
                 Some(bytes) => send_bytes_with_cors(
                     response_out,
@@ -292,10 +304,16 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
 
         // Off-chain DynamoDB proposal discussion (comments, replies, likes) & community thumbs up/down
         if path.starts_with("/api/comments") || path == "/api/proposals/react" {
-            let (auth_hdr, used_cookie) = extract_session_auth(&request);
+            let (auth_hdr, _used_cookie) = extract_session_auth(&request);
             let referer_hdr = request
                 .headers()
                 .get(&"referer".to_string())
+                .first()
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .map(|s| s.trim().to_string());
+            let content_type_hdr = request
+                .headers()
+                .get(&"content-type".to_string())
                 .first()
                 .and_then(|v| std::str::from_utf8(v).ok())
                 .map(|s| s.trim().to_string());
@@ -307,19 +325,19 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
                 .map(|s| s.trim().to_string());
             let client_ip = extract_client_ip(&request);
 
-            // `[DAO-015]` Enforce strict Origin/Referer CSRF check on cookie-authenticated POSTs.
-            if matches!(method, Method::Post)
-                && used_cookie
-                && !is_allowed_csrf_origin(origin_hdr.as_deref(), referer_hdr.as_deref())
-            {
-                send_json(
-                    response_out,
-                    403,
-                    "no-store",
-                    &json!({ "error": "cross-site request blocked (invalid Origin)" }),
-                    false,
-                );
-                return;
+            // `[DAO-006]` Unconditionally enforce BOTH strict Origin/Referer CSRF check AND
+            // `Content-Type: application/json` on ALL state-changing POST routes under
+            // `/api/comments*` and `/api/proposals/react` (including logged-out Login CSRF on
+            // `/api/comments/auth/verify` and `text/plain` simple requests).
+            if matches!(method, Method::Post) {
+                if let Err((code, msg)) = validate_comments_post_csrf(
+                    origin_hdr.as_deref(),
+                    referer_hdr.as_deref(),
+                    content_type_hdr.as_deref(),
+                ) {
+                    send_json(response_out, code, "no-store", &json!({ "error": msg }), false);
+                    return;
+                }
             }
 
             let mut set_cookie_hdr: Option<String> = None;
@@ -727,27 +745,42 @@ fn enforce_rpc_rate_limit(client_ip: &str, is_call: bool) -> Result<(), (u16, &'
     let digest = h.finalize();
     let ip_hash = hex::encode(&digest[0..8]);
     let pk = format!("rpc_rl:{bucket}:{ip_hash}:{minute_bucket}");
-    let count = db::query(&db::QueryRequest {
+    let rnd = wasi_random::get_random_u64();
+    let sk = format!("R#{now_ms:013}#{rnd:016x}");
+    let q_limit = (limit.saturating_add(1)).min(1000) as u32;
+    let pre = db::query(&db::QueryRequest {
         table: TABLE_RPC_RL.to_string(),
         pk: pk.clone(),
         sk_prefix: Some("R#".to_string()),
-        limit: Some((limit.saturating_add(1)).min(1000) as u32),
+        limit: Some(q_limit),
         consistent_read: true,
     })
     .map_err(|_| (503, "RPC proxy rate-limit storage temporarily unavailable"))?
     .items
     .len() as u64;
-    if count >= limit {
+    if pre >= limit {
         return Err((429, "RPC proxy rate limit exceeded — slow down and retry shortly"));
     }
-    let rnd = wasi_random::get_random_u64();
     let item = db::Item {
-        pk,
-        sk: Some(format!("R#{now_ms:013}#{rnd:016x}")),
+        pk: pk.clone(),
+        sk: Some(sk),
         attributes_json: json!({ "m": minute_bucket }).to_string(),
     };
     db::put_item(TABLE_RPC_RL, &item)
         .map_err(|_| (503, "RPC proxy rate-limit reservation failed"))?;
+    let post = db::query(&db::QueryRequest {
+        table: TABLE_RPC_RL.to_string(),
+        pk,
+        sk_prefix: Some("R#".to_string()),
+        limit: Some(q_limit),
+        consistent_read: true,
+    })
+    .map_err(|_| (503, "RPC proxy rate-limit verification unavailable"))?
+    .items
+    .len() as u64;
+    if post > limit {
+        return Err((429, "RPC proxy rate limit exceeded — slow down and retry shortly"));
+    }
     Ok(())
 }
 
@@ -947,6 +980,95 @@ fn content_type_for(path: &str) -> &'static str {
     }
 }
 
+fn escape_html_attr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn is_valid_posthog_host(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 512 {
+        return false;
+    }
+    if !(t.starts_with("https://") || t.starts_with("http://")) {
+        return false;
+    }
+    !t.chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'' | '`'))
+}
+
+fn render_index_html_with(
+    base_html: &[u8],
+    token: Option<&str>,
+    host: Option<&str>,
+    ui_host: Option<&str>,
+) -> Vec<u8> {
+    let tok = token
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control));
+    let hst = host.map(str::trim).filter(|s| is_valid_posthog_host(s));
+    let ui_hst = ui_host.map(str::trim).filter(|s| is_valid_posthog_host(s));
+
+    if tok.is_none() && hst.is_none() && ui_hst.is_none() {
+        return base_html.to_vec();
+    }
+
+    let Ok(html_str) = std::str::from_utf8(base_html) else {
+        return base_html.to_vec();
+    };
+    let mut metas = String::new();
+    if let Some(t) = tok {
+        metas.push_str("    <meta name=\"posthog-token\" content=\"");
+        metas.push_str(&escape_html_attr(t));
+        metas.push_str("\" />\n");
+    }
+    if let Some(h) = hst {
+        metas.push_str("    <meta name=\"posthog-host\" content=\"");
+        metas.push_str(&escape_html_attr(h));
+        metas.push_str("\" />\n");
+    }
+    if let Some(uh) = ui_hst {
+        metas.push_str("    <meta name=\"posthog-ui-host\" content=\"");
+        metas.push_str(&escape_html_attr(uh));
+        metas.push_str("\" />\n");
+    }
+
+    if let Some(idx) = html_str.find("</head>") {
+        let mut out = String::with_capacity(html_str.len() + metas.len());
+        out.push_str(&html_str[..idx]);
+        out.push_str(&metas);
+        out.push_str(&html_str[idx..]);
+        out.into_bytes()
+    } else {
+        base_html.to_vec()
+    }
+}
+
+fn render_index_html() -> Vec<u8> {
+    let token = std::env::var("POSTHOG_PROJECT_TOKEN").ok();
+    let host = std::env::var("POSTHOG_HOST").ok();
+    let ui_host = std::env::var("POSTHOG_UI_HOST").ok();
+    render_index_html_with(
+        INDEX_HTML,
+        token.as_deref(),
+        host.as_deref(),
+        ui_host.as_deref(),
+    )
+}
+
 fn serve_spa_static(path: &str, is_head: bool, accepts_gzip: bool, out: ResponseOutparam) {
     if path.contains("..")
         || path.contains('\0')
@@ -967,12 +1089,13 @@ fn serve_spa_static(path: &str, is_head: bool, accepts_gzip: bool, out: Response
 
     let trimmed = path.trim_start_matches('/').trim_end_matches('/');
     if trimmed.is_empty() || trimmed == "index.html" || !trimmed.contains('.') {
+        let html = render_index_html();
         send_bytes(
             out,
             200,
             "text/html; charset=utf-8",
             "public, max-age=60, stale-while-revalidate=300",
-            INDEX_HTML,
+            &html,
             is_head,
         );
         return;
@@ -1171,12 +1294,38 @@ fn is_allowed_csrf_origin_with_flag(
     false
 }
 
-fn is_allowed_csrf_origin(origin: Option<&str>, referer: Option<&str>) -> bool {
+fn is_json_content_type(content_type: Option<&str>) -> bool {
+    content_type
+        .and_then(|ct| ct.split(';').next())
+        .map(|media| media.trim().eq_ignore_ascii_case("application/json"))
+        .unwrap_or(false)
+}
+
+fn validate_comments_post_csrf_with_flag(
+    origin: Option<&str>,
+    referer: Option<&str>,
+    content_type: Option<&str>,
+    allow_localhost: bool,
+) -> Result<(), (u16, &'static str)> {
+    if !is_allowed_csrf_origin_with_flag(origin, referer, allow_localhost) {
+        return Err((403, "cross-site request blocked (invalid Origin)"));
+    }
+    if !is_json_content_type(content_type) {
+        return Err((403, "Content-Type: application/json required"));
+    }
+    Ok(())
+}
+
+fn validate_comments_post_csrf(
+    origin: Option<&str>,
+    referer: Option<&str>,
+    content_type: Option<&str>,
+) -> Result<(), (u16, &'static str)> {
     let allow_localhost = std::env::var("GRANTS_ALLOW_LOCALHOST_CSRF")
         .ok()
         .map(|s| s.trim() == "1")
         .unwrap_or(false);
-    is_allowed_csrf_origin_with_flag(origin, referer, allow_localhost)
+    validate_comments_post_csrf_with_flag(origin, referer, content_type, allow_localhost)
 }
 
 /// `[DAO-006]` `[DAO-013]` Extracts client IP strictly from trusted edge headers in priority
@@ -1491,5 +1640,110 @@ mod tests {
         assert!(is_allowed_csrf_origin_with_flag(Some("http://127.0.0.1:8080"), None, true));
         assert!(!is_allowed_csrf_origin_with_flag(Some("http://localhost:5173.evil.com"), None, true));
         assert!(!is_allowed_csrf_origin_with_flag(Some("http://localhost.evil.com"), None, true));
+    }
+
+    #[test]
+    fn dao006_unconditional_login_csrf_rejects_foreign_origin_and_text_plain() {
+        // Logged-out POST /api/comments/auth/verify with valid origin & JSON passes.
+        assert!(validate_comments_post_csrf_with_flag(
+            Some("https://grants.fortitude.grexie.com"),
+            None,
+            Some("application/json; charset=utf-8"),
+            false
+        )
+        .is_ok());
+
+        // Foreign Origin fails 403 even without a session cookie.
+        assert_eq!(
+            validate_comments_post_csrf_with_flag(
+                Some("https://evil.example"),
+                None,
+                Some("application/json"),
+                false
+            )
+            .unwrap_err()
+            .0,
+            403
+        );
+
+        // Simple CORS content-type (`text/plain`) or missing content-type fails 403.
+        assert_eq!(
+            validate_comments_post_csrf_with_flag(
+                Some("https://grants.fortitude.grexie.com"),
+                None,
+                Some("text/plain"),
+                false
+            )
+            .unwrap_err()
+            .0,
+            403
+        );
+        assert_eq!(
+            validate_comments_post_csrf_with_flag(
+                Some("https://grants.fortitude.grexie.com"),
+                None,
+                None,
+                false
+            )
+            .unwrap_err()
+            .0,
+            403
+        );
+    }
+
+    #[test]
+    fn posthog_csp_allows_posthog_without_unsafe_inline_or_blob() {
+        assert!(!DEFAULT_CSP.contains("blob:"));
+        assert!(!DEFAULT_CSP.contains("us.i.posthog.com"));
+        assert!(!DEFAULT_CSP.contains("us-assets.i.posthog.com"));
+        let script_src = DEFAULT_CSP
+            .split(';')
+            .map(str::trim)
+            .find(|d| d.starts_with("script-src "))
+            .expect("script-src directive");
+        assert!(script_src.contains("'self'"));
+        assert!(script_src.contains("https://p.grexie.com"));
+        assert!(!script_src.contains("'unsafe-inline'"));
+
+        let connect_src = DEFAULT_CSP
+            .split(';')
+            .map(str::trim)
+            .find(|d| d.starts_with("connect-src "))
+            .expect("connect-src directive");
+        assert!(connect_src.contains("https://p.grexie.com"));
+    }
+
+    #[test]
+    fn posthog_meta_injection_and_escaping() {
+        let base = b"<html><head><title>x</title></head><body></body></html>";
+        assert_eq!(render_index_html_with(base, None, None, None), base);
+        assert_eq!(
+            render_index_html_with(base, Some("   "), Some(""), Some("  ")),
+            base
+        );
+
+        let injected = render_index_html_with(
+            base,
+            Some("tok\"<bad>"),
+            Some("https://proxy.example.invalid"),
+            Some("https://ui.example.invalid"),
+        );
+        let s = std::str::from_utf8(&injected).unwrap();
+        assert!(s.contains("<meta name=\"posthog-token\" content=\"tok&quot;&lt;bad&gt;\" />"));
+        assert!(s.contains("<meta name=\"posthog-host\" content=\"https://proxy.example.invalid\" />"));
+        assert!(s.contains("<meta name=\"posthog-ui-host\" content=\"https://ui.example.invalid\" />"));
+        assert!(s.ends_with("</head><body></body></html>"));
+
+        // Invalid host scheme or quote injection is rejected cleanly
+        let bad_host = render_index_html_with(
+            base,
+            Some("tok-ok"),
+            Some("javascript:alert(1)"),
+            Some("ftp://ui.example.invalid"),
+        );
+        let bh = std::str::from_utf8(&bad_host).unwrap();
+        assert!(!bh.contains("posthog-host"));
+        assert!(!bh.contains("posthog-ui-host"));
+        assert!(bh.contains("posthog-token"));
     }
 }

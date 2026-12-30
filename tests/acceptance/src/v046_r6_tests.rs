@@ -86,6 +86,11 @@ fn load_counter_solid() -> Vec<u8> {
         .unwrap()
 }
 
+fn legacy_wallet() -> ShieldedWallet {
+    let seed = random_bytes::<32>().unwrap();
+    ShieldedWallet::from_master_seed_with_kem(&seed, fort_crypto::KemAlg::MlKem768).unwrap()
+}
+
 fn build_shielded_tx(
     node: &FortNode,
     wallet: &ShieldedWallet,
@@ -100,6 +105,9 @@ fn build_shielded_tx(
     write_set: Vec<StateKey>,
     gas_limit: u64,
 ) -> TxEnvelope {
+    let proto = node
+        .active_protocol_params(node.latest_height() + 1)
+        .protocol_version;
     let anchor = node.state_roots().unwrap().note_root;
     let rec = node
         .list_notes(leaf_idx, 1)
@@ -146,8 +154,10 @@ fn build_shielded_tx(
             fee_sponsor: None,
         }),
     };
-    let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
-    let proof = StarkShieldedEngine::prove(
+    let pub_inputs = body
+        .shielded_public_inputs_for_protocol(node.genesis_hash(), proto)
+        .unwrap();
+    let proof = StarkShieldedEngine::prove_for_protocol(
         wallet,
         &[SpendWitness::real(spend_note, path0), dummy_sw],
         &[out0, out1],
@@ -155,6 +165,7 @@ fn build_shielded_tx(
         &val_blinding,
         None,
         &pub_inputs,
+        proto,
     )
     .unwrap();
     TxEnvelope {
@@ -163,84 +174,92 @@ fn build_shielded_tx(
     }
 }
 
-struct FullOctaryTree {
+struct FullBinaryPoseidon2Tree {
     n: usize,
-    levels: Vec<Vec<[u8; 32]>>,
+    upper_levels: Vec<Vec<[u8; 32]>>,
+    tiling_nodes: Vec<[u8; 32]>,
     root: [u8; 32],
 }
 
-impl FullOctaryTree {
-    fn from_regions(regions: impl ExactSizeIterator<Item = [u8; 4096]>) -> Self {
+impl FullBinaryPoseidon2Tree {
+    fn from_regions(regions_iter: impl ExactSizeIterator<Item = [u8; 4096]>) -> Self {
+        let regions: Vec<[u8; 4096]> = regions_iter.collect();
         let n = regions.len();
-        assert!(
-            n >= 4 && (n % 4 == 0) && (n / 4).is_power_of_two() && ((n / 4).trailing_zeros() % 3 == 0),
-            "n={n} must equal 4 * 8^k for clean tiling across 8,388,608 regions"
-        );
-        let mut lvl2 = Vec::with_capacity(2 * n);
-        for reg in regions {
-            let mut lvl1 = [[0u8; 32]; 16];
-            for (g, chunk) in reg.chunks_exact(256).enumerate() {
-                lvl1[g] = fort_node::post_pipeline::octary_leaf_hash(chunk);
+        assert!(n >= 1 && n.is_power_of_two() && n.trailing_zeros() <= 23);
+        let k = n.trailing_zeros() as usize;
+        let threads = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(4)
+            .min(n)
+            .max(1);
+        let chunk_len = n.div_ceil(threads);
+        let mut level7 = vec![[0u8; 32]; n];
+        std::thread::scope(|s| {
+            let mut out_chunks = level7.chunks_mut(chunk_len);
+            for reg_chunk in regions.chunks(chunk_len) {
+                let out_chunk = out_chunks.next().unwrap();
+                s.spawn(move || {
+                    for (slot, reg) in out_chunk.iter_mut().zip(reg_chunk.iter()) {
+                        let mut lvl: Vec<[u8; 32]> = reg
+                            .chunks_exact(32)
+                            .map(|c| c.try_into().unwrap())
+                            .collect();
+                        while lvl.len() > 1 {
+                            lvl = lvl
+                                .chunks_exact(2)
+                                .map(|pair| {
+                                    fort_crypto::koala_merkle_hash_bytes32_strict(
+                                        &pair[0], &pair[1],
+                                    )
+                                    .expect("canonical KoalaBear chunk")
+                                })
+                                .collect();
+                        }
+                        *slot = lvl[0];
+                    }
+                });
             }
-            let mut sub0 = [[0u8; 32]; 8];
-            let mut sub1 = [[0u8; 32]; 8];
-            sub0.copy_from_slice(&lvl1[0..8]);
-            sub1.copy_from_slice(&lvl1[8..16]);
-            lvl2.push(octary_hash8(&sub0));
-            lvl2.push(octary_hash8(&sub1));
+        });
+        let mut upper_levels = Vec::with_capacity(k + 1);
+        upper_levels.push(level7);
+        for _ in 0..k {
+            let prev = upper_levels.last().unwrap();
+            let next: Vec<[u8; 32]> = prev
+                .chunks_exact(2)
+                .map(|pair| {
+                    fort_crypto::koala_merkle_hash_bytes32_strict(&pair[0], &pair[1])
+                        .expect("canonical upper node")
+                })
+                .collect();
+            upper_levels.push(next);
         }
-        let mut levels = Vec::with_capacity(8);
-        levels.push(lvl2);
-        for _ in 1..8 {
-            let prev = levels.last().unwrap();
-            let next = if prev.len() == 1 {
-                vec![octary_hash8(&[prev[0]; 8])]
-            } else {
-                prev.chunks_exact(8)
-                    .map(|c| octary_hash8(c.try_into().unwrap()))
-                    .collect()
-            };
-            levels.push(next);
+        let mut cur = upper_levels.last().unwrap()[0];
+        let mut tiling_nodes = Vec::with_capacity(23 - k);
+        for _ in k..23 {
+            tiling_nodes.push(cur);
+            cur = fort_crypto::koala_merkle_hash_bytes32_strict(&cur, &cur).unwrap();
         }
-        let last = levels.last().unwrap();
-        let root = if last.len() == 1 {
-            octary_hash8(&[last[0]; 8])
-        } else {
-            octary_hash8(last[..8].try_into().unwrap())
-        };
-        Self { n, levels, root }
+        Self {
+            n,
+            upper_levels,
+            tiling_nodes,
+            root: cur,
+        }
     }
 
     fn open_region_siblings(&self, reg_idx: u32) -> Vec<u8> {
         let phys = (reg_idx as usize) % self.n;
+        let k = self.n.trailing_zeros() as usize;
         let mut sibs = Vec::with_capacity(55 * 32);
-        let pair_base = (phys / 4) * 8;
-        let pair_pos = (phys % 4) * 2;
-        for c in 0..8usize {
-            if c == pair_pos || c == pair_pos + 1 {
-                continue;
-            }
-            sibs.extend_from_slice(&self.levels[0][pair_base + c]);
+        let mut idx = phys;
+        for level in &self.upper_levels[..k] {
+            sibs.extend_from_slice(&level[idx ^ 1]);
+            idx >>= 1;
         }
-        let mut idx = phys / 4;
-        for li in 1..8usize {
-            if self.levels[li].len() == 1 {
-                for _ in 0..7 {
-                    sibs.extend_from_slice(&self.levels[li][0]);
-                }
-            } else {
-                let base = (idx / 8) * 8;
-                let pos = idx % 8;
-                for c in 0..8usize {
-                    if c == pos {
-                        continue;
-                    }
-                    sibs.extend_from_slice(&self.levels[li][base + c]);
-                }
-                idx /= 8;
-            }
+        for node in &self.tiling_nodes {
+            sibs.extend_from_slice(node);
         }
-        debug_assert_eq!(sibs.len(), 55 * 32);
+        sibs.resize(55 * 32, 0u8);
         sibs
     }
 }
@@ -283,8 +302,8 @@ async fn r6_a11_replayable_onchain_archive_registration_gzip_and_clean_joiner() 
 
     let keys: Vec<_> = (0..3).map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap()).collect();
     let roster: Vec<_> = keys.iter().map(|k| k.address()).collect();
-    let alice = ShieldedWallet::generate().unwrap();
-    let bob = ShieldedWallet::generate().unwrap();
+    let alice = legacy_wallet();
+    let bob = legacy_wallet();
 
     let mk_node = |idx: usize| {
         let mut cfg = NodeConfig::shared_network_default().unwrap();
@@ -1635,7 +1654,7 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
     let f = std::fs::OpenOptions::new().create_new(true).write(true).open(&path).unwrap();
     let _guard = TempFileGuard(path.clone());
     let mut buf = Vec::with_capacity(4 << 20);
-    let tree = FullOctaryTree::from_regions((0..num_regions).map(|r| {
+    let tree = FullBinaryPoseidon2Tree::from_regions((0..num_regions).map(|r| {
         let mut reg = [0u8; 4096];
         for (j, word) in reg.chunks_exact_mut(8).enumerate() {
             word.copy_from_slice(&((r as u64) << 16 | j as u64).to_le_bytes());
@@ -1742,8 +1761,8 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
     println!("blocks_per_arm={arm_blocks} responses_per_arm={audits}");
     let keys: Vec<_> = (0..3).map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap()).collect();
     let roster: Vec<_> = keys.iter().map(|k| k.address()).collect();
-    let alice = ShieldedWallet::generate().unwrap();
-    let bob = ShieldedWallet::generate().unwrap();
+    let alice = legacy_wallet();
+    let bob = legacy_wallet();
     let solid_bytes = load_counter_solid();
     let tmp_vm = FortVm::with_defaults().unwrap();
     let prepared = tmp_vm.prepare_contract(&solid_bytes).unwrap();
@@ -2162,8 +2181,8 @@ async fn r13_packed_history_roundtrip() {
     } else {
         4
     };
-    let alice = ShieldedWallet::generate().unwrap();
-    let bob = ShieldedWallet::generate().unwrap();
+    let alice = legacy_wallet();
+    let bob = legacy_wallet();
     let mut batch = StateWriteBatch::default();
     for i in 0..width {
         let (note, encrypted) = EncryptedNote::seal(

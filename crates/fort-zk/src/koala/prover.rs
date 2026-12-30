@@ -3,17 +3,14 @@
 //! Uses `HidingFriPcs` (4 random blinding codewords) + `MerkleTreeHidingMmcs` (`LEAF_SALT = 4` =>
 //! 124-bit per-leaf hiding salts) + portable RFC 8439 `ChaCha12Rng`.
 //!
-//! Hardened FRI soundness parameters (`ZK-001` / `ZK-002` v0.8.10, gated in CI by `p3-security`):
-//! - Recursive leaf config (`make_leaf_config`): `log_blowup = 4`, `num_queries = 52`,
-//!   `query_pow_bits = 18`, `commit_pow_bits = 16`, `batch_pow_bits = 20`, `ood_pow_bits = 12`
-//!   (both batch-phase and OOD PoW verified in-circuit via patched `p3-recursion`): **`110.44` bits
-//!   proven Johnson LDR single-proof / `100.44` bits proven after full `Batch1024` `-10b` union
-//!   bound** (`115.01` / `105.01` bits conjectured, constrained by ALI on 508 constraints over
-//!   `|F_{p^4}| = 2^124`), with a 16× smaller LDE domain (`2^14` vs `2^18`) for faster browser WASM proving.
-//! - Standalone non-recursive STARK config (`make_standalone_stark_config`, used by `Fip114L2Air`,
-//!   `CustodyTransformAir`, and `KoalaSdrSealAir`): uses the same `batch_pow_bits = 20` and
-//!   `ood_pow_bits = 12` (`111.06` / `108.32` / `108.26` bits proven Johnson LDR; `116.03` /
-//!   `115.36` / `115.03` bits conjectured under `p3-security`).
+/// Hardened FRI soundness parameters (`ZK-001` / `ZK-003` v0.9.0, gated in CI by `p3-security`):
+/// - Recursive leaf config (`make_leaf_config`, Protocol V17+): `log_blowup = 4`, `num_queries = 54`
+///   (V16 retains `LEAF_NUM_QUERIES_V16 = 52` via `make_leaf_config_for_protocol` for bit-for-bit replay),
+///   `query_pow_bits = 18`, `commit_pow_bits = 16`, `batch_pow_bits = 20`, `ood_pow_bits = 12`
+///   (both batch-phase and OOD PoW verified in-circuit via patched `p3-recursion`).
+/// - Standalone non-recursive STARK config (`make_standalone_stark_config`, used by `Fip114L2Air`,
+///   `CustodyTransformAir`, and `KoalaSdrSealAir`): uses the same `batch_pow_bits = 20` and
+///   `ood_pow_bits = 12`.
 
 use super::air::{
     build_main_trace_unchecked, validate_koala_witness, FortV05KoalaAir, KoalaPublic, KoalaWitness,
@@ -179,7 +176,10 @@ pub type Comp16 = TruncatedPermutation<Perm16, 2, 8, 16>;
 /// 4 × 31-bit = 124-bit per-leaf Merkle hiding salts for zero-knowledge blinding.
 pub const LEAF_SALT: usize = 4;
 pub const LEAF_LOG_BLOWUP: usize = 4;
-pub const LEAF_NUM_QUERIES: usize = 52;
+/// Historical Protocol V16 leaf query count (`52`, preserved for `< V17` replay).
+pub const LEAF_NUM_QUERIES_V16: usize = 52;
+/// Protocol V17+ leaf query count (`54`, ensuring composite `Batch1024` union sum clears `>= 100.0` bits).
+pub const LEAF_NUM_QUERIES: usize = 54;
 pub const LEAF_POW_BITS: usize = 18;
 pub const LEAF_COMMIT_POW_BITS: usize = 16;
 pub const LEAF_BATCH_POW_BITS: usize = 20;
@@ -232,6 +232,35 @@ pub fn make_leaf_config(
             zk_seed.zeroize();
             s
         },
+        LEAF_NUM_QUERIES,
+        LEAF_BATCH_POW_BITS,
+        LEAF_OOD_POW_BITS,
+    )
+}
+
+/// Protocol-version-aware recursive leaf config (`G2.1`): preserves V16 `q = 52` for
+/// `protocol_version < 17` and activates V17 `q = 54` for `protocol_version >= 17`.
+pub fn make_leaf_config_for_protocol(
+    mut zk_seed: [u8; 32],
+    protocol_version: u32,
+) -> (
+    LeafCfg,
+    HidingMmcs,
+    PlainMmcs16,
+    FriParameters<HidingChallengeMmcs>,
+) {
+    let num_queries = if protocol_version >= 17 {
+        LEAF_NUM_QUERIES
+    } else {
+        LEAF_NUM_QUERIES_V16
+    };
+    make_hiding_stark_config_inner(
+        {
+            let s = zk_seed;
+            zk_seed.zeroize();
+            s
+        },
+        num_queries,
         LEAF_BATCH_POW_BITS,
         LEAF_OOD_POW_BITS,
     )
@@ -254,6 +283,35 @@ pub fn make_standalone_stark_config(
             zk_seed.zeroize();
             s
         },
+        LEAF_NUM_QUERIES,
+        STANDALONE_BATCH_POW_BITS,
+        STANDALONE_OOD_POW_BITS,
+    )
+}
+
+/// Protocol-version-aware standalone STARK config (`G2.1`): preserves V16 `q = 52` for
+/// `protocol_version < 17` and activates V17 `q = 54` for `protocol_version >= 17`.
+pub fn make_standalone_stark_config_for_protocol(
+    mut zk_seed: [u8; 32],
+    protocol_version: u32,
+) -> (
+    LeafCfg,
+    HidingMmcs,
+    PlainMmcs16,
+    FriParameters<HidingChallengeMmcs>,
+) {
+    let num_queries = if protocol_version >= 17 {
+        LEAF_NUM_QUERIES
+    } else {
+        LEAF_NUM_QUERIES_V16
+    };
+    make_hiding_stark_config_inner(
+        {
+            let s = zk_seed;
+            zk_seed.zeroize();
+            s
+        },
+        num_queries,
         STANDALONE_BATCH_POW_BITS,
         STANDALONE_OOD_POW_BITS,
     )
@@ -261,6 +319,7 @@ pub fn make_standalone_stark_config(
 
 fn make_hiding_stark_config_inner(
     mut zk_seed: [u8; 32],
+    num_queries: usize,
     batch_pow_bits: usize,
     ood_pow_bits: usize,
 ) -> (
@@ -290,7 +349,7 @@ fn make_hiding_stark_config_inner(
         log_blowup: LEAF_LOG_BLOWUP,
         log_final_poly_len: LEAF_LOG_FINAL_POLY_LEN,
         max_log_arity: 2,
-        num_queries: LEAF_NUM_QUERIES,
+        num_queries,
         batch_proof_of_work_bits: batch_pow_bits,
         commit_proof_of_work_bits: LEAF_COMMIT_POW_BITS,
         query_proof_of_work_bits: LEAF_POW_BITS,
@@ -316,45 +375,62 @@ struct CachedLeafPreprocessed {
 }
 
 static LEAF_PREPROCESSED: OnceLock<CachedLeafPreprocessed> = OnceLock::new();
+static LEAF_PREPROCESSED_V16: OnceLock<CachedLeafPreprocessed> = OnceLock::new();
+
+fn build_leaf_preprocessed(num_queries: usize) -> CachedLeafPreprocessed {
+    let (cfg, _, _, _) =
+        make_hiding_stark_config_inner([0u8; 32], num_queries, LEAF_BATCH_POW_BITS, LEAF_OOD_POW_BITS);
+    let air = FortV05KoalaAir;
+    let (prover_data, verifier_key) = setup_preprocessed(&cfg, &air, LOG_ROWS)
+        .expect("FortV05KoalaAir preprocessed setup")
+        .expect("FortV05KoalaAir has preprocessed columns");
+
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"fort:v0810:verifier:koala-leaf:v3:");
+    hasher.update(&(LEAF_LOG_BLOWUP as u32).to_le_bytes());
+    hasher.update(&(num_queries as u32).to_le_bytes());
+    hasher.update(&(LEAF_POW_BITS as u32).to_le_bytes());
+    hasher.update(&(LEAF_COMMIT_POW_BITS as u32).to_le_bytes());
+    hasher.update(&(LEAF_BATCH_POW_BITS as u32).to_le_bytes());
+    hasher.update(&(LEAF_OOD_POW_BITS as u32).to_le_bytes());
+    hasher.update(&(LEAF_CAP_HEIGHT as u32).to_le_bytes());
+    hasher.update(&(LEAF_LOG_FINAL_POLY_LEN as u32).to_le_bytes());
+    hasher.update(&(LEAF_NUM_RANDOM_CODEWORDS as u32).to_le_bytes());
+    hasher.update(&(LEAF_SALT as u32).to_le_bytes());
+    for root in verifier_key.commitment.roots() {
+        for el in root {
+            hasher.update(el.as_canonical_u32().to_le_bytes());
+        }
+    }
+    let verifier_id: [u8; 32] = hasher.finalize().into();
+
+    CachedLeafPreprocessed {
+        prover_data,
+        verifier_key,
+        verifier_id,
+    }
+}
 
 fn leaf_preprocessed() -> &'static CachedLeafPreprocessed {
-    LEAF_PREPROCESSED.get_or_init(|| {
-        let (cfg, _, _, _) = make_leaf_config([0u8; 32]);
-        let air = FortV05KoalaAir;
-        let (prover_data, verifier_key) = setup_preprocessed(&cfg, &air, LOG_ROWS)
-            .expect("FortV05KoalaAir preprocessed setup")
-            .expect("FortV05KoalaAir has preprocessed columns");
+    LEAF_PREPROCESSED.get_or_init(|| build_leaf_preprocessed(LEAF_NUM_QUERIES))
+}
 
-        let mut hasher = Sha3_256::new();
-        hasher.update(b"fort:v0810:verifier:koala-leaf:v3:");
-        hasher.update(&(LEAF_LOG_BLOWUP as u32).to_le_bytes());
-        hasher.update(&(LEAF_NUM_QUERIES as u32).to_le_bytes());
-        hasher.update(&(LEAF_POW_BITS as u32).to_le_bytes());
-        hasher.update(&(LEAF_COMMIT_POW_BITS as u32).to_le_bytes());
-        hasher.update(&(LEAF_BATCH_POW_BITS as u32).to_le_bytes());
-        hasher.update(&(LEAF_OOD_POW_BITS as u32).to_le_bytes());
-        hasher.update(&(LEAF_CAP_HEIGHT as u32).to_le_bytes());
-        hasher.update(&(LEAF_LOG_FINAL_POLY_LEN as u32).to_le_bytes());
-        hasher.update(&(LEAF_NUM_RANDOM_CODEWORDS as u32).to_le_bytes());
-        hasher.update(&(LEAF_SALT as u32).to_le_bytes());
-        for root in verifier_key.commitment.roots() {
-            for el in root {
-                hasher.update(el.as_canonical_u32().to_le_bytes());
-            }
-        }
-        let verifier_id: [u8; 32] = hasher.finalize().into();
-
-        CachedLeafPreprocessed {
-            prover_data,
-            verifier_key,
-            verifier_id,
-        }
-    })
+fn leaf_preprocessed_for_protocol(protocol_version: u32) -> &'static CachedLeafPreprocessed {
+    if protocol_version >= 17 {
+        leaf_preprocessed()
+    } else {
+        LEAF_PREPROCESSED_V16.get_or_init(|| build_leaf_preprocessed(LEAF_NUM_QUERIES_V16))
+    }
 }
 
 /// Returns the deterministic 32-byte `FIP-114` verifier ID for `FortV05KoalaAir` wallet proofs.
 pub fn koala_leaf_verifier_id() -> [u8; 32] {
     leaf_preprocessed().verifier_id
+}
+
+/// Protocol-version-aware `koala_leaf_verifier_id` (`G2.1`: V16 `q=52` vs V17 `q=54`).
+pub fn koala_leaf_verifier_id_for_protocol(protocol_version: u32) -> [u8; 32] {
+    leaf_preprocessed_for_protocol(protocol_version).verifier_id
 }
 
 /// Returns the cached preprocessed verifier key for `FortV05KoalaAir`.
@@ -396,11 +472,12 @@ pub fn decode_koala_leaf_proof(bytes: &[u8]) -> Result<LeafProof, String> {
 }
 
 /// Generates a real ZK-blinded `FortV05KoalaAir` Plonky3 FRI STARK proof using `zk_seed` for
-/// fresh per-proof polynomial & Merkle hiding randomness.
-pub fn prove_koala_shielded_leaf(
+/// fresh per-proof polynomial & Merkle hiding randomness (`protocol_version`-aware).
+pub fn prove_koala_shielded_leaf_for_protocol(
     witness: &KoalaWitness,
     pub_in: &KoalaPublic,
     mut zk_seed: [u8; 32],
+    protocol_version: u32,
 ) -> Result<Vec<u8>, String> {
     if zk_seed == [0u8; 32] {
         return Err("zk_seed must be non-zero random entropy".into());
@@ -410,18 +487,37 @@ pub fn prove_koala_shielded_leaf(
     validate_koala_witness(witness, pub_in)?;
     let trace = build_main_trace_unchecked(witness, pub_in);
     let pvs = pub_in.to_felts();
-    let (cfg, _, _, _) = make_leaf_config(*seed);
+    let (cfg, _, _, _) = make_leaf_config_for_protocol(*seed, protocol_version);
     drop(seed);
-    let prep = leaf_preprocessed();
-    let proof = prove_with_preprocessed(
-        &cfg,
-        &FortV05KoalaAir,
-        trace,
-        &pvs,
-        Some(&prep.prover_data),
-    )
-    .map_err(|e| format!("koala leaf prove failed: {e:?}"))?;
+    let prep = leaf_preprocessed_for_protocol(protocol_version);
+    let proof = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        prove_with_preprocessed(
+            &cfg,
+            &FortV05KoalaAir,
+            trace,
+            &pvs,
+            Some(&prep.prover_data),
+        )
+    })) {
+        Ok(res) => res.map_err(|e| format!("koala leaf prove failed: {e:?}"))?,
+        Err(_) => {
+            return Err(
+                "debug_assertions check_constraints rejected unsatisfied FortV05KoalaAir trace"
+                    .into(),
+            );
+        }
+    };
     encode_koala_leaf_proof(&proof)
+}
+
+/// Generates a real ZK-blinded `FortV05KoalaAir` Plonky3 FRI STARK proof using `zk_seed` for
+/// fresh per-proof polynomial & Merkle hiding randomness.
+pub fn prove_koala_shielded_leaf(
+    witness: &KoalaWitness,
+    pub_in: &KoalaPublic,
+    zk_seed: [u8; 32],
+) -> Result<Vec<u8>, String> {
+    prove_koala_shielded_leaf_for_protocol(witness, pub_in, zk_seed, 17)
 }
 
 /// Unchecked prover helper for negative/adversarial cryptographic tests only.
@@ -435,19 +531,33 @@ pub(crate) fn prove_koala_shielded_leaf_unchecked(
     let pvs = pub_in.to_felts();
     let (cfg, _, _, _) = make_leaf_config(zk_seed);
     let prep = leaf_preprocessed();
-    let proof = prove_with_preprocessed(
-        &cfg,
-        &FortV05KoalaAir,
-        trace,
-        &pvs,
-        Some(&prep.prover_data),
-    )
-    .map_err(|e| format!("koala leaf prove failed: {e:?}"))?;
+    let proof = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        prove_with_preprocessed(
+            &cfg,
+            &FortV05KoalaAir,
+            trace,
+            &pvs,
+            Some(&prep.prover_data),
+        )
+    })) {
+        Ok(res) => res.map_err(|e| format!("koala leaf prove failed: {e:?}"))?,
+        Err(_) => {
+            return Err(
+                "debug_assertions check_constraints rejected unsatisfied FortV05KoalaAir trace"
+                    .into(),
+            );
+        }
+    };
     encode_koala_leaf_proof(&proof)
 }
 
-/// Cryptographically verifies a canonical `FTKOAL01` blinded KoalaBear wallet proof against `pub_in`.
-pub fn verify_koala_shielded_leaf(proof_bytes: &[u8], pub_in: &KoalaPublic) -> Result<(), String> {
+/// Cryptographically verifies a canonical `FTKOAL01` blinded KoalaBear wallet proof against `pub_in`
+/// for `protocol_version` (`G2.1`: `q = 52` for `< 17`, `q = 54` for `>= 17`).
+pub fn verify_koala_shielded_leaf_for_protocol(
+    proof_bytes: &[u8],
+    pub_in: &KoalaPublic,
+    protocol_version: u32,
+) -> Result<(), String> {
     if pub_in.nf0 == pub_in.nf1 {
         return Err("duplicate nullifiers (nf0 == nf1)".into());
     }
@@ -456,8 +566,8 @@ pub fn verify_koala_shielded_leaf(proof_bytes: &[u8], pub_in: &KoalaPublic) -> R
     }
     let proof = decode_koala_leaf_proof(proof_bytes)?;
     let pvs = pub_in.to_felts();
-    let (cfg, _, _, _) = make_leaf_config([0u8; 32]);
-    let prep = leaf_preprocessed();
+    let (cfg, _, _, _) = make_leaf_config_for_protocol([0u8; 32], protocol_version);
+    let prep = leaf_preprocessed_for_protocol(protocol_version);
     verify_with_preprocessed(
         &cfg,
         &FortV05KoalaAir,
@@ -466,4 +576,9 @@ pub fn verify_koala_shielded_leaf(proof_bytes: &[u8], pub_in: &KoalaPublic) -> R
         Some(&prep.verifier_key),
     )
     .map_err(|e| format!("koala leaf verify failed: {e:?}"))
+}
+
+/// Cryptographically verifies a canonical `FTKOAL01` blinded KoalaBear wallet proof against `pub_in`.
+pub fn verify_koala_shielded_leaf(proof_bytes: &[u8], pub_in: &KoalaPublic) -> Result<(), String> {
+    verify_koala_shielded_leaf_for_protocol(proof_bytes, pub_in, 17)
 }

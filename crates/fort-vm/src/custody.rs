@@ -7,10 +7,9 @@ use crate::proxy::{is_immutable_vesting_contract, MAX_DELEGATE_DEPTH, MAX_DELEGA
 use crate::{map_nested_vm_err, ContractCallState, HostTrapCode, HostTrapError, StorageIoError, MAX_RETURN_DATA_BYTES};
 use fort_crypto::{
     compute_note_commitment, sha3_256, try_koala_compute_custody_note_commitment_bytes,
-    validate_stealth_pk_hash_distinct_from_spend_pk, verify_custody_transform, Address,
-    CustodyTransformPublic, EncryptedNote, KemAlg, ShieldedPaymentAddress, ACTIVE_KEM_ALG,
-    KEM_ALG_ML_KEM_1024, KOALABEAR_MODULUS, MAX_CUSTODY_TRANSFORM_PROOF_BYTES, ML_KEM_1024_EK_LEN,
-    NATIVE_FORT_ASSET_ID,
+    validate_stealth_pk_hash_distinct_from_spend_pk, verify_custody_transform_for_protocol, Address,
+    CustodyTransformPublic, EncryptedNote, KemAlg, ShieldedPaymentAddress, KOALABEAR_MODULUS,
+    MAX_CUSTODY_TRANSFORM_PROOF_BYTES, NATIVE_FORT_ASSET_ID,
 };
 use fort_state::{
     BucketState, CustodyNoteRecord, RebalanceOp, TxOverlay, FUEL_CUSTODY_MUTATE,
@@ -18,7 +17,6 @@ use fort_state::{
     FUEL_CUSTODY_REBALANCE_BASE, FUEL_CUSTODY_REBALANCE_PER_OP, FUEL_CUSTODY_RESERVE_NEW,
     FUEL_CUSTODY_RESIZE_RECYCLE, FUEL_CUSTODY_SEALED_PAYOUT, FUEL_CUSTODY_TRANSFORM_BASE,
     FUEL_CUSTODY_TRANSFORM_PER_KIB, MAX_REBALANCE_OPS, MAX_SEALED_AEAD_BYTES,
-    SEALED_KEM_HEADER_CT_BYTES,
 };
 use solid_core::{consume_host_fuel, WorkerState};
 use wasmtime::component::{ComponentType, Lift, Linker, Lower};
@@ -65,13 +63,8 @@ fn map_overlay_read_trap(e: anyhow::Error) -> wasmtime::Error {
 }
 
 #[inline]
-fn guard_fixed_slice(
-    store: &mut wasmtime::StoreContextMut<'_, WorkerState>,
-    raw: &[u8],
-    _label: &str,
-) -> wasmtime::Result<()> {
+fn guard_fixed_slice(raw: &[u8]) -> wasmtime::Result<()> {
     if raw.len() > 64 {
-        let _ = consume_host_fuel(store, copy_fuel(raw.len()));
         return Err(wasmtime::Error::new(HostTrapError::new(
             HostTrapCode::SizeLimit,
             "trap:custody-arg-size-limit",
@@ -197,26 +190,34 @@ fn validate_koala_spend_pk(spend_pk: &[u8; 32]) -> Result<(), String> {
 /// computes its exact deterministic note commitment bound to `value` and `NATIVE_FORT_ASSET_ID`.
 ///
 /// Requires the explicit FIP-118 KEM algorithm tag prefix (`0x02` = ML-KEM-1024) followed by the
-/// 1,568-byte ML-KEM-1024 ciphertext (`1,569` bytes total in `envelope.kem-ciphertext`).
+/// Validates a caller-sealed shielded note envelope matching `protocol_version`'s active KEM
+/// (`PQ-006` / `FIP-118`: `ML-KEM-768` for `< 16`, `ML-KEM-1024` for `>= 16`).
 fn verify_and_build_sealed_note(
     value: u128,
     env: WitSealedNoteEnvelope,
+    protocol_version: u32,
 ) -> Result<([u8; 32], EncryptedNote), String> {
+    let expected_alg = KemAlg::active_for_protocol(protocol_version);
+    let expected_hdr_ct_bytes = 1 + expected_alg.ct_len();
     let spend_pk = parse_bytes32(&env.spend_pk, "envelope.spend-pk")?;
     validate_koala_spend_pk(&spend_pk)?;
     let blinding = parse_bytes32(&env.blinding, "envelope.blinding")?;
-    if env.kem_ciphertext.len() != SEALED_KEM_HEADER_CT_BYTES {
+    if env.kem_ciphertext.len() != expected_hdr_ct_bytes {
         return Err(format!(
-            "envelope.kem-ciphertext must be {} bytes (kem_alg=0x02 || mlkem1024_ct[1568]), got {}",
-            SEALED_KEM_HEADER_CT_BYTES,
+            "envelope.kem-ciphertext must be {} bytes (kem_alg=0x{:02x} || {}_ct[{}]), got {}",
+            expected_hdr_ct_bytes,
+            expected_alg.to_byte(),
+            expected_alg.as_str(),
+            expected_alg.ct_len(),
             env.kem_ciphertext.len()
         ));
     }
     let kem_alg = env.kem_ciphertext[0];
-    if kem_alg != KEM_ALG_ML_KEM_1024 {
+    if kem_alg != expected_alg.to_byte() {
         return Err(format!(
-            "FIP-118: envelope kem_alg 0x{kem_alg:02x} != active ML-KEM-1024 (0x{:02x})",
-            KEM_ALG_ML_KEM_1024
+            "FIP-118: envelope kem_alg 0x{kem_alg:02x} != active {} (0x{:02x}) for protocol v{protocol_version}",
+            expected_alg.as_str(),
+            expected_alg.to_byte()
         ));
     }
     if env.aead_ciphertext.len() != CANONICAL_SEALED_AEAD_BYTES
@@ -239,7 +240,7 @@ fn verify_and_build_sealed_note(
         ciphertext,
         mac,
     };
-    enc.validate_canonical_wire_sizes()
+    enc.validate_canonical_wire_sizes_for_protocol(protocol_version)
         .map_err(|e| e.to_string())?;
     Ok((cm, enc))
 }
@@ -254,24 +255,31 @@ fn build_deterministic_push_note(
     recipient_ek: Vec<u8>,
     spend_pk_bytes: Vec<u8>,
     memo: Vec<u8>,
+    protocol_version: u32,
 ) -> Result<([u8; 32], EncryptedNote), String> {
+    let expected_alg = KemAlg::active_for_protocol(protocol_version);
+    let expected_ek_len = expected_alg.ek_len();
     let spend_pk = parse_bytes32(&spend_pk_bytes, "spend-pk")?;
     validate_koala_spend_pk(&spend_pk)?;
-    let viewing_ek = if recipient_ek.len() == 1 + ML_KEM_1024_EK_LEN {
-        if recipient_ek[0] != KEM_ALG_ML_KEM_1024 {
+    let viewing_ek = if recipient_ek.len() == 1 + expected_ek_len {
+        if recipient_ek[0] != expected_alg.to_byte() {
             return Err(format!(
-                "FIP-118: recipient-ek kem_alg 0x{:02x} != active ML-KEM-1024 (0x02)",
-                recipient_ek[0]
+                "FIP-118: recipient-ek kem_alg 0x{:02x} != active {} (0x{:02x}) for protocol v{protocol_version}",
+                recipient_ek[0],
+                expected_alg.as_str(),
+                expected_alg.to_byte()
             ));
         }
         recipient_ek[1..].to_vec()
-    } else if recipient_ek.len() == ML_KEM_1024_EK_LEN {
+    } else if recipient_ek.len() == expected_ek_len {
         recipient_ek
     } else {
         return Err(format!(
-            "recipient-ek must be {}-byte ML-KEM-1024 key (or {}-byte tagged 0x02 || ek), got {}",
-            ML_KEM_1024_EK_LEN,
-            1 + ML_KEM_1024_EK_LEN,
+            "recipient-ek must be {}-byte {} key (or {}-byte tagged 0x{:02x} || ek), got {}",
+            expected_ek_len,
+            expected_alg.as_str(),
+            1 + expected_ek_len,
+            expected_alg.to_byte(),
             recipient_ek.len()
         ));
     };
@@ -280,7 +288,7 @@ fn build_deterministic_push_note(
     }
     let mut kem_buf = Vec::with_capacity(96);
     kem_buf.extend_from_slice(b"fort:fip115:push:kem:v2:");
-    kem_buf.push(ACTIVE_KEM_ALG.to_byte());
+    kem_buf.push(expected_alg.to_byte());
     kem_buf.extend_from_slice(&tx_hash);
     kem_buf.extend_from_slice(contract_addr.as_bytes());
     kem_buf.extend_from_slice(&seq.to_le_bytes());
@@ -288,14 +296,14 @@ fn build_deterministic_push_note(
 
     let mut blind_buf = Vec::with_capacity(98);
     blind_buf.extend_from_slice(b"fort:fip115:push:blind:v2:");
-    blind_buf.push(ACTIVE_KEM_ALG.to_byte());
+    blind_buf.push(expected_alg.to_byte());
     blind_buf.extend_from_slice(&tx_hash);
     blind_buf.extend_from_slice(contract_addr.as_bytes());
     blind_buf.extend_from_slice(&seq.to_le_bytes());
     let blinding = sha3_256(&blind_buf);
 
     let recipient = ShieldedPaymentAddress {
-        kem_alg: KemAlg::MlKem1024,
+        kem_alg: expected_alg,
         display_id: Address::ZERO,
         spend_pk,
         viewing_ek,
@@ -309,6 +317,8 @@ fn build_deterministic_push_note(
         blinding,
     )
     .map_err(|e| format!("invalid recipient viewing_ek: {e}"))?;
+    enc.validate_canonical_wire_sizes_for_protocol(protocol_version)
+        .map_err(|e| e.to_string())?;
     validate_stealth_pk_hash_distinct_from_spend_pk(&note.stealth_pk_hash, &spend_pk)
         .map_err(|e| e.to_string())?;
     Ok((note.commitment(), enc))
@@ -378,22 +388,25 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
         |mut store,
          (value_le, envelope): (Vec<u8>, WitSealedNoteEnvelope)|
          -> wasmtime::Result<(Result<Vec<u8>, String>,)> {
-            ensure_v11(&store)?;
             let bytes = value_le
                 .len()
                 .saturating_add(envelope.spend_pk.len())
                 .saturating_add(envelope.blinding.len())
                 .saturating_add(envelope.kem_ciphertext.len())
                 .saturating_add(envelope.aead_ciphertext.len());
-            consume_host_fuel(
-                &mut store,
-                FUEL_CUSTODY_SEALED_PAYOUT.saturating_add(copy_fuel(bytes)),
-            )?;
+            consume_host_fuel(&mut store, copy_fuel(bytes))?;
+            ensure_v11(&store)?;
+            consume_host_fuel(&mut store, FUEL_CUSTODY_SEALED_PAYOUT)?;
             let value = match parse_u128_le(&value_le, "value-le") {
                 Ok(v) => v,
                 Err(e) => return Ok((Err(e),)),
             };
-            let (cm, enc) = match verify_and_build_sealed_note(value, envelope) {
+            let protocol_version = store
+                .data()
+                .get_extension::<ContractCallState>()
+                .ok_or_else(missing_call_state)?
+                .protocol_version;
+            let (cm, enc) = match verify_and_build_sealed_note(value, envelope, protocol_version) {
                 Ok(pair) => pair,
                 Err(e) => return Ok((Err(e),)),
             };
@@ -415,8 +428,9 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
     inst.func_wrap(
         "burn-custody",
         |mut store, (value_le,): (Vec<u8>,)| -> wasmtime::Result<(Result<(), String>,)> {
+            consume_host_fuel(&mut store, copy_fuel(value_le.len()))?;
             ensure_v11(&store)?;
-            guard_fixed_slice(&mut store, &value_le, "value-le")?;
+            guard_fixed_slice(&value_le)?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_MUTATE)?;
             let value = match parse_u128_le(&value_le, "value-le") {
                 Ok(v) => v,
@@ -445,11 +459,17 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             u64,
         )|
          -> wasmtime::Result<(Result<u64, String>,)> {
+            let total_bytes = bucket_id
+                .len()
+                .saturating_add(owner_id.len())
+                .saturating_add(beneficiary_id.len())
+                .saturating_add(amount_le.len());
+            consume_host_fuel(&mut store, copy_fuel(total_bytes))?;
             ensure_v11(&store)?;
-            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
-            guard_fixed_slice(&mut store, &owner_id, "owner-id")?;
-            guard_fixed_slice(&mut store, &beneficiary_id, "beneficiary-id")?;
-            guard_fixed_slice(&mut store, &amount_le, "amount-le")?;
+            guard_fixed_slice(&bucket_id)?;
+            guard_fixed_slice(&owner_id)?;
+            guard_fixed_slice(&beneficiary_id)?;
+            guard_fixed_slice(&amount_le)?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_RESERVE_NEW)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,
@@ -486,8 +506,9 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
     inst.func_wrap(
         "get-bucket",
         |mut store, (bucket_id,): (Vec<u8>,)| -> wasmtime::Result<(Option<WitBucketInfo>,)> {
+            consume_host_fuel(&mut store, copy_fuel(bucket_id.len()))?;
             ensure_v11(&store)?;
-            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
+            guard_fixed_slice(&bucket_id)?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_READ)?;
             let Ok(bid) = parse_bytes32(&bucket_id, "bucket-id") else {
                 return Ok((None,));
@@ -522,9 +543,13 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
         |mut store,
          (bucket_id, new_amount_le, new_acceptance_expiry): (Vec<u8>, Vec<u8>, Option<u64>)|
          -> wasmtime::Result<(Result<(), String>,)> {
+            consume_host_fuel(
+                &mut store,
+                copy_fuel(bucket_id.len().saturating_add(new_amount_le.len())),
+            )?;
             ensure_v11(&store)?;
-            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
-            guard_fixed_slice(&mut store, &new_amount_le, "new-amount-le")?;
+            guard_fixed_slice(&bucket_id)?;
+            guard_fixed_slice(&new_amount_le)?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_RESIZE_RECYCLE)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,
@@ -555,9 +580,13 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
         |mut store,
          (bucket_id, add_encumbered_le, new_final_reclaim): (Vec<u8>, Vec<u8>, u64)|
          -> wasmtime::Result<(Result<(), String>,)> {
+            consume_host_fuel(
+                &mut store,
+                copy_fuel(bucket_id.len().saturating_add(add_encumbered_le.len())),
+            )?;
             ensure_v11(&store)?;
-            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
-            guard_fixed_slice(&mut store, &add_encumbered_le, "add-encumbered-le")?;
+            guard_fixed_slice(&bucket_id)?;
+            guard_fixed_slice(&add_encumbered_le)?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_MUTATE)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,
@@ -588,9 +617,13 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
         |mut store,
          (bucket_id, sub_encumbered_le): (Vec<u8>, Vec<u8>)|
          -> wasmtime::Result<(Result<(), String>,)> {
+            consume_host_fuel(
+                &mut store,
+                copy_fuel(bucket_id.len().saturating_add(sub_encumbered_le.len())),
+            )?;
             ensure_v11(&store)?;
-            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
-            guard_fixed_slice(&mut store, &sub_encumbered_le, "sub-encumbered-le")?;
+            guard_fixed_slice(&bucket_id)?;
+            guard_fixed_slice(&sub_encumbered_le)?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_MUTATE)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,
@@ -615,8 +648,9 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
     inst.func_wrap(
         "expire-encumbrance",
         |mut store, (bucket_id,): (Vec<u8>,)| -> wasmtime::Result<(Result<Vec<u8>, String>,)> {
+            consume_host_fuel(&mut store, copy_fuel(bucket_id.len()))?;
             ensure_v11(&store)?;
-            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
+            guard_fixed_slice(&bucket_id)?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_MUTATE)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,
@@ -645,7 +679,6 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             WitSealedNoteEnvelope,
         )|
          -> wasmtime::Result<(Result<Vec<u8>, String>,)> {
-            ensure_v11(&store)?;
             let bytes = bucket_id
                 .len()
                 .saturating_add(value_le.len())
@@ -654,10 +687,9 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
                 .saturating_add(envelope.blinding.len())
                 .saturating_add(envelope.kem_ciphertext.len())
                 .saturating_add(envelope.aead_ciphertext.len());
-            consume_host_fuel(
-                &mut store,
-                FUEL_CUSTODY_SEALED_PAYOUT.saturating_add(copy_fuel(bytes)),
-            )?;
+            consume_host_fuel(&mut store, copy_fuel(bytes))?;
+            ensure_v11(&store)?;
+            consume_host_fuel(&mut store, FUEL_CUSTODY_SEALED_PAYOUT)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,
                 Err(e) => return Ok((Err(e),)),
@@ -670,7 +702,12 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
                 Ok(v) => v,
                 Err(e) => return Ok((Err(e),)),
             };
-            let (cm, enc) = match verify_and_build_sealed_note(value, envelope) {
+            let protocol_version = store
+                .data()
+                .get_extension::<ContractCallState>()
+                .ok_or_else(missing_call_state)?
+                .protocol_version;
+            let (cm, enc) = match verify_and_build_sealed_note(value, envelope, protocol_version) {
                 Ok(pair) => pair,
                 Err(e) => return Ok((Err(e),)),
             };
@@ -704,7 +741,6 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             Vec<u8>,
         )|
          -> wasmtime::Result<(Result<Vec<u8>, String>,)> {
-            ensure_v11(&store)?;
             let bytes = bucket_id
                 .len()
                 .saturating_add(value_le.len())
@@ -712,10 +748,9 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
                 .saturating_add(recipient_ek.len())
                 .saturating_add(spend_pk.len())
                 .saturating_add(memo.len());
-            consume_host_fuel(
-                &mut store,
-                FUEL_CUSTODY_PUSH_PAYOUT.saturating_add(copy_fuel(bytes)),
-            )?;
+            consume_host_fuel(&mut store, copy_fuel(bytes))?;
+            ensure_v11(&store)?;
+            consume_host_fuel(&mut store, FUEL_CUSTODY_PUSH_PAYOUT)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,
                 Err(e) => return Ok((Err(e),)),
@@ -728,12 +763,17 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
                 Ok(v) => v,
                 Err(e) => return Ok((Err(e),)),
             };
-            let (tx_hash, contract_addr, seq) = {
+            let (tx_hash, contract_addr, seq, protocol_version) = {
                 let st = store
                     .data()
                     .get_extension::<ContractCallState>()
                     .ok_or_else(missing_call_state)?;
-                (st.ctx.tx_hash, st.ctx.contract_address, st.overlay.peek_emit_seq())
+                (
+                    st.ctx.tx_hash,
+                    st.ctx.contract_address,
+                    st.overlay.peek_emit_seq(),
+                    st.protocol_version,
+                )
             };
             let (cm, enc) = match build_deterministic_push_note(
                 value,
@@ -743,6 +783,7 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
                 recipient_ek,
                 spend_pk,
                 memo,
+                protocol_version,
             ) {
                 Ok(pair) => pair,
                 Err(e) => return Ok((Err(e),)),
@@ -770,10 +811,15 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
         |mut store,
          (bucket_id, value_le, from_encumbered_le): (Vec<u8>, Vec<u8>, Vec<u8>)|
          -> wasmtime::Result<(Result<(), String>,)> {
+            let total_bytes = bucket_id
+                .len()
+                .saturating_add(value_le.len())
+                .saturating_add(from_encumbered_le.len());
+            consume_host_fuel(&mut store, copy_fuel(total_bytes))?;
             ensure_v11(&store)?;
-            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
-            guard_fixed_slice(&mut store, &value_le, "value-le")?;
-            guard_fixed_slice(&mut store, &from_encumbered_le, "from-encumbered-le")?;
+            guard_fixed_slice(&bucket_id)?;
+            guard_fixed_slice(&value_le)?;
+            guard_fixed_slice(&from_encumbered_le)?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_MUTATE)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,
@@ -804,9 +850,13 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
         |mut store,
          (bucket_id, value_le): (Vec<u8>, Vec<u8>)|
          -> wasmtime::Result<(Result<(), String>,)> {
+            consume_host_fuel(
+                &mut store,
+                copy_fuel(bucket_id.len().saturating_add(value_le.len())),
+            )?;
             ensure_v11(&store)?;
-            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
-            guard_fixed_slice(&mut store, &value_le, "value-le")?;
+            guard_fixed_slice(&bucket_id)?;
+            guard_fixed_slice(&value_le)?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_MUTATE)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,
@@ -831,29 +881,26 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
     inst.func_wrap(
         "rebalance-buckets-batch",
         |mut store, (ops,): (Vec<WitRebalanceOp>,)| -> wasmtime::Result<(Result<(), String>,)> {
+            let extra_bytes: usize = ops
+                .len()
+                .saturating_mul(std::mem::size_of::<WitRebalanceOp>())
+                .saturating_add(
+                    ops.iter()
+                        .map(|o| o.bucket_id.len().saturating_add(o.delta_le.len()))
+                        .fold(0usize, usize::saturating_add),
+                );
+            consume_host_fuel(&mut store, copy_fuel(extra_bytes))?;
             ensure_v11(&store)?;
             if ops.len() > MAX_REBALANCE_OPS {
-                // `[VM-AUD-05]` Charge for the lifted `Vec<WitRebalanceOp>` struct footprint too!
-                let extra_bytes: usize = ops
-                    .len()
-                    .saturating_mul(std::mem::size_of::<WitRebalanceOp>())
-                    .saturating_add(
-                        ops.iter()
-                            .map(|o| o.bucket_id.len().saturating_add(o.delta_le.len()))
-                            .fold(0usize, usize::saturating_add),
-                    );
-                consume_host_fuel(
-                    &mut store,
-                    FUEL_CUSTODY_REBALANCE_BASE.saturating_add(copy_fuel(extra_bytes)),
-                )?;
+                consume_host_fuel(&mut store, FUEL_CUSTODY_REBALANCE_BASE)?;
                 return Err(wasmtime::Error::new(HostTrapError::new(
                     HostTrapCode::SizeLimit,
                     "trap:rebalance-ops-limit",
                 )));
             }
             for op in &ops {
-                guard_fixed_slice(&mut store, &op.bucket_id, "op.bucket-id")?;
-                guard_fixed_slice(&mut store, &op.delta_le, "op.delta-le")?;
+                guard_fixed_slice(&op.bucket_id)?;
+                guard_fixed_slice(&op.delta_le)?;
             }
             let fuel = FUEL_CUSTODY_REBALANCE_BASE
                 .saturating_add((ops.len() as u64).saturating_mul(FUEL_CUSTODY_REBALANCE_PER_OP));
@@ -891,8 +938,9 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
     inst.func_wrap(
         "close-bucket",
         |mut store, (bucket_id,): (Vec<u8>,)| -> wasmtime::Result<(Result<(), String>,)> {
+            consume_host_fuel(&mut store, copy_fuel(bucket_id.len()))?;
             ensure_v11(&store)?;
-            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
+            guard_fixed_slice(&bucket_id)?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_MUTATE)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,
@@ -921,11 +969,17 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             u64,
         )|
          -> wasmtime::Result<(Result<u64, String>,)> {
+            let total_bytes = bucket_id
+                .len()
+                .saturating_add(owner_id.len())
+                .saturating_add(beneficiary_id.len())
+                .saturating_add(amount_le.len());
+            consume_host_fuel(&mut store, copy_fuel(total_bytes))?;
             ensure_v11(&store)?;
-            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
-            guard_fixed_slice(&mut store, &owner_id, "owner-id")?;
-            guard_fixed_slice(&mut store, &beneficiary_id, "beneficiary-id")?;
-            guard_fixed_slice(&mut store, &amount_le, "amount-le")?;
+            guard_fixed_slice(&bucket_id)?;
+            guard_fixed_slice(&owner_id)?;
+            guard_fixed_slice(&beneficiary_id)?;
+            guard_fixed_slice(&amount_le)?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_RESIZE_RECYCLE)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,
@@ -985,6 +1039,36 @@ pub struct WitCustodyNoteInfo {
     pub val_cm: Vec<u8>,
     #[component(name = "created-height")]
     pub created_height: u64,
+}
+
+/// Computes the `PQ-010` V17+ `v3` cryptographic context hash for `FIP-115` Mode B
+/// `CustodyTransformAir` (`FTCSTY01`) proofs unconditionally binding `enc.kem_alg`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_custody_transform_context_hash_v3(
+    chain_id: u64,
+    genesis_hash: &[u8; 32],
+    contract: &Address,
+    in_cms: &[[u8; 32]],
+    consume_attached: bool,
+    out_val_cms: &[[u8; 32]],
+    out_user_notes: &[([u8; 32], EncryptedNote)],
+    burn_amount: u128,
+) -> Result<[u8; 32], String> {
+    let refs: Vec<([u8; 32], &EncryptedNote)> = out_user_notes
+        .iter()
+        .map(|(cm, enc)| (*cm, enc))
+        .collect();
+    fort_crypto::compute_custody_transform_context_hash_v3(
+        chain_id,
+        genesis_hash,
+        contract,
+        in_cms,
+        consume_attached,
+        out_val_cms,
+        &refs,
+        burn_amount,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Deterministic `ZK-005` v2 context hash binding `(chain_id, genesis_hash)` into Mode B
@@ -1069,19 +1153,27 @@ fn ensure_v13(store: &wasmtime::StoreContextMut<'_, WorkerState>) -> wasmtime::R
 
 fn parse_hidden_user_output(
     out: WitSealedHiddenOutput,
+    protocol_version: u32,
 ) -> Result<([u8; 32], EncryptedNote), String> {
+    let expected_alg = KemAlg::active_for_protocol(protocol_version);
+    let expected_hdr_ct_bytes = 1 + expected_alg.ct_len();
     let cm = parse_bytes32(&out.note_commitment, "out-user-note.note-commitment")?;
-    if out.kem_ciphertext.len() != SEALED_KEM_HEADER_CT_BYTES {
+    if out.kem_ciphertext.len() != expected_hdr_ct_bytes {
         return Err(format!(
-            "out-user-note.kem-ciphertext must be {} bytes (kem_alg=0x02 || mlkem1024_ct[1568]), got {}",
-            SEALED_KEM_HEADER_CT_BYTES,
+            "out-user-note.kem-ciphertext must be {} bytes (kem_alg=0x{:02x} || {}_ct[{}]), got {}",
+            expected_hdr_ct_bytes,
+            expected_alg.to_byte(),
+            expected_alg.as_str(),
+            expected_alg.ct_len(),
             out.kem_ciphertext.len()
         ));
     }
     let kem_alg = out.kem_ciphertext[0];
-    if kem_alg != KEM_ALG_ML_KEM_1024 {
+    if kem_alg != expected_alg.to_byte() {
         return Err(format!(
-            "FIP-118: out-user-note kem_alg 0x{kem_alg:02x} != active ML-KEM-1024 (0x02)"
+            "FIP-118: out-user-note kem_alg 0x{kem_alg:02x} != active {} (0x{:02x}) for protocol v{protocol_version}",
+            expected_alg.as_str(),
+            expected_alg.to_byte()
         ));
     }
     if out.aead_ciphertext.len() != CANONICAL_SEALED_AEAD_BYTES
@@ -1103,7 +1195,7 @@ fn parse_hidden_user_output(
         ciphertext,
         mac,
     };
-    enc.validate_canonical_wire_sizes()
+    enc.validate_canonical_wire_sizes_for_protocol(protocol_version)
         .map_err(|e| e.to_string())?;
     Ok((cm, enc))
 }
@@ -1146,8 +1238,9 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
     inst.func_wrap(
         "get-custody-note",
         |mut store, (note_cm_bytes,): (Vec<u8>,)| -> wasmtime::Result<(Option<WitCustodyNoteInfo>,)> {
+            consume_host_fuel(&mut store, copy_fuel(note_cm_bytes.len()))?;
             ensure_v13(&store)?;
-            guard_fixed_slice(&mut store, &note_cm_bytes, "note-cm")?;
+            guard_fixed_slice(&note_cm_bytes)?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_NOTE_READ)?;
             let Ok(note_cm) = <[u8; 32]>::try_from(note_cm_bytes) else {
                 return Ok((None,));
@@ -1181,8 +1274,7 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
             Vec<u8>,
         )|
          -> wasmtime::Result<(Result<Vec<Vec<u8>>, String>,)> {
-            ensure_v13(&store)?;
-            // `[HIGH-01]` Meter copy fuel over ALL lifted arguments BEFORE any early validation return!
+            // `SOLID-002`: Meter copy fuel over ALL lifted arguments BEFORE version/size/validation checks!
             let total_arg_bytes: usize = stark_proof
                 .len()
                 .saturating_add(burn_amount_le.len())
@@ -1200,10 +1292,11 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                         })
                         .sum::<usize>(),
                 );
+            consume_host_fuel(&mut store, copy_fuel(total_arg_bytes))?;
+            ensure_v13(&store)?;
             let proof_kib = (stark_proof.len() as u64).div_ceil(1024);
             let fuel = FUEL_CUSTODY_TRANSFORM_BASE
-                .saturating_add(proof_kib.saturating_mul(FUEL_CUSTODY_TRANSFORM_PER_KIB))
-                .saturating_add(copy_fuel(total_arg_bytes));
+                .saturating_add(proof_kib.saturating_mul(FUEL_CUSTODY_TRANSFORM_PER_KIB));
             consume_host_fuel(&mut store, fuel)?;
             if stark_proof.len() > MAX_CUSTODY_TRANSFORM_PROOF_BYTES {
                 return Err(wasmtime::Error::new(HostTrapError::new(
@@ -1233,10 +1326,15 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                     Err(e) => return Ok((Err(e),)),
                 }
             }
+            let protocol_version = store
+                .data()
+                .get_extension::<ContractCallState>()
+                .ok_or_else(missing_call_state)?
+                .protocol_version;
             let mut out_user_notes = Vec::with_capacity(out_user_notes_raw.len());
             let mut user_cms = Vec::with_capacity(out_user_notes_raw.len());
             for uo in out_user_notes_raw {
-                match parse_hidden_user_output(uo) {
+                match parse_hidden_user_output(uo, protocol_version) {
                     Ok((cm, enc)) => {
                         user_cms.push(cm);
                         out_user_notes.push((cm, enc));
@@ -1253,7 +1351,15 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                 }
             };
 
-            let (contract, block_height, att_val_cm, v15_features, chain_id, genesis_hash) = {
+            let (
+                contract,
+                block_height,
+                att_val_cm,
+                v15_features,
+                v17_features,
+                chain_id,
+                genesis_hash,
+            ) = {
                 let st = store
                     .data()
                     .get_extension::<ContractCallState>()
@@ -1325,12 +1431,27 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                     st.ctx.block_height,
                     att,
                     st.v15_features,
+                    st.v17_features,
                     st.chain_id,
                     st.genesis_hash,
                 )
             };
 
-            let ctx_hash = if v15_features {
+            let ctx_hash = if v17_features {
+                match compute_custody_transform_context_hash_v3(
+                    chain_id,
+                    &genesis_hash,
+                    &contract,
+                    &in_cms,
+                    consume_attached,
+                    &out_val_cms,
+                    &out_user_notes,
+                    burn_amount,
+                ) {
+                    Ok(h) => h,
+                    Err(e) => return Ok((Err(e),)),
+                }
+            } else if v15_features {
                 match compute_custody_transform_context_hash_v2(
                     chain_id,
                     &genesis_hash,
@@ -1366,7 +1487,16 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                 Ok(p) => p,
                 Err(e) => return Ok((Err(e),)),
             };
-            if let Err(e) = verify_custody_transform(&stark_proof, &pub_in) {
+            let eff_proto = if protocol_version != 0 {
+                protocol_version
+            } else if v17_features {
+                17
+            } else {
+                16
+            };
+            if let Err(e) =
+                verify_custody_transform_for_protocol(&stark_proof, &pub_in, eff_proto)
+            {
                 return Ok((Err(e),));
             }
 
@@ -1404,18 +1534,13 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
         "forward-custody-note",
         move |mut store, (note_cm_bytes, target_bytes, payload): (Vec<u8>, Vec<u8>, Vec<u8>)| {
             Box::new(async move {
-                ensure_v13(&store)?;
-                // `[HIGH-01/02]` Meter delegate_call_base + copy_fuel over ALL lifted args
                 let total_arg_bytes = note_cm_bytes
                     .len()
                     .saturating_add(target_bytes.len())
                     .saturating_add(payload.len());
-                consume_host_fuel(
-                    &mut store,
-                    FUEL_CUSTODY_NOTE_ACCEPT
-                        .saturating_add(2_600)
-                        .saturating_add(copy_fuel(total_arg_bytes)),
-                )?;
+                consume_host_fuel(&mut store, copy_fuel(total_arg_bytes))?;
+                ensure_v13(&store)?;
+                consume_host_fuel(&mut store, FUEL_CUSTODY_NOTE_ACCEPT.saturating_add(2_600))?;
                 let (depth, ctx, vm_opt, is_ro, in_cloned_init) = {
                     let st = store
                         .data()

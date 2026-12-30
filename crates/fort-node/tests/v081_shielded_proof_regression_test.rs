@@ -13,8 +13,8 @@
 
 use fort_crypto::{
     compute_value_commitment, derive_stealth_pk_hash, random_bytes, Address, EncryptedNote,
-    PqKeypair, ShieldedNote, ShieldedProofVerifier, ShieldedWallet, SigAlg, SpendWitness,
-    StarkShieldedEngine, NATIVE_FORT_ASSET_ID,
+    KemAlg, KemKeypair, PqKeypair, ShieldedNote, ShieldedPaymentAddress, ShieldedProofVerifier,
+    ShieldedWallet, SigAlg, SpendWitness, StarkShieldedEngine, NATIVE_FORT_ASSET_ID,
 };
 use fort_node::{
     bft_engine::{BftEngine, BftEngineConfig, BftRuntimeStats},
@@ -56,7 +56,7 @@ fn build_valid_transfer(
     let (spend_note, master_seed, expected_cm) =
         FortNode::derive_bulk_genesis_account(chain_id, &bulk_seed, src_idx, TEN_FORT);
     assert_eq!(spend_note.commitment(), expected_cm);
-    let w = ShieldedWallet::from_master_seed(&master_seed).unwrap();
+    let w = ShieldedWallet::from_master_seed_with_kem(&master_seed, KemAlg::MlKem768).unwrap();
 
     // Verify `stealth_pk_hash` matches canonical `derive_stealth_pk_hash` (commit 9fa1f6a regression guard!)
     let expected_stealth = derive_stealth_pk_hash(
@@ -77,7 +77,7 @@ fn build_valid_transfer(
 
     let (_, dst_seed, _) =
         FortNode::derive_bulk_genesis_account(chain_id, &bulk_seed, dst_idx, TEN_FORT);
-    let dst_w = ShieldedWallet::from_master_seed(&dst_seed).unwrap();
+    let dst_w = ShieldedWallet::from_master_seed_with_kem(&dst_seed, KemAlg::MlKem768).unwrap();
     let (out_recip, enc_recip) =
         EncryptedNote::seal(&dst_w.payment_address(), SEND_AMT, NATIVE_FORT_ASSET_ID, b"chaos2")
             .unwrap();
@@ -125,8 +125,13 @@ fn build_valid_transfer(
             fee_sponsor: None,
         }),
     };
-    let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
-    let proof = StarkShieldedEngine::prove(
+    let proto = node
+        .active_protocol_params(node.latest_height() + 1)
+        .protocol_version;
+    let pub_inputs = body
+        .shielded_public_inputs_for_protocol(node.genesis_hash(), proto)
+        .unwrap();
+    let proof = StarkShieldedEngine::prove_for_protocol(
         &w,
         &[SpendWitness::real(spend_note.clone(), merkle_path), dummy_sw],
         &[out_recip, out_change],
@@ -134,10 +139,11 @@ fn build_valid_transfer(
         &val_blinding,
         Some(tag_salt),
         &pub_inputs,
+        proto,
     )
     .expect("valid genesis bulk note must produce valid KoalaBear STARK");
     assert!(
-        StarkShieldedEngine::default().verify(&pub_inputs, &proof),
+        StarkShieldedEngine::default().verify_for_protocol(&pub_inputs, &proof, proto),
         "produced KoalaBear STARK must verify cleanly"
     );
 
@@ -242,8 +248,28 @@ async fn chaos2_shielded_proof_full_regression_suite() {
     wrong_stealth_note.stealth_pk_hash[0] ^= 0x55;
     let path0 = provider.note_merkle_path(0).unwrap().unwrap();
     let (dummy_sw, nf_d) = w0.dummy_spend().unwrap();
-    let (o1, e1) = EncryptedNote::seal(&w0.payment_address(), TEN_FORT - FEE, NATIVE_FORT_ASSET_ID, b"x").unwrap();
-    let (o2, e2) = EncryptedNote::seal_decoy().unwrap();
+    let (o1, e1) = EncryptedNote::seal(
+        &ShieldedWallet::from_master_seed_with_kem(&w0.spend_key, KemAlg::MlKem768)
+            .unwrap()
+            .payment_address(),
+        TEN_FORT - FEE,
+        NATIVE_FORT_ASSET_ID,
+        b"x",
+    )
+    .unwrap();
+    let throwaway768 = KemKeypair::generate_with_alg(KemAlg::MlKem768).unwrap();
+    let (o2, e2) = EncryptedNote::seal(
+        &ShieldedPaymentAddress {
+            kem_alg: KemAlg::MlKem768,
+            display_id: Address::ZERO,
+            spend_pk: w0.spend_pk(),
+            viewing_ek: throwaway768.encapsulation_key.clone(),
+        },
+        0,
+        NATIVE_FORT_ASSET_ID,
+        &[],
+    )
+    .unwrap();
     let vb = random_bytes::<32>().unwrap();
     let ts = random_bytes::<32>().unwrap();
     let bad_body = TxBody {
@@ -268,9 +294,14 @@ async fn chaos2_shielded_proof_full_regression_suite() {
             fee_sponsor: None,
         }),
     };
-    let bad_pi = bad_body.shielded_public_inputs(node.genesis_hash()).unwrap();
+    let bad_proto = node
+        .active_protocol_params(node.latest_height() + 1)
+        .protocol_version;
+    let bad_pi = bad_body
+        .shielded_public_inputs_for_protocol(node.genesis_hash(), bad_proto)
+        .unwrap();
     assert!(
-        StarkShieldedEngine::prove(
+        StarkShieldedEngine::prove_for_protocol(
             &w0,
             &[SpendWitness::real(wrong_stealth_note, path0), dummy_sw],
             &[o1, o2],
@@ -278,6 +309,7 @@ async fn chaos2_shielded_proof_full_regression_suite() {
             &vb,
             Some(ts),
             &bad_pi,
+            bad_proto,
         )
         .is_err(),
         "corrupted stealth_pk_hash witness MUST fail proving/verification"

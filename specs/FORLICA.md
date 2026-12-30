@@ -1,9 +1,15 @@
 # Forlica & `forc` — Smart Contract Language Specification
 
+- **Category:** Core / Smart Contract Language & Compiler
+- **Lifecycle:** Active-Testnet (`Chain 4314`) / Planned-Mainnet (`Chain 4134`)
+- **Protocol-Baseline:** `v0.9.0` / Protocol `V17`
+- **Status:** Active (`v0.9.0`)
 - **File Extensions:** `.for` (Forlica) and `.sol` (Solidity `0.8.x` with bidirectional `.for` ↔ `.sol` imports & inline Yul `assembly { ... }`)
-- **Compiler Binary:** `forc >= 0.8.7` (`crates/forc`; minimum required version for host-backed `tload`/`tstore`, `custody.emitSealedOutput`, big-endian `bytes32`/`tag32`, exact non-power-of-2 integer widths, and `FTL2ST02` domain binding)
+- **Compiler Binary:** `forc >= 0.9.0` (`crates/forc`; supports host-backed `tload`/`tstore`, `custody.emitSealedOutput` `1,813` B `FIP-118` envelopes, big-endian `bytes32`/`tag32`, exact non-power-of-2 integer widths, `FTL2ST02` domain binding, and `ValRep::I32`/early-return/UDVT/reproducibility hardening)
 - **Target Runtime:** Fortitude Deterministic Integer-Only Chain Mode (`fort:contract@0.1.0`, WASI Preview 2 Component Model)
 - **Role:** Canonical base language for all Fortitude **FIP** and **FRC** standards.
+
+> **Normative Language (BCP 14):** The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "NOT RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174) when, and only when, they appear in all capitals, as shown here.
 
 ---
 
@@ -43,12 +49,12 @@ Floating-point literals (`1.5`) and floating-point types (`f32`, `f64`, `float`,
   - **Automatic `(chain_id, this.address)` Domain Binding (`FTL2ST02`, `ZK-010`):** `forc >= 0.8.7` emits `FTL2ST02` envelopes binding `solid:chain-ctx/context::chain-id()` and `this.address` into the host `Fip114L2Air` public domain context automatically—even when the circuit body omits `this.address`.
   - **Contract-Name-Independent Canonical `verifier_id` (`FRC-002`):** `Fip114Program.name` is canonicalized to `<InterfaceName>::<fnName>` when implementing a standard interface (else `fip114::<canonical_signature>`), decoupling cosmetic contract names from `verifier_id` so independent conforming deployments share identical verifier IDs.
   - **Circuit Statement & Literal Rules (`ZK-009`, `ZK-011`, `FORLICA-005`):** `circuit { ... }` supports exact equality/inequality (`==`, `!=`, additive conservation `a + b == c + d` over non-negative `uint128` limbs, `poseidon2(...)`, `merkleRoot(...)`, `bind(...)`); inequality operators (`<=`, `<`, `>=`, `>`) are NOT native circuit ops (express `a <= b` as `b == a + slack` over private `uint128 slack`). Integer literals `>= 2^26` (`67,108,864`) in `u128 != LIT` or `poseidon2(DOM, lit)` are rejected/normalized to canonical `limbs5_pad8` to prevent KoalaBear field truncation. **Every** public parameter — including dynamic `bytes`, `string`, and `T[]` (with the sole exemption of the trailing `bytes memory zkProof` transport argument, matched by both name and `bytes` type) — MUST be bound inside `circuit { ... }` (via constraint, `bind(...)`, or `poseidon2Bytes(...)`, which remain valid even after `require(...)` promotion) or unconditionally committed to a circuit-bound `bytes32` parameter via top-level settlement `require(boundHash == crypto.poseidon2(...))`.
-  - **Hardened Proof Size Ceiling (`ZK-002`):** `zkProof` arguments use 4-byte `u32` LE framing up to **`262,144` bytes (`256 KiB`)** in `v0.8.7` (accommodating `q = 20` / `commit_pow = 12` / `batch_pow = 18` / `ood_pow = 12` standalone `FTL2PF02` proofs).
-- **`FIP-115` Native Custody Builtins (`forc >= 0.8.7`, Exact 6 Builtins):**
+  - **Hardened Proof Size Ceiling (`ZK-002`):** `zkProof` arguments use 4-byte `u32` LE framing up to **`262,144` bytes (`256 KiB`)** in `v0.9.0` (accommodating standalone `FTL2PF02` proofs under `log_blowup = 4`, `q = 54` [`52` in V16], `query_pow = 18`, `commit_pow = 16`, `batch_pow = 20`, `ood_pow = 12`).
+- **`FIP-115` Native Custody Builtins (`forc >= 0.9.0`, Exact 6 Builtins):**
   - `custody.accept() -> uint128`: Accepts attached `disclosed_value > 0` into `free_balance`.
   - `custody.balances() -> (uint128 totalCustody, uint128 reservedTotal, uint128 freeBalance)`: Queries host-enforced custody totals as a 3-tuple `(totalCustody, reservedTotal, freeBalance)`.
   - `custody.burn(uint128 amount)` *(returns `void`)*: Permanently burns `amount` from `free_balance` (reflected in `FIP-104` `total_contract_burned`).
-  - `custody.emitSealedOutput(uint128 amount, bytes memory envelope) -> bytes32` *(added in `forc >= 0.8.7`, `R4-1`)*: Emits a confidential caller-sealed `FIP-115` native `FORT` shielded note from `free_balance` using an exact `1,332`-byte `SealedNoteEnvelope` (`stealth_pk_hash[32] || blinding[32] || kem_ct[1088] || aead_ct[180]`, where `aead_ct = ephemeral_tag[4] || mac[32] || ciphertext[144]` and the first 32 bytes MUST be the derived one-time `stealth_pk_hash`, never raw static `spend_pk`), returning the 32-byte note commitment.
+  - `custody.emitSealedOutput(uint128 amount, bytes memory envelope) -> bytes32` *(canonical `FIP-118` `1,813`-byte layout)*: Emits a confidential caller-sealed `FIP-115` native `FORT` shielded note from `free_balance` using an exact **`1,813`-byte `SealedNoteEnvelope`** (`stealth_pk_hash[32] || blinding[32] || kem_alg[1=0x02] || kem_ct[1568] || aead_ct[180]`, where `kem_alg` is at byte offset `64`, `aead_ct = ephemeral_tag[4] || mac[32] || ciphertext[144]`, and the first 32 bytes MUST be the derived one-time `stealth_pk_hash`, never raw static `spend_pk`), returning the 32-byte note commitment.
   - `custody.acceptNote() -> bytes32`: Accepts an attached Mode B hidden-amount `CustodyNote` (0 arguments) and returns its 32-byte commitment (`noteCm`).
   - `custody.forwardNote(bytes32 noteCm, tag32 target, bytes memory payload) -> bytes memory`: Atomically forwards Mode B `noteCm` across a cross-contract call to `target` with `payload` and returns the callee's raw response bytes.
   - *Note on Exclusive Reservation Buckets:* Per-bucket primitives (`reserve-bucket`, `encumber-bucket`, `payout-from-bucket-sealed`, `burn-from-bucket`, `release-bucket-to-free`, `rebalance-buckets-batch`) are exposed in the raw Rust WASI Preview 2 WIT interface `solid:chain-ctx/custody@0.1.0` (used by `examples/frc134-settlement`), NOT as `custody.pushPayout` / `custody.reserve` / `custody.release` / `custody.reclaim` Forlica builtins.

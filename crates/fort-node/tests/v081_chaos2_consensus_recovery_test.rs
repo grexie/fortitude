@@ -107,6 +107,7 @@ async fn pump_cluster_until(
                     if let Some(blk) = nodes.iter().enumerate().find_map(|(j, nd)| {
                         if j != src && online[j] {
                             nd.get_block(height)
+                                .or_else(|| nd.get_pending_bft_block(height))
                         } else {
                             None
                         }
@@ -228,7 +229,7 @@ async fn chaos2_10validator_v13_weighted_leader_failover_and_quorum_loss_recover
 
     // Phase A: All 10 online -> advance baseline blocks
     let mut online = vec![true; 10];
-    pump_cluster_until(&nodes, &mut engines, &online, 6, 5, |ns| {
+    pump_cluster_until(&nodes, &mut engines, &online, 25, 10, |ns| {
         ns.iter().map(|n| n.latest_height()).min().unwrap() >= 2
     })
     .await;
@@ -238,8 +239,14 @@ async fn chaos2_10validator_v13_weighted_leader_failover_and_quorum_loss_recover
 
     // Phase B: Single-leader failure -> MUST trigger automatic view change & proposer replacement WITHOUT halting!
     let next_h = nodes.iter().map(|n| n.latest_height()).max().unwrap() + 1;
+    let active_bft_h = stats
+        .iter()
+        .map(|s| s.snapshot().0)
+        .max()
+        .unwrap_or(next_h)
+        .max(next_h);
     let active_comm = nodes[0].active_committee();
-    let leader_addr = deterministic_proposer(&active_comm, next_h, 0).unwrap();
+    let leader_addr = deterministic_proposer(&active_comm, active_bft_h, 0).unwrap();
     let leader_idx = nodes
         .iter()
         .position(|n| n.validator_address() == leader_addr)
@@ -248,7 +255,7 @@ async fn chaos2_10validator_v13_weighted_leader_failover_and_quorum_loss_recover
 
     let online_b = online.clone();
     let stats_b = stats.clone();
-    pump_cluster_until(&nodes, &mut engines, &online, 25, 30, |ns| {
+    pump_cluster_until(&nodes, &mut engines, &online, 60, 30, |ns| {
         let min_h = ns
             .iter()
             .enumerate()
@@ -300,7 +307,7 @@ async fn chaos2_10validator_v13_weighted_leader_failover_and_quorum_loss_recover
         .max()
         .unwrap();
     let online_c = online.clone();
-    pump_cluster_until(&nodes, &mut engines, &online, 25, 30, |ns| {
+    pump_cluster_until(&nodes, &mut engines, &online, 60, 30, |ns| {
         ns.iter()
             .enumerate()
             .filter(|(i, _)| online_c[*i])
@@ -354,7 +361,7 @@ async fn chaos2_10validator_v13_weighted_leader_failover_and_quorum_loss_recover
     for &v in &victims {
         online[v] = true;
     }
-    pump_cluster_until(&nodes, &mut engines, &online, 30, 35, |ns| {
+    pump_cluster_until(&nodes, &mut engines, &online, 60, 35, |ns| {
         ns.iter().map(|n| n.latest_height()).min().unwrap() > h_at_quorum_loss + 1
     })
     .await;

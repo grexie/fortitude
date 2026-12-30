@@ -1,4 +1,5 @@
 //! Forlica V7 persistent field layout. Offsets start at the low end of a slot.
+use crate::abi::ContractAbi;
 use crate::ast::{ContractDecl, Type};
 use anyhow::{bail, ensure, Result};
 use serde::Serialize;
@@ -85,6 +86,84 @@ pub fn check_upgrade_layout(old: &[Field], new: &[Field]) -> Vec<LayoutConflict>
             prev_pos = field_end_pos(extra);
         }
     }
+    conflicts
+}
+
+/// Checks full `FIP-1967` upgrade compatibility between two compiled versions (`old` -> `new`),
+/// verifying storage layout, `FIP-117` `deferred_opcodes` continuity, and `FIP-114` circuit
+/// `verifier_id` stability (`FORLICA-013`).
+pub fn check_upgrade_abi_and_layout(
+    old_layout: &[Field],
+    old_abi: &ContractAbi,
+    new_layout: &[Field],
+    new_abi: &ContractAbi,
+) -> Vec<LayoutConflict> {
+    let mut conflicts = check_upgrade_layout(old_layout, new_layout);
+
+    for old_d in &old_abi.deferred_opcodes {
+        match new_abi
+            .deferred_opcodes
+            .iter()
+            .find(|d| d.body_opcode == old_d.body_opcode)
+        {
+            None => conflicts.push(LayoutConflict {
+                field: format!("defer:{}#{}", old_d.enclosing_function, old_d.fn_local_index),
+                reason: format!(
+                    "FIP-117 deferred opcode `{}` in `{}` was removed or shifted (pending queued timers would fail)",
+                    old_d.body_opcode, old_d.enclosing_function
+                ),
+            }),
+            Some(new_d) => {
+                if new_d.capture_types != old_d.capture_types {
+                    conflicts.push(LayoutConflict {
+                        field: format!("defer:{}#{}", old_d.enclosing_function, old_d.fn_local_index),
+                        reason: format!(
+                            "FIP-117 defer `{}` capture signature changed from ({}) to ({})",
+                            old_d.body_opcode,
+                            old_d.capture_types.join(","),
+                            new_d.capture_types.join(",")
+                        ),
+                    });
+                } else if new_d.guard_opcode != old_d.guard_opcode {
+                    conflicts.push(LayoutConflict {
+                        field: format!("defer:{}#{}", old_d.enclosing_function, old_d.fn_local_index),
+                        reason: format!(
+                            "FIP-117 defer `{}` guard opcode changed from {:?} to {:?}",
+                            old_d.body_opcode, old_d.guard_opcode, new_d.guard_opcode
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    for old_c in &old_abi.circuits {
+        match new_abi
+            .circuits
+            .iter()
+            .find(|c| c.selector == old_c.selector || c.signature == old_c.signature)
+        {
+            None => conflicts.push(LayoutConflict {
+                field: format!("circuit:{}", old_c.signature),
+                reason: format!(
+                    "FIP-114 shielded circuit `{}` (verifier_id `{}`) was removed",
+                    old_c.signature, old_c.verifier_id
+                ),
+            }),
+            Some(new_c) => {
+                if new_c.verifier_id != old_c.verifier_id {
+                    conflicts.push(LayoutConflict {
+                        field: format!("circuit:{}", old_c.signature),
+                        reason: format!(
+                            "FIP-114 circuit verifier_id changed from `{}` to `{}`",
+                            old_c.verifier_id, new_c.verifier_id
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
     conflicts
 }
 

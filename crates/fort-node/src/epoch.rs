@@ -22,7 +22,10 @@ use crate::economics::{
     VerifiedSealWork, DEFAULT_MAX_PROVER_EMISSION_PER_WEIGHT, MATURITY_EPOCHS,
 };
 use crate::porep::derive_provider_id;
-use crate::post_pipeline::{verify_fip107_response_bytes, PostAuditOutcome};
+use crate::post_pipeline::{
+    verify_fip107_binary_poseidon2_response_bytes, verify_fip107_octary_response_bytes,
+    PostAuditOutcome,
+};
 use anyhow::{bail, ensure, Result};
 use fort_crypto::{
     seal_spendable_forts2_reward_note, sha3_256, Address, EncryptedNote, ShieldedPaymentAddress,
@@ -312,6 +315,7 @@ pub struct EpochEngine {
     provider: Arc<dyn StateProvider>,
     reg_addr: Address,
     pub config: EpochConfig,
+    sector_depth: usize,
 }
 
 /// Compact binary `postcard` storage prefix for `EpochConsensusState` (`[CRIT-03]`),
@@ -324,7 +328,17 @@ impl EpochEngine {
             provider,
             reg_addr: epoch_registry_address(),
             config,
+            sector_depth: 30,
         }
+    }
+
+    pub fn with_sector_depth(mut self, depth: usize) -> Self {
+        self.sector_depth = depth.clamp(7, 30);
+        self
+    }
+
+    pub fn sector_depth(&self) -> usize {
+        self.sector_depth
     }
 
     pub fn load_state(&self) -> Result<EpochConsensusState> {
@@ -551,6 +565,30 @@ impl EpochEngine {
         expected_genesis_hash: Option<[u8; 32]>,
         finalized_beacon: Option<[u8; 32]>,
     ) -> Result<StateWriteBatch> {
+        self.stage_submit_post_verified_for_protocol(
+            pc_id,
+            epoch,
+            cohort,
+            response_bytes,
+            expected_region_indices,
+            expected_genesis_hash,
+            finalized_beacon,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_submit_post_verified_for_protocol(
+        &self,
+        pc_id: [u8; 32],
+        epoch: u64,
+        cohort: u32,
+        response_bytes: &[u8],
+        expected_region_indices: &[u32; 32],
+        expected_genesis_hash: Option<[u8; 32]>,
+        finalized_beacon: Option<[u8; 32]>,
+        use_binary_poseidon2: bool,
+    ) -> Result<StateWriteBatch> {
         let mut st = self.load_state()?;
         let pc_hex = hex::encode(pc_id);
         let Some(sec) = st.sectors.get(&pc_hex) else {
@@ -620,12 +658,23 @@ impl EpochEngine {
                 "MONETARY-003: FIP-107 PoSt response seed does not match finalized beacon derivation"
             );
         }
-        if !verify_fip107_response_bytes(
-            response_bytes,
-            &prov.pubkey,
-            Some(&sec.comm_r),
-            Some(expected_region_indices),
-        ) {
+        let ok = if use_binary_poseidon2 {
+            verify_fip107_binary_poseidon2_response_bytes(
+                response_bytes,
+                &prov.pubkey,
+                Some(&sec.comm_r),
+                Some(expected_region_indices),
+                self.sector_depth,
+            )
+        } else {
+            verify_fip107_octary_response_bytes(
+                response_bytes,
+                &prov.pubkey,
+                Some(&sec.comm_r),
+                Some(expected_region_indices),
+            )
+        };
+        if !ok {
             bail!("FIP-107 PoSt verification failed");
         }
         st.verified_posts_in_epoch

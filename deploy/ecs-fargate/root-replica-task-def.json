@@ -2,8 +2,8 @@
   "family": "fortitude-testnet-maranaia-root-replica",
   "networkMode": "awsvpc",
   "requiresCompatibilities": ["FARGATE"],
-  "cpu": "256",
-  "memory": "512",
+  "cpu": "2048",
+  "memory": "4096",
   "runtimePlatform": {
     "cpuArchitecture": "ARM64",
     "operatingSystemFamily": "LINUX"
@@ -29,7 +29,7 @@
       "image": "${FORT_ECR_IMAGE}",
       "essential": true,
       "user": "65532:65532",
-      "readonlyRootFilesystem": false,
+      "readonlyRootFilesystem": true,
       "linuxParameters": {
         "capabilities": {
           "drop": ["ALL"]
@@ -39,6 +39,7 @@
         "node",
         "--role", "validator",
         "--consensus", "bft",
+        "--genesis-file", "/etc/fortitude/genesis/maranaia-v0.8.10.json",
         "--db", "/data/fort-4314.sqlite",
         "--require-durable-signer",
         "--stateless",
@@ -68,13 +69,15 @@
         }
       ],
       "secrets": [
-        { "name": "FORT_VALIDATOR_SEED_HEX", "valueFrom": "${FORT_REPLICA_VALIDATOR_SEED_SECRET_ARN}" }
+        { "name": "FORT_VALIDATOR_SEED_HEX", "valueFrom": "${FORT_REPLICA_VALIDATOR_SEED_SECRET_ARN}" },
+        { "name": "FORT_SYNC_AUTH_TOKEN", "valueFrom": "${FORT_SYNC_AUTH_TOKEN_SECRET_ARN}" }
       ],
       "environment": [
         { "name": "FORT_IMAGE_DIGEST", "value": "${FORT_IMAGE_DIGEST}" },
         { "name": "RUST_LOG", "value": "info" },
         { "name": "FORT_CHAIN_ID", "value": "4314" },
         { "name": "FORT_CONSENSUS", "value": "bft" },
+        { "name": "FORT_GENESIS_FILE", "value": "/etc/fortitude/genesis/maranaia-v0.8.10.json" },
         { "name": "FORT_REQUIRE_DURABLE_SIGNER", "value": "true" },
         { "name": "FORT_TRUSTED_VALIDATORS", "value": "${FORT_TRUSTED_VALIDATORS}" },
         { "name": "FORT_TRUSTED_RPC_PEERS", "value": "${FORT_TRUSTED_RPC_PEERS}" },
@@ -82,6 +85,7 @@
         { "name": "FORT_ARCHIVE_S3_BUCKET", "value": "${FORT_ARCHIVE_S3_BUCKET}" },
         { "name": "FORT_ARCHIVE_S3_PREFIX", "value": "testnet-maranaia" },
         { "name": "SQLITE_TMPDIR", "value": "/data" },
+        { "name": "TMPDIR", "value": "/data" },
         { "name": "AWS_REGION", "value": "eu-west-2" }
       ],
       "healthCheck": {
@@ -96,7 +100,7 @@
         "options": {
           "awslogs-group": "/ecs/fortitude-testnet-maranaia",
           "awslogs-region": "eu-west-2",
-          "awslogs-stream-prefix": "root-replica-v089"
+          "awslogs-stream-prefix": "root-replica-v090"
         }
       }
     }

@@ -9,7 +9,7 @@
 
 use forc::{compile_for, StorageTarget};
 use fort_crypto::{
-    fip4_selector, hash_bytes_to_koala_bytes32, koala_leaf_verifier_id,
+    fip4_selector, hash_bytes_to_koala_bytes32, koala_leaf_verifier_id_for_protocol,
     koala_merkle_hash_bytes32_strict, sha3_256, Address, EncryptedNote, ShieldedPublicInputs,
     ShieldedWallet, SpendWitness, StarkShieldedEngine, NATIVE_FORT_ASSET_ID,
 };
@@ -564,7 +564,7 @@ async fn fip114_level1_forlica_poseidon2_zk_verify_and_shielded_helpers() {
         deploy_salt: None,
         payload_hash: [0u8; 32],
     };
-    let proof = StarkShieldedEngine::prove(
+    let proof = StarkShieldedEngine::prove_for_protocol(
         &alice,
         &[SpendWitness::real(in_note, path0), dummy],
         &[out0, out1],
@@ -572,13 +572,14 @@ async fn fip114_level1_forlica_poseidon2_zk_verify_and_shielded_helpers() {
         &val_blind,
         None,
         &pub_in,
+        vm.protocol_version(),
     )
     .unwrap();
     let koala_pub_bytes = pub_in.to_koala_inputs().unwrap().to_bytes();
 
     // Positive verification inside Forlica contract!
     let mut vp = Vec::from(fip4_selector("verifyProof(bytes32,bytes,bytes,bytes,bytes,bytes)"));
-    vp.extend_from_slice(&koala_leaf_verifier_id());
+    vp.extend_from_slice(&koala_leaf_verifier_id_for_protocol(vm.protocol_version()));
     push_fip4_chunked4(&mut vp, &proof.stark_proof);
     push_fip4_bytes(&mut vp, &koala_pub_bytes);
     let r = exec(&provider, &vm, vp, [0u8; 32], None, 0).await;
@@ -596,7 +597,7 @@ async fn fip114_level1_forlica_poseidon2_zk_verify_and_shielded_helpers() {
     let mid = bad_proof.len() / 2;
     bad_proof[mid] ^= 0x01;
     let mut bad_vp = Vec::from(fip4_selector("verifyProof(bytes32,bytes,bytes,bytes,bytes,bytes)"));
-    bad_vp.extend_from_slice(&koala_leaf_verifier_id());
+    bad_vp.extend_from_slice(&koala_leaf_verifier_id_for_protocol(vm.protocol_version()));
     push_fip4_chunked4(&mut bad_vp, &bad_proof);
     push_fip4_bytes(&mut bad_vp, &koala_pub_bytes);
     let r = exec(&provider, &vm, bad_vp, [0u8; 32], None, 0).await;

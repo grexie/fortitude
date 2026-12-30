@@ -24,7 +24,8 @@ use crate::pq::{
 use anyhow::{anyhow, bail, ensure, Result};
 use fort_zk::koala::{
     bytes32_to_koala_hashed, bytes32_to_koala_strict,
-    compute_custody_transform_context_hash_v2_raw, koala_asset_id_to_digest,
+    compute_custody_transform_context_hash_v2_raw, compute_custody_transform_context_hash_v3_raw,
+    koala_asset_id_to_digest,
     koala_compute_note_commitment_bytes as compute_note_commitment_bytes,
     koala_compute_nullifier_bytes as compute_nullifier_bytes,
     koala_compute_value_commitment_bytes as compute_value_commitment_bytes,
@@ -33,10 +34,11 @@ use fort_zk::koala::{
     koala_derive_stealth_pk_hash_bytes as derive_stealth_pk_hash_bytes,
     koala_derive_stealth_tweak, koala_digest_to_bytes32, koala_empty_subtree_hashes,
     koala_merkle_hash_bytes32 as merkle_hash_bytes32, koala_tag_salt_to_digest,
-    koala_target_contract_to_digest, prove_koala_caller_tag_auth, prove_koala_shielded_leaf,
-    try_koala_derive_stealth_pk_hash_bytes, u128_to_limbs5, verify_koala_caller_tag_auth,
-    verify_koala_shielded_leaf, KoalaDigest, KoalaOutputNote, KoalaPublic, KoalaSpendInput,
-    KoalaWitness, KOALA_TREE_DEPTH as SHIELDED_TREE_DEPTH,
+    koala_target_contract_to_digest, prove_koala_caller_tag_auth_for_protocol,
+    prove_koala_shielded_leaf_for_protocol, try_koala_derive_stealth_pk_hash_bytes,
+    u128_to_limbs5, verify_koala_caller_tag_auth_for_protocol,
+    verify_koala_shielded_leaf_for_protocol, KoalaDigest, KoalaOutputNote, KoalaPublic,
+    KoalaSpendInput, KoalaWitness, KOALA_TREE_DEPTH as SHIELDED_TREE_DEPTH,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -69,7 +71,9 @@ pub const SHIELDED_CALLER_TAG_PROOF_VERSION: u8 = 4;
 
 const ENC_NOTE_SINGLE_DOMAIN: &[u8] = b"fort:enc-note:v1:";
 const ENC_NOTE_SINGLE_DOMAIN_V2: &[u8] = b"fort:enc-note:v2:";
+const ENC_NOTE_SINGLE_DOMAIN_V3: &[u8] = b"fort:enc-note:v3:";
 const ENC_NOTES_HASH_DOMAIN: &[u8] = b"fort:enc-notes:v1:";
+const ENC_NOTES_HASH_DOMAIN_V2: &[u8] = b"fort:enc-notes:v2:";
 const ETAG_DOMAIN: &[u8] = b"fort:etag:v1:";
 const ENC_KEY_DOMAIN: &[u8] = b"fort:enc:v1:";
 const MAC_DOMAIN: &[u8] = b"fort:mac:v1:";
@@ -213,7 +217,19 @@ impl ShieldedWallet {
         }
         let expanded = Zeroizing::new(shake256_xof(master, 32 + 64 + 32));
         let spend_key: [u8; 32] = expanded[0..32].try_into().unwrap();
-        let viewing_key = KemKeypair::from_seed_with_alg(kem_alg, &expanded[32..96])?;
+        // `PQ-010`: Separate ML-KEM `(d, z)` seed material across KEM algorithms (`kem_alg.to_byte()`),
+        // preserving exact legacy `MlKem768` derivation for historical `forts2:` cross-vectors.
+        let viewing_key = match kem_alg {
+            KemAlg::MlKem768 => KemKeypair::from_seed_with_alg(kem_alg, &expanded[32..96])?,
+            other => {
+                let mut tagged_in = Zeroizing::new(Vec::with_capacity(17 + 1 + 64));
+                tagged_in.extend_from_slice(b"fort:kem:seed:v2:");
+                tagged_in.push(other.to_byte());
+                tagged_in.extend_from_slice(&expanded[32..96]);
+                let tagged_seed = Zeroizing::new(shake256_xof(&tagged_in, 64));
+                KemKeypair::from_seed_with_alg(other, &tagged_seed)?
+            }
+        };
         let identity_key = PqKeypair::from_seed(SigAlg::MlDsa65, &expanded[96..128])?;
         Ok(Self {
             spend_key,
@@ -1262,6 +1278,43 @@ impl EncryptedNote {
         sha3_256(&buf)
     }
 
+    /// Protocol V17+ (`PQ-010`) canonical binary digest over a single encrypted note envelope.
+    ///
+    /// Unconditionally absorbs `self.kem_alg` (including `0x00`, `0x01`, `0x02`) under
+    /// `b"fort:enc-note:v3:"`, eliminating the pre-V17 `kem_alg < 0x02` collision gap.
+    pub fn canonical_hash_v2(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(
+            ENC_NOTE_SINGLE_DOMAIN_V3.len()
+                + 1
+                + 4
+                + self.kem_ciphertext.len()
+                + 4
+                + 4
+                + self.ciphertext.len()
+                + 32,
+        );
+        buf.extend_from_slice(ENC_NOTE_SINGLE_DOMAIN_V3);
+        buf.push(self.kem_alg);
+        buf.extend_from_slice(&(self.kem_ciphertext.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&self.kem_ciphertext);
+        buf.extend_from_slice(&self.ephemeral_tag);
+        buf.extend_from_slice(&(self.ciphertext.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&self.ciphertext);
+        buf.extend_from_slice(&self.mac);
+        sha3_256(&buf)
+    }
+
+    /// Protocol-version-aware canonical note envelope digest (`G2.5`, `PQ-010`):
+    /// preserves `canonical_hash()` for `protocol_version < 17` and uses `canonical_hash_v2()`
+    /// for `protocol_version >= 17`.
+    pub fn canonical_hash_for_protocol(&self, protocol_version: u32) -> [u8; 32] {
+        if protocol_version >= 17 {
+            self.canonical_hash_v2()
+        } else {
+            self.canonical_hash()
+        }
+    }
+
     /// Attempts to decrypt this note using `(viewing_key, spend_pk)` and verify it matches `expected_commitment`.
     pub fn try_open(
         &self,
@@ -1417,6 +1470,22 @@ pub fn hash_encrypted_notes(notes: &[EncryptedNote]) -> [u8; 32] {
     sha3_256(&buf)
 }
 
+/// Computes a protocol-version-aware SHA3-256 digest over `EncryptedNote` payloads (`PQ-010`, `G2.5`):
+/// preserves `hash_encrypted_notes` for `protocol_version < 17`, and absorbs `canonical_hash_v2()`
+/// under `ENC_NOTES_HASH_DOMAIN_V2` for `protocol_version >= 17`.
+pub fn hash_encrypted_notes_for_protocol(notes: &[EncryptedNote], protocol_version: u32) -> [u8; 32] {
+    if protocol_version < 17 {
+        return hash_encrypted_notes(notes);
+    }
+    let mut buf = Vec::with_capacity(ENC_NOTES_HASH_DOMAIN_V2.len() + 4 + notes.len() * 32);
+    buf.extend_from_slice(ENC_NOTES_HASH_DOMAIN_V2);
+    buf.extend_from_slice(&(notes.len() as u32).to_le_bytes());
+    for n in notes {
+        buf.extend_from_slice(&n.canonical_hash_v2());
+    }
+    sha3_256(&buf)
+}
+
 /// Public inputs bound into every shielded transaction STARK proof (zero unauthenticated fields!).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShieldedPublicInputs {
@@ -1510,19 +1579,25 @@ impl ShieldedPublicInputs {
     }
 
     /// Validates all `ZK-001` & `MONETARY-005` structural invariants required before admitting
-    /// a transaction into a Protocol V14+ `SealedBatch` or verifying a batch-covered block tx:
-    /// 1. Exactly 2 pairwise-distinct nullifiers & 2 pairwise-distinct output commitments.
-    /// 2. `output_commitments.len() == encrypted_notes.len()` with exact canonical wire sizes.
-    /// 3. `self.encrypted_notes_hash == hash_encrypted_notes(encrypted_notes)`.
-    /// 4. `fee > 0` and `gas_limit > pq_fuel.shielded_proof_verify`.
-    /// 5. `disclosed_value.unwrap_or(0) == 0 && !has_mode_b_deposit` (no reverting FIP-115 deposit
-    ///    poisoning of sealed batches).
+    /// a transaction into a Protocol V14+ `SealedBatch` or verifying a batch-covered block tx
+    /// under current Protocol V17 defaults (`PQ-010` `canonical_hash_v2`). Use
+    /// [`validate_sealed_batch_tx_invariants_for_protocol`] when targeting `< V17` epochs.
     pub fn validate_sealed_batch_tx_invariants(
         &self,
         encrypted_notes: &[EncryptedNote],
         pq_fuel: &PqFuelSchedule,
     ) -> Result<()> {
-        validate_sealed_batch_tx_fields(
+        self.validate_sealed_batch_tx_invariants_for_protocol(encrypted_notes, pq_fuel, 17)
+    }
+
+    /// Protocol-version-aware `SealedBatch` transaction structural invariant checker (`PQ-006`, `PQ-010`).
+    pub fn validate_sealed_batch_tx_invariants_for_protocol(
+        &self,
+        encrypted_notes: &[EncryptedNote],
+        pq_fuel: &PqFuelSchedule,
+        protocol_version: u32,
+    ) -> Result<()> {
+        validate_sealed_batch_tx_fields_for_protocol(
             &self.nullifiers,
             &self.output_commitments,
             encrypted_notes,
@@ -1531,11 +1606,12 @@ impl ShieldedPublicInputs {
             self.disclosed_value,
             self.has_mode_b_deposit,
             pq_fuel,
+            protocol_version,
         )?;
-        let expected_enc_hash = hash_encrypted_notes(encrypted_notes);
+        let expected_enc_hash = hash_encrypted_notes_for_protocol(encrypted_notes, protocol_version);
         ensure!(
             self.encrypted_notes_hash == expected_enc_hash,
-            "ZK-001: SealedBatch tx encrypted_notes_hash mismatch"
+            "ZK-001/PQ-010: SealedBatch tx encrypted_notes_hash mismatch"
         );
         Ok(())
     }
@@ -1632,6 +1708,30 @@ impl StarkShieldedEngine {
         tag_salt: Option<[u8; 32]>,
         public_inputs: &ShieldedPublicInputs,
     ) -> Result<ShieldedProof> {
+        Self::prove_for_protocol(
+            wallet,
+            spends,
+            outputs,
+            attached_value,
+            attached_value_blinding,
+            tag_salt,
+            public_inputs,
+            17,
+        )
+    }
+
+    /// Protocol-version-aware KoalaBear FRI ZK-STARK leaf prover (`G2.1`: `< 17` uses `q = 52`, `>= 17` uses `q = 54`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_for_protocol(
+        wallet: &ShieldedWallet,
+        spends: &[SpendWitness],
+        outputs: &[ShieldedNote],
+        attached_value: u128,
+        attached_value_blinding: &[u8; 32],
+        tag_salt: Option<[u8; 32]>,
+        public_inputs: &ShieldedPublicInputs,
+        protocol_version: u32,
+    ) -> Result<ShieldedProof> {
         if spends.len() != CANONICAL_SHIELDED_INPUTS {
             bail!(
                 "StarkShieldedEngine requires exactly {} spend witnesses (pad 1-in with wallet.dummy_spend())",
@@ -1705,8 +1805,9 @@ impl StarkShieldedEngine {
         };
 
         let zk_seed = Zeroizing::new(random_bytes::<32>()?);
-        let stark_proof = prove_koala_shielded_leaf(&witness, &koala_pub, *zk_seed)
-            .map_err(|e| anyhow!("KoalaBear STARK prove: {e}"))?;
+        let stark_proof =
+            prove_koala_shielded_leaf_for_protocol(&witness, &koala_pub, *zk_seed, protocol_version)
+                .map_err(|e| anyhow!("KoalaBear STARK prove: {e}"))?;
         Ok(ShieldedProof {
             version: SHIELDED_STARK_PROOF_VERSION,
             stark_proof,
@@ -1719,6 +1820,16 @@ impl StarkShieldedEngine {
         wallet: &ShieldedWallet,
         tag_salt: Option<[u8; 32]>,
         public_inputs: &ShieldedPublicInputs,
+    ) -> Result<ShieldedProof> {
+        Self::prove_caller_tag_for_protocol(wallet, tag_salt, public_inputs, 17)
+    }
+
+    /// Protocol-version-aware Mode B0 `caller_tag` prover (`G2.1`).
+    pub fn prove_caller_tag_for_protocol(
+        wallet: &ShieldedWallet,
+        tag_salt: Option<[u8; 32]>,
+        public_inputs: &ShieldedPublicInputs,
+        protocol_version: u32,
     ) -> Result<ShieldedProof> {
         if !public_inputs.nullifiers.is_empty() || !public_inputs.output_commitments.is_empty() {
             bail!("Mode B0 caller_tag proof requires zero nullifiers and zero output commitments");
@@ -1745,13 +1856,14 @@ impl StarkShieldedEngine {
             bytes32_to_koala_strict(&public_inputs.caller_tag).map_err(|e| anyhow!(e))?;
         let pub_digest = bytes32_to_koala_hashed(&public_inputs.digest());
         let zk_seed = Zeroizing::new(random_bytes::<32>()?);
-        let stark_proof = prove_koala_caller_tag_auth(
+        let stark_proof = prove_koala_caller_tag_auth_for_protocol(
             sk_digest,
             salt_digest,
             target_digest,
             caller_digest,
             pub_digest,
             *zk_seed,
+            protocol_version,
         )
         .map_err(|e| anyhow!("KoalaBear Mode B0 caller_tag prove: {e}"))?;
         Ok(ShieldedProof {
@@ -1765,6 +1877,16 @@ impl StarkShieldedEngine {
         &self,
         public_inputs: &ShieldedPublicInputs,
         proof: &ShieldedProof,
+    ) -> bool {
+        self.verify_caller_tag_for_protocol(public_inputs, proof, 17)
+    }
+
+    /// Protocol-version-aware Mode B0 `caller_tag` verifier (`G2.1`: `< 17` enforces `q = 52`, `>= 17` enforces `q = 54`).
+    pub fn verify_caller_tag_for_protocol(
+        &self,
+        public_inputs: &ShieldedPublicInputs,
+        proof: &ShieldedProof,
+        protocol_version: u32,
     ) -> bool {
         if proof.version != SHIELDED_CALLER_TAG_PROOF_VERSION {
             return false;
@@ -1786,18 +1908,23 @@ impl StarkShieldedEngine {
         };
         let target_digest = koala_target_contract_to_digest(public_inputs.target_contract.as_bytes());
         let pub_digest = bytes32_to_koala_hashed(&public_inputs.digest());
-        verify_koala_caller_tag_auth(
+        verify_koala_caller_tag_auth_for_protocol(
             &proof.stark_proof,
             target_digest,
             caller_digest,
             pub_digest,
+            protocol_version,
         )
         .is_ok()
     }
-}
 
-impl ShieldedProofVerifier for StarkShieldedEngine {
-    fn verify(&self, public_inputs: &ShieldedPublicInputs, proof: &ShieldedProof) -> bool {
+    /// Protocol-version-aware shielded STARK leaf verifier (`G2.1`: `< 17` enforces `q = 52`, `>= 17` enforces `q = 54`).
+    pub fn verify_for_protocol(
+        &self,
+        public_inputs: &ShieldedPublicInputs,
+        proof: &ShieldedProof,
+        protocol_version: u32,
+    ) -> bool {
         if proof.version != SHIELDED_STARK_PROOF_VERSION {
             return false;
         }
@@ -1818,7 +1945,14 @@ impl ShieldedProofVerifier for StarkShieldedEngine {
         let Ok(koala_pub) = public_inputs.to_koala_inputs() else {
             return false;
         };
-        verify_koala_shielded_leaf(&proof.stark_proof, &koala_pub).is_ok()
+        verify_koala_shielded_leaf_for_protocol(&proof.stark_proof, &koala_pub, protocol_version)
+            .is_ok()
+    }
+}
+
+impl ShieldedProofVerifier for StarkShieldedEngine {
+    fn verify(&self, public_inputs: &ShieldedPublicInputs, proof: &ShieldedProof) -> bool {
+        self.verify_for_protocol(public_inputs, proof, 17)
     }
 }
 
@@ -1854,7 +1988,9 @@ pub fn validate_shielded_tx_commitments(
 }
 
 /// Standalone `ZK-001` & `MONETARY-005` structural invariant checker for Protocol V14+
-/// `SealedBatch` admission and consensus block-seal verification.
+/// `SealedBatch` admission and consensus block-seal verification (accepts canonical wire sizes for
+/// any valid `KemAlg`; use [`validate_sealed_batch_tx_fields_for_protocol`] when `protocol_version`
+/// is known so the `FIP-118` §3 single-KEM-per-epoch check is also enforced).
 #[allow(clippy::too_many_arguments)]
 pub fn validate_sealed_batch_tx_fields(
     nullifiers: &[[u8; 32]],
@@ -1865,6 +2001,58 @@ pub fn validate_sealed_batch_tx_fields(
     disclosed_value: Option<u128>,
     has_mode_b_deposit: bool,
     pq_fuel: &PqFuelSchedule,
+) -> Result<()> {
+    validate_sealed_batch_tx_fields_inner(
+        nullifiers,
+        output_commitments,
+        encrypted_notes,
+        fee,
+        gas_limit,
+        disclosed_value,
+        has_mode_b_deposit,
+        pq_fuel,
+        None,
+    )
+}
+
+/// Protocol-version-aware `ZK-001`, `MONETARY-005`, & `PQ-006` structural invariant checker for
+/// `SealedBatch` admission and consensus block-seal verification.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_sealed_batch_tx_fields_for_protocol(
+    nullifiers: &[[u8; 32]],
+    output_commitments: &[[u8; 32]],
+    encrypted_notes: &[EncryptedNote],
+    fee: u128,
+    gas_limit: u64,
+    disclosed_value: Option<u128>,
+    has_mode_b_deposit: bool,
+    pq_fuel: &PqFuelSchedule,
+    protocol_version: u32,
+) -> Result<()> {
+    validate_sealed_batch_tx_fields_inner(
+        nullifiers,
+        output_commitments,
+        encrypted_notes,
+        fee,
+        gas_limit,
+        disclosed_value,
+        has_mode_b_deposit,
+        pq_fuel,
+        Some(protocol_version),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_sealed_batch_tx_fields_inner(
+    nullifiers: &[[u8; 32]],
+    output_commitments: &[[u8; 32]],
+    encrypted_notes: &[EncryptedNote],
+    fee: u128,
+    gas_limit: u64,
+    disclosed_value: Option<u128>,
+    has_mode_b_deposit: bool,
+    pq_fuel: &PqFuelSchedule,
+    protocol_version: Option<u32>,
 ) -> Result<()> {
     ensure!(
         nullifiers.len() == CANONICAL_SHIELDED_INPUTS,
@@ -1884,8 +2072,12 @@ pub fn validate_sealed_batch_tx_fields(
         encrypted_notes.len()
     );
     for (i, enc) in encrypted_notes.iter().enumerate() {
-        enc.validate_canonical_wire_sizes()
-            .map_err(|e| anyhow!("ZK-001: SealedBatch tx encrypted_notes[{i}] invalid: {e}"))?;
+        let res = match protocol_version {
+            Some(pv) => enc.validate_canonical_wire_sizes_for_protocol(pv),
+            None => KemAlg::from_byte(enc.kem_alg)
+                .and_then(|alg| enc.validate_canonical_wire_sizes_for_alg(alg)),
+        };
+        res.map_err(|e| anyhow!("ZK-001: SealedBatch tx encrypted_notes[{i}] invalid: {e}"))?;
     }
     ensure!(fee > 0, "ZK-001: SealedBatch tx must carry fee > 0");
     ensure!(
@@ -1907,6 +2099,21 @@ pub fn validate_proposer_tip_note(
     tip_commitment: &[u8; 32],
     encrypted_note: &EncryptedNote,
 ) -> Result<()> {
+    validate_proposer_tip_note_for_protocol(
+        tip_spend_pk,
+        tip_commitment,
+        encrypted_note,
+        16,
+    )
+}
+
+/// Protocol-version-aware `ProposerTipNote` validator (`MONETARY-014`, `PQ-006`).
+pub fn validate_proposer_tip_note_for_protocol(
+    tip_spend_pk: &[u8; 32],
+    tip_commitment: &[u8; 32],
+    encrypted_note: &EncryptedNote,
+    protocol_version: u32,
+) -> Result<()> {
     let _ = bytes32_to_koala_strict(tip_spend_pk)
         .map_err(|e| anyhow!("MONETARY-014: non-canonical ProposerTipNote spend_pk: {e}"))?;
     let _ = bytes32_to_koala_strict(tip_commitment)
@@ -1916,7 +2123,7 @@ pub fn validate_proposer_tip_note(
         "MONETARY-014: ProposerTipNote commitment cannot be all-zero"
     );
     encrypted_note
-        .validate_canonical_wire_sizes()
+        .validate_canonical_wire_sizes_for_protocol(protocol_version)
         .map_err(|e| anyhow!("MONETARY-014: invalid ProposerTipNote encrypted_note: {e}"))?;
     Ok(())
 }
@@ -2074,6 +2281,45 @@ pub fn compute_custody_transform_context_hash_v2(
         })
         .collect();
     compute_custody_transform_context_hash_v2_raw(
+        chain_id,
+        genesis_hash,
+        contract.as_bytes(),
+        in_cms,
+        consume_attached,
+        out_val_cms,
+        &raw_envelopes,
+        burn_amount,
+    )
+    .map_err(|e| anyhow!(e))
+}
+
+/// Computes the `PQ-010` V17+ `v3` FIP-115 Mode B `CustodyTransformAir` (`FTCSTY01`) context hash
+/// unconditionally absorbing `enc.kem_alg` alongside `(chain_id, genesis_hash, ...)`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_custody_transform_context_hash_v3(
+    chain_id: u64,
+    genesis_hash: &[u8; 32],
+    contract: &Address,
+    in_cms: &[[u8; 32]],
+    consume_attached: bool,
+    out_val_cms: &[[u8; 32]],
+    out_user_notes: &[([u8; 32], &EncryptedNote)],
+    burn_amount: u128,
+) -> Result<[u8; 32]> {
+    let raw_envelopes: Vec<([u8; 32], u8, &[u8], [u8; 4], [u8; 32], &[u8])> = out_user_notes
+        .iter()
+        .map(|(cm, enc)| {
+            (
+                *cm,
+                enc.kem_alg,
+                enc.kem_ciphertext.as_slice(),
+                enc.ephemeral_tag,
+                enc.mac,
+                enc.ciphertext.as_slice(),
+            )
+        })
+        .collect();
+    compute_custody_transform_context_hash_v3_raw(
         chain_id,
         genesis_hash,
         contract.as_bytes(),
@@ -2259,7 +2505,7 @@ mod v087_remediation_tests {
             anchor_root: [0x22; 32],
             nullifiers: vec![[0x33; 32], [0x44; 32]],
             output_commitments: vec![n0.commitment(), n1.commitment()],
-            encrypted_notes_hash: hash_encrypted_notes(&encs),
+            encrypted_notes_hash: hash_encrypted_notes_for_protocol(&encs, 17),
             attached_value_commitment: [0u8; 32],
             disclosed_value: None,
             has_mode_b_deposit: false,
@@ -2343,5 +2589,159 @@ mod v087_remediation_tests {
         .unwrap();
         assert_ne!(c1, c2);
         assert_ne!(c1, c3);
+    }
+
+    #[test]
+    fn pq010_canonical_hash_v2_kem_seed_separation_and_mode_b_v3_context() {
+        let bob = ShieldedWallet::generate().unwrap();
+        let bob_addr = bob.payment_address();
+        let (n0, e0) = EncryptedNote::seal(&bob_addr, 100, NATIVE_FORT_ASSET_ID, b"pq010").unwrap();
+
+        // 1. Pre-V17 canonical_hash() preserved for compatibility, while V17 canonical_hash_v2()
+        //    distinguishes kem_alg = 0x00, 0x01, 0x02 unconditionally!
+        let mut e_00 = e0.clone();
+        e_00.kem_alg = 0x00;
+        let mut e_01 = e0.clone();
+        e_01.kem_alg = 0x01;
+        assert_eq!(
+            e_00.canonical_hash(),
+            e_01.canonical_hash(),
+            "legacy canonical_hash preserved for < V17 replay"
+        );
+        assert_ne!(
+            e_00.canonical_hash_v2(),
+            e_01.canonical_hash_v2(),
+            "PQ-010: canonical_hash_v2 MUST distinguish kem_alg 0x00 vs 0x01"
+        );
+        assert_ne!(e_01.canonical_hash_v2(), e0.canonical_hash_v2());
+        assert_eq!(e_00.canonical_hash_for_protocol(16), e_00.canonical_hash());
+        assert_eq!(e_00.canonical_hash_for_protocol(17), e_00.canonical_hash_v2());
+
+        // 2. from_master_seed_with_kem produces distinct (d, z) viewing key seeds across KEMs.
+        let master = [0x42u8; 32];
+        let w768 = ShieldedWallet::from_master_seed_with_kem(&master, KemAlg::MlKem768).unwrap();
+        let w1024 = ShieldedWallet::from_master_seed_with_kem(&master, KemAlg::MlKem1024).unwrap();
+        assert_ne!(w768.viewing_key.seed, w1024.viewing_key.seed);
+        assert_ne!(
+            w768.viewing_key.encapsulation_key,
+            w1024.viewing_key.encapsulation_key
+        );
+
+        // 3. Mode B v3 context hash directly distinguishes kem_alg even at equal ciphertext length.
+        let v3_a = compute_custody_transform_context_hash_v3(
+            4314,
+            &[0x11; 32],
+            &Address([0xAA; 32]),
+            &[[0x01; 32]],
+            false,
+            &[],
+            &[(n0.commitment(), &e0)],
+            0,
+        )
+        .unwrap();
+        let v3_b = compute_custody_transform_context_hash_v3(
+            4314,
+            &[0x11; 32],
+            &Address([0xAA; 32]),
+            &[[0x01; 32]],
+            false,
+            &[],
+            &[(n0.commitment(), &e_01)],
+            0,
+        )
+        .unwrap();
+        assert_ne!(v3_a, v3_b);
+
+        // 4. Protocol-aware SealedBatch validation accepts MlKem768 on V14 and rejects on V16+.
+        let w768_addr = w768.payment_address();
+        let (n768, e768) =
+            EncryptedNote::seal(&w768_addr, 50, NATIVE_FORT_ASSET_ID, b"v14").unwrap();
+        let (n768b, e768b) =
+            EncryptedNote::seal(&w768_addr, 60, NATIVE_FORT_ASSET_ID, b"v14b").unwrap();
+        let fuel = PqFuelSchedule::default();
+        assert!(validate_sealed_batch_tx_fields_for_protocol(
+            &[[0x11; 32], [0x22; 32]],
+            &[n768.commitment(), n768b.commitment()],
+            &[e768.clone(), e768b.clone()],
+            100_000,
+            fuel.shielded_proof_verify + 1,
+            None,
+            false,
+            &fuel,
+            14,
+        )
+        .is_ok());
+        assert!(validate_sealed_batch_tx_fields_for_protocol(
+            &[[0x11; 32], [0x22; 32]],
+            &[n768.commitment(), n768b.commitment()],
+            &[e768, e768b],
+            100_000,
+            fuel.shielded_proof_verify + 1,
+            None,
+            false,
+            &fuel,
+            16,
+        )
+        .is_err());
+
+        // 5. V17 validate_sealed_batch_tx_invariants_for_protocol enforces canonical_hash_v2.
+        let (n1, e1) = EncryptedNote::seal(&bob_addr, 200, NATIVE_FORT_ASSET_ID, b"pq010b").unwrap();
+        let v17_encs = [e0.clone(), e1.clone()];
+        let pub_v17 = ShieldedPublicInputs {
+            chain_id: 4314,
+            genesis_hash: [0x11; 32],
+            anchor_root: [0x22; 32],
+            nullifiers: vec![[0x33; 32], [0x44; 32]],
+            output_commitments: vec![n0.commitment(), n1.commitment()],
+            encrypted_notes_hash: hash_encrypted_notes_for_protocol(&v17_encs, 17),
+            attached_value_commitment: [0u8; 32],
+            disclosed_value: None,
+            has_mode_b_deposit: false,
+            fee: 100_000,
+            gas_limit: fuel.shielded_proof_verify + 1,
+            gas_price: 100,
+            access_list_hash: [0u8; 32],
+            caller_tag: [0u8; 32],
+            target_contract: Address::ZERO,
+            deploy_salt: None,
+            payload_hash: [0u8; 32],
+        };
+        assert!(pub_v17
+            .validate_sealed_batch_tx_invariants_for_protocol(&v17_encs, &fuel, 17)
+            .is_ok());
+        assert!(pub_v17
+            .validate_sealed_batch_tx_invariants_for_protocol(&v17_encs, &fuel, 16)
+            .is_err());
+
+        let mut pub_v16_hash = pub_v17.clone();
+        pub_v16_hash.encrypted_notes_hash = hash_encrypted_notes_for_protocol(&v17_encs, 16);
+        assert!(pub_v16_hash
+            .validate_sealed_batch_tx_invariants_for_protocol(&v17_encs, &fuel, 16)
+            .is_ok());
+        assert!(pub_v16_hash
+            .validate_sealed_batch_tx_invariants_for_protocol(&v17_encs, &fuel, 17)
+            .is_err());
+
+        // 6. StarkShieldedEngine caller_tag protocol isolation (V16 q=52 vs V17 q=54).
+        let tag_salt = [0x91; 32];
+        let target = Address([0xDD; 32]);
+        let caller_tag = w1024.derive_caller_tag(&target, Some(tag_salt));
+        let mut ct_pub = pub_v17.clone();
+        ct_pub.nullifiers.clear();
+        ct_pub.output_commitments.clear();
+        ct_pub.fee = 0;
+        ct_pub.target_contract = target;
+        ct_pub.caller_tag = caller_tag;
+        let engine = StarkShieldedEngine;
+        let ct16 =
+            StarkShieldedEngine::prove_caller_tag_for_protocol(&w1024, Some(tag_salt), &ct_pub, 16)
+                .unwrap();
+        assert!(engine.verify_caller_tag_for_protocol(&ct_pub, &ct16, 16));
+        assert!(!engine.verify_caller_tag_for_protocol(&ct_pub, &ct16, 17));
+        let ct17 =
+            StarkShieldedEngine::prove_caller_tag_for_protocol(&w1024, Some(tag_salt), &ct_pub, 17)
+                .unwrap();
+        assert!(engine.verify_caller_tag_for_protocol(&ct_pub, &ct17, 17));
+        assert!(!engine.verify_caller_tag_for_protocol(&ct_pub, &ct17, 16));
     }
 }

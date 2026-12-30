@@ -13,3 +13,6 @@ max_memory_bytes = 67_108_864
 modules = []
 # Built SPA dist assets are embedded at build time via build.rs + include_bytes! (gzipped + plain)
 mounts = []
+
+[network]
+allow_egress = ["us.i.posthog.com:443"]

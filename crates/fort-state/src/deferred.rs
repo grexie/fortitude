@@ -161,6 +161,14 @@ pub struct DeferredExecution {
     pub prepaid_fort: u128,
     /// Block height at which this entry was scheduled.
     pub scheduled_height: u64,
+    /// `DEFERRED-001` Option 1 (`v0.9.0`, Protocol V17): `true` iff funded from contract `FIP-115`
+    /// custody (nested timer scheduled during Phase 0), `false` for outer wallet/sponsor-funded timers.
+    #[serde(default)]
+    pub funded_from_custody: bool,
+    /// `DEFERRED-001` (`v0.9.0`, Protocol V17): stamped `true` at scheduling time when scheduled
+    /// under V17+ so pre-V17 queued entries crossing `H_v17` preserve their `v1` `entry_commitment()`.
+    #[serde(default)]
+    pub v17_entry: bool,
 }
 
 impl DeferredExecution {
@@ -215,10 +223,18 @@ impl DeferredExecution {
         Ok(())
     }
 
-    /// Deterministic 32-byte SMT leaf value committing all 11 consensus fields of this entry.
+    /// Deterministic SMT leaf value committing all consensus fields of this entry.
+    ///
+    /// Preserves `b"fort:fip117:entry:v1:"` bit-for-bit for pre-V17 entries (`!self.v17_entry`,
+    /// including entries queued before `H_v17` and still pending across upgrade activation) and
+    /// uses `b"fort:fip117:entry:v2:"` absorbing `funded_from_custody` for V17+ entries.
     pub fn entry_commitment(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(144 + self.parameters.len());
-        buf.extend_from_slice(b"fort:fip117:entry:v1:");
+        let mut buf = Vec::with_capacity(145 + self.parameters.len());
+        if self.v17_entry {
+            buf.extend_from_slice(b"fort:fip117:entry:v2:");
+        } else {
+            buf.extend_from_slice(b"fort:fip117:entry:v1:");
+        }
         buf.extend_from_slice(&self.target_slot.to_le_bytes());
         buf.extend_from_slice(&self.seq.to_le_bytes());
         buf.extend_from_slice(&self.defer_id);
@@ -240,6 +256,9 @@ impl DeferredExecution {
         buf.extend_from_slice(&self.gas_limit.to_le_bytes());
         buf.extend_from_slice(&self.prepaid_fort.to_le_bytes());
         buf.extend_from_slice(&self.scheduled_height.to_le_bytes());
+        if self.v17_entry {
+            buf.push(u8::from(self.funded_from_custody));
+        }
         sha3_256(&buf)
     }
 }
@@ -476,12 +495,22 @@ mod tests {
             gas_limit: DEFAULT_DEFERRED_GAS_LIMIT,
             prepaid_fort: deferred_prepaid_fort_for_gas(DEFAULT_DEFERRED_GAS_LIMIT).unwrap(),
             scheduled_height: 10,
+            funded_from_custody: false,
+            v17_entry: false,
         };
         let mut map = BTreeMap::new();
-        map.insert(entry.key(), entry);
+        map.insert(entry.key(), entry.clone());
         let total = validate_deferred_snapshot_invariants(1, &map).unwrap();
         assert_eq!(total, u128::from(DEFAULT_DEFERRED_GAS_LIMIT) * DEFERRED_FEE_PER_FUEL);
         assert!(compute_deferred_commitment(1, &map).is_some());
+
+        // DEFERRED-001: v17_entry=false preserves v1 commitment; v17_entry=true binds funded_from_custody.
+        let mut v17_wallet = entry.clone();
+        v17_wallet.v17_entry = true;
+        let mut v17_custody = v17_wallet.clone();
+        v17_custody.funded_from_custody = true;
+        assert_ne!(entry.entry_commitment(), v17_wallet.entry_commitment());
+        assert_ne!(v17_wallet.entry_commitment(), v17_custody.entry_commitment());
     }
 
     #[test]

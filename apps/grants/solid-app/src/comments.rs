@@ -429,55 +429,115 @@ fn sanitize_reason(raw: Option<&str>) -> String {
         .to_string()
 }
 
-/// Checks live on-chain `FortitudeGrantsDAO` whether `addr_bytes` is the registered display
-/// address of the active Bootstrap Grant Authority (`bootstrapMode() == true` and
-/// `tagByDisplayAddr(addr_bytes) == grantAuthority() != 0`).
-fn lookup_bootstrap_authority_tag(chain_id: u64, addr_bytes: &[u8; 32]) -> Option<String> {
+fn bootstrap_state_is_live(
+    bm_bytes: &[u8],
+    sunset_bytes: &[u8],
+    ga_bytes: &[u8],
+    current_ms: u64,
+) -> Option<[u8; 32]> {
+    if bm_bytes.first().copied().unwrap_or(0) == 0 {
+        return None;
+    }
+    if sunset_bytes.len() < 8 {
+        return None;
+    }
+    let mut s_arr = [0u8; 8];
+    s_arr.copy_from_slice(&sunset_bytes[..8]);
+    let sunset_ms = u64::from_le_bytes(s_arr);
+    if sunset_ms == 0 || current_ms >= sunset_ms {
+        return None;
+    }
+    if ga_bytes.len() < 32 || ga_bytes[..32].iter().all(|&b| b == 0) {
+        return None;
+    }
+    let mut ga = [0u8; 32];
+    ga.copy_from_slice(&ga_bytes[..32]);
+    Some(ga)
+}
+
+fn fetch_live_bootstrap_authority_bytes(chain_id: u64) -> Option<[u8; 32]> {
     let dao = dao_contract_for_chain(chain_id);
     if dao.is_empty() {
         return None;
     }
     let bm = call_view(chain_id, &dao, &fip4_selector("bootstrapMode()")).ok()?;
-    if bm.first().copied().unwrap_or(0) == 0 {
-        return None;
-    }
+    let sunset = call_view(chain_id, &dao, &fip4_selector("bootstrapSunsetMs()")).ok()?;
     let ga = call_view(chain_id, &dao, &fip4_selector("grantAuthority()")).ok()?;
-    if ga.len() < 32 || ga[..32].iter().all(|&b| b == 0) {
+    bootstrap_state_is_live(&bm, &sunset, &ga, now_ms())
+}
+
+fn is_bootstrap_live_on(chain_id: u64) -> bool {
+    fetch_live_bootstrap_authority_bytes(chain_id).is_some()
+}
+
+fn lookup_dao_tag_by_display_addr(chain_id: u64, addr_bytes: &[u8; 32]) -> Option<String> {
+    let dao = dao_contract_for_chain(chain_id);
+    if dao.is_empty() {
         return None;
     }
     let mut tag_call = Vec::with_capacity(36);
     tag_call.extend_from_slice(&fip4_selector("tagByDisplayAddr(bytes32)"));
     tag_call.extend_from_slice(addr_bytes);
     let caller_tag = call_view(chain_id, &dao, &tag_call).ok()?;
-    if caller_tag.len() < 32 || caller_tag[..32] != ga[..32] {
+    if caller_tag.len() < 32 || caller_tag[..32].iter().all(|&b| b == 0) {
         return None;
     }
-    Some(hex::encode(&ga[..32]))
+    Some(hex::encode(&caller_tag[..32]))
 }
 
-/// Live on-chain re-check so rotating or renouncing Grant Authority or exiting bootstrap mode
-/// immediately revokes off-chain moderation privileges without waiting for session expiry.
-fn is_live_bootstrap_authority_tag(chain_id: u64, tag_hex: &str) -> bool {
+fn is_onchain_moderator_tag(chain_id: u64, tag_hex: &str) -> bool {
     if tag_hex.len() != 64 || !tag_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Ok(tag_bytes) = hex::decode(tag_hex) else {
+        return false;
+    };
+    if tag_bytes.len() != 32 {
         return false;
     }
     let dao = dao_contract_for_chain(chain_id);
     if dao.is_empty() {
         return false;
     }
-    let Ok(bm) = call_view(chain_id, &dao, &fip4_selector("bootstrapMode()")) else {
-        return false;
-    };
-    if bm.first().copied().unwrap_or(0) == 0 {
+    let mut mod_call = Vec::with_capacity(36);
+    mod_call.extend_from_slice(&fip4_selector("isModerator(tag32)"));
+    mod_call.extend_from_slice(&tag_bytes);
+    call_view(chain_id, &dao, &mod_call)
+        .ok()
+        .and_then(|out| out.first().copied())
+        .map(|b| b != 0)
+        .unwrap_or(false)
+}
+
+/// Checks live on-chain `FortitudeGrantsDAO` whether `addr_bytes` is the registered display
+/// address of the active Bootstrap Grant Authority (`bootstrapMode() == true`,
+/// `now_ms() < bootstrapSunsetMs()`, and `tagByDisplayAddr(addr_bytes) == grantAuthority() != 0`).
+fn lookup_bootstrap_authority_tag(chain_id: u64, addr_bytes: &[u8; 32]) -> Option<String> {
+    let ga = fetch_live_bootstrap_authority_bytes(chain_id)?;
+    let dao = dao_contract_for_chain(chain_id);
+    if dao.is_empty() {
+        return None;
+    }
+    let mut tag_call = Vec::with_capacity(36);
+    tag_call.extend_from_slice(&fip4_selector("tagByDisplayAddr(bytes32)"));
+    tag_call.extend_from_slice(addr_bytes);
+    let caller_tag = call_view(chain_id, &dao, &tag_call).ok()?;
+    if caller_tag.len() < 32 || caller_tag[..32] != ga {
+        return None;
+    }
+    Some(hex::encode(ga))
+}
+
+/// Live on-chain re-check so rotating or renouncing Grant Authority or reaching `bootstrapSunsetMs`
+/// immediately revokes off-chain moderation privileges without waiting for session expiry.
+fn is_live_bootstrap_authority_tag(chain_id: u64, tag_hex: &str) -> bool {
+    if tag_hex.len() != 64 || !tag_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
-    let Ok(ga) = call_view(chain_id, &dao, &fip4_selector("grantAuthority()")) else {
+    let Some(ga) = fetch_live_bootstrap_authority_bytes(chain_id) else {
         return false;
     };
-    if ga.len() < 32 || ga[..32].iter().all(|&b| b == 0) {
-        return false;
-    }
-    hex::encode(&ga[..32]).eq_ignore_ascii_case(tag_hex)
+    hex::encode(ga).eq_ignore_ascii_case(tag_hex)
 }
 
 fn onchain_proposal_count(chain_id: u64) -> u64 {
@@ -514,6 +574,22 @@ fn is_user_blocked(chain_id: u64, author_id: &str) -> Option<String> {
 
 fn is_appointed_moderator(chain_id: u64, author_id: &str) -> bool {
     let scope = db_scope(chain_id);
+    let onchain_key = db::KeyValue {
+        pk: format!("ONCHAIN_MOD#{scope}#{author_id}"),
+        sk: None,
+    };
+    if let Ok(Some(it)) = db::get_item(TABLE_COMMENTS, &onchain_key, true) {
+        if let Ok(doc) = serde_json::from_str::<Value>(&it.attributes_json) {
+            if let Some(tag_hex) = doc.get("dao_tag_hex").and_then(|v| v.as_str()) {
+                if is_onchain_moderator_tag(chain_id, tag_hex) {
+                    return true;
+                }
+            }
+        }
+    }
+    if !is_bootstrap_live_on(chain_id) {
+        return false;
+    }
     let key = db::KeyValue {
         pk: format!("MODERATORS#{scope}"),
         sk: Some(format!("U#{author_id}")),
@@ -560,6 +636,7 @@ struct SessionContext {
     author_id: String,
     default_handle: String,
     authority_tags: HashMap<String, String>,
+    dao_tags: HashMap<String, String>,
     scopes: Vec<String>,
     flow: String,
 }
@@ -574,6 +651,14 @@ impl SessionContext {
         self.authority_tags
             .get(&scope)
             .or_else(|| self.authority_tags.get(&chain_id.to_string()))
+            .map(|s| s.as_str())
+    }
+
+    fn dao_tag_for(&self, chain_id: u64) -> Option<&str> {
+        let scope = db_scope(chain_id);
+        self.dao_tags
+            .get(&scope)
+            .or_else(|| self.dao_tags.get(&chain_id.to_string()))
             .map(|s| s.as_str())
     }
 
@@ -615,8 +700,15 @@ impl SessionContext {
         if self.is_bootstrap_authority_on(chain_id) {
             return true;
         }
+        if is_user_blocked(chain_id, &self.author_id).is_some() {
+            return false;
+        }
+        if let Some(tag_hex) = self.dao_tag_for(chain_id) {
+            if is_onchain_moderator_tag(chain_id, tag_hex) {
+                return true;
+            }
+        }
         is_appointed_moderator(chain_id, &self.author_id)
-            && is_user_blocked(chain_id, &self.author_id).is_none()
     }
 }
 
@@ -811,6 +903,14 @@ fn resolve_session_context(auth_header: Option<&str>) -> Option<SessionContext> 
             }
         }
     }
+    let mut dao_tags = HashMap::new();
+    if let Some(obj) = doc.get("dao_tags").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(tag) = v.as_str() {
+                dao_tags.insert(k.clone(), tag.to_string());
+            }
+        }
+    }
     let flow = doc
         .get("flow")
         .and_then(|v| v.as_str())
@@ -836,6 +936,7 @@ fn resolve_session_context(auth_header: Option<&str>) -> Option<SessionContext> 
             author_id: aid.to_string(),
             default_handle,
             authority_tags,
+            dao_tags,
             scopes,
             flow,
         });
@@ -862,6 +963,7 @@ fn resolve_session_context(auth_header: Option<&str>) -> Option<SessionContext> 
             author_id: aid,
             default_handle,
             authority_tags,
+            dao_tags,
             scopes,
             flow,
         });
@@ -873,31 +975,94 @@ fn resolve_session_author_id(auth_header: Option<&str>) -> Option<String> {
     resolve_session_context(auth_header).map(|c| c.author_id)
 }
 
-fn check_rate_limit(author_id: &str, bucket: &str, max_count: u64) -> Result<(), (u16, &'static str)> {
-    let window = now_ms() / RATE_WINDOW_MS;
-    let pk = format!("RATE#{bucket}#{author_id}#{window}");
-    let items = db::query(&db::QueryRequest {
-        table: TABLE_COMMENTS.to_string(),
-        pk: pk.clone(),
-        sk_prefix: Some("E#".to_string()),
-        limit: Some((max_count.saturating_add(1)).min(500) as u32),
-        consistent_read: true,
-    })
-    .map_err(|_| (503, "rate-limit storage temporarily unavailable"))?;
-    if (items.items.len() as u64) >= max_count {
+fn check_rate_limit_linearizable_with<Q, W>(
+    pk: &str,
+    sk: &str,
+    window: u64,
+    max_count: u64,
+    mut query_count: Q,
+    mut put_event: W,
+) -> Result<(), (u16, &'static str)>
+where
+    Q: FnMut(&str, u64) -> Result<u64, ()>,
+    W: FnMut(&str, &str, &str) -> Result<(), ()>,
+{
+    let pre = query_count(pk, max_count)
+        .map_err(|()| (503, "rate-limit storage temporarily unavailable"))?;
+    if pre >= max_count {
         return Err((
             429,
             "rate limit exceeded — please wait a few minutes before trying again",
         ));
     }
-    let rnd = wasi_random::get_random_u64();
-    let item = db::Item {
-        pk,
-        sk: Some(format!("E#{:013}#{rnd:016x}", now_ms())),
-        attributes_json: json!({ "window": window }).to_string(),
-    };
-    db::put_item(TABLE_COMMENTS, &item).map_err(|_| (503, "rate-limit write failed"))?;
+    let attrs = json!({ "window": window }).to_string();
+    put_event(pk, sk, &attrs).map_err(|()| (503, "rate-limit write failed"))?;
+    let post = query_count(pk, max_count)
+        .map_err(|()| (503, "rate-limit verification unavailable"))?;
+    if post > max_count {
+        return Err((
+            429,
+            "rate limit exceeded — please wait a few minutes before trying again",
+        ));
+    }
     Ok(())
+}
+
+/// `[DAO-006]` Single-winner linearizable CAS over unconditional KV `Put` + `ConsistentRead` `Query`:
+/// succeeds ONLY when consistent read returns strictly `[my_sk]` (`len == 1`).
+fn claim_single_winner_linearizable_with<W, Q>(
+    pk: &str,
+    my_sk: &str,
+    attrs: &str,
+    mut put_claim: W,
+    mut query_claims: Q,
+) -> Result<(), (u16, &'static str)>
+where
+    W: FnMut(&str, &str, &str) -> Result<(), ()>,
+    Q: FnMut(&str) -> Result<Vec<String>, ()>,
+{
+    put_claim(pk, my_sk, attrs).map_err(|()| (503, "claim storage write failed"))?;
+    let mut sks = query_claims(pk).map_err(|()| (503, "claim storage query failed"))?;
+    if sks.len() == 1 && sks.pop().as_deref() == Some(my_sk) {
+        Ok(())
+    } else {
+        Err((409, "resource already claimed"))
+    }
+}
+
+fn check_rate_limit(author_id: &str, bucket: &str, max_count: u64) -> Result<(), (u16, &'static str)> {
+    let window = now_ms() / RATE_WINDOW_MS;
+    let pk = format!("RATE#{bucket}#{author_id}#{window}");
+    let rnd = wasi_random::get_random_u64();
+    let sk = format!("E#{:013}#{rnd:016x}", now_ms());
+    check_rate_limit_linearizable_with(
+        &pk,
+        &sk,
+        window,
+        max_count,
+        |pk, max| {
+            let items = db::query(&db::QueryRequest {
+                table: TABLE_COMMENTS.to_string(),
+                pk: pk.to_string(),
+                sk_prefix: Some("E#".to_string()),
+                limit: Some((max.saturating_add(1)).min(500) as u32),
+                consistent_read: true,
+            })
+            .map_err(|_| ())?;
+            Ok(items.items.len() as u64)
+        },
+        |pk, sk, attrs| {
+            db::put_item(
+                TABLE_COMMENTS,
+                &db::Item {
+                    pk: pk.to_string(),
+                    sk: Some(sk.to_string()),
+                    attributes_json: attrs.to_string(),
+                },
+            )
+            .map_err(|_| ())
+        },
+    )
 }
 
 /// `[DAO-007]` `POST /api/comments/auth/challenge`
@@ -1108,6 +1273,54 @@ fn verify_challenge_and_mint_session(
         return Err((400, json!({ "error": "challenge expired — please sign in again" })));
     }
 
+    let message = chal.get("message").and_then(|v| v.as_str()).unwrap_or("");
+    let mut framed_msg = Vec::with_capacity(FORT_MSG_DOMAIN_SEP.len() + message.len());
+    framed_msg.extend_from_slice(FORT_MSG_DOMAIN_SEP);
+    framed_msg.extend_from_slice(message.as_bytes());
+
+    if !verify_mldsa65(&pk_bytes, &framed_msg, FORT_SIG_CONTEXT, &sig_bytes) {
+        return Err((403, json!({ "error": "ML-DSA-65 wallet signature verification failed" })));
+    }
+
+    // `[DAO-006]` Linearizable single-winner claim before consuming `AUTH_CHALLENGE#{nonce}`
+    // so concurrent requests racing the same challenge mint at most ONE session even when the
+    // backing `solid:db` store lacks conditional `attribute_not_exists` expressions.
+    let claim_hex = match random_hex(16) {
+        Ok(h) => h,
+        Err(e) => return Err((503, json!({ "error": e }))),
+    };
+    let claim_pk = format!("CHALLENGE_CLAIM#{nonce}");
+    let claim_sk = format!("C#{claim_hex}");
+    let claim_attrs = json!({ "claimed_at_ms": now_ms(), "flow": chal_flow }).to_string();
+    claim_single_winner_linearizable_with(
+        &claim_pk,
+        &claim_sk,
+        &claim_attrs,
+        |pk, sk, attrs| {
+            db::put_item(
+                TABLE_COMMENTS,
+                &db::Item {
+                    pk: pk.to_string(),
+                    sk: Some(sk.to_string()),
+                    attributes_json: attrs.to_string(),
+                },
+            )
+            .map_err(|_| ())
+        },
+        |pk| {
+            let res = db::query(&db::QueryRequest {
+                table: TABLE_COMMENTS.to_string(),
+                pk: pk.to_string(),
+                sk_prefix: Some("C#".to_string()),
+                limit: Some(2),
+                consistent_read: true,
+            })
+            .map_err(|_| ())?;
+            Ok(res.items.into_iter().filter_map(|it| it.sk).collect())
+        },
+    )
+    .map_err(|(c, msg)| (c, json!({ "error": msg })))?;
+
     let consume_ops = vec![
         db::TransactItem {
             table: TABLE_COMMENTS.to_string(),
@@ -1128,15 +1341,6 @@ fn verify_challenge_and_mint_session(
     ];
     if db::transact_write(&consume_ops).is_err() {
         return Err((409, json!({ "error": "challenge could not be atomically consumed" })));
-    }
-
-    let message = chal.get("message").and_then(|v| v.as_str()).unwrap_or("");
-    let mut framed_msg = Vec::with_capacity(FORT_MSG_DOMAIN_SEP.len() + message.len());
-    framed_msg.extend_from_slice(FORT_MSG_DOMAIN_SEP);
-    framed_msg.extend_from_slice(message.as_bytes());
-
-    if !verify_mldsa65(&pk_bytes, &framed_msg, FORT_SIG_CONTEXT, &sig_bytes) {
-        return Err((403, json!({ "error": "ML-DSA-65 wallet signature verification failed" })));
     }
 
     let scopes: Vec<String> = chal
@@ -1164,10 +1368,29 @@ fn verify_challenge_and_mint_session(
     // `[DAO-007]` Only attach on-chain Bootstrap Grant Authority claims when the signed
     // challenge explicitly includes `moderation:write`. Default MCP tokens carry zero authority tags.
     let mut authority_tags_map = serde_json::Map::new();
+    let mut dao_tags_map = serde_json::Map::new();
     if scopes.iter().any(|s| s == SCOPE_MODERATION_WRITE) {
         for cid in [4314u64, 4134u64] {
+            let scope = db_scope(cid);
+            if let Some(dao_tag_hex) = lookup_dao_tag_by_display_addr(cid, &addr_bytes) {
+                dao_tags_map.insert(scope.clone(), json!(dao_tag_hex));
+                if is_onchain_moderator_tag(cid, &dao_tag_hex) {
+                    let _ = db::put_item(
+                        TABLE_COMMENTS,
+                        &db::Item {
+                            pk: format!("ONCHAIN_MOD#{scope}#{author_id}"),
+                            sk: None,
+                            attributes_json: json!({
+                                "author_id": author_id,
+                                "dao_tag_hex": dao_tag_hex,
+                                "updated_at_ms": now_ms(),
+                            })
+                            .to_string(),
+                        },
+                    );
+                }
+            }
             if let Some(tag_hex) = lookup_bootstrap_authority_tag(cid, &addr_bytes) {
-                let scope = db_scope(cid);
                 authority_tags_map.insert(scope.clone(), json!(tag_hex));
                 let _ = db::put_item(
                     TABLE_COMMENTS,
@@ -1204,6 +1427,7 @@ fn verify_challenge_and_mint_session(
             "flow": chal_flow,
             "scopes": scopes,
             "authority_tags": Value::Object(authority_tags_map),
+            "dao_tags": Value::Object(dao_tags_map),
             "created_at_ms": now_ms(),
             "expires_at_ms": sess_exp,
         })
@@ -1507,7 +1731,41 @@ pub fn poll_mcp_wallet_auth(auth_id: &str) -> Result<Value, &'static str> {
             "expires_at_ms": exp,
         }));
     }
-    // Single pickup: delete staging record immediately
+    // `[DAO-006]` Single pickup via linearizable unique-SK CAS (`MCP_PICKUP#{auth_id}`).
+    let pickup_hex = random_hex(16)?;
+    let pickup_pk = format!("MCP_PICKUP#{clean}");
+    let pickup_sk = format!("P#{pickup_hex}");
+    let pickup_attrs = json!({ "claimed_at_ms": now_ms() }).to_string();
+    claim_single_winner_linearizable_with(
+        &pickup_pk,
+        &pickup_sk,
+        &pickup_attrs,
+        |pk, sk, attrs| {
+            db::put_item(
+                TABLE_COMMENTS,
+                &db::Item {
+                    pk: pk.to_string(),
+                    sk: Some(sk.to_string()),
+                    attributes_json: attrs.to_string(),
+                },
+            )
+            .map_err(|_| ())
+        },
+        |pk| {
+            let res = db::query(&db::QueryRequest {
+                table: TABLE_COMMENTS.to_string(),
+                pk: pk.to_string(),
+                sk_prefix: Some("P#".to_string()),
+                limit: Some(2),
+                consistent_read: true,
+            })
+            .map_err(|_| ())?;
+            Ok(res.items.into_iter().filter_map(|it| it.sk).collect())
+        },
+    )
+    .map_err(|_| "authorization token already claimed by another poll")?;
+
+    // Delete staging record after winning linearizable pickup
     let _ = db::delete_item(TABLE_COMMENTS, &key);
     Ok(json!({
         "auth_id": clean,
@@ -2072,12 +2330,64 @@ pub fn handle_create_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
 }
 
 /// `POST /api/comments/delete` (Bearer `gc_...` or HttpOnly cookie: author with `comments:write`,
+fn authorize_comment_delete_with<Fr, Fm>(
+    caller_author_id: &str,
+    item_author_id: Option<&str>,
+    has_comments_write: bool,
+    can_mod_delete: bool,
+    is_bootstrap_authority: bool,
+    is_root_author: Fr,
+    is_mod_author: Fm,
+) -> Result<(), (u16, Value)>
+where
+    Fr: Fn(&str) -> bool,
+    Fm: Fn(&str) -> bool,
+{
+    let is_owner = item_author_id == Some(caller_author_id) && has_comments_write;
+    if !is_owner && !can_mod_delete {
+        return Err((403, json!({ "error": "you can only delete your own comments" })));
+    }
+    if !is_owner && !is_bootstrap_authority {
+        if let Some(target_aid) = item_author_id {
+            if is_root_author(target_aid) {
+                return Err((
+                    403,
+                    json!({ "error": "moderators cannot delete comments by the Bootstrap Grant Authority" }),
+                ));
+            }
+            if target_aid != caller_author_id && is_mod_author(target_aid) {
+                return Err((
+                    403,
+                    json!({ "error": "moderators cannot delete comments by other moderators" }),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn authorize_comment_delete(
+    chain_id: u64,
+    ctx: &SessionContext,
+    item_author_id: Option<&str>,
+    can_mod_delete: bool,
+) -> Result<(), (u16, Value)> {
+    authorize_comment_delete_with(
+        &ctx.author_id,
+        item_author_id,
+        ctx.has_scope(SCOPE_COMMENTS_WRITE),
+        can_mod_delete,
+        ctx.is_bootstrap_authority_on(chain_id),
+        |aid| is_bootstrap_authority_author_id(chain_id, aid),
+        |aid| is_appointed_moderator(chain_id, aid),
+    )
+}
+
 /// or Bootstrap Grant Authority / appointed Moderator with `moderation:write`)
 pub fn handle_delete_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Value) {
     let Some(ctx) = resolve_session_context(auth_header) else {
         return (401, json!({ "error": "sign in required" }));
     };
-    let author_id = ctx.author_id.clone();
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
         return (400, json!({ "error": "invalid JSON body" }));
     };
@@ -2113,10 +2423,10 @@ pub fn handle_delete_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
     if let Ok(Some(idx_item)) = db::get_item(TABLE_COMMENTS, &by_id_key, true) {
         if let Ok(v) = serde_json::from_str::<Value>(&idx_item.attributes_json) {
             let item_aid = resolve_item_author_id(&v, pepper.as_ref());
-            let is_owner = item_aid.as_deref() == Some(author_id.as_str())
-                && ctx.has_scope(SCOPE_COMMENTS_WRITE);
-            if !is_owner && !can_mod_delete {
-                return (403, json!({ "error": "you can only delete your own comments" }));
+            if let Err(resp) =
+                authorize_comment_delete(chain_id, &ctx, item_aid.as_deref(), can_mod_delete)
+            {
+                return resp;
             }
             target_sk = v
                 .get("comment_sk")
@@ -2132,10 +2442,13 @@ pub fn handle_delete_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
             if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
                 if v.get("id").and_then(|x| x.as_str()) == Some(comment_id) {
                     let item_aid = resolve_item_author_id(&v, pepper.as_ref());
-                    let is_owner = item_aid.as_deref() == Some(author_id.as_str())
-                        && ctx.has_scope(SCOPE_COMMENTS_WRITE);
-                    if !is_owner && !can_mod_delete {
-                        return (403, json!({ "error": "you can only delete your own comments" }));
+                    if let Err(resp) = authorize_comment_delete(
+                        chain_id,
+                        &ctx,
+                        item_aid.as_deref(),
+                        can_mod_delete,
+                    ) {
+                        return resp;
                     }
                     target_sk = item.sk;
                     break;
@@ -3748,6 +4061,7 @@ mod tests {
             author_id: "usr_0123456789abcdef".to_string(),
             default_handle: "agent".to_string(),
             authority_tags: tags,
+            dao_tags: HashMap::new(),
             scopes: vec!["comments:write".into(), "reactions:write".into()],
             flow: "mcp".to_string(),
         };
@@ -3767,5 +4081,144 @@ mod tests {
         assert!(parse_pepper_doc("not json").is_err());
         assert!(parse_pepper_doc("{}").is_err());
         assert!(parse_pepper_doc(&json!({ "pepper_hex": "deadbeef" }).to_string()).is_err());
+    }
+
+    #[test]
+    fn dao004_sunset_expiry_and_delete_hierarchy_enforced() {
+        let ga = [0x11u8; 32];
+        let bm_on = [1u8];
+        let sunset_ms = 2_000_000u64;
+        assert_eq!(
+            bootstrap_state_is_live(&bm_on, &sunset_ms.to_le_bytes(), &ga, 1_999_999),
+            Some(ga)
+        );
+        // Once now_ms >= bootstrapSunsetMs, live bootstrap authority expires immediately
+        // even before enablePermissionlessDaoMode() flips bootstrapMode() to false.
+        assert_eq!(
+            bootstrap_state_is_live(&bm_on, &sunset_ms.to_le_bytes(), &ga, 2_000_000),
+            None
+        );
+        assert_eq!(
+            bootstrap_state_is_live(&bm_on, &sunset_ms.to_le_bytes(), &ga, 2_500_000),
+            None
+        );
+        assert_eq!(
+            bootstrap_state_is_live(&[0u8], &sunset_ms.to_le_bytes(), &ga, 1_000_000),
+            None
+        );
+
+        let err_root = authorize_comment_delete_with(
+            "usr_mod",
+            Some("usr_root"),
+            true,
+            true,
+            false,
+            |aid| aid == "usr_root",
+            |aid| aid == "usr_mod" || aid == "usr_peer_mod",
+        )
+        .unwrap_err();
+        assert_eq!(err_root.0, 403);
+
+        let err_peer = authorize_comment_delete_with(
+            "usr_mod",
+            Some("usr_peer_mod"),
+            true,
+            true,
+            false,
+            |_| false,
+            |aid| aid == "usr_mod" || aid == "usr_peer_mod",
+        )
+        .unwrap_err();
+        assert_eq!(err_peer.0, 403);
+
+        assert!(authorize_comment_delete_with(
+            "usr_mod",
+            Some("usr_regular"),
+            true,
+            true,
+            false,
+            |_| false,
+            |aid| aid == "usr_mod",
+        )
+        .is_ok());
+
+        assert!(authorize_comment_delete_with(
+            "usr_root",
+            Some("usr_peer_mod"),
+            true,
+            true,
+            true,
+            |_| false,
+            |aid| aid == "usr_peer_mod",
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn dao006_concurrent_challenge_pickup_and_rate_limit_linearizable() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Barrier, Mutex};
+
+        let store: Arc<Mutex<HashMap<String, Vec<String>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let threads = 12usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let st = Arc::clone(&store);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                claim_single_winner_linearizable_with(
+                    "CHALLENGE_CLAIM#deadbeef",
+                    &format!("C#worker_{t:02}"),
+                    "{}",
+                    |pk, sk, _attrs| {
+                        let mut g = st.lock().unwrap();
+                        g.entry(pk.to_string()).or_default().push(sk.to_string());
+                        Ok(())
+                    },
+                    |pk| {
+                        let g = st.lock().unwrap();
+                        Ok(g.get(pk).cloned().unwrap_or_default())
+                    },
+                )
+            }));
+        }
+        let mut wins = 0usize;
+        for h in handles {
+            if h.join().unwrap().is_ok() {
+                wins += 1;
+            }
+        }
+        assert!(wins <= 1, "DAO-006: concurrent claim must admit at most 1 winner, got {wins}");
+
+        // Sequential non-contended single claim must succeed cleanly, and 2nd replay must fail 409.
+        let seq_store: Arc<Mutex<HashMap<String, Vec<String>>>> = Arc::new(Mutex::new(HashMap::new()));
+        assert!(claim_single_winner_linearizable_with(
+            "MCP_PICKUP#gma_1",
+            "P#first",
+            "{}",
+            |pk, sk, _| {
+                seq_store.lock().unwrap().entry(pk.into()).or_default().push(sk.into());
+                Ok(())
+            },
+            |pk| Ok(seq_store.lock().unwrap().get(pk).cloned().unwrap_or_default()),
+        )
+        .is_ok());
+        assert_eq!(
+            claim_single_winner_linearizable_with(
+                "MCP_PICKUP#gma_1",
+                "P#second",
+                "{}",
+                |pk, sk, _| {
+                    seq_store.lock().unwrap().entry(pk.into()).or_default().push(sk.into());
+                    Ok(())
+                },
+                |pk| Ok(seq_store.lock().unwrap().get(pk).cloned().unwrap_or_default()),
+            )
+            .unwrap_err()
+            .0,
+            409
+        );
     }
 }

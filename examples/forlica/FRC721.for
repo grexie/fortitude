@@ -121,12 +121,15 @@ contract FRC721 is IFRC721, IFRC721Push, IFRC165 {
         return true;
     }
 
-    /// @notice Transfers `tokenId` and invokes `IFRC721Receiver(to).onFRC721Received` (CEI order).
-    ///         Use for contract recipients; for EOA recipients without deployed code, use `transferFrom`.
+    /// @notice Transfers `tokenId` and invokes `IFRC721Receiver(to).onFRC721Received` (CEI order)
+    ///         when `data.length > 0` (`FRC-721.md` §5). For contract targets with empty `data`,
+    ///         use `transferAndCall`.
     function safeTransferFrom(tag32 from, tag32 to, uint256 tokenId, bytes memory data) external returns (bool) {
         _transfer(from, to, tokenId);
-        bytes4 magic = IFRC721Receiver(to).onFRC721Received(msg.sender, from, tokenId, data);
-        require(magic == IFRC721Receiver.onFRC721Received.selector, "FRC721: receiver rejected");
+        if (data.length > 0) {
+            bytes4 magic = IFRC721Receiver(to).onFRC721Received(msg.sender, from, tokenId, data);
+            require(magic == IFRC721Receiver.onFRC721Received.selector, "FRC721: receiver rejected");
+        }
         return true;
     }
 

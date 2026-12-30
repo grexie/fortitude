@@ -2675,7 +2675,17 @@ fn is_dynamic_param_committed_in_settlement(
     bound_names: &HashSet<&str>,
 ) -> bool {
     let mut mutated = HashSet::<String>::new();
-    scan_settlement_commitments(stmts, param_name, bound_names, &mut mutated)
+    matches!(
+        scan_settlement_commitments(stmts, param_name, bound_names, &mut mutated),
+        PathCommitOutcome::CommittedOrReverted
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathCommitOutcome {
+    CommittedOrReverted,
+    FallsThrough,
+    EarlyReturnUncommitted,
 }
 
 fn scan_settlement_commitments(
@@ -2683,18 +2693,19 @@ fn scan_settlement_commitments(
     param_name: &str,
     bound_names: &HashSet<&str>,
     mutated: &mut HashSet<String>,
-) -> bool {
+) -> PathCommitOutcome {
     for stmt in stmts {
         match stmt {
             Stmt::CircuitBlock(_) => {}
-            Stmt::Block(inner) => {
-                if scan_settlement_commitments(inner, param_name, bound_names, mutated) {
-                    return true;
+            Stmt::Block(inner) | Stmt::Unchecked(inner) => {
+                match scan_settlement_commitments(inner, param_name, bound_names, mutated) {
+                    PathCommitOutcome::FallsThrough => {}
+                    outcome => return outcome,
                 }
             }
             Stmt::Require { cond, .. } | Stmt::Assert { cond } => {
                 if expr_unconditionally_commits_param(cond, param_name, bound_names, mutated) {
-                    return true;
+                    return PathCommitOutcome::CommittedOrReverted;
                 }
                 record_mutated_in_expr(cond, mutated);
             }
@@ -2722,14 +2733,65 @@ fn scan_settlement_commitments(
                 else_body,
             } => {
                 record_mutated_in_expr(cond, mutated);
-                record_mutated_in_stmts(then_body, mutated);
-                record_mutated_in_stmts(else_body, mutated);
+                let mut then_mut = mutated.clone();
+                let mut else_mut = mutated.clone();
+                let then_res =
+                    scan_settlement_commitments(then_body, param_name, bound_names, &mut then_mut);
+                let else_res =
+                    scan_settlement_commitments(else_body, param_name, bound_names, &mut else_mut);
+                if then_res == PathCommitOutcome::EarlyReturnUncommitted
+                    || else_res == PathCommitOutcome::EarlyReturnUncommitted
+                {
+                    return PathCommitOutcome::EarlyReturnUncommitted;
+                }
+                if then_res == PathCommitOutcome::CommittedOrReverted
+                    && else_res == PathCommitOutcome::CommittedOrReverted
+                {
+                    return PathCommitOutcome::CommittedOrReverted;
+                }
+                if then_res == PathCommitOutcome::FallsThrough {
+                    mutated.extend(then_mut);
+                }
+                if else_res == PathCommitOutcome::FallsThrough {
+                    mutated.extend(else_mut);
+                }
             }
             Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
                 record_mutated_in_expr(cond, mutated);
                 record_mutated_in_stmts(body, mutated);
+                let mut loop_mut = mutated.clone();
+                if scan_settlement_commitments(body, param_name, bound_names, &mut loop_mut)
+                    == PathCommitOutcome::EarlyReturnUncommitted
+                {
+                    return PathCommitOutcome::EarlyReturnUncommitted;
+                }
             }
-            Stmt::For { body, .. } | Stmt::Unchecked(body) | Stmt::Defer { body, .. } => {
+            Stmt::For { body, .. } => {
+                record_mutated_in_stmts(body, mutated);
+                let mut loop_mut = mutated.clone();
+                if scan_settlement_commitments(body, param_name, bound_names, &mut loop_mut)
+                    == PathCommitOutcome::EarlyReturnUncommitted
+                {
+                    return PathCommitOutcome::EarlyReturnUncommitted;
+                }
+            }
+            Stmt::Defer {
+                timestamp,
+                gas_limit,
+                guard,
+                body,
+                target,
+            } => {
+                if let Some(lv) = target {
+                    record_mutated_lvalue(lv, mutated);
+                }
+                record_mutated_in_expr(timestamp, mutated);
+                if let Some(g) = gas_limit {
+                    record_mutated_in_expr(g, mutated);
+                }
+                if let Some(g) = guard {
+                    record_mutated_in_expr(g, mutated);
+                }
                 record_mutated_in_stmts(body, mutated);
             }
             Stmt::GeneralFor {
@@ -2748,6 +2810,12 @@ fn scan_settlement_commitments(
                     record_mutated_in_stmts(std::slice::from_ref(p.as_ref()), mutated);
                 }
                 record_mutated_in_stmts(body, mutated);
+                let mut loop_mut = mutated.clone();
+                if scan_settlement_commitments(body, param_name, bound_names, &mut loop_mut)
+                    == PathCommitOutcome::EarlyReturnUncommitted
+                {
+                    return PathCommitOutcome::EarlyReturnUncommitted;
+                }
             }
             Stmt::TryCatch {
                 call,
@@ -2756,18 +2824,47 @@ fn scan_settlement_commitments(
                 ..
             } => {
                 record_mutated_in_expr(call, mutated);
-                record_mutated_in_stmts(then_body, mutated);
+                let mut then_mut = mutated.clone();
+                let then_res =
+                    scan_settlement_commitments(then_body, param_name, bound_names, &mut then_mut);
+                if then_res == PathCommitOutcome::EarlyReturnUncommitted {
+                    return PathCommitOutcome::EarlyReturnUncommitted;
+                }
+                let mut all_committed = then_res == PathCommitOutcome::CommittedOrReverted;
+                let mut fallthrough_mut = HashSet::new();
+                if then_res == PathCommitOutcome::FallsThrough {
+                    fallthrough_mut.extend(then_mut);
+                }
                 for cl in catch_clauses {
-                    match cl {
+                    let body = match cl {
                         CatchClause::Error { body, .. }
                         | CatchClause::Bytes { body, .. }
-                        | CatchClause::Any { body } => record_mutated_in_stmts(body, mutated),
+                        | CatchClause::Any { body } => body,
+                    };
+                    let mut c_mut = mutated.clone();
+                    let c_res =
+                        scan_settlement_commitments(body, param_name, bound_names, &mut c_mut);
+                    if c_res == PathCommitOutcome::EarlyReturnUncommitted {
+                        return PathCommitOutcome::EarlyReturnUncommitted;
+                    }
+                    if c_res != PathCommitOutcome::CommittedOrReverted {
+                        all_committed = false;
+                        fallthrough_mut.extend(c_mut);
                     }
                 }
+                if all_committed {
+                    return PathCommitOutcome::CommittedOrReverted;
+                }
+                mutated.extend(fallthrough_mut);
             }
-            Stmt::Return(_) | Stmt::Revert { .. } | Stmt::RevertCustom { .. } => {
-                // Unconditional exit: later statements are unreachable.
-                return false;
+            Stmt::Revert { .. } | Stmt::RevertCustom { .. } => {
+                return PathCommitOutcome::CommittedOrReverted;
+            }
+            Stmt::Return(e) => {
+                if let Some(ex) = e {
+                    record_mutated_in_expr(ex, mutated);
+                }
+                return PathCommitOutcome::EarlyReturnUncommitted;
             }
             Stmt::ExprStmt(e) => record_mutated_in_expr(e, mutated),
             Stmt::Emit { args, .. } => {
@@ -2776,13 +2873,13 @@ fn scan_settlement_commitments(
                 }
             }
             Stmt::Assembly(_) => {
-                // Conservative: inline assembly can mutate arbitrary outer locals.
-                return false;
+                // Conservative: inline assembly can return or mutate arbitrary outer locals.
+                return PathCommitOutcome::EarlyReturnUncommitted;
             }
             Stmt::Break | Stmt::Continue | Stmt::ModifierPlaceholder => {}
         }
     }
-    false
+    PathCommitOutcome::FallsThrough
 }
 
 fn record_mutated_lvalue(lv: &LValue, mutated: &mut HashSet<String>) {
@@ -2815,11 +2912,16 @@ fn record_mutated_in_expr(expr: &Expr, mutated: &mut HashSet<String>) {
         }
         Expr::MethodCall {
             receiver,
+            method,
             value_opt,
             gas_opt,
             args,
-            ..
         } => {
+            if matches!(method.as_str(), "push" | "pop") {
+                if let Expr::Ident(n) = receiver.as_ref() {
+                    mutated.insert(n.clone());
+                }
+            }
             record_mutated_in_expr(receiver, mutated);
             if let Some(v) = value_opt {
                 record_mutated_in_expr(v, mutated);
@@ -2942,8 +3044,15 @@ fn expr_unconditionally_commits_param(
             lhs,
             rhs,
         } => {
-            expr_unconditionally_commits_param(lhs, param_name, bound_names, mutated)
-                || expr_unconditionally_commits_param(rhs, param_name, bound_names, mutated)
+            if expr_unconditionally_commits_param(lhs, param_name, bound_names, mutated) {
+                return true;
+            }
+            if expr_has_impure_call_or_mutation(lhs) {
+                return false;
+            }
+            let mut after_lhs = mutated.clone();
+            record_mutated_in_expr(lhs, &mut after_lhs);
+            expr_unconditionally_commits_param(rhs, param_name, bound_names, &after_lhs)
         }
         Expr::Binary {
             op: BinaryOp::Eq,
@@ -2960,6 +3069,73 @@ fn expr_unconditionally_commits_param(
             };
             check_pair(lhs, rhs) || check_pair(rhs, lhs)
         }
+        _ => false,
+    }
+}
+
+fn expr_has_impure_call_or_mutation(expr: &Expr) -> bool {
+    match expr {
+        Expr::Update { .. } => true,
+        Expr::Call { callee, args } => {
+            let is_known_pure = matches!(
+                callee.as_str(),
+                "crypto.poseidon2"
+                    | "crypto.poseidon2Compress"
+                    | "poseidon2"
+                    | "poseidon2Compress"
+                    | "sha3"
+                    | "keccak256"
+                    | "crypto.blake3"
+                    | "blake3"
+                    | "abi.encode"
+                    | "abi.encodePacked"
+                    | "bytes.concat"
+                    | "string.concat"
+                    | "bytes"
+                    | "string"
+                    | "bool"
+                    | "tag32"
+                    | "bytes4"
+                    | "bytes32"
+                    | "uint8"
+                    | "uint16"
+                    | "uint32"
+                    | "uint64"
+                    | "uint128"
+                    | "uint256"
+                    | "int8"
+                    | "int16"
+                    | "int32"
+                    | "int64"
+                    | "int128"
+                    | "int256"
+            );
+            !is_known_pure || args.iter().any(expr_has_impure_call_or_mutation)
+        }
+        Expr::MethodCall { .. } => true,
+        Expr::Member { object, .. } | Expr::Unary { expr: object, .. } => {
+            expr_has_impure_call_or_mutation(object)
+        }
+        Expr::Index { target, index } => {
+            expr_has_impure_call_or_mutation(target) || expr_has_impure_call_or_mutation(index)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_has_impure_call_or_mutation(lhs) || expr_has_impure_call_or_mutation(rhs)
+        }
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_has_impure_call_or_mutation(cond)
+                || expr_has_impure_call_or_mutation(then_expr)
+                || expr_has_impure_call_or_mutation(else_expr)
+        }
+        Expr::Tuple(args) => args.iter().any(expr_has_impure_call_or_mutation),
+        Expr::StructLit { fields, .. } => {
+            fields.iter().any(|(_, v)| expr_has_impure_call_or_mutation(v))
+        }
+        Expr::NewArray { len, .. } => expr_has_impure_call_or_mutation(len),
         _ => false,
     }
 }
@@ -3003,15 +3179,20 @@ fn hash_arg_binds_param(expr: &Expr, param_name: &str, mutated: &HashSet<String>
                     | "keccak256"
                     | "crypto.blake3"
                     | "abi.encode"
-                    | "abi.encodePacked"
-                    | "bytes.concat"
-                    | "string.concat"
                     | "bytes"
                     | "string"
             ) =>
         {
             args.iter()
                 .any(|a| hash_arg_binds_param(a, param_name, mutated))
+        }
+        Expr::Call { callee, args }
+            if matches!(
+                callee.as_str(),
+                "abi.encodePacked" | "bytes.concat" | "string.concat"
+            ) && args.len() == 1 =>
+        {
+            hash_arg_binds_param(&args[0], param_name, mutated)
         }
         _ => false,
     }

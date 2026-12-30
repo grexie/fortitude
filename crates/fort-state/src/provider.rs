@@ -427,6 +427,10 @@ pub struct PersistedCommitteeSnapshot {
     pub epoch: u64,
     pub total_weight: u64,
     pub frozen_fallback: bool,
+    /// `CONSENSUS-003`: `true` iff this snapshot represents the pre-handover bootstrap fallback
+    /// committee (`prev_seats = []`), vs `false` for post-handover committees (even when frozen).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_bootstrap_committee: bool,
     pub seats: Vec<PersistedCommitteeSeat>,
 }
 
@@ -442,6 +446,9 @@ impl PersistedCommitteeSnapshot {
             buf.extend_from_slice(s.validator.as_bytes());
             buf.extend_from_slice(s.operator_id.as_bytes());
             buf.extend_from_slice(&s.weight.to_le_bytes());
+        }
+        if self.is_bootstrap_committee {
+            buf.push(1);
         }
     }
 }
@@ -607,8 +614,9 @@ fn validate_high_qc_justifies_lock_replacement(
         "CONSENSUS-009: justifying QC block_hash does not match replacement locked_block_hash"
     );
     ensure!(
-        matches!(qc_vote_type, "prepare" | "pre_commit"),
-        "CONSENSUS-009: justifying QC vote_type '{qc_vote_type}' must be prepare or pre_commit"
+        qc_vote_type == "pre_commit",
+        "CONSENSUS-001: replacing durable Commit-stage lock at height {} requires justifying PreCommitQC (got '{qc_vote_type}'; bare 1-phase PrepareQC is forbidden)",
+        next.height
     );
     ensure!(
         sig_count > 0,
@@ -1146,16 +1154,10 @@ impl FullStateSnapshot {
         for rec in &self.notes {
             buf.extend_from_slice(&rec.leaf_index.to_le_bytes());
             buf.extend_from_slice(&rec.commitment);
-            let mut enc_buf = Vec::with_capacity(
-                36 + rec.encrypted_note.kem_ciphertext.len() + rec.encrypted_note.ciphertext.len(),
-            );
-            enc_buf.extend_from_slice(&rec.encrypted_note.ephemeral_tag);
-            enc_buf.extend_from_slice(&(rec.encrypted_note.kem_ciphertext.len() as u32).to_le_bytes());
-            enc_buf.extend_from_slice(&rec.encrypted_note.kem_ciphertext);
-            enc_buf.extend_from_slice(&rec.encrypted_note.mac);
-            enc_buf.extend_from_slice(&(rec.encrypted_note.ciphertext.len() as u32).to_le_bytes());
-            enc_buf.extend_from_slice(&rec.encrypted_note.ciphertext);
-            buf.extend_from_slice(&sha3_256(&enc_buf));
+            buf.extend_from_slice(&hash_encrypted_note_for_protocol(
+                &rec.encrypted_note,
+                self.meta.active_protocol_version,
+            ));
         }
 
         // Ordered note-root history commitment
@@ -1204,7 +1206,12 @@ impl FullStateSnapshot {
             epochs.sort_by_key(|e| e.epoch);
             buf.extend_from_slice(&(epochs.len() as u32).to_le_bytes());
             for ep in &epochs {
-                let item_digest = compute_archived_epoch_digest(ep.epoch, &ep.root, &ep.notes);
+                let item_digest = compute_archived_epoch_digest_for_protocol(
+                    ep.epoch,
+                    &ep.root,
+                    &ep.notes,
+                    self.meta.active_protocol_version,
+                );
                 buf.extend_from_slice(&ep.epoch.to_le_bytes());
                 buf.extend_from_slice(&ep.root);
                 buf.extend_from_slice(&item_digest);
@@ -1270,10 +1277,20 @@ impl FullStateSnapshot {
 
 /// Computes the immutable per-epoch cryptographic commitment over `(epoch, root, notes)` so
 /// manifest hashing stays `O(num_epochs)` instead of `O(total_historical_notes)` (`[C-H10]`).
+#[allow(dead_code)]
 pub(crate) fn compute_archived_epoch_digest(
     epoch: u64,
     root: &[u8; 32],
     notes: &[ShieldedNoteRecord],
+) -> [u8; 32] {
+    compute_archived_epoch_digest_for_protocol(epoch, root, notes, 0)
+}
+
+pub(crate) fn compute_archived_epoch_digest_for_protocol(
+    epoch: u64,
+    root: &[u8; 32],
+    notes: &[ShieldedNoteRecord],
+    protocol_version: u32,
 ) -> [u8; 32] {
     use sha3::{Digest, Sha3_256};
     let mut hasher = Sha3_256::new();
@@ -1284,19 +1301,41 @@ pub(crate) fn compute_archived_epoch_digest(
     for rec in notes {
         hasher.update(rec.leaf_index.to_le_bytes());
         hasher.update(rec.commitment);
-        hasher.update(hash_encrypted_note(&rec.encrypted_note));
+        hasher.update(hash_encrypted_note_for_protocol(
+            &rec.encrypted_note,
+            protocol_version,
+        ));
     }
     hasher.finalize().into()
 }
 
 /// Zero-clone streaming equivalent of `compute_archived_epoch_digest` using the precomputed
 /// packed 72-byte `cached_notes_manifest` prefix plus any in-batch top-up notes (`[CRIT-02]`).
+#[allow(dead_code)]
 fn compute_archived_epoch_digest_from_packed(
     epoch: u64,
     root: &[u8; 32],
     total_count: usize,
     packed_prefix_72b: &[u8],
     extra_notes: &[ShieldedNoteRecord],
+) -> [u8; 32] {
+    compute_archived_epoch_digest_from_packed_for_protocol(
+        epoch,
+        root,
+        total_count,
+        packed_prefix_72b,
+        extra_notes,
+        0,
+    )
+}
+
+fn compute_archived_epoch_digest_from_packed_for_protocol(
+    epoch: u64,
+    root: &[u8; 32],
+    total_count: usize,
+    packed_prefix_72b: &[u8],
+    extra_notes: &[ShieldedNoteRecord],
+    protocol_version: u32,
 ) -> [u8; 32] {
     use sha3::{Digest, Sha3_256};
     debug_assert_eq!(packed_prefix_72b.len() / 72 + extra_notes.len(), total_count);
@@ -1309,14 +1348,31 @@ fn compute_archived_epoch_digest_from_packed(
     for rec in extra_notes {
         hasher.update(rec.leaf_index.to_le_bytes());
         hasher.update(rec.commitment);
-        hasher.update(hash_encrypted_note(&rec.encrypted_note));
+        hasher.update(hash_encrypted_note_for_protocol(
+            &rec.encrypted_note,
+            protocol_version,
+        ));
     }
     hasher.finalize().into()
 }
 
 /// Streams a legacy archived epoch's notes directly from SQLite into `Sha3_256` without
 /// materializing a multi-GiB `Vec<ShieldedNoteRecord>` in RAM (`[CRIT-02]`).
-pub(crate) fn stream_sqlite_epoch_digest(conn: &Connection, epoch: u64, root: &[u8; 32]) -> Result<[u8; 32]> {
+#[allow(dead_code)]
+pub(crate) fn stream_sqlite_epoch_digest(
+    conn: &Connection,
+    epoch: u64,
+    root: &[u8; 32],
+) -> Result<[u8; 32]> {
+    stream_sqlite_epoch_digest_for_protocol(conn, epoch, root, 0)
+}
+
+pub(crate) fn stream_sqlite_epoch_digest_for_protocol(
+    conn: &Connection,
+    epoch: u64,
+    root: &[u8; 32],
+    protocol_version: u32,
+) -> Result<[u8; 32]> {
     use sha3::{Digest, Sha3_256};
     let count: u64 = conn.query_row(
         "SELECT COUNT(*) FROM historical_epoch_notes WHERE epoch = ?1",
@@ -1346,9 +1402,32 @@ pub(crate) fn stream_sqlite_epoch_digest(conn: &Connection, epoch: u64, root: &[
         let enc = decode_encrypted_note_sql_value(enc_raw)?;
         hasher.update(local_index.to_le_bytes());
         hasher.update(cm);
-        hasher.update(hash_encrypted_note(&enc));
+        hasher.update(hash_encrypted_note_for_protocol(&enc, protocol_version));
     }
     Ok(hasher.finalize().into())
+}
+
+pub(crate) fn validate_encrypted_note_kem_wire(enc: &EncryptedNote) -> Result<()> {
+    let expected_ct_len = match enc.kem_alg {
+        fort_crypto::KEM_ALG_ML_KEM_768 => fort_crypto::ML_KEM_768_CT_LEN,
+        fort_crypto::KEM_ALG_ML_KEM_1024 => fort_crypto::ML_KEM_1024_CT_LEN,
+        other => bail!(
+            "STORAGE-006: unsupported EncryptedNote kem_alg 0x{other:02x}"
+        ),
+    };
+    ensure!(
+        enc.kem_ciphertext.len() == expected_ct_len,
+        "STORAGE-006: EncryptedNote kem_alg 0x{:02x} ciphertext length {} != {expected_ct_len}",
+        enc.kem_alg,
+        enc.kem_ciphertext.len()
+    );
+    ensure!(
+        enc.ciphertext.len() == fort_crypto::FIXED_NOTE_PLAINTEXT_LEN,
+        "STORAGE-006: EncryptedNote payload length {} != {}",
+        enc.ciphertext.len(),
+        fort_crypto::FIXED_NOTE_PLAINTEXT_LEN
+    );
+    Ok(())
 }
 
 pub(crate) fn hash_encrypted_note(enc: &EncryptedNote) -> [u8; 32] {
@@ -1360,6 +1439,27 @@ pub(crate) fn hash_encrypted_note(enc: &EncryptedNote) -> [u8; 32] {
     enc_buf.extend_from_slice(&(enc.ciphertext.len() as u32).to_le_bytes());
     enc_buf.extend_from_slice(&enc.ciphertext);
     sha3_256(&enc_buf)
+}
+
+pub(crate) fn hash_encrypted_note_for_protocol(
+    enc: &EncryptedNote,
+    protocol_version: u32,
+) -> [u8; 32] {
+    if protocol_version >= 17 {
+        let mut enc_buf =
+            Vec::with_capacity(20 + 1 + 36 + enc.kem_ciphertext.len() + enc.ciphertext.len());
+        enc_buf.extend_from_slice(b"fort:snap:enc-note:v2:");
+        enc_buf.push(enc.kem_alg);
+        enc_buf.extend_from_slice(&enc.ephemeral_tag);
+        enc_buf.extend_from_slice(&(enc.kem_ciphertext.len() as u32).to_le_bytes());
+        enc_buf.extend_from_slice(&enc.kem_ciphertext);
+        enc_buf.extend_from_slice(&enc.mac);
+        enc_buf.extend_from_slice(&(enc.ciphertext.len() as u32).to_le_bytes());
+        enc_buf.extend_from_slice(&enc.ciphertext);
+        sha3_256(&enc_buf)
+    } else {
+        hash_encrypted_note(enc)
+    }
 }
 
 /// Registered FIP-103 fee-sponsor budget stored durably in ledger state (`[A15]`).
@@ -1397,6 +1497,11 @@ pub struct SponsorBudgetMeta {
     /// contract custody bridge (`DAO-001`).
     #[serde(default)]
     pub pop_verified: bool,
+    /// Previously authorized contract funder remembered across full `FORT103R` reclamation so the
+    /// same contract (e.g. `FortitudeGrantsDAO`) can re-open a closed `0`-balance sponsor budget
+    /// without re-registering an L1 PoP key (`DAO-001`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_funder_contract: Option<Address>,
 }
 
 impl SponsorBudgetMeta {
@@ -1406,6 +1511,7 @@ impl SponsorBudgetMeta {
             && self.target_contract.is_none()
             && self.expires_at_ms == 0
             && !self.pop_verified
+            && self.last_funder_contract.is_none()
     }
 
     /// Returns `true` iff this budget has a positive `expires_at_ms` and `block_ms >= expires_at_ms`.
@@ -1442,6 +1548,10 @@ impl SponsorBudgetMeta {
         }
         buf.extend_from_slice(&self.expires_at_ms.to_le_bytes());
         buf.push(u8::from(self.pop_verified));
+        if let Some(a) = self.last_funder_contract {
+            buf.push(1);
+            buf.extend_from_slice(a.as_bytes());
+        }
     }
 }
 
@@ -1468,6 +1578,8 @@ pub struct FeeSponsorBudget {
     pub expires_at_ms: u64,
     #[serde(default)]
     pub pop_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_funder_contract: Option<Address>,
 }
 
 impl FeeSponsorBudget {
@@ -1483,6 +1595,7 @@ impl FeeSponsorBudget {
             target_contract: meta.target_contract,
             expires_at_ms: meta.expires_at_ms,
             pop_verified: meta.pop_verified,
+            last_funder_contract: meta.last_funder_contract,
         }
     }
 
@@ -1503,6 +1616,7 @@ impl FeeSponsorBudget {
             target_contract: self.target_contract,
             expires_at_ms: self.expires_at_ms,
             pop_verified: self.pop_verified,
+            last_funder_contract: self.last_funder_contract,
         }
     }
 
@@ -2433,6 +2547,7 @@ pub fn credit_custody_reclaim_in_batch(
         Some(a) => a.clone(),
         None => provider.get_account(target)?.unwrap_or_default(),
     };
+    let pre_balance = acct.balance;
     acct.balance = acct
         .balance
         .checked_add(amount)
@@ -2441,8 +2556,20 @@ pub fn credit_custody_reclaim_in_batch(
         Some(cs) => Some(cs.clone()),
         None => provider.get_custody_state(target)?,
     };
+    if existing_custody.is_none()
+        && acct.code_hash.is_some()
+        && pre_balance > 0
+        && !crate::custody::is_fip101_vesting_contract(target)
+    {
+        bail!(
+            "MONETARY-002: refusing to promote pre-existing non-custody balance ({pre_balance}) into FIP-115 custody for {}",
+            target.to_bech32m()
+        );
+    }
     let is_fip115_contract = existing_custody.is_some()
-        || (acct.code_hash.is_some() && !crate::custody::is_fip101_vesting_contract(target));
+        || (acct.code_hash.is_some()
+            && pre_balance == 0
+            && !crate::custody::is_fip101_vesting_contract(target));
     if is_fip115_contract {
         let mut cs = existing_custody.unwrap_or(ContractCustodyState {
             custody_balance: acct.balance.saturating_sub(amount),
@@ -2492,7 +2619,8 @@ pub fn credit_deferred_unused_custody_in_batch(
         Some(cs) => Some(cs.clone()),
         None => provider.get_custody_state(target)?,
     };
-    let is_fip115_contract = existing_custody.is_some() || acct.code_hash.is_some();
+    let is_fip115_contract =
+        existing_custody.is_some() || (acct.code_hash.is_some() && acct.balance == 0);
     if !is_fip115_contract {
         return Ok(false);
     }
@@ -3348,10 +3476,10 @@ pub(crate) struct MemoryStateInner {
     pub(crate) local_bft_locks_by_height: BTreeMap<(u64, Address), BTreeMap<u64, BftLockState>>,
     /// Durable pending equivocation evidence pool persisted across restarts (`CONSENSUS-011`).
     pub(crate) pending_evidence: BTreeMap<[u8; 32], PendingEvidenceRecord>,
-    /// Lazy self-synchronizing cache of `(note_tree_epoch, notes_len, serialized_72B_records)` so
+    /// Lazy self-synchronizing cache of `(note_tree_epoch, is_v17, notes_len, serialized_72B_records)` so
     /// `compute_manifest_hash_in_place` and `preview_batch_manifest_hash_in_place` never re-hash
     /// 250,000+ immutable `EncryptedNote`s on every block proposal/validation!
-    pub(crate) cached_notes_manifest: Arc<Mutex<(u64, usize, Vec<u8>)>>,
+    pub(crate) cached_notes_manifest: Arc<Mutex<(u64, bool, usize, Vec<u8>)>>,
     /// Earliest block height at which historical account/storage/custody queries are available.
     pub(crate) earliest_historical_state_height: u64,
     /// Height-versioned history maps (populated in RAM `MemoryStateProvider`; `SqliteStateProvider`
@@ -3413,7 +3541,7 @@ impl Default for MemoryStateInner {
             local_bft_locks: BTreeMap::new(),
             local_bft_locks_by_height: BTreeMap::new(),
             pending_evidence: BTreeMap::new(),
-            cached_notes_manifest: Arc::new(Mutex::new((0, 0, Vec::new()))),
+            cached_notes_manifest: Arc::new(Mutex::new((0, false, 0, Vec::new()))),
             earliest_historical_state_height: 0,
             account_history: BTreeMap::new(),
             storage_history: BTreeMap::new(),
@@ -3962,25 +4090,36 @@ impl MemoryStateInner {
     }
 
     /// Appends any newly-added `self.notes` entries into `self.cached_notes_manifest` in `O(delta)`
-    /// (zero re-hashing of existing notes!), resetting automatically on epoch rollover/import.
-    fn sync_notes_manifest_cache(&self) -> std::sync::MutexGuard<'_, (u64, usize, Vec<u8>)> {
+    /// (zero re-hashing of existing notes!), resetting automatically on epoch rollover/import/upgrade.
+    fn sync_notes_manifest_cache(&self) -> std::sync::MutexGuard<'_, (u64, bool, usize, Vec<u8>)> {
+        self.sync_notes_manifest_cache_for_v17(self.meta.active_protocol_version >= 17)
+    }
+
+    fn sync_notes_manifest_cache_for_v17(
+        &self,
+        is_v17: bool,
+    ) -> std::sync::MutexGuard<'_, (u64, bool, usize, Vec<u8>)> {
+        let proto = if is_v17 { 17 } else { 0 };
         let mut cache = self.cached_notes_manifest.lock().unwrap();
         let epoch = self.meta.note_tree_epoch;
-        if cache.0 != epoch || cache.1 > self.notes.len() {
+        if cache.0 != epoch || cache.1 != is_v17 || cache.2 > self.notes.len() {
             cache.0 = epoch;
-            cache.1 = 0;
-            cache.2.clear();
-            cache.2.reserve(self.notes.len() * 72);
+            cache.1 = is_v17;
+            cache.2 = 0;
+            cache.3.clear();
+            cache.3.reserve(self.notes.len() * 72);
         }
-        if cache.1 < self.notes.len() {
-            let add = self.notes.len() - cache.1;
-            cache.2.reserve(add * 72);
-            for rec in &self.notes[cache.1..] {
-                cache.2.extend_from_slice(&rec.leaf_index.to_le_bytes());
-                cache.2.extend_from_slice(&rec.commitment);
-                cache.2.extend_from_slice(&hash_encrypted_note(&rec.encrypted_note));
+        if cache.2 < self.notes.len() {
+            let add = self.notes.len() - cache.2;
+            cache.3.reserve(add * 72);
+            for rec in &self.notes[cache.2..] {
+                cache.3.extend_from_slice(&rec.leaf_index.to_le_bytes());
+                cache.3.extend_from_slice(&rec.commitment);
+                cache
+                    .3
+                    .extend_from_slice(&hash_encrypted_note_for_protocol(&rec.encrypted_note, proto));
             }
-            cache.1 = self.notes.len();
+            cache.2 = self.notes.len();
         }
         cache
     }
@@ -4006,7 +4145,7 @@ impl MemoryStateInner {
         hasher.update((self.notes.len() as u32).to_le_bytes());
         {
             let cache = self.sync_notes_manifest_cache();
-            hasher.update(&cache.2);
+            hasher.update(&cache.3);
         }
 
         let mut buf = Vec::with_capacity(512);
@@ -4190,20 +4329,22 @@ impl MemoryStateInner {
             }
         };
 
+        let sim_proto = sim_meta.active_protocol_version;
+        let sim_is_v17 = sim_proto >= 17;
         let mut new_rollover_digests: Vec<(u64, [u8; 32], [u8; 32])> = Vec::new();
         if !will_rollover {
             let total_notes = self.notes.len() + total_added_notes;
             hasher.update((total_notes as u32).to_le_bytes());
             {
-                let cache = self.sync_notes_manifest_cache();
-                hasher.update(&cache.2);
+                let cache = self.sync_notes_manifest_cache_for_v17(sim_is_v17);
+                hasher.update(&cache.3);
             }
             let mut cur_idx = self.note_tree.len() as u64;
             for (anc, anc_roots) in ancestors {
                 for (cm, enc) in &anc.new_notes {
                     hasher.update(cur_idx.to_le_bytes());
                     hasher.update(cm);
-                    hasher.update(hash_encrypted_note(enc));
+                    hasher.update(hash_encrypted_note_for_protocol(enc, sim_proto));
                     cur_idx += 1;
                 }
                 record_root(anc_roots.note_root);
@@ -4211,7 +4352,7 @@ impl MemoryStateInner {
             for (cm, enc) in &batch.new_notes {
                 hasher.update(cur_idx.to_le_bytes());
                 hasher.update(cm);
-                hasher.update(hash_encrypted_note(enc));
+                hasher.update(hash_encrypted_note_for_protocol(enc, sim_proto));
                 cur_idx += 1;
             }
         } else {
@@ -4237,16 +4378,22 @@ impl MemoryStateInner {
                         let archived_notes = std::mem::take(&mut sim_notes);
                         let item_digest = if !first_rollover_done {
                             first_rollover_done = true;
-                            let cache = self.sync_notes_manifest_cache();
-                            compute_archived_epoch_digest_from_packed(
+                            let cache = self.sync_notes_manifest_cache_for_v17(sim_is_v17);
+                            compute_archived_epoch_digest_from_packed_for_protocol(
                                 sim_epoch,
                                 &archived_root,
                                 leaf_count,
-                                &cache.2,
+                                &cache.3,
                                 &archived_notes,
+                                sim_proto,
                             )
                         } else {
-                            compute_archived_epoch_digest(sim_epoch, &archived_root, &archived_notes)
+                            compute_archived_epoch_digest_for_protocol(
+                                sim_epoch,
+                                &archived_root,
+                                &archived_notes,
+                                sim_proto,
+                            )
                         };
                         sim_tree = NoteCommitmentTree::default();
                         new_rollover_digests.push((sim_epoch, archived_root, item_digest));
@@ -4269,7 +4416,7 @@ impl MemoryStateInner {
             for rec in &sim_notes {
                 hasher.update(rec.leaf_index.to_le_bytes());
                 hasher.update(rec.commitment);
-                hasher.update(hash_encrypted_note(&rec.encrypted_note));
+                hasher.update(hash_encrypted_note_for_protocol(&rec.encrypted_note, sim_proto));
             }
         }
 
@@ -4329,7 +4476,24 @@ impl MemoryStateInner {
         }
 
         if !self.cached_historical_epoch_digests.is_empty() || !new_rollover_digests.is_empty() {
-            let mut merged_digests = self.cached_historical_epoch_digests.clone();
+            let mut merged_digests = if self.meta.active_protocol_version < 17
+                && sim_is_v17
+                && !self.historical_epoch_notes.is_empty()
+            {
+                let mut refreshed = BTreeMap::new();
+                for (&ep, notes) in &self.historical_epoch_notes {
+                    let root = self
+                        .cached_historical_epoch_digests
+                        .get(&ep)
+                        .map(|(r, _)| *r)
+                        .unwrap_or_default();
+                    let d = compute_archived_epoch_digest_for_protocol(ep, &root, notes, sim_proto);
+                    refreshed.insert(ep, (root, d));
+                }
+                refreshed
+            } else {
+                self.cached_historical_epoch_digests.clone()
+            };
             for &(epoch, root, item_digest) in &new_rollover_digests {
                 merged_digests.insert(epoch, (root, item_digest));
             }
@@ -4750,6 +4914,13 @@ impl MemoryStateInner {
                 base_tree.preview_root_with_appends(&cms)
             }
         } else {
+            let prev_proto = self.meta.active_protocol_version;
+            let effective_proto = batch
+                .meta
+                .as_ref()
+                .map(|m| m.active_protocol_version)
+                .unwrap_or(prev_proto);
+            let _unused_check = prev_proto;
             if batch.new_notes.len() >= 64
                 && (self.note_tree.len() as u64).saturating_add(batch.new_notes.len() as u64) <= cap
             {
@@ -4785,21 +4956,23 @@ impl MemoryStateInner {
                             std::mem::replace(&mut self.note_tree, NoteCommitmentTree::default());
                         let (epoch_digest, sql_migrated) = if let Some(prefix) = sql_prefix_opt.take() {
                             (
-                                compute_archived_epoch_digest_from_packed(
+                                compute_archived_epoch_digest_from_packed_for_protocol(
                                     archived_epoch,
                                     &archived_root,
                                     leaf_count as usize,
                                     prefix,
                                     &archived_notes,
+                                    effective_proto,
                                 ),
                                 true,
                             )
                         } else {
                             (
-                                compute_archived_epoch_digest(
+                                compute_archived_epoch_digest_for_protocol(
                                     archived_epoch,
                                     &archived_root,
                                     &archived_notes,
+                                    effective_proto,
                                 ),
                                 false,
                             )
@@ -4858,6 +5031,7 @@ impl MemoryStateInner {
         let accounts_root = self.accounts_trie.root();
         self.record_note_root(note_root);
         let nullifier_root = self.nullifier_trie.root();
+        let prev_proto_for_hist = self.meta.active_protocol_version;
         if let Some(ref m) = batch.meta {
             let mut merged = m.clone();
             // Preserve automatic epoch rollover state produced during this batch (`[A07]`)!
@@ -4870,6 +5044,22 @@ impl MemoryStateInner {
                 }
             }
             self.meta = merged;
+        }
+        if prev_proto_for_hist < 17
+            && self.meta.active_protocol_version >= 17
+            && !self.historical_epoch_notes.is_empty()
+        {
+            for (&ep, notes) in &self.historical_epoch_notes {
+                if let Some((root, _)) = self.cached_historical_epoch_digests.get(&ep).copied() {
+                    let d = compute_archived_epoch_digest_for_protocol(
+                        ep,
+                        &root,
+                        notes,
+                        self.meta.active_protocol_version,
+                    );
+                    self.cached_historical_epoch_digests.insert(ep, (root, d));
+                }
+            }
         }
         let state_root = self.compute_current_state_root(&accounts_root, &note_root, &nullifier_root);
 
@@ -4995,6 +5185,9 @@ impl MemoryStateInner {
                     "MONETARY-005: duplicate shielded note commitment {} in snapshot",
                     hex::encode(rec.commitment)
                 );
+            }
+            if snapshot.meta.active_protocol_version >= 17 {
+                validate_encrypted_note_kem_wire(&rec.encrypted_note)?;
             }
             leaves.push(rec.commitment);
         }
@@ -5191,6 +5384,9 @@ impl MemoryStateInner {
                         ep.epoch
                     );
                 }
+                if snapshot.meta.active_protocol_version >= 17 {
+                    validate_encrypted_note_kem_wire(&rec.encrypted_note)?;
+                }
                 ep_leaves.push(rec.commitment);
             }
             let ep_tree = NoteCommitmentTree::from_leaves_fast(ep_leaves);
@@ -5212,7 +5408,12 @@ impl MemoryStateInner {
             if next.historical_epoch_trees.insert(ep.epoch, ep_tree).is_some() {
                 bail!("duplicate historical epoch {} in snapshot", ep.epoch);
             }
-            let item_digest = compute_archived_epoch_digest(ep.epoch, &ep.root, &ep.notes);
+            let item_digest = compute_archived_epoch_digest_for_protocol(
+                ep.epoch,
+                &ep.root,
+                &ep.notes,
+                snapshot.meta.active_protocol_version,
+            );
             next.cached_historical_epoch_digests
                 .insert(ep.epoch, (ep.root, item_digest));
             next.historical_epoch_notes.insert(ep.epoch, ep.notes.clone());
@@ -6654,7 +6855,7 @@ impl StateProvider for MemoryStateProvider {
             local_bft_locks: BTreeMap::new(),
             local_bft_locks_by_height: BTreeMap::new(),
             pending_evidence: BTreeMap::new(),
-            cached_notes_manifest: Arc::new(Mutex::new((0, 0, Vec::new()))),
+            cached_notes_manifest: Arc::new(Mutex::new((0, false, 0, Vec::new()))),
             earliest_historical_state_height: guard.earliest_historical_state_height,
             account_history: BTreeMap::new(),
             storage_history: BTreeMap::new(),
@@ -6759,7 +6960,7 @@ impl StateProvider for MemoryStateProvider {
             local_bft_locks: BTreeMap::new(),
             local_bft_locks_by_height: BTreeMap::new(),
             pending_evidence: BTreeMap::new(),
-            cached_notes_manifest: Arc::new(Mutex::new((0, 0, Vec::new()))),
+            cached_notes_manifest: Arc::new(Mutex::new((0, false, 0, Vec::new()))),
             earliest_historical_state_height: guard.earliest_historical_state_height,
             account_history: BTreeMap::new(),
             storage_history: BTreeMap::new(),
@@ -6896,7 +7097,7 @@ impl StateProvider for MemoryStateProvider {
             local_bft_locks: BTreeMap::new(),
             local_bft_locks_by_height: BTreeMap::new(),
             pending_evidence: BTreeMap::new(),
-            cached_notes_manifest: Arc::new(Mutex::new((0, 0, Vec::new()))),
+            cached_notes_manifest: Arc::new(Mutex::new((0, false, 0, Vec::new()))),
             earliest_historical_state_height: guard.earliest_historical_state_height,
             account_history: BTreeMap::new(),
             storage_history: BTreeMap::new(),
@@ -7143,8 +7344,12 @@ impl StateProvider for MemoryStateProvider {
         }
         let archived_notes = std::mem::take(&mut guard.notes);
         let archived_tree = std::mem::replace(&mut guard.note_tree, NoteCommitmentTree::default());
-        let epoch_digest =
-            compute_archived_epoch_digest(archived_epoch, &archived_root, &archived_notes);
+        let epoch_digest = compute_archived_epoch_digest_for_protocol(
+            archived_epoch,
+            &archived_root,
+            &archived_notes,
+            guard.meta.active_protocol_version,
+        );
         guard
             .cached_historical_epoch_digests
             .insert(archived_epoch, (archived_root, epoch_digest));
@@ -7218,9 +7423,26 @@ impl StateProvider for MemoryStateProvider {
                     if let Some(notes) = guard.historical_epoch_notes.get(&ep) {
                         next.historical_epoch_notes.insert(ep, notes.clone());
                         if let Some(&cached) = guard.cached_historical_epoch_digests.get(&ep) {
-                            next.cached_historical_epoch_digests.insert(ep, cached);
+                            let d = if guard.meta.active_protocol_version < 17
+                                && next.meta.active_protocol_version >= 17
+                            {
+                                compute_archived_epoch_digest_for_protocol(
+                                    ep,
+                                    &tree.root(),
+                                    notes,
+                                    next.meta.active_protocol_version,
+                                )
+                            } else {
+                                cached.1
+                            };
+                            next.cached_historical_epoch_digests.insert(ep, (cached.0, d));
                         } else {
-                            let d = compute_archived_epoch_digest(ep, &tree.root(), notes);
+                            let d = compute_archived_epoch_digest_for_protocol(
+                                ep,
+                                &tree.root(),
+                                notes,
+                                next.meta.active_protocol_version,
+                            );
                             next.cached_historical_epoch_digests
                                 .insert(ep, (tree.root(), d));
                         }
@@ -8367,6 +8589,12 @@ impl Drop for SqliteStateProvider {
 }
 
 impl SqliteStateProvider {
+    /// Sets the SQLite historical state retention window (blocks) used for bounded pruning (`STORAGE-005`).
+    pub fn with_history_retention_blocks(mut self, retain: Option<u64>) -> Self {
+        self.history_retention_blocks = retain.filter(|v| *v > 0);
+        self
+    }
+
     /// Checkpoints SQLite WAL frames into the main database file (`TRUNCATE`, falling back to
     /// `PASSIVE` if a concurrent reader holds a WAL read-mark) so graceful shutdown and cooled
     /// history page reclamation are reflected immediately in the main `.sqlite` file.
@@ -8459,7 +8687,9 @@ impl SqliteStateProvider {
                     prune_locks.execute(params![cid_i64, addr.as_bytes().as_slice(), floor_i64])?;
                 }
             }
-            tx.commit()?;
+
+
+        tx.commit()?;
         }
         // Also prune RAM vote, watermark, per-height lock, and meta.signed_checkpoint_hashes maps
         // strictly `<= floor_h` so RAM stays bounded (`[A-H03]`, `STORAGE-011`).
@@ -8646,7 +8876,9 @@ impl SqliteStateProvider {
                     }
                 }
             }
-            tx.commit()?;
+
+
+        tx.commit()?;
         }
         Ok(())
     }
@@ -8683,6 +8915,8 @@ impl SqliteStateProvider {
             || tx.execute("UPDATE history_tier SET last_height=?1 WHERE id=1 AND last_height=?2", params![i64::try_from(to)?, i64::try_from(from)?])? != 1 {
             bail!("history moved during conversion");
         }
+
+
         tx.commit()?;
         self.checkpoint_wal_locked(&conn);
         Ok(())
@@ -8747,12 +8981,13 @@ impl SqliteStateProvider {
         }
         let epoch_digest = {
             let cache = guard.sync_notes_manifest_cache();
-            compute_archived_epoch_digest_from_packed(
+            compute_archived_epoch_digest_from_packed_for_protocol(
                 archived_epoch,
                 &archived_root,
                 guard.notes.len(),
-                &cache.2,
+                &cache.3,
                 &[],
+                next_meta.active_protocol_version,
             )
         };
         let meta_json = serde_json::to_string(&next_meta)?;
@@ -8782,7 +9017,9 @@ impl SqliteStateProvider {
                 "INSERT OR REPLACE INTO chain_meta (id, meta_json) VALUES (1, ?1)",
                 params![meta_json],
             )?;
-            tx.commit()?;
+
+
+        tx.commit()?;
         }
         guard
             .cached_historical_epoch_digests
@@ -9720,7 +9957,12 @@ impl SqliteStateProvider {
                     let digest = match dig_opt {
                         Some(d) => d,
                         None => {
-                            let d = stream_sqlite_epoch_digest(&conn, ep, &root)?;
+                            let d = stream_sqlite_epoch_digest_for_protocol(
+                                &conn,
+                                ep,
+                                &root,
+                                inner.meta.active_protocol_version,
+                            )?;
                             conn.execute(
                                 "UPDATE historical_epoch_roots SET epoch_digest = ?1 WHERE epoch = ?2",
                                 params![d.as_slice(), i64::try_from(ep)?],
@@ -10471,7 +10713,9 @@ impl StateProvider for SqliteStateProvider {
                 "INSERT OR REPLACE INTO chain_meta (id, meta_json) VALUES (1, ?1)",
                 params![json],
             )?;
-            tx.commit()?;
+
+
+        tx.commit()?;
         }
         let mut guard = self.cache.inner.write().unwrap();
         guard.meta = meta;
@@ -10497,7 +10741,9 @@ impl StateProvider for SqliteStateProvider {
                 "INSERT OR REPLACE INTO chain_meta_ext (id, ext_json, supply_ext_json) VALUES (1, ?1, ?2)",
                 params![ext_json, supply_json],
             )?;
-            tx.commit()?;
+
+
+        tx.commit()?;
         }
         let mut guard = self.cache.inner.write().unwrap();
         guard.chain_meta_ext = ext;
@@ -10537,7 +10783,9 @@ impl StateProvider for SqliteStateProvider {
                 "INSERT OR REPLACE INTO chain_meta_ext (id, ext_json, supply_ext_json) VALUES (1, ?1, ?2)",
                 params![ext_json, supply_json],
             )?;
-            tx.commit()?;
+
+
+        tx.commit()?;
         }
         let mut guard = self.cache.inner.write().unwrap();
         guard.supply_ext = ext;
@@ -10569,6 +10817,8 @@ impl StateProvider for SqliteStateProvider {
                 stmt.execute(params![h.as_slice(), height_i64, rj])?;
             }
         }
+
+
         tx.commit()?;
         if self.history_tier.is_some() {
             self.checkpoint_wal_locked(&conn);
@@ -10708,7 +10958,9 @@ impl StateProvider for SqliteStateProvider {
                     params![height_i64],
                 )?;
             }
-            tx.commit()?;
+
+
+        tx.commit()?;
             !existed
         };
         if inserted_new {
@@ -10747,7 +10999,9 @@ impl StateProvider for SqliteStateProvider {
                 height INTEGER PRIMARY KEY, previous_json TEXT NOT NULL)")?;
             tx.execute("INSERT OR IGNORE INTO replaced_finality_certificates VALUES (?1, ?2)",
                        params![i64::try_from(height)?, old])?;
-            tx.commit()?;
+
+
+        tx.commit()?;
         }
         let mut cache = self.cache.inner.write().unwrap();
         if let Some(row) = cache.finality_certs.get_mut(&height) {
@@ -11068,7 +11322,9 @@ impl StateProvider for SqliteStateProvider {
                 "INSERT OR REPLACE INTO chain_meta_ext (id, ext_json, supply_ext_json) VALUES (1, ?1, ?2)",
                 params![ext_json, supply_json],
             )?;
-            tx.commit()?;
+
+
+        tx.commit()?;
         }
         let mut guard = self.cache.inner.write().unwrap();
         guard.sponsor_budgets.insert(budget.sponsor_id, budget);
@@ -11142,7 +11398,9 @@ impl StateProvider for SqliteStateProvider {
                 "INSERT OR REPLACE INTO chain_meta_ext (id, ext_json, supply_ext_json) VALUES (1, ?1, ?2)",
                 params![ext_json, supply_json],
             )?;
-            tx.commit()?;
+
+
+        tx.commit()?;
         }
         let mut guard = self.cache.inner.write().unwrap();
         guard.sponsor_budgets.insert(id, legacy);
@@ -11312,7 +11570,9 @@ impl StateProvider for SqliteStateProvider {
                 "INSERT OR REPLACE INTO chain_meta_ext (id, ext_json, supply_ext_json) VALUES (1, ?1, ?2)",
                 params![ext_json, supply_json],
             )?;
-            tx.commit()?;
+
+
+        tx.commit()?;
         }
         let mut guard = self.cache.inner.write().unwrap();
         guard.sponsor_budgets.insert(*sponsor_id, updated_budget);
@@ -11391,6 +11651,8 @@ impl StateProvider for SqliteStateProvider {
                 ])?;
             }
         }
+
+
         tx.commit()?;
         self.cache.store_deferred_receipts(height, receipts)?;
         Ok(())
@@ -11656,12 +11918,13 @@ impl StateProvider for SqliteStateProvider {
             let archived_all_levels = guard.note_tree.levels().to_vec();
             let epoch_digest = {
                 let cache = guard.sync_notes_manifest_cache();
-                compute_archived_epoch_digest_from_packed(
+                compute_archived_epoch_digest_from_packed_for_protocol(
                     archived_epoch,
                     &archived_root,
                     guard.notes.len(),
-                    &cache.2,
+                    &cache.3,
                     &[],
+                    guard.meta.active_protocol_version,
                 )
             };
             let mut next_meta = guard.meta.clone();
@@ -11729,7 +11992,9 @@ impl StateProvider for SqliteStateProvider {
                 "INSERT OR REPLACE INTO chain_meta (id, meta_json) VALUES (1, ?1)",
                 params![meta_json],
             )?;
-            tx.commit()?;
+
+
+        tx.commit()?;
         }
         let mut guard = self.cache.inner.write().unwrap();
         guard
@@ -11961,7 +12226,9 @@ impl StateProvider for SqliteStateProvider {
                 "INSERT OR REPLACE INTO validator_bft_locks_by_height (chain_id, validator, height, lock_json) VALUES (?1, ?2, ?3, ?4)",
                 params![chain_id_i64, validator.as_bytes().as_slice(), h_i64, ljson],
             )?;
-            tx.commit()?;
+
+
+        tx.commit()?;
         }
         guard.initialized_signers.insert((chain_id, *validator));
         if update_legacy {
@@ -12060,7 +12327,9 @@ impl StateProvider for SqliteStateProvider {
                     params![chain_id_i64, validator.as_bytes().as_slice(), ljson],
                 )?;
             }
-            tx.commit()?;
+
+
+        tx.commit()?;
         }
         guard.initialized_signers.insert((chain_id, *validator));
         guard
@@ -12233,7 +12502,9 @@ impl StateProvider for SqliteStateProvider {
                     block_hash.as_slice()
                 ],
             )?;
-            tx.commit()?;
+
+
+        tx.commit()?;
         }
         guard.initialized_signers.insert((chain_id, *validator));
         guard
@@ -12271,7 +12542,9 @@ impl StateProvider for SqliteStateProvider {
                     record.evidence_json
                 ],
             )?;
-            tx.commit()?;
+
+
+        tx.commit()?;
         }
         self.cache.persist_pending_evidence(record)
     }
@@ -12415,6 +12688,7 @@ impl StateProvider for SqliteStateProvider {
     }
 
     fn list_historical_epoch_summaries(&self) -> Result<Vec<(u64, [u8; 32], u64, [u8; 32])>> {
+        let proto = self.cache.inner.read().unwrap().meta.active_protocol_version;
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT epoch, root, leaf_count, epoch_digest FROM historical_epoch_roots ORDER BY epoch ASC",
@@ -12439,7 +12713,7 @@ impl StateProvider for SqliteStateProvider {
                 Some(v) => v
                     .try_into()
                     .map_err(|_| anyhow::anyhow!("corrupt historical_epoch_roots epoch_digest"))?,
-                None => stream_sqlite_epoch_digest(&conn, ep, &root)?,
+                None => stream_sqlite_epoch_digest_for_protocol(&conn, ep, &root, proto)?,
             };
             out.push((ep, root, count, digest));
         }
@@ -12487,6 +12761,7 @@ impl StateProvider for SqliteStateProvider {
             applied,
             note_root_history_changed,
             prev_note_root_history_len,
+            crossed_v17_upgrade,
         ) = {
             let guard = self.cache.inner.read().unwrap();
             let cap = guard
@@ -12502,11 +12777,18 @@ impl StateProvider for SqliteStateProvider {
             } else {
                 Vec::new()
             };
+            let prev_proto_for_sql = guard.meta.active_protocol_version;
+            let effective_is_v17 = batch
+                .meta
+                .as_ref()
+                .map(|m| m.active_protocol_version >= 17)
+                .unwrap_or(prev_proto_for_sql >= 17);
             let sql_rollover_prefix: Option<Vec<u8>> = if will_rollover {
-                Some(guard.sync_notes_manifest_cache().2.clone())
+                Some(guard.sync_notes_manifest_cache_for_v17(effective_is_v17).3.clone())
             } else {
                 None
             };
+            let crossed_v17_upgrade = prev_proto_for_sql < 17 && effective_is_v17;
             let mut staged = MemoryStateInner {
                 accounts: guard.accounts.clone(),
                 // Roots depend on the tries. No staging pass reads the raw value map.
@@ -12582,7 +12864,7 @@ impl StateProvider for SqliteStateProvider {
                 local_bft_locks: BTreeMap::new(),
                 local_bft_locks_by_height: BTreeMap::new(),
                 pending_evidence: BTreeMap::new(),
-                cached_notes_manifest: Arc::new(Mutex::new((0, 0, Vec::new()))),
+                cached_notes_manifest: Arc::new(Mutex::new((0, false, 0, Vec::new()))),
                 earliest_historical_state_height: guard.earliest_historical_state_height,
                 account_history: BTreeMap::new(),
                 storage_history: BTreeMap::new(),
@@ -12613,6 +12895,7 @@ impl StateProvider for SqliteStateProvider {
                 applied,
                 note_root_history_changed,
                 prev_note_root_history_len,
+                crossed_v17_upgrade,
             )
         };
         let roots = applied.roots;
@@ -13014,6 +13297,41 @@ impl StateProvider for SqliteStateProvider {
                     let cutoff = staged.meta.height.saturating_sub(retain);
                     if cutoff > staged.earliest_historical_state_height {
                         let cutoff_i64 = i64::try_from(cutoff)?;
+                        // `STORAGE-005`: Promote the latest row `< cutoff` for every key to `height = cutoff`
+                        // BEFORE pruning `< cutoff` rows, preserving last-known historical snapshots!
+                        tx.execute(
+                            "INSERT OR IGNORE INTO account_history (address, height, account_json) \
+                             SELECT a.address, ?1, a.account_json \
+                             FROM account_history a \
+                             INNER JOIN (SELECT address, MAX(height) AS max_h FROM account_history WHERE height < ?1 GROUP BY address) m \
+                             ON a.address = m.address AND a.height = m.max_h",
+                            params![cutoff_i64],
+                        )?;
+                        tx.execute(
+                            "INSERT OR IGNORE INTO storage_history (contract, key, height, value) \
+                             SELECT s.contract, s.key, ?1, s.value \
+                             FROM storage_history s \
+                             INNER JOIN (SELECT contract, key, MAX(height) AS max_h FROM storage_history WHERE height < ?1 GROUP BY contract, key) m \
+                             ON s.contract = m.contract AND s.key = m.key AND s.height = m.max_h \
+                             WHERE s.value IS NOT NULL",
+                            params![cutoff_i64],
+                        )?;
+                        tx.execute(
+                            "INSERT OR IGNORE INTO custody_history (contract, height, state_json) \
+                             SELECT c.contract, ?1, c.state_json \
+                             FROM custody_history c \
+                             INNER JOIN (SELECT contract, MAX(height) AS max_h FROM custody_history WHERE height < ?1 GROUP BY contract) m \
+                             ON c.contract = m.contract AND c.height = m.max_h",
+                            params![cutoff_i64],
+                        )?;
+                        tx.execute(
+                            "INSERT OR IGNORE INTO custody_bucket_history (contract, bucket_id, height, bucket_json) \
+                             SELECT b.contract, b.bucket_id, ?1, b.bucket_json \
+                             FROM custody_bucket_history b \
+                             INNER JOIN (SELECT contract, bucket_id, MAX(height) AS max_h FROM custody_bucket_history WHERE height < ?1 GROUP BY contract, bucket_id) m \
+                             ON b.contract = m.contract AND b.bucket_id = m.bucket_id AND b.height = m.max_h",
+                            params![cutoff_i64],
+                        )?;
                         tx.execute("DELETE FROM account_history WHERE height < ?1", params![cutoff_i64])?;
                         tx.execute("DELETE FROM storage_history WHERE height < ?1", params![cutoff_i64])?;
                         tx.execute("DELETE FROM custody_history WHERE height < ?1", params![cutoff_i64])?;
@@ -13168,6 +13486,27 @@ impl StateProvider for SqliteStateProvider {
             }
             // Certificate RAM cache updated post-commit below (zero full-map clone!)
         }
+
+            if crossed_v17_upgrade && !staged.cached_historical_epoch_digests.is_empty() {
+                let existing: Vec<(u64, [u8; 32])> = staged
+                    .cached_historical_epoch_digests
+                    .iter()
+                    .map(|(&ep, &(root, _))| (ep, root))
+                    .collect();
+                for (ep, root) in existing {
+                    let d = stream_sqlite_epoch_digest_for_protocol(
+                        &tx,
+                        ep,
+                        &root,
+                        staged.meta.active_protocol_version,
+                    )?;
+                    tx.execute(
+                        "UPDATE historical_epoch_roots SET epoch_digest = ?1 WHERE epoch = ?2",
+                        params![d.as_slice(), i64::try_from(ep)?],
+                    )?;
+                    staged.cached_historical_epoch_digests.insert(ep, (root, d));
+                }
+            }
 
         tx.commit()?;
         if self.history_tier.is_some() && batch.block_record.is_some() {
@@ -13670,7 +14009,14 @@ impl StateProvider for SqliteStateProvider {
                         .cached_historical_epoch_digests
                         .get(&ep.epoch)
                         .map(|(_, d)| *d)
-                        .unwrap_or_else(|| compute_archived_epoch_digest(ep.epoch, &ep.root, &ep.notes));
+                        .unwrap_or_else(|| {
+                            compute_archived_epoch_digest_for_protocol(
+                                ep.epoch,
+                                &ep.root,
+                                &ep.notes,
+                                next_inner.meta.active_protocol_version,
+                            )
+                        });
                     epoch_root_stmt.execute(params![
                         i64::try_from(ep.epoch)?,
                         i64::try_from(ep.notes.len() as u64)?,
@@ -13757,14 +14103,21 @@ impl StateProvider for SqliteStateProvider {
                     // Retain cached digests only for surviving valid epochs.
                     next_inner.cached_historical_epoch_digests.clear();
                     for ep in load_sqlite_historical_epochs(&tx)? {
-                        let d = compute_archived_epoch_digest(ep.epoch, &ep.root, &ep.notes);
+                        let d = compute_archived_epoch_digest_for_protocol(
+                            ep.epoch,
+                            &ep.root,
+                            &ep.notes,
+                            next_inner.meta.active_protocol_version,
+                        );
                         next_inner
                             .cached_historical_epoch_digests
                             .insert(ep.epoch, (ep.root, d));
                     }
                 }
             }
-            tx.commit()?;
+
+
+        tx.commit()?;
         }
 
         // 3. Only after durable SQLite commit succeeds, update paged SMT / hot nullifier caches
@@ -15500,5 +15853,146 @@ mod storage_staging_tests {
             "STORAGE-013: SQLite note_roots must retain exact MAX_RETAINED_NOTE_ROOTS rows even with AUTOINCREMENT seq gaps"
         );
         assert_eq!(db_roots, ram_fifo, "SQLite note_roots must match RAM FIFO bit-for-bit");
+    }
+
+    #[test]
+    fn monetary_002_credit_helpers_reject_promoting_legacy_noncustody_balance() {
+        let mem = MemoryStateProvider::new();
+        let addr = Address([0x42; 32]);
+        let mut init = StateWriteBatch::default();
+        init.accounts.insert(
+            addr,
+            Account {
+                balance: 777,
+                code_hash: Some([0x11; 32]),
+                ..Default::default()
+            },
+        );
+        mem.commit_batch(init).unwrap();
+
+        let mut b = StateWriteBatch::default();
+        let credited = credit_deferred_unused_custody_in_batch(&mem, &mut b, &addr, 100).unwrap();
+        assert!(
+            !credited,
+            "MONETARY-002: pre-funded contract without custody must not convert Account.balance into custody"
+        );
+        assert!(b.custody_updates.is_empty());
+
+        assert!(
+            credit_custody_reclaim_in_batch(&mem, &mut b, &addr, 50).is_err(),
+            "MONETARY-002: reclaim on non-custody pre-funded contract must fail closed"
+        );
+    }
+
+    #[test]
+    fn storage_005_sqlite_history_pruning_preserves_older_unchanged_state() {
+        let db = SqliteStateProvider::open_in_memory()
+            .unwrap()
+            .with_history_retention_blocks(Some(10));
+        let addr = Address([0x55; 32]);
+        let contract = Address([0x56; 32]);
+        let mut b1 = StateWriteBatch::default();
+        b1.accounts.insert(
+            addr,
+            Account {
+                balance: 9_999,
+                nonce: 3,
+                ..Default::default()
+            },
+        );
+        b1.accounts.insert(
+            contract,
+            Account {
+                balance: 500,
+                code_hash: Some([0xAB; 32]),
+                ..Default::default()
+            },
+        );
+        b1.storage
+            .insert((contract, b"k".to_vec()), Some(b"v1".to_vec()));
+        b1.custody_updates.insert(
+            contract,
+            ContractCustodyState {
+                custody_balance: 500,
+                reserved_total: 100,
+                active_bucket_count: 1,
+            },
+        );
+        b1.bucket_updates.insert(
+            (contract, [0x77; 32]),
+            ReservedBucket {
+                bucket_id: [0x77; 32],
+                epoch: 1,
+                owner_id: [0x11; 32],
+                beneficiary_id: [0x22; 32],
+                balance: 100,
+                encumbered_balance: 0,
+                acceptance_expiry: 100,
+                final_reclaim_height: 200,
+                state: crate::BucketState::Active,
+            },
+        );
+        let mut meta = db.get_chain_meta().unwrap();
+        meta.height = 1;
+        b1.meta = Some(meta);
+        db.commit_batch(b1).unwrap();
+
+        // Advance past height 64 with retention=10 -> cutoff=54 (triggers pruning at height 64).
+        let mut b64 = StateWriteBatch::default();
+        let mut meta64 = db.get_chain_meta().unwrap();
+        meta64.height = 64;
+        b64.meta = Some(meta64);
+        db.commit_batch(b64).unwrap();
+
+        assert_eq!(db.earliest_historical_state_height().unwrap(), Some(54));
+        assert_eq!(
+            db.get_account_at(&addr, 54).unwrap().unwrap().balance,
+            9_999
+        );
+        assert_eq!(
+            db.get_storage_at(&contract, b"k", 54).unwrap().unwrap(),
+            b"v1"
+        );
+        assert_eq!(
+            db.get_custody_state_at(&contract, 54)
+                .unwrap()
+                .unwrap()
+                .custody_balance,
+            500
+        );
+        assert_eq!(
+            db.get_custody_bucket_at(&contract, &[0x77; 32], 54)
+                .unwrap()
+                .unwrap()
+                .balance,
+            100
+        );
+    }
+
+    #[test]
+    fn storage_006_v17_manifest_commits_to_encrypted_note_kem_alg() {
+        let mem = MemoryStateProvider::new();
+        let mut meta = mem.get_chain_meta().unwrap();
+        meta.height = 1;
+        meta.active_protocol_version = 17;
+        let mut b = StateWriteBatch::default();
+        b.meta = Some(meta);
+        let mut note = dummy_encrypted_note();
+        note.kem_alg = fort_crypto::KemAlg::MlKem1024 as u8;
+        note.kem_ciphertext = vec![0xAA; fort_crypto::ML_KEM_1024_CT_LEN];
+        b.new_notes.push((sha3_256(b"note-cm-1"), note));
+        mem.commit_batch(b).unwrap();
+
+        let (mut snap, roots) = mem.export_snapshot_with_roots().unwrap();
+        let valid_manifest = mem.compute_manifest_hash().unwrap();
+        assert_eq!(snap.compute_manifest_hash(&roots), valid_manifest);
+
+        // Mutate `kem_alg` without changing `kem_ciphertext` -> v17 manifest hash MUST change and import MUST fail.
+        snap.notes[0].encrypted_note.kem_alg = fort_crypto::KemAlg::MlKem768 as u8;
+        assert_ne!(snap.compute_manifest_hash(&roots), valid_manifest);
+        let err = mem
+            .import_snapshot_verified(snap, roots, Some(valid_manifest))
+            .unwrap_err();
+        assert!(err.to_string().contains("STORAGE-006") || err.to_string().contains("manifest"));
     }
 }

@@ -67,6 +67,10 @@ frontend rpc
     http-request track-sc0 var(txn.client)
 """
     if partner_key_hashes_file:
+        # AWS-010 API-key hashing parity note: standard HAProxy provides `sha2(256)` (SHA-256)
+        # natively rather than `sha3_256` used by origin `FORT_RPC_API_KEY_HASHES`; operators must
+        # populate `partner_key_hashes_file` with lowercase SHA-256 digests paired with SHA3-256
+        # origin hashes from the same partner secret provisioning workflow.
         conf += f"""    http-request set-var(txn.api_key) req.hdr(X-API-Key) if {{ req.hdr(X-API-Key) -m found }}
     http-request set-var(txn.api_key) req.hdr(Authorization),regsub('^Bearer\\s+','',i) if !{{ var(txn.api_key) -m found }} {{ req.hdr(Authorization) -m beg -i 'Bearer ' }}
     acl valid_partner_key var(txn.api_key),sha2(256),hex,lower,map_str({partner_key_hashes_file}) -m found
@@ -119,7 +123,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--partner-key-hashes-file",
         default=None,
-        help="optional HAProxy map file of lowercase SHA-256 partner key digests for validated 600 RPS tier",
+        help="optional HAProxy map file of lowercase SHA-256 partner key digests (paired with SHA3-256 FORT_RPC_API_KEY_HASHES on fort-node origins) for validated 600 RPS tier",
     )
     args = parser.parse_args()
     print(render(args.origins, args.trusted_ingress, args.tls, args.partner_key_hashes_file))

@@ -438,6 +438,7 @@ impl TestnetFaucet {
                 let drip_amount = self.cfg.fort_drip_amount;
                 let chain_id = self.node.chain_id();
                 let genesis_hash = self.node.genesis_hash();
+                let protocol_version = next_params.protocol_version;
                 let change_addr = faucet_wallet.payment_address();
                 let env = tokio::task::spawn_blocking(move || {
                     // Derive anchor_root directly from `(merkle_path, commitment)` to avoid block-commit race (`[NODE-M07]`).
@@ -496,9 +497,9 @@ impl TestnetFaucet {
                         }),
                     };
                     let pub_inputs = body
-                        .shielded_public_inputs(genesis_hash)
+                        .shielded_public_inputs_for_protocol(genesis_hash, protocol_version)
                         .ok_or_else(|| anyhow!("missing shielded public inputs"))?;
-                    let proof = StarkShieldedEngine::prove(
+                    let proof = StarkShieldedEngine::prove_for_protocol(
                         &spending_wallet,
                         &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
                         &[out0, out1],
@@ -506,6 +507,7 @@ impl TestnetFaucet {
                         &val_blinding,
                         Some(tag_salt),
                         &pub_inputs,
+                        protocol_version,
                     )?;
                     Ok::<_, anyhow::Error>(TxEnvelope {
                         body,
@@ -594,6 +596,7 @@ impl TestnetFaucet {
 
                 let chain_id = self.node.chain_id();
                 let genesis_hash = self.node.genesis_hash();
+                let protocol_version = next_params.protocol_version;
                 let change_addr = faucet_wallet.payment_address();
                 let tx = tokio::task::spawn_blocking(move || {
                     let anchor_root = merkle_path.compute_root(&spend_note.commitment());
@@ -641,9 +644,9 @@ impl TestnetFaucet {
                         }),
                     };
                     let pub_inputs = body
-                        .shielded_public_inputs(genesis_hash)
+                        .shielded_public_inputs_for_protocol(genesis_hash, protocol_version)
                         .ok_or_else(|| anyhow!("missing shielded public inputs"))?;
-                    let proof = StarkShieldedEngine::prove(
+                    let proof = StarkShieldedEngine::prove_for_protocol(
                         &spending_wallet,
                         &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
                         &[out0, out1],
@@ -651,6 +654,7 @@ impl TestnetFaucet {
                         &val_blinding,
                         None,
                         &pub_inputs,
+                        protocol_version,
                     )?;
                     Ok::<_, anyhow::Error>(TxEnvelope {
                         body,

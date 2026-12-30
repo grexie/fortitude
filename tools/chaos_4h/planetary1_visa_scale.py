@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Fortitude v0.8.3 (Protocol V14 Tier-64) — Planetary I Visa-Scale Burst Experiment
+Fortitude v0.9.0 (Protocol V17 Tier-64) — Planetary I Visa-Scale Burst Experiment
 =================================================================================
 Runs 100% independently and in parallel to Chaos III (`CHAIN_ID=431404`,
 `Project=fortitude-planetary-1`, zero region/quota overlap with Chaos III provers):
 
-  - 4x c7g.8xlarge scaled-up validators in us-east-2 (32 vCPU Graviton3, 15 Gbps NIC,
-    64 GiB RAM, 100 GB gp3, private VPC P2P mesh @ $0.00/GB transfer,
-    `FORT_PROTOCOL_V14=true`, `FORT_PROTOCOL_V14_SEALS_TIER=64` = up to 65,536 txs/block,
+  - 4x c7g.8xlarge scaled-up validators (`--role validator`) in us-east-2 (32 vCPU Graviton3,
+    15 Gbps NIC, 64 GiB RAM, 100 GB gp3, private VPC P2P mesh @ $0.00/GB transfer,
+    `FORT_PROTOCOL_V17=true`, `FORT_PROTOCOL_V14_SEALS_TIER=64` = up to 65,536 txs/block,
     `FORTBK01` binary SQLite block persistence, `PT_TAG_BFT_PROPOSAL_COMPACT`).
   - 8x c7a.16xlarge Spot AVX-512 Prover Workers (512 physical Genoa cores) spread across
     eu-west-2, eu-north-1, ap-northeast-1, ap-southeast-1 sealing 16x Batch1024 each
@@ -38,8 +38,8 @@ import provision_and_watchdog as paw
 CHAIN_ID = 431404
 BULK_ACCOUNTS = 250_000
 AMOUNT_ATOMIC = 10_000_000_000_000_000_000  # 10 FORT
-S3_BUCKET = "testnet-maranaia"
-S3_PREFIX = "planetary-1-visa"
+S3_BUCKET = os.environ.get("CHAOS_S3_BUCKET", "fortitude-chaos-logs")
+S3_PREFIX = os.environ.get("CHAOS_S3_PREFIX", "planetary-1-visa")
 FORT_ATOMIC = 10**18
 BUDGET_SOFT_CAP_USD = 25.0
 BUDGET_HARD_CAP_USD = 50.0
@@ -196,11 +196,16 @@ def build_validator_userdata(
     seals_tier: int = 64,
     max_lifetime_min: int = 60,
     compact_blocks: bool = False,
+    *,
+    bulk_seed_secret_id: Optional[str] = None,
+    validator_seed_secret_id: Optional[str] = None,
+    proposer_seed_secret_id: Optional[str] = None,
+    secrets_region: str = paw.BOT_REGION,
 ) -> str:
     env_lines = [
         f"FORT_CHAIN_ID={chain_id}",
         "FORT_CONSENSUS=bft",
-        "FORT_PROTOCOL_V14=true",
+        "FORT_PROTOCOL_V17=true",
         f"FORT_PROTOCOL_V14_SEALS_TIER={seals_tier}",
         "FORT_SQLITE_WAL=1",
         f"FORT_VALIDATOR_COMPACT_BLOCKS={'1' if compact_blocks else '0'}",
@@ -209,16 +214,16 @@ def build_validator_userdata(
         "FORT_MAX_BLOCK_WIRE_BYTES=104857600",
         f"FORT_GENESIS_BULK_ACCOUNTS={BULK_ACCOUNTS}",
         f"FORT_GENESIS_BULK_AMOUNT={AMOUNT_ATOMIC}",
-        f"FORT_GENESIS_BULK_SEED_HEX={bulk_seed_hex}",
-        f"FORT_VALIDATOR_SEED_HEX={validator_seed_hex}",
-        f"FORT_PROPOSER_SHIELDED_SEED_HEX={proposer_shielded_seed_hex}",
         "RUST_LOG=info",
     ]
+    eff_bulk_sec = bulk_seed_secret_id or f"fortitude/chaos/{chain_id}/bulk-seed"
+    eff_val_sec = validator_seed_secret_id or f"fortitude/chaos/{chain_id}/validator-seed"
+    eff_prop_sec = proposer_seed_secret_id or f"fortitude/chaos/{chain_id}/proposer-seed"
     env_content = "\n".join(env_lines)
     return f"""#!/bin/bash
 set -euo pipefail
 systemd-run --on-active={max_lifetime_min}m /sbin/poweroff || (sleep {max_lifetime_min*60} && /sbin/poweroff) &
-dnf install -y docker >/dev/null 2>&1 || yum install -y docker >/dev/null 2>&1
+dnf install -y docker awscli >/dev/null 2>&1 || yum install -y docker awscli >/dev/null 2>&1
 systemctl enable --now docker
 mkdir -p /data /etc/fortitude
 # Mount local NVMe instance store (c7gd.4xlarge 950 GB >3 GB/s NVMe) at /data if available!
@@ -231,9 +236,13 @@ for dev in /dev/nvme*n1; do
   fi
 done
 chmod 777 /data
+umask 077
 cat >/etc/fortitude/node.env <<'ENVEOF'
 {env_content}
 ENVEOF
+echo "FORT_GENESIS_BULK_SEED_HEX=$(aws secretsmanager get-secret-value --region {secrets_region} --secret-id {eff_bulk_sec} --query SecretString --output text)" >> /etc/fortitude/node.env
+echo "FORT_VALIDATOR_SEED_HEX=$(aws secretsmanager get-secret-value --region {secrets_region} --secret-id {eff_val_sec} --query SecretString --output text)" >> /etc/fortitude/node.env
+echo "FORT_PROPOSER_SHIELDED_SEED_HEX=$(aws secretsmanager get-secret-value --region {secrets_region} --secret-id {eff_prop_sec} --query SecretString --output text)" >> /etc/fortitude/node.env
 chmod 600 /etc/fortitude/node.env
 IMDS_TOKEN=$(curl -fsS -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60" || true)
 PRIV_IP=$(curl -fsS -H "X-aws-ec2-metadata-token: ${{IMDS_TOKEN}}" http://169.254.169.254/latest/meta-data/local-ipv4 || true)
@@ -245,7 +254,7 @@ fi
 docker pull "{image}" >/dev/null 2>&1
 cat >/etc/systemd/system/fort-node.service <<SVCEOF
 [Unit]
-Description=Fortitude Planetary I Tier-{seals_tier} Validator
+Description=Fortitude v0.9.0 Planetary I Tier-{seals_tier} Validator
 After=docker.service
 Requires=docker.service
 
@@ -262,7 +271,7 @@ ExecStart=/usr/bin/docker run --rm --name fort-node --network host \\
   ${{ADV_ARG}} \\
   --metrics-bind 0.0.0.0:9100 \\
   --p2p-peer-bytes-per-sec 536870912 \\
-  --role full \\
+  --role validator \\
   --require-durable-signer \\
   --slot-ms {slot_ms} \\
   --bft-base-timeout-ms 8000 \\
@@ -294,6 +303,9 @@ def build_prover_userdata(
     payout_hex: str,
     ctrl_token: str,
     max_lifetime_min: int = 55,
+    *,
+    bulk_seed_secret_id: Optional[str] = None,
+    secrets_region: str = paw.BOT_REGION,
 ) -> str:
     server_py = r'''
 import concurrent.futures, glob, hmac, http.client, http.server, json, os, shutil, subprocess, threading, time, urllib.error, urllib.parse, urllib.request
@@ -538,20 +550,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
 threading.Thread(target=run_seal, daemon=True).start()
 http.server.ThreadingHTTPServer(("0.0.0.0", 9750), Handler).serve_forever()
 '''
+    eff_bulk_sec = bulk_seed_secret_id or f"fortitude/chaos/{chain_id}/bulk-seed"
     return f"""#!/bin/bash
 set -euo pipefail
 systemd-run --on-active={max_lifetime_min}m /sbin/poweroff || (sleep {max_lifetime_min*60} && /sbin/poweroff) &
-dnf install -y docker python3 >/dev/null 2>&1 || yum install -y docker python3 >/dev/null 2>&1
+dnf install -y docker python3 awscli >/dev/null 2>&1 || yum install -y docker python3 awscli >/dev/null 2>&1
 systemctl enable --now docker
-mkdir -p /data/batches
+mkdir -p /data/batches /etc/fortitude
 chmod 777 /data /data/batches
 docker pull "{image}" >/dev/null 2>&1
 cat >/opt/prover_ctrl.py <<'PYEOF'
 {server_py}
 PYEOF
+umask 077
 export FORT_IMAGE="{image}"
 export FORT_CHAIN_ID="{chain_id}"
-export FORT_BULK_SEED="{bulk_seed_hex}"
+export FORT_BULK_SEED=$(aws secretsmanager get-secret-value --region {secrets_region} --secret-id {eff_bulk_sec} --query SecretString --output text)
 export FORT_START_IDX="{start_index}"
 export FORT_BATCHES="{batches}"
 export FORT_BATCH_SIZE="{batch_size}"
@@ -574,6 +588,7 @@ def launch_instance(
     role: str,
     ebs_gb: int = 35,
     spot: bool = False,
+    iam_profile: Optional[str] = None,
 ) -> tuple:
     import gzip
     ud_b64 = base64.b64encode(gzip.compress(userdata.encode("utf-8"))).decode("ascii")
@@ -595,6 +610,8 @@ def launch_instance(
         "--query", "Instances[0].InstanceId",
         "--output", "text",
     ]
+    if iam_profile:
+        args += ["--iam-instance-profile", f"Name={iam_profile}"]
     if spot:
         spot_opts = json.dumps({"MarketType": "spot", "SpotOptions": {"SpotInstanceType": "one-time", "InstanceInterruptionBehavior": "terminate"}})
         return paw.aws(args + ["--instance-market-options", spot_opts], region=region), "spot"
@@ -610,6 +627,7 @@ def teardown_planetary(run_id: str) -> dict:
         paw.aws(["events", "delete-rule", "--name", f"fort-chaos2-reap-{run_id}"], region=paw.BOT_REGION)
     except Exception:
         pass
+    paw.delete_run_secrets(run_id, region=paw.BOT_REGION)
     for region in PLANETARY_REGIONS:
         try:
             ids = paw.aws([
@@ -679,8 +697,10 @@ def main():
     ap = argparse.ArgumentParser(description="Fortitude Planetary I Visa-Scale 50k TPS Burst Experiment")
     ap.add_argument("--action", choices=["run", "teardown", "verify-clean"], default="run")
     ap.add_argument("--run-id", default="")
-    ap.add_argument("--image", default="ghcr.io/grexie/fortitude:v0.8.7")
+    ap.add_argument("--image", default="ghcr.io/grexie/fortitude:v0.9.0")
     ap.add_argument("--fort-bin", default="/Users/tim/src/grexie/fort/target/release/fort")
+    ap.add_argument("--iam-profile", default=os.environ.get("CHAOS_IAM_PROFILE"))
+    ap.add_argument("--reaper-role-arn", default=os.environ.get("CHAOS_REAPER_ROLE_ARN"))
     ap.add_argument("--batches-per-worker", type=int, default=16)
     ap.add_argument("--batch-size", type=int, default=1024)
     ap.add_argument(
@@ -711,26 +731,30 @@ def main():
     if args.action == "verify-clean":
         print(json.dumps(verify_clean_planetary(run_id), indent=2))
         return
+    if not args.iam_profile:
+        raise SystemExit("--iam-profile or CHAOS_IAM_PROFILE is required (AWS-006: Secrets Manager access)")
 
     print(f"=== Starting Planetary I Visa-Scale (Tier-64) Campaign: {run_id} ===", flush=True)
     t_campaign_start = time.time()
     bulk_seed_hex = secrets.token_hex(32)
+    bulk_seed_secret_arn = paw.store_secret(f"fortitude/chaos/{run_id}/bulk-seed", bulk_seed_hex, run_id, paw.BOT_REGION)
 
     try:
-        wd = paw.deploy_aws_reaper_watchdog(run_id, fire_after_mins=90)
+        wd = paw.deploy_aws_reaper_watchdog(run_id, fire_after_mins=90, role_arn=args.reaper_role_arn)
         print(f"[watchdog] Installed AWS EventBridge reaper: {wd}", flush=True)
     except Exception as e:
         print(f"[warn] EventBridge watchdog skipped: {e}", flush=True)
 
-    # Derive 4 independent validator identities + shielded proposer reward wallets
-    val_seeds, val_addrs, val_shielded_seeds = [], [], []
+    # Derive 4 independent validator identities + shielded proposer reward wallets (stored in Secrets Manager)
+    val_seed_secret_arns, val_addrs, val_shielded_secret_arns = [], [], []
     val_map: Dict[str, str] = {}
     for i in range(4):
         seed_hex = secrets.token_hex(32)
         addr = bm.derive_validator_address_env(args.fort_bin, seed_hex)
-        val_seeds.append(seed_hex)
+        prop_seed_hex = secrets.token_hex(32)
+        val_seed_secret_arns.append(paw.store_secret(f"fortitude/chaos/{run_id}/val-{i}-seed", seed_hex, run_id, paw.BOT_REGION))
         val_addrs.append(addr)
-        val_shielded_seeds.append(secrets.token_hex(32))
+        val_shielded_secret_arns.append(paw.store_secret(f"fortitude/chaos/{run_id}/val-{i}-proposer-seed", prop_seed_hex, run_id, paw.BOT_REGION))
         val_map[addr] = f"p1-val-{i}-{VAL_REGION}"
 
     n_provers = len(PROVER_REGIONS)
@@ -767,21 +791,23 @@ def main():
                 image=args.image,
                 worker_idx=i,
                 chain_id=CHAIN_ID,
-                bulk_seed_hex=bulk_seed_hex,
+                bulk_seed_hex="",
                 start_index=i * args.batches_per_worker * args.batch_size,
                 batches=args.batches_per_worker,
                 batch_size=args.batch_size,
                 payout_hex=prover_payouts[i],
                 ctrl_token=ctrl_token,
+                bulk_seed_secret_id=bulk_seed_secret_arn,
+                secrets_region=paw.BOT_REGION,
             )
             pref_type = PROVER_PREFERRED_TYPES[i] if i < len(PROVER_PREFERRED_TYPES) else "c7a.16xlarge"
             alt_type = "c7i.16xlarge" if pref_type == "c7a.16xlarge" else "c7a.16xlarge"
             try:
-                iid, market = launch_instance(pr, amis_x86[pr], pref_type, sgs[pr], ud, run_id, f"planetary1-prover-{i}", "prover", ebs_gb=35, spot=True)
+                iid, market = launch_instance(pr, amis_x86[pr], pref_type, sgs[pr], ud, run_id, f"planetary1-prover-{i}", "prover", ebs_gb=35, spot=True, iam_profile=args.iam_profile)
             except Exception as e:
                 if "InsufficientInstanceCapacity" in str(e) or "Unsupported" in str(e) or "MaxSpotInstanceCountExceeded" in str(e):
                     print(f"  [fallback] {pr} {pref_type} Spot full -> falling back to {alt_type} AVX-512 Spot", flush=True)
-                    iid, market = launch_instance(pr, amis_x86[pr], alt_type, sgs[pr], ud, run_id, f"planetary1-prover-{i}", "prover", ebs_gb=35, spot=True)
+                    iid, market = launch_instance(pr, amis_x86[pr], alt_type, sgs[pr], ud, run_id, f"planetary1-prover-{i}", "prover", ebs_gb=35, spot=True, iam_profile=args.iam_profile)
                 else:
                     raise
             prover_instances.append((pr, iid, f"prover-{i}"))
@@ -798,22 +824,26 @@ def main():
             udi = build_validator_userdata(
                 args.image,
                 CHAIN_ID,
-                bulk_seed_hex,
+                "",
                 val_addrs,
                 list(seed_peers),
-                val_seeds[i],
-                val_shielded_seeds[i],
+                "",
+                "",
                 slot_ms=300,
                 seals_tier=64,
                 compact_blocks=args.compact_blocks,
+                bulk_seed_secret_id=bulk_seed_secret_arn,
+                validator_seed_secret_id=val_seed_secret_arns[i],
+                proposer_seed_secret_id=val_shielded_secret_arns[i],
+                secrets_region=paw.BOT_REGION,
             )
             try:
-                iidi, mi = launch_instance(VAL_REGION, ami_arm_val, val_itype, sgs[VAL_REGION], udi, run_id, f"planetary1-val-{i}", "validator", ebs_gb=100, spot=False)
+                iidi, mi = launch_instance(VAL_REGION, ami_arm_val, val_itype, sgs[VAL_REGION], udi, run_id, f"planetary1-val-{i}", "validator", ebs_gb=100, spot=False, iam_profile=args.iam_profile)
             except Exception as e:
                 if "InsufficientInstanceCapacity" in str(e) or "Unsupported" in str(e):
                     val_itype = "c7g.4xlarge"
                     print(f"  [fallback] {VAL_REGION} c7gd.4xlarge unavailable -> falling back to c7g.4xlarge (500 MB/s gp3)", flush=True)
-                    iidi, mi = launch_instance(VAL_REGION, ami_arm_val, val_itype, sgs[VAL_REGION], udi, run_id, f"planetary1-val-{i}", "validator", ebs_gb=100, spot=False)
+                    iidi, mi = launch_instance(VAL_REGION, ami_arm_val, val_itype, sgs[VAL_REGION], udi, run_id, f"planetary1-val-{i}", "validator", ebs_gb=100, spot=False, iam_profile=args.iam_profile)
                 else:
                     raise
             val_markets.append(mi)
@@ -981,7 +1011,7 @@ def main():
             for v in val_nodes:
                 try:
                     st = http_json(f"{v['rpc']}/status", timeout=4)
-                    if st.get("protocol_version") == 14 and st.get("height", 0) >= 2:
+                    if st.get("protocol_version") == 17 and st.get("height", 0) >= 2:
                         up_vals += 1
                         heights.append(st["height"])
                 except Exception:
@@ -1256,11 +1286,11 @@ def main():
         all_lags = [ev[1] for ev in fin_lag_events]
 
         campaign_manifest = bm.build_campaign_manifest(
-            campaign="Planetary V — Chained HotStuff Visa-Scale Tier-64 Real-STARK Burst",
+            campaign="Planetary V — Chained HotStuff Visa-Scale Tier-64 Real-STARK Burst (V17)",
             run_id=run_id,
             image=args.image,
             chain_id=CHAIN_ID,
-            protocol_version=14,
+            protocol_version=17,
             seals_tier=64,
             slot_ms=300,
             min_quorum=3,
@@ -1274,10 +1304,10 @@ def main():
 
         results = {
             "run_id": run_id,
-            "campaign": "Planetary V — Chained HotStuff Visa-Scale Tier-64 Real-STARK Burst",
+            "campaign": "Planetary V — Chained HotStuff Visa-Scale Tier-64 Real-STARK Burst (V17)",
             "campaign_manifest": campaign_manifest,
             "chain_id": CHAIN_ID,
-            "protocol_version": 14,
+            "protocol_version": 17,
             "seals_tier": 64,
             "image": args.image,
             "validator_region": VAL_REGION,

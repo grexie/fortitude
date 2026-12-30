@@ -732,6 +732,9 @@ pub struct TxOverlay {
     deferred_wallet_prepaid_fort: u128,
     deferred_custody_prepaid_fort: u128,
     deferred_cancelled_fort: u128,
+    /// `DEFERRED-002`: Non-refundable `FIP-117` holding-horizon + occupancy surcharge fuel
+    /// accumulated by successful future schedules in this transaction (excluded from EIP-3529 rebates).
+    deferred_surcharge_fuel: u64,
     /// Sticky flag set whenever `schedule_deferred` is attempted (never cleared on rollback) so
     /// parallel wave merging detects cross-tx deferred queue races deterministically.
     touched_deferred_queue: bool,
@@ -739,6 +742,9 @@ pub struct TxOverlay {
     /// blocks sponsored deferred scheduling, restricts nested custody deferral to root contract,
     /// enables bounded forward slot-overflow spill, and applies non-refundable horizon/occupancy surcharges.
     v16_deferred_hardening: bool,
+    /// Protocol V17 (`v0.9.0`) FIP-117 hardening (`DEFERRED-001` Option 1, `DEFERRED-002`):
+    /// stamps `v17_entry` & `funded_from_custody` on newly scheduled `DeferredExecution`s.
+    v17_deferred_hardening: bool,
     /// True iff this transaction is gas-sponsored via FIP-103 (`MONETARY-008`).
     is_sponsored_tx: bool,
 }
@@ -778,6 +784,7 @@ pub struct TxOverlayCheckpoint {
     deferred_wallet_prepaid_fort: u128,
     deferred_custody_prepaid_fort: u128,
     deferred_cancelled_fort: u128,
+    deferred_surcharge_fuel: u64,
 }
 
 /// Summary returned by `TxOverlay::into_write_batch_with_custody`.
@@ -810,6 +817,8 @@ pub struct TxOverlayCommit {
     pub deferred_custody_prepaid_fort: u128,
     /// Total previously-committed `FIP-117` prepaid escrow released & burned via `cancel-deferred` (`timer.cancel()`).
     pub deferred_cancelled_fort: u128,
+    /// `DEFERRED-002`: Non-refundable `FIP-117` surcharge fuel deducted from EIP-3529 refund base.
+    pub deferred_surcharge_fuel: u64,
     /// True iff this tx attempted to schedule a future `FIP-117` deferred execution.
     pub touched_deferred_queue: bool,
     /// Count of committed future `FIP-117` deferred executions scheduled by this tx.
@@ -880,8 +889,10 @@ impl TxOverlay {
             deferred_wallet_prepaid_fort: 0,
             deferred_custody_prepaid_fort: 0,
             deferred_cancelled_fort: 0,
+            deferred_surcharge_fuel: 0,
             touched_deferred_queue: false,
             v16_deferred_hardening: false,
+            v17_deferred_hardening: false,
             is_sponsored_tx: false,
         }
     }
@@ -902,6 +913,12 @@ impl TxOverlay {
     /// Enables Protocol V16 (`v0.8.9`) FIP-117 hardening (`MONETARY-008`, `CONSENSUS-010`).
     pub fn with_v16_deferred_hardening(mut self, enabled: bool) -> Self {
         self.v16_deferred_hardening = enabled;
+        self
+    }
+
+    /// Enables Protocol V17 (`v0.9.0`) FIP-117 hardening (`DEFERRED-001` Option 1, `DEFERRED-002`).
+    pub fn with_v17_deferred_hardening(mut self, enabled: bool) -> Self {
+        self.v17_deferred_hardening = enabled;
         self
     }
 
@@ -1235,6 +1252,8 @@ impl TxOverlay {
             gas_limit: eff_gas,
             prepaid_fort,
             scheduled_height: self.deferred_block_height,
+            funded_from_custody: from_contract_custody,
+            v17_entry: self.v17_deferred_hardening,
         };
         entry.validate().map_err(|e| E::Policy(e.to_string()))?;
 
@@ -1246,6 +1265,7 @@ impl TxOverlay {
         } else {
             self.deferred_wallet_prepaid_fort = next_wallet_prepaid;
         }
+        self.deferred_surcharge_fuel = self.deferred_surcharge_fuel.saturating_add(surcharge_fuel);
         self.deferred_next_seq_offset = next_offset;
         self.pending_deferred_schedules.push(entry);
         self.pending_deferred_schedule_from_custody
@@ -1657,6 +1677,7 @@ impl TxOverlay {
             deferred_wallet_prepaid_fort: self.deferred_wallet_prepaid_fort,
             deferred_custody_prepaid_fort: self.deferred_custody_prepaid_fort,
             deferred_cancelled_fort: self.deferred_cancelled_fort,
+            deferred_surcharge_fuel: self.deferred_surcharge_fuel,
         }
     }
 
@@ -1698,6 +1719,7 @@ impl TxOverlay {
         self.deferred_wallet_prepaid_fort = cp.deferred_wallet_prepaid_fort;
         self.deferred_custody_prepaid_fort = cp.deferred_custody_prepaid_fort;
         self.deferred_cancelled_fort = cp.deferred_cancelled_fort;
+        self.deferred_surcharge_fuel = cp.deferred_surcharge_fuel;
     }
 
     /// Reads an account, checking in-tx V12 cloned contracts before falling back to the base snapshot.
@@ -2001,40 +2023,65 @@ impl TxOverlay {
         let (next_budget, next_meta) = match existing_budget {
             Some(prev) => {
                 let prev_meta = existing_meta.unwrap_or_default();
-                ensure!(
-                    prev_meta.funder_contract == Some(caller_contract),
-                    "DAO-001: sponsor_id already owned by a different funder"
-                );
-                if prev_meta.target_contract.is_some() && target_contract.is_some() {
-                    ensure!(
-                        prev_meta.target_contract == target_contract,
-                        "DAO-001: cannot change target_contract of existing sponsor budget"
-                    );
-                }
-                let next_rem = prev
-                    .remaining_budget
-                    .checked_add(amount)
-                    .ok_or_else(|| anyhow::anyhow!("sponsor remaining_budget overflow"))?;
-                (
-                    SponsorBudget {
-                        sponsor_id,
-                        remaining_budget: next_rem,
-                        max_fee_per_tx,
-                        max_spend_per_epoch,
-                        epoch_spent: prev.epoch_spent,
-                    },
-                    SponsorBudgetMeta {
-                        funder_contract: Some(caller_contract),
-                        admin_tag: prev_meta.admin_tag,
-                        target_contract: target_contract.or(prev_meta.target_contract),
-                        expires_at_ms: if expires_at_ms > 0 {
-                            expires_at_ms
-                        } else {
-                            prev_meta.expires_at_ms
+                if prev_meta.funder_contract == Some(caller_contract) {
+                    if prev_meta.target_contract.is_some() && target_contract.is_some() {
+                        ensure!(
+                            prev_meta.target_contract == target_contract,
+                            "DAO-001: cannot change target_contract of existing sponsor budget"
+                        );
+                    }
+                    let next_rem = prev
+                        .remaining_budget
+                        .checked_add(amount)
+                        .ok_or_else(|| anyhow::anyhow!("sponsor remaining_budget overflow"))?;
+                    (
+                        SponsorBudget {
+                            sponsor_id,
+                            remaining_budget: next_rem,
+                            max_fee_per_tx,
+                            max_spend_per_epoch,
+                            epoch_spent: prev.epoch_spent,
                         },
-                        pop_verified: prev_meta.pop_verified || pop_verified,
-                    },
-                )
+                        SponsorBudgetMeta {
+                            funder_contract: Some(caller_contract),
+                            last_funder_contract: None,
+                            admin_tag: prev_meta.admin_tag,
+                            target_contract: target_contract.or(prev_meta.target_contract),
+                            expires_at_ms: if expires_at_ms > 0 {
+                                expires_at_ms
+                            } else {
+                                prev_meta.expires_at_ms
+                            },
+                            pop_verified: prev_meta.pop_verified || pop_verified,
+                        },
+                    )
+                } else if prev.remaining_budget == 0 && prev_meta.funder_contract.is_none() {
+                    // DAO-001: Re-opening a closed, zero-balance reclaimed SponsorBudget requires
+                    // explicit ML-DSA-65 PoP unless the previous funder was this same DAO contract.
+                    ensure!(
+                        pop_verified || prev_meta.last_funder_contract == Some(caller_contract),
+                        "DAO-001: renewing closed sponsor_id requires ML-DSA-65 PoP or original funder"
+                    );
+                    (
+                        SponsorBudget {
+                            sponsor_id,
+                            remaining_budget: amount,
+                            max_fee_per_tx,
+                            max_spend_per_epoch,
+                            epoch_spent: 0,
+                        },
+                        SponsorBudgetMeta {
+                            funder_contract: Some(caller_contract),
+                            last_funder_contract: None,
+                            admin_tag: None,
+                            target_contract,
+                            expires_at_ms,
+                            pop_verified,
+                        },
+                    )
+                } else {
+                    anyhow::bail!("DAO-001: sponsor_id already owned by a different funder");
+                }
             }
             None => (
                 SponsorBudget {
@@ -2046,6 +2093,7 @@ impl TxOverlay {
                 },
                 SponsorBudgetMeta {
                     funder_contract: Some(caller_contract),
+                    last_funder_contract: None,
                     admin_tag: None,
                     target_contract,
                     expires_at_ms,
@@ -2127,6 +2175,7 @@ impl TxOverlay {
         // contract reclaims/closes the sponsorship grant so EOAs can never hijack an active
         // (even temporarily zero-balance) DAO grant slot before reclaim!
         let mut released_meta = meta;
+        released_meta.last_funder_contract = Some(caller_contract);
         released_meta.funder_contract = None;
         self.sponsor_meta_updates
             .insert(sponsor_id, Some(released_meta));
@@ -3147,6 +3196,7 @@ impl TxOverlay {
             deferred_wallet_prepaid_fort: self.deferred_wallet_prepaid_fort,
             deferred_custody_prepaid_fort: self.deferred_custody_prepaid_fort,
             deferred_cancelled_fort: self.deferred_cancelled_fort,
+            deferred_surcharge_fuel: self.deferred_surcharge_fuel,
             touched_deferred_queue: self.touched_deferred_queue,
             scheduled_deferred_count,
             custody_final_balance,

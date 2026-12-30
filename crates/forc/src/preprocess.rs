@@ -62,6 +62,14 @@ fn compute_allowed_import_roots(
     roots
 }
 
+/// Tracks which top-level declarations have already been merged from an imported file
+/// so diamond selective imports (`import {A} from "./L.for";` + `import {B} from "./L.for";`)
+/// merge each requested symbol once without dropping later imports (`FORLICA-011`).
+enum ImportedSymbols {
+    All,
+    Named(HashSet<String>),
+}
+
 /// Recursively loads `import` directives from disk into a unified `SourceUnit`.
 pub fn load_with_imports(
     src: &str,
@@ -73,6 +81,7 @@ pub fn load_with_imports(
         return Ok(unit);
     }
     let mut visited = HashSet::new();
+    let mut imported_by_file: HashMap<PathBuf, ImportedSymbols> = HashMap::new();
     if let Some(p) = source_path {
         if let Ok(canon) = std::fs::canonicalize(p) {
             visited.insert(canon);
@@ -99,6 +108,7 @@ pub fn load_with_imports(
             include_dirs,
             &allowed_roots,
             &mut visited,
+            &mut imported_by_file,
             &mut merged,
         )?;
     }
@@ -177,12 +187,24 @@ fn load_import_file(
     include_dirs: &[PathBuf],
     allowed_roots: &[PathBuf],
     visited: &mut HashSet<PathBuf>,
+    imported_by_file: &mut HashMap<PathBuf, ImportedSymbols>,
     out: &mut SourceUnit,
 ) -> Result<()> {
     let canon = resolve_import_path(&imp.path, base_dir, include_dirs, allowed_roots)?;
     let first_visit = visited.insert(canon.clone());
-    if !first_visit && imp.aliases.is_empty() {
-        return Ok(()); // Already imported (guards diamond & cyclic imports cleanly)
+    if !first_visit {
+        if matches!(imported_by_file.get(&canon), Some(ImportedSymbols::All))
+            && imp.aliases.is_empty()
+        {
+            return Ok(());
+        }
+        if imp.aliases.is_empty() && !imp.symbols.is_empty() {
+            if let Some(ImportedSymbols::Named(already)) = imported_by_file.get(&canon) {
+                if imp.symbols.iter().all(|s| already.contains(s)) {
+                    return Ok(());
+                }
+            }
+        }
     }
     let text = std::fs::read_to_string(&canon)
         .map_err(|e| anyhow!("failed to read imported file `{}`: {e}", canon.display()))?;
@@ -197,6 +219,7 @@ fn load_import_file(
                 include_dirs,
                 allowed_roots,
                 visited,
+                imported_by_file,
                 out,
             )?;
         }
@@ -231,28 +254,46 @@ fn load_import_file(
             sub.udvts.push(x);
         }
     }
-    if !first_visit {
-        // File was already merged; retain only newly requested aliases so we don't trigger false duplicate errors.
-        let alias_set: HashSet<&str> = imp.aliases.iter().map(|(a, _)| a.as_str()).collect();
-        sub.libraries.retain(|x| alias_set.contains(x.name.as_str()));
-        sub.interfaces.retain(|x| alias_set.contains(x.name.as_str()));
-        sub.contracts.retain(|x| alias_set.contains(x.name.as_str()));
-        sub.enums.retain(|x| alias_set.contains(x.name.as_str()));
-        sub.structs.retain(|x| alias_set.contains(x.name.as_str()));
-        sub.errors.retain(|x| alias_set.contains(x.name.as_str()));
-        sub.udvts.retain(|x| alias_set.contains(x.name.as_str()));
-    } else if !imp.symbols.is_empty() {
-        let mut wanted: HashSet<&str> = imp.symbols.iter().map(String::as_str).collect();
-        for (alias, _) in &imp.aliases {
-            wanted.insert(alias.as_str());
+    if imp.symbols.is_empty() && imp.aliases.is_empty() {
+        // Whole-file import: skip declarations already selectively imported from this file,
+        // and mark the whole file as imported (`FORLICA-011`).
+        if let Some(ImportedSymbols::Named(already)) = imported_by_file.get(&canon) {
+            sub.libraries.retain(|x| !already.contains(&x.name));
+            sub.interfaces.retain(|x| !already.contains(&x.name));
+            sub.contracts.retain(|x| !already.contains(&x.name));
+            sub.enums.retain(|x| !already.contains(&x.name));
+            sub.structs.retain(|x| !already.contains(&x.name));
+            sub.errors.retain(|x| !already.contains(&x.name));
+            sub.udvts.retain(|x| !already.contains(&x.name));
         }
-        sub.libraries.retain(|x| wanted.contains(x.name.as_str()));
-        sub.interfaces.retain(|x| wanted.contains(x.name.as_str()));
-        sub.contracts.retain(|x| wanted.contains(x.name.as_str()));
-        sub.enums.retain(|x| wanted.contains(x.name.as_str()));
-        sub.structs.retain(|x| wanted.contains(x.name.as_str()));
-        sub.errors.retain(|x| wanted.contains(x.name.as_str()));
-        sub.udvts.retain(|x| wanted.contains(x.name.as_str()));
+        imported_by_file.insert(canon, ImportedSymbols::All);
+    } else {
+        // Selective / aliased import (`FORLICA-011`): merge any newly requested symbols or aliases
+        // from this file even on a subsequent diamond visit.
+        let mut wanted: HashSet<String> = HashSet::new();
+        for (alias, _) in &imp.aliases {
+            wanted.insert(alias.clone());
+        }
+        let already_all = matches!(imported_by_file.get(&canon), Some(ImportedSymbols::All));
+        if !already_all {
+            let entry = imported_by_file
+                .entry(canon)
+                .or_insert_with(|| ImportedSymbols::Named(HashSet::new()));
+            if let ImportedSymbols::Named(prev) = entry {
+                for s in &imp.symbols {
+                    if prev.insert(s.clone()) {
+                        wanted.insert(s.clone());
+                    }
+                }
+            }
+        }
+        sub.libraries.retain(|x| wanted.contains(&x.name));
+        sub.interfaces.retain(|x| wanted.contains(&x.name));
+        sub.contracts.retain(|x| wanted.contains(&x.name));
+        sub.enums.retain(|x| wanted.contains(&x.name));
+        sub.structs.retain(|x| wanted.contains(&x.name));
+        sub.errors.retain(|x| wanted.contains(&x.name));
+        sub.udvts.retain(|x| wanted.contains(&x.name));
     }
     merge_unit(out, sub)?;
     Ok(())
@@ -368,6 +409,12 @@ pub fn resolve_and_lower(
     // 5. Resolve types across interfaces & target contract (Named -> Enum/UDVT/ContractRef/Struct)
     for iface in &mut unit.interfaces {
         resolve_interface_types(iface, &env)?;
+        for f in &mut iface.functions {
+            flatten_sig_structs(f, &env.structs);
+        }
+        for f in &mut iface.own_functions {
+            flatten_sig_structs(f, &env.structs);
+        }
     }
     resolve_contract_types(&mut contract, &env)?;
 
@@ -622,12 +669,16 @@ fn flatten_contract_inheritance(unit: &SourceUnit, target: &ContractDecl) -> Res
         if let Some(fb) = &c.fallback {
             fallback = Some(fb.clone());
         }
+        let ancestors: HashSet<&str> = memo
+            .get(cname.as_str())
+            .map(|v| v.iter().skip(1).map(String::as_str).collect())
+            .unwrap_or_default();
         for f in &c.functions {
             let entry = fn_chains.entry(f.sig.name.clone()).or_insert_with(|| {
                 fn_order.push(f.sig.name.clone());
                 Vec::new()
             });
-            if let Some((prev_c, prev_f)) = entry.last() {
+            for (prev_c, prev_f) in entry.iter().filter(|(pc, _)| ancestors.contains(pc.as_str())) {
                 if !prev_f.sig.is_virtual && prev_f.body.is_some() {
                     bail!(
                         "function `{}` in `{}` overrides `{}` in `{prev_c}` which is not marked `virtual`",
@@ -644,8 +695,78 @@ fn flatten_contract_inheritance(unit: &SourceUnit, target: &ContractDecl) -> Res
                         prev_f.sig.name
                     );
                 }
+                // `FORLICA-011`: Validate override parameter types, return types, visibility, and mutability.
+                if prev_f.sig.params.len() != f.sig.params.len()
+                    || prev_f
+                        .sig
+                        .params
+                        .iter()
+                        .zip(f.sig.params.iter())
+                        .any(|(bp, dp)| bp.ty != dp.ty || bp.is_private != dp.is_private)
+                {
+                    bail!(
+                        "override `{}` in `{}` does not match parameter types of `{prev_c}.{}`",
+                        f.sig.name,
+                        cname,
+                        prev_f.sig.name
+                    );
+                }
+                if prev_f.sig.returns != f.sig.returns {
+                    bail!(
+                        "override `{}` in `{}` return type {:?} does not match `{prev_c}.{}` return type {:?}",
+                        f.sig.name,
+                        cname,
+                        f.sig.returns,
+                        prev_f.sig.name,
+                        prev_f.sig.returns
+                    );
+                }
+                let vis_ok = match (&prev_f.sig.visibility, &f.sig.visibility) {
+                    (Visibility::External, Visibility::External | Visibility::Public) => true,
+                    (Visibility::Public, Visibility::Public) => true,
+                    (Visibility::Internal, Visibility::Internal | Visibility::Public) => true,
+                    _ => false,
+                };
+                if !vis_ok {
+                    bail!(
+                        "override `{}` in `{}` visibility {:?} is incompatible with `{prev_c}.{}` visibility {:?}",
+                        f.sig.name,
+                        cname,
+                        f.sig.visibility,
+                        prev_f.sig.name,
+                        prev_f.sig.visibility
+                    );
+                }
+                let mut_ok = match (&prev_f.sig.mutability, &f.sig.mutability) {
+                    (Mutability::Pure, Mutability::Pure) => true,
+                    (Mutability::View, Mutability::View | Mutability::Pure) => true,
+                    (Mutability::Payable, Mutability::Payable) => true,
+                    (Mutability::Mutable, Mutability::Mutable | Mutability::View | Mutability::Pure) => true,
+                    _ => false,
+                };
+                if !mut_ok {
+                    bail!(
+                        "override `{}` in `{}` mutability {:?} is less restrictive than `{prev_c}.{}` mutability {:?}",
+                        f.sig.name,
+                        cname,
+                        f.sig.mutability,
+                        prev_f.sig.name,
+                        prev_f.sig.mutability
+                    );
+                }
             }
             entry.push((cname.clone(), f.clone()));
+        }
+    }
+
+    // Build set of overridden methods that are emitted as `__super_<cname>_<fname>` (`FORLICA-011`).
+    let mut mangled_super_fns: HashSet<(String, String)> = HashSet::new();
+    for (fname, chain) in &fn_chains {
+        let len = chain.len();
+        for (idx, (cname, fdecl)) in chain.iter().enumerate() {
+            if idx + 1 < len && fdecl.body.is_some() {
+                mangled_super_fns.insert((cname.clone(), fname.clone()));
+            }
         }
     }
 
@@ -658,12 +779,13 @@ fn flatten_contract_inheritance(unit: &SourceUnit, target: &ContractDecl) -> Res
             let is_most_derived = idx + 1 == len;
             // Rewrite `super.X(...)` inside `fdecl.body` to the immediately preceding implementation!
             if let Some(body) = &mut fdecl.body {
-                if idx > 0 {
-                    // Find previous contract in `lin` before `cname` that implemented any method called via `super.`
-                    rewrite_super_calls_in_stmts(body, cname.as_str(), &lin, &contracts_map);
-                } else {
-                    rewrite_super_calls_in_stmts(body, cname.as_str(), &lin, &contracts_map);
-                }
+                rewrite_super_calls_in_stmts(
+                    body,
+                    cname.as_str(),
+                    &lin,
+                    &contracts_map,
+                    &mangled_super_fns,
+                );
             }
             if is_most_derived {
                 final_fns.push(fdecl);
@@ -676,12 +798,33 @@ fn flatten_contract_inheritance(unit: &SourceUnit, target: &ContractDecl) -> Res
         }
     }
 
+    // Reclassify transitive ancestor constructor calls (parsed as `ModifierInvocation`s when
+    // the base wasn't a direct base in `bases`) post-C3 linearization (`FORLICA-011`).
+    let lin_set: HashSet<String> = lin.iter().cloned().collect();
+    let reclassify_ctor = |ctor: &mut ConstructorDecl, owner_name: &str| {
+        let mut kept_mods = Vec::with_capacity(ctor.modifiers.len());
+        for m in ctor.modifiers.drain(..) {
+            if m.name != owner_name && lin_set.contains(&m.name) && !modifiers.contains_key(&m.name) {
+                ctor.base_calls.push(BaseCtorCall {
+                    base_name: m.name,
+                    args: m.args,
+                });
+            } else {
+                kept_mods.push(m);
+            }
+        }
+        ctor.modifiers = kept_mods;
+    };
+
     // Flatten constructors (`FORLICA-011` + `Grok FORLICA-004`):
     // Collect base constructor calls transitively across ALL contracts in `lin` (both inline
     // `contract C is B(7)` and `constructor(...) B(...)`), evaluating arguments in derived-to-base
     // order (with intermediate constructor params bound to `__bctor_<C>_<p>`) and executing base
     // constructor bodies in base-to-derived order before the derived constructor!
-    let derived_ctor = target.constructor.clone();
+    let mut derived_ctor = target.constructor.clone();
+    if let Some(ref mut dc) = derived_ctor {
+        reclassify_ctor(dc, &target.name);
+    }
     let mut base_arg_map: HashMap<String, Vec<Expr>> = HashMap::new();
     let mut bctor_renames: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut arg_bind_stmts: Vec<Stmt> = Vec::new();
@@ -701,13 +844,15 @@ fn flatten_contract_inheritance(unit: &SourceUnit, target: &ContractDecl) -> Res
     // Walk `lin` from derived-to-base (excluding `target` itself): bind each ancestor's constructor
     // params into `__bctor_<cname>_<p>` AND propagate that ancestor's own inline/ctor `base_calls`
     // (renamed through `bctor_renames[cname]`) to its parents!
+    let mut ancestor_ctors: HashMap<String, ConstructorDecl> = HashMap::new();
     for cname in lin.iter().rev() {
         if cname == &target.name {
             continue;
         }
         let cdecl = &contracts_map[cname];
         let mut rename_map = HashMap::new();
-        if let Some(bctor) = &cdecl.constructor {
+        if let Some(mut bctor) = cdecl.constructor.clone() {
+            reclassify_ctor(&mut bctor, cname);
             let provided_args = base_arg_map.get(cname).cloned().unwrap_or_default();
             if provided_args.len() != bctor.params.len() {
                 bail!(
@@ -737,6 +882,7 @@ fn flatten_contract_inheritance(unit: &SourceUnit, target: &ContractDecl) -> Res
                     base_arg_map.insert(bc.base_name.clone(), args);
                 }
             }
+            ancestor_ctors.insert(cname.clone(), bctor);
         }
         // Propagate `cdecl.inline_base_calls` (e.g. `contract B is A(1)`).
         for bc in &cdecl.inline_base_calls {
@@ -760,7 +906,7 @@ fn flatten_contract_inheritance(unit: &SourceUnit, target: &ContractDecl) -> Res
         if cname == &target.name {
             continue;
         }
-        if let Some(bctor) = &contracts_map[cname].constructor {
+        if let Some(bctor) = ancestor_ctors.get(cname) {
             let rename_map = bctor_renames.get(cname).cloned().unwrap_or_default();
             let mut bbody = bctor.body.clone();
             rename_idents_in_stmts(&mut bbody, &rename_map);
@@ -833,6 +979,7 @@ fn rewrite_super_calls_in_stmts(
     current_contract: &str,
     lin_base_to_derived: &[String],
     contracts: &HashMap<String, ContractDecl>,
+    mangled_super_fns: &HashSet<(String, String)>,
 ) {
     let cur_idx = lin_base_to_derived
         .iter()
@@ -845,7 +992,10 @@ fn rewrite_super_calls_in_stmts(
                 .iter()
                 .any(|f| f.sig.name == method && f.body.is_some())
             {
-                return Some(format!("__super_{prev_c}_{method}"));
+                if mangled_super_fns.contains(&(prev_c.clone(), method.to_string())) {
+                    return Some(format!("__super_{prev_c}_{method}"));
+                }
+                return Some(method.to_string());
             }
         }
         None
@@ -855,6 +1005,21 @@ fn rewrite_super_calls_in_stmts(
             if let Some(method) = callee.strip_prefix("super.") {
                 if let Some(target_fn) = resolve_super(method) {
                     *callee = target_fn;
+                }
+            } else if let Some((base_name, method)) = callee.split_once('.') {
+                if lin_base_to_derived[..cur_idx].iter().any(|b| b == base_name)
+                    && contracts[base_name]
+                        .functions
+                        .iter()
+                        .any(|f| f.sig.name == method && f.body.is_some())
+                {
+                    *callee = if mangled_super_fns
+                        .contains(&(base_name.to_string(), method.to_string()))
+                    {
+                        format!("__super_{base_name}_{method}")
+                    } else {
+                        method.to_string()
+                    };
                 }
             }
         }
@@ -983,12 +1148,30 @@ impl TypeEnv {
     }
 
     fn resolve_type(&self, ty: &Type) -> Result<Type> {
+        let mut visiting = HashSet::new();
+        self.resolve_type_inner(ty, &mut visiting, 0)
+    }
+
+    fn resolve_type_inner(
+        &self,
+        ty: &Type,
+        visiting: &mut HashSet<String>,
+        depth: usize,
+    ) -> Result<Type> {
+        if depth > 64 {
+            bail!("type resolution depth exceeded 64");
+        }
         Ok(match ty {
             Type::Named(name) => {
                 if self.enums.contains_key(name) {
                     Type::Uint(8)
                 } else if let Some(u) = self.udvts.get(name) {
-                    self.resolve_type(u)?
+                    if !visiting.insert(name.clone()) {
+                        bail!("cyclic user-defined value type `{name}`");
+                    }
+                    let res = self.resolve_type_inner(u, visiting, depth + 1);
+                    visiting.remove(name);
+                    res?
                 } else if self.interfaces.contains(name) || self.contracts.contains(name) {
                     Type::ContractRef(name.clone())
                 } else if self.structs.contains_key(name) {
@@ -997,16 +1180,21 @@ impl TypeEnv {
                     bail!("unknown type `{name}`");
                 }
             }
-            Type::Array(inner) => Type::Array(Box::new(self.resolve_type(inner)?)),
-            Type::FixedArray(inner, n) => Type::FixedArray(Box::new(self.resolve_type(inner)?), *n),
+            Type::Array(inner) => {
+                Type::Array(Box::new(self.resolve_type_inner(inner, visiting, depth + 1)?))
+            }
+            Type::FixedArray(inner, n) => Type::FixedArray(
+                Box::new(self.resolve_type_inner(inner, visiting, depth + 1)?),
+                *n,
+            ),
             Type::Mapping(k, v) => Type::Mapping(
-                Box::new(self.resolve_type(k)?),
-                Box::new(self.resolve_type(v)?),
+                Box::new(self.resolve_type_inner(k, visiting, depth + 1)?),
+                Box::new(self.resolve_type_inner(v, visiting, depth + 1)?),
             ),
             Type::Tuple(ts) => {
                 let mut out = Vec::with_capacity(ts.len());
                 for t in ts {
-                    out.push(self.resolve_type(t)?);
+                    out.push(self.resolve_type_inner(t, visiting, depth + 1)?);
                 }
                 Type::Tuple(out)
             }
@@ -2104,6 +2292,108 @@ fn qualify_modifier_state_vars_expr(
     }
 }
 
+const MAX_MODIFIER_PLACEHOLDERS: usize = 8;
+const MAX_EXPANDED_MODIFIER_STMTS: usize = 8_192;
+
+fn count_stmts(stmts: &[Stmt]) -> usize {
+    let mut n = 0usize;
+    for s in stmts {
+        n = n.saturating_add(1);
+        match s {
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                n = n
+                    .saturating_add(count_stmts(then_body))
+                    .saturating_add(count_stmts(else_body));
+            }
+            Stmt::Block(b)
+            | Stmt::Unchecked(b)
+            | Stmt::While { body: b, .. }
+            | Stmt::DoWhile { body: b, .. }
+            | Stmt::For { body: b, .. }
+            | Stmt::Defer { body: b, .. }
+            | Stmt::CircuitBlock(b) => {
+                n = n.saturating_add(count_stmts(b));
+            }
+            Stmt::GeneralFor {
+                init, post, body, ..
+            } => {
+                if let Some(i) = init {
+                    n = n.saturating_add(count_stmts(std::slice::from_ref(i.as_ref())));
+                }
+                if let Some(p) = post {
+                    n = n.saturating_add(count_stmts(std::slice::from_ref(p.as_ref())));
+                }
+                n = n.saturating_add(count_stmts(body));
+            }
+            Stmt::TryCatch {
+                then_body,
+                catch_clauses,
+                ..
+            } => {
+                n = n.saturating_add(count_stmts(then_body));
+                for cl in catch_clauses {
+                    let b = match cl {
+                        CatchClause::Error { body, .. }
+                        | CatchClause::Bytes { body, .. }
+                        | CatchClause::Any { body } => body,
+                    };
+                    n = n.saturating_add(count_stmts(b));
+                }
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+fn count_placeholders(stmts: &[Stmt]) -> usize {
+    let mut n = 0usize;
+    for s in stmts {
+        match s {
+            Stmt::ModifierPlaceholder => n = n.saturating_add(1),
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                n = n
+                    .saturating_add(count_placeholders(then_body))
+                    .saturating_add(count_placeholders(else_body));
+            }
+            Stmt::Block(b)
+            | Stmt::Unchecked(b)
+            | Stmt::While { body: b, .. }
+            | Stmt::DoWhile { body: b, .. }
+            | Stmt::For { body: b, .. }
+            | Stmt::Defer { body: b, .. }
+            | Stmt::GeneralFor { body: b, .. } => {
+                n = n.saturating_add(count_placeholders(b));
+            }
+            Stmt::TryCatch {
+                then_body,
+                catch_clauses,
+                ..
+            } => {
+                n = n.saturating_add(count_placeholders(then_body));
+                for cl in catch_clauses {
+                    let b = match cl {
+                        CatchClause::Error { body, .. }
+                        | CatchClause::Bytes { body, .. }
+                        | CatchClause::Any { body } => body,
+                    };
+                    n = n.saturating_add(count_placeholders(b));
+                }
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
 fn apply_modifiers(
     mut inner_body: Vec<Stmt>,
     invs: &[ModifierInvocation],
@@ -2124,6 +2414,22 @@ fn apply_modifiers(
                 inv.name,
                 m.params.len(),
                 inv.args.len()
+            );
+        }
+        let ph_count = count_placeholders(&m.body);
+        if ph_count > MAX_MODIFIER_PLACEHOLDERS {
+            bail!(
+                "modifier `{}` contains {} `_;` placeholders (maximum {MAX_MODIFIER_PLACEHOLDERS})",
+                inv.name,
+                ph_count
+            );
+        }
+        let inner_count = count_stmts(&inner_body);
+        let mod_count = count_stmts(&m.body);
+        let est_total = mod_count.saturating_add(ph_count.saturating_mul(inner_count));
+        if est_total > MAX_EXPANDED_MODIFIER_STMTS {
+            bail!(
+                "modifier expansion exceeded maximum statement budget ({MAX_EXPANDED_MODIFIER_STMTS})"
             );
         }
         *counter += 1;
@@ -2277,7 +2583,7 @@ fn scope_stmts(
                     bail!("duplicate local variable `{name}` shadows an enclosing parameter or local variable");
                 }
                 active.insert(name.clone());
-                if depth > 0 && !name.starts_with("__") {
+                if depth > 0 {
                     *seq += 1;
                     let fresh = format!("__blk{}_{}", *seq, name);
                     rename.insert(name.clone(), fresh.clone());
@@ -2298,7 +2604,7 @@ fn scope_stmts(
                                 bail!("duplicate local variable `{name}` shadows an enclosing parameter or local variable");
                             }
                             active.insert(name.clone());
-                            if depth > 0 && !name.starts_with("__") {
+                            if depth > 0 {
                                 *seq += 1;
                                 let fresh = format!("__blk{}_{}", *seq, name);
                                 rename.insert(name.clone(), fresh.clone());
@@ -2364,7 +2670,7 @@ fn scope_stmts(
                     bail!("for-loop variable `{var}` shadows an enclosing parameter or local variable");
                 }
                 a.insert(var.clone());
-                if !var.starts_with("__") {
+                {
                     *seq += 1;
                     let fresh = format!("__blk{}_{}", *seq, var);
                     r.insert(var.clone(), fresh.clone());
@@ -2412,7 +2718,7 @@ fn scope_stmts(
                         bail!("try return variable `{}` shadows an enclosing parameter or local variable", p.name);
                     }
                     at.insert(p.name.clone());
-                    if !p.name.starts_with("__") {
+                    {
                         *seq += 1;
                         let fresh = format!("__blk{}_{}", *seq, p.name);
                         rt.insert(p.name.clone(), fresh.clone());
@@ -2430,7 +2736,7 @@ fn scope_stmts(
                                     bail!("catch variable `{v}` shadows an enclosing parameter or local variable");
                                 }
                                 ac.insert(v.clone());
-                                if !v.starts_with("__") {
+                                {
                                     *seq += 1;
                                     let fresh = format!("__blk{}_{}", *seq, v);
                                     rc.insert(v.clone(), fresh.clone());
@@ -2809,10 +3115,25 @@ fn desugar_libraries(
         Ok(Some(mangled))
     };
 
-    // Build state var type map for `using` type matching
+    // Build state var type map and function return type map for `using` type matching
     let mut sv_types: HashMap<String, Type> = HashMap::new();
     for sv in &contract.state_vars {
         sv_types.insert(sv.name.clone(), sv.ty.clone());
+    }
+    let mut fn_returns: HashMap<String, Type> = HashMap::new();
+    for f in &contract.functions {
+        if let Some(r) = &f.sig.returns {
+            fn_returns.insert(f.sig.name.clone(), r.clone());
+        }
+    }
+    for (lib_name, lib) in &env.libraries {
+        for lf in &lib.functions {
+            if let Some(r) = &lf.sig.returns {
+                let resolved_r = env.resolve_type(r)?;
+                fn_returns.insert(format!("__lib_{lib_name}_{}", lf.sig.name), resolved_r.clone());
+                fn_returns.insert(format!("{lib_name}.{}", lf.sig.name), resolved_r);
+            }
+        }
     }
     let usings = contract.usings.clone();
 
@@ -2846,23 +3167,31 @@ fn desugar_libraries(
                     // Check `using Lib for T` on local/state variable `obj`!
                     if let Some(recv_ty) = locals.get(obj).or_else(|| sv_types.get(obj)) {
                         for u in &usings {
-                            if u.target_type.as_ref().is_none_or(|t| t == recv_ty)
-                                && (u.functions.is_empty()
-                                    || u.functions.iter().any(|fnm| fnm == method))
-                            {
-                                match ensure_lib_fn(imported, &u.library, method) {
-                                    Ok(Some(mangled)) => {
-                                        let mut new_args = Vec::with_capacity(args.len() + 1);
-                                        new_args.push(Expr::Ident(obj.to_string()));
-                                        new_args.extend(args.drain(..));
-                                        *callee = mangled;
-                                        *args = new_args;
-                                        return;
-                                    }
-                                    Ok(None) => {}
-                                    Err(er) => {
-                                        err = Some(er);
-                                        return;
+                            if u.target_type.as_ref().is_none_or(|t| t == recv_ty) {
+                                let target_libs: Vec<&str> = if u.functions.is_empty() {
+                                    vec![u.library.as_str()]
+                                } else {
+                                    u.functions
+                                        .iter()
+                                        .filter(|(_, fnm)| fnm == method)
+                                        .map(|(lib_opt, _)| lib_opt.as_deref().unwrap_or(u.library.as_str()))
+                                        .collect()
+                                };
+                                for lib_name in target_libs {
+                                    match ensure_lib_fn(imported, lib_name, method) {
+                                        Ok(Some(mangled)) => {
+                                            let mut new_args = Vec::with_capacity(args.len() + 1);
+                                            new_args.push(Expr::Ident(obj.to_string()));
+                                            new_args.extend(args.drain(..));
+                                            *callee = mangled;
+                                            *args = new_args;
+                                            return;
+                                        }
+                                        Ok(None) => {}
+                                        Err(er) => {
+                                            err = Some(er);
+                                            return;
+                                        }
                                     }
                                 }
                             }
@@ -2880,32 +3209,41 @@ fn desugar_libraries(
             } = e
             {
                 if value_opt.is_none() && gas_opt.is_none() {
-                    let recv_ty = quick_infer_type(receiver, &locals, &sv_types);
+                    let recv_ty =
+                        quick_infer_type(receiver, &locals, &sv_types, &fn_returns, unit, env);
                     for u in &usings {
                         let ty_match = match (&u.target_type, &recv_ty) {
                             (None, _) => true,
                             (Some(ut), Some(rt)) => ut == rt,
                             _ => false,
                         };
-                        if ty_match
-                            && (u.functions.is_empty()
-                                || u.functions.iter().any(|fnm| fnm == method.as_str()))
-                        {
-                            match ensure_lib_fn(imported, &u.library, method) {
-                                Ok(Some(mangled)) => {
-                                    let mut new_args = Vec::with_capacity(args.len() + 1);
-                                    new_args.push(*receiver.clone());
-                                    new_args.extend(args.drain(..));
-                                    *e = Expr::Call {
-                                        callee: mangled,
-                                        args: new_args,
-                                    };
-                                    return;
-                                }
-                                Ok(None) => {}
-                                Err(er) => {
-                                    err = Some(er);
-                                    return;
+                        if ty_match {
+                            let target_libs: Vec<&str> = if u.functions.is_empty() {
+                                vec![u.library.as_str()]
+                            } else {
+                                u.functions
+                                    .iter()
+                                    .filter(|(_, fnm)| fnm == method.as_str())
+                                    .map(|(lib_opt, _)| lib_opt.as_deref().unwrap_or(u.library.as_str()))
+                                    .collect()
+                            };
+                            for lib_name in target_libs {
+                                match ensure_lib_fn(imported, lib_name, method) {
+                                    Ok(Some(mangled)) => {
+                                        let mut new_args = Vec::with_capacity(args.len() + 1);
+                                        new_args.push(*receiver.clone());
+                                        new_args.extend(args.drain(..));
+                                        *e = Expr::Call {
+                                            callee: mangled,
+                                            args: new_args,
+                                        };
+                                        return;
+                                    }
+                                    Ok(None) => {}
+                                    Err(er) => {
+                                        err = Some(er);
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -3259,6 +3597,218 @@ fn fold_constants_in_yul_stmts(
     }
 }
 
+const MAX_CONST_EXPR_NODES: usize = 4_096;
+
+fn expr_node_count_bounded(e: &Expr, limit: usize) -> usize {
+    fn walk(e: &Expr, cnt: &mut usize, limit: usize) {
+        if *cnt > limit {
+            return;
+        }
+        *cnt += 1;
+        match e {
+            Expr::Member { object, .. } | Expr::Unary { expr: object, .. } => {
+                walk(object, cnt, limit);
+            }
+            Expr::Index { target, index } => {
+                walk(target, cnt, limit);
+                walk(index, cnt, limit);
+            }
+            Expr::Call { args, .. } | Expr::Tuple(args) => {
+                for a in args {
+                    walk(a, cnt, limit);
+                }
+            }
+            Expr::MethodCall {
+                receiver,
+                value_opt,
+                gas_opt,
+                args,
+                ..
+            } => {
+                walk(receiver, cnt, limit);
+                if let Some(v) = value_opt {
+                    walk(v, cnt, limit);
+                }
+                if let Some(g) = gas_opt {
+                    walk(g, cnt, limit);
+                }
+                for a in args {
+                    walk(a, cnt, limit);
+                }
+            }
+            Expr::NewArray { len, .. } => walk(len, cnt, limit),
+            Expr::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    walk(v, cnt, limit);
+                }
+            }
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                walk(cond, cnt, limit);
+                walk(then_expr, cnt, limit);
+                walk(else_expr, cnt, limit);
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                walk(lhs, cnt, limit);
+                walk(rhs, cnt, limit);
+            }
+            _ => {}
+        }
+    }
+    let mut cnt = 0usize;
+    walk(e, &mut cnt, limit);
+    cnt
+}
+
+fn u256_add_checked(a: [u64; 4], b: [u64; 4]) -> Option<[u64; 4]> {
+    let mut out = [0u64; 4];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let sum = (a[i] as u128) + (b[i] as u128) + carry;
+        out[i] = sum as u64;
+        carry = sum >> 64;
+    }
+    if carry != 0 {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn u256_sub_checked(a: [u64; 4], b: [u64; 4]) -> Option<[u64; 4]> {
+    let mut out = [0u64; 4];
+    let mut borrow = 0i128;
+    for i in 0..4 {
+        let diff = (a[i] as i128) - (b[i] as i128) - borrow;
+        if diff < 0 {
+            out[i] = (diff + (1i128 << 64)) as u64;
+            borrow = 1;
+        } else {
+            out[i] = diff as u64;
+            borrow = 0;
+        }
+    }
+    if borrow != 0 {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn u256_mul_checked(a: [u64; 4], b: [u64; 4]) -> Option<[u64; 4]> {
+    let mut acc = [0u128; 5];
+    for i in 0..4 {
+        for j in 0..4 {
+            let p = (a[i] as u128) * (b[j] as u128);
+            if i + j >= 4 {
+                if p != 0 {
+                    return None;
+                }
+                continue;
+            }
+            let sum = acc[i + j] + p;
+            acc[i + j] = sum & 0xffff_ffff_ffff_ffff;
+            acc[i + j + 1] += sum >> 64;
+            if i + j + 1 >= 4 && acc[i + j + 1] != 0 {
+                return None;
+            }
+        }
+    }
+    if acc[4] != 0 {
+        return None;
+    }
+    let mut out = [0u64; 4];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let v = acc[i] + carry;
+        out[i] = v as u64;
+        carry = v >> 64;
+    }
+    if carry != 0 {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn format_u256_limbs(limbs: [u64; 4]) -> String {
+    if limbs[2] == 0 && limbs[3] == 0 {
+        let v = (limbs[0] as u128) | ((limbs[1] as u128) << 64);
+        v.to_string()
+    } else {
+        format!(
+            "0x{:016x}{:016x}{:016x}{:016x}",
+            limbs[3], limbs[2], limbs[1], limbs[0]
+        )
+    }
+}
+
+/// Eagerly folds constant integer subexpressions in-place (`FORLICA-002`) so linear/tree
+/// constant arithmetic collapses to single `IntLit` nodes without AST blowup.
+fn try_fold_pure_int_expr(e: &mut Expr) -> bool {
+    match e {
+        Expr::Binary { op, lhs, rhs } => {
+            if let (Expr::IntLit(ls), Expr::IntLit(rs)) = (lhs.as_ref(), rhs.as_ref()) {
+                if let (Ok(la), Ok(rb)) = (
+                    crate::codegen::parse_u256_limbs(ls),
+                    crate::codegen::parse_u256_limbs(rs),
+                ) {
+                    let res = match op {
+                        BinaryOp::Add => u256_add_checked(la, rb),
+                        BinaryOp::Sub => u256_sub_checked(la, rb),
+                        BinaryOp::Mul => u256_mul_checked(la, rb),
+                        BinaryOp::BitAnd => Some([
+                            la[0] & rb[0],
+                            la[1] & rb[1],
+                            la[2] & rb[2],
+                            la[3] & rb[3],
+                        ]),
+                        BinaryOp::BitOr => Some([
+                            la[0] | rb[0],
+                            la[1] | rb[1],
+                            la[2] | rb[2],
+                            la[3] | rb[3],
+                        ]),
+                        BinaryOp::BitXor => Some([
+                            la[0] ^ rb[0],
+                            la[1] ^ rb[1],
+                            la[2] ^ rb[2],
+                            la[3] ^ rb[3],
+                        ]),
+                        BinaryOp::Div if rb == [0; 4] => None,
+                        BinaryOp::Div if la[1] == 0 && la[2] == 0 && la[3] == 0 && rb[1] == 0 && rb[2] == 0 && rb[3] == 0 => {
+                            Some([la[0] / rb[0], 0, 0, 0])
+                        }
+                        BinaryOp::Mod if rb == [0; 4] => None,
+                        BinaryOp::Mod if la[1] == 0 && la[2] == 0 && la[3] == 0 && rb[1] == 0 && rb[2] == 0 && rb[3] == 0 => {
+                            Some([la[0] % rb[0], 0, 0, 0])
+                        }
+                        _ => None,
+                    };
+                    if let Some(limbs) = res {
+                        *e = Expr::IntLit(format_u256_limbs(limbs));
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        Expr::Call { callee, args } if callee == "uint256" && args.len() == 1 => {
+            if let Expr::IntLit(s) = &args[0] {
+                if let Ok(limbs) = crate::codegen::parse_u256_limbs(s) {
+                    *e = Expr::IntLit(format_u256_limbs(limbs));
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 fn rewrite_enum_udvt_meta_expr(
     unit: &SourceUnit,
     e: &mut Expr,
@@ -3266,7 +3816,8 @@ fn rewrite_enum_udvt_meta_expr(
     shadowed: &HashSet<String>,
     used_enum_casts: &mut HashSet<String>,
 ) -> Result<()> {
-    rewrite_enum_udvt_meta_expr_inner(unit, e, env, shadowed, used_enum_casts, false)
+    let mut changed = false;
+    rewrite_enum_udvt_meta_expr_inner(unit, e, env, shadowed, used_enum_casts, false, &mut changed)
 }
 
 fn rewrite_enum_udvt_meta_expr_inner(
@@ -3276,6 +3827,7 @@ fn rewrite_enum_udvt_meta_expr_inner(
     shadowed: &HashSet<String>,
     used_enum_casts: &mut HashSet<String>,
     prelowering_constants: bool,
+    changed: &mut bool,
 ) -> Result<()> {
     match e {
         // Enum.Variant -> IntLit(idx)
@@ -3288,6 +3840,7 @@ fn rewrite_enum_udvt_meta_expr_inner(
                         .position(|v| v == field)
                         .ok_or_else(|| anyhow!("unknown variant `{field}` on enum `{obj}`"))?;
                     *e = Expr::IntLit(idx.to_string());
+                    *changed = true;
                     return Ok(());
                 }
                 if let Some((_, val)) = env.constants.get(&format!("{obj}.{field}")) {
@@ -3295,6 +3848,7 @@ fn rewrite_enum_udvt_meta_expr_inner(
                         bail!("library constant `{obj}.{field}` must evaluate to a compile-time pure constant expression");
                     }
                     *e = val.clone();
+                    *changed = true;
                     return Ok(());
                 }
                 // LOW-1 / Pass 2 NEW-1: Fold `this.<CONSTANT>` ONLY to pre-lowered pure constant
@@ -3305,6 +3859,7 @@ fn rewrite_enum_udvt_meta_expr_inner(
                             bail!("constant `this.{field}` must evaluate to a compile-time pure constant expression");
                         }
                         *e = val.clone();
+                        *changed = true;
                         return Ok(());
                     }
                 }
@@ -3324,6 +3879,7 @@ fn rewrite_enum_udvt_meta_expr_inner(
                         } else {
                             *e = arg;
                         }
+                        *changed = true;
                         return Ok(());
                     }
                 }
@@ -3337,6 +3893,7 @@ fn rewrite_enum_udvt_meta_expr_inner(
                         callee: "uint256".into(),
                         args: vec![arg],
                     });
+                    *changed = true;
                     return Ok(());
                 }
             }
@@ -3346,6 +3903,8 @@ fn rewrite_enum_udvt_meta_expr_inner(
             let resolved = env.resolve_type(ty)?;
             let replacement = eval_type_meta(unit, &resolved, member)?;
             *e = replacement;
+            *changed = true;
+            return Ok(());
         }
         // Constant state var folding (`uint256 constant X = ...`)
         // `[COMP-H08]` Never fold when shadowed by a local variable or function parameter!
@@ -3354,11 +3913,16 @@ fn rewrite_enum_udvt_meta_expr_inner(
                 if let Some((_, init_expr)) = env.constants.get(name.as_str()) {
                     if prelowering_constants || is_pure_constant_expr(init_expr) {
                         *e = init_expr.clone();
+                        *changed = true;
+                        return Ok(());
                     }
                 }
             }
         }
         _ => {}
+    }
+    if prelowering_constants && try_fold_pure_int_expr(e) {
+        *changed = true;
     }
     Ok(())
 }
@@ -3371,18 +3935,20 @@ fn lower_enums_udvts_meta_and_constants(
     let empty_shadow = HashSet::new();
     let mut used_enum_casts = HashSet::new();
 
-    // Pass 2 NEW-1: Pre-lower ALL `env.constants` (contract + library constants) to fixed-point
-    // against an empty shadow set so chained constants (`LIMIT = BASE * 2`), `type(T).max`,
-    // `Enum.Variant`, and `this.<CONST>` are completely resolved BEFORE any function body runs,
-    // preventing parameter/local shadowing hijacks!
+    // Pass 2 NEW-1 & `FORLICA-002`: Pre-lower ALL `env.constants` (contract + library constants)
+    // to fixed-point with eager constant folding, boolean `changed` tracking (zero `format!("{expr:?}")`),
+    // and `MAX_CONST_EXPR_NODES = 4_096` AST node budget!
     let mut const_keys: Vec<String> = env.constants.keys().cloned().collect();
     const_keys.sort();
-    for pass in 0..16usize {
-        let mut changed = false;
+    for pass in 0..15usize {
+        let mut any_changed = false;
         let snapshot = env.clone();
         for key in &const_keys {
             let (ty, mut expr) = env.constants.get(key).cloned().unwrap();
-            let before = format!("{expr:?}");
+            if expr_node_count_bounded(&expr, MAX_CONST_EXPR_NODES) > MAX_CONST_EXPR_NODES {
+                bail!("constant `{key}` exceeded maximum AST node budget ({MAX_CONST_EXPR_NODES})");
+            }
+            let mut item_changed = false;
             let mut err: Option<anyhow::Error> = None;
             visit_expr_mut(&mut expr, &mut |e| {
                 if err.is_none() {
@@ -3393,6 +3959,7 @@ fn lower_enums_udvts_meta_and_constants(
                         &empty_shadow,
                         &mut used_enum_casts,
                         true,
+                        &mut item_changed,
                     ) {
                         err = Some(er);
                     }
@@ -3401,15 +3968,18 @@ fn lower_enums_udvts_meta_and_constants(
             if let Some(er) = err {
                 return Err(er);
             }
-            if format!("{expr:?}") != before {
-                changed = true;
+            if expr_node_count_bounded(&expr, MAX_CONST_EXPR_NODES) > MAX_CONST_EXPR_NODES {
+                bail!("constant `{key}` exceeded maximum AST node budget ({MAX_CONST_EXPR_NODES})");
+            }
+            if item_changed {
+                any_changed = true;
                 env.constants.insert(key.clone(), (ty, expr));
             }
         }
-        if !changed {
+        if !any_changed {
             break;
         }
-        if pass == 15 {
+        if pass == 14 {
             bail!("cyclic or overly deep constant definition chain detected");
         }
     }
@@ -3717,6 +4287,43 @@ enum StorageSpecial {
     DynArray(Type),
     /// `T[N] arr;` -> `__farr_<arr>: mapping(uint256 => T)` (length constant `N`)
     FixedArray(Type, u32),
+}
+
+fn flatten_sig_structs(
+    sig: &mut FunctionSig,
+    structs: &HashMap<String, StructDecl>,
+) -> HashMap<String, String> {
+    let mut expanded_params = Vec::new();
+    let mut local_structs = HashMap::new();
+    for p in &sig.params {
+        if let Type::Named(sname) = &p.ty {
+            if let Some(sdecl) = structs.get(sname) {
+                local_structs.insert(p.name.clone(), sname.clone());
+                for sf in &sdecl.fields {
+                    expanded_params.push(Param {
+                        ty: sf.ty.clone(),
+                        name: format!("__st_{}_{}", p.name, sf.name),
+                        is_private: p.is_private,
+                        is_storage_ref: false,
+                    });
+                }
+                continue;
+            }
+        }
+        expanded_params.push(p.clone());
+    }
+    sig.params = expanded_params;
+    if let Some(Type::Named(sname)) = &sig.returns {
+        if let Some(sdecl) = structs.get(sname) {
+            let tys: Vec<Type> = sdecl.fields.iter().map(|sf| sf.ty.clone()).collect();
+            sig.returns = Some(if tys.len() == 1 {
+                tys[0].clone()
+            } else {
+                Type::Tuple(tys)
+            });
+        }
+    }
+    local_structs
 }
 
 fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) -> Result<()> {
@@ -4052,43 +4659,60 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
         return Ok(());
     }
 
+    // Record original struct return types before `flatten_sig_structs` turns them into tuples,
+    // so `return SA(...)` / `return getSA()` in a function returning `SB` or `uint256` is rejected.
+    let mut fn_ret_structs: HashMap<String, String> = HashMap::new();
+    for f in &contract.functions {
+        if let Some(Type::Named(sname)) = &f.sig.returns {
+            if env.structs.contains_key(sname) {
+                fn_ret_structs.insert(f.sig.name.clone(), sname.clone());
+            }
+        }
+    }
+
     // Rewrite bodies of constructor, receive, fallback, and all functions
     let mut tmp_counter = 0usize;
     let mut used_arr_upds = HashSet::<String>::new();
     if let Some(ctor) = &mut contract.constructor {
         let mut local_structs = HashMap::new();
-        lower_struct_and_array_stmts(
+        lower_struct_and_array_stmts_inner(
             &mut ctor.body,
             &specials,
             &env.structs,
             &mut local_structs,
             &mut tmp_counter,
             &mut used_arr_upds,
+            None,
+            &fn_ret_structs,
         )?;
     }
     if let Some(rc) = &mut contract.receive {
         if let Some(b) = &mut rc.body {
             let mut local_structs = HashMap::new();
-            lower_struct_and_array_stmts(
+            lower_struct_and_array_stmts_inner(
                 b,
                 &specials,
                 &env.structs,
                 &mut local_structs,
                 &mut tmp_counter,
                 &mut used_arr_upds,
+                None,
+                &fn_ret_structs,
             )?;
         }
     }
     if let Some(fb) = &mut contract.fallback {
         if let Some(b) = &mut fb.body {
             let mut local_structs = HashMap::new();
-            lower_struct_and_array_stmts(
+            lower_struct_and_array_stmts_inner(
                 b,
                 &specials,
                 &env.structs,
                 &mut local_structs,
                 &mut tmp_counter,
                 &mut used_arr_upds,
+                None,
+                &fn_ret_structs,
             )?;
         }
     }
@@ -4113,45 +4737,22 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
                 }
             }
         }
+        let expected_ret_struct: Option<String> = match &f.sig.returns {
+            Some(Type::Named(sname)) if env.structs.contains_key(sname) => Some(sname.clone()),
+            _ => None,
+        };
         // Also lower struct parameters / struct return types cleanly into tuples!
-        let mut expanded_params = Vec::new();
-        let mut local_structs = HashMap::new();
-        for p in &f.sig.params {
-            if let Type::Named(sname) = &p.ty {
-                if let Some(sdecl) = env.structs.get(sname) {
-                    local_structs.insert(p.name.clone(), sname.clone());
-                    for sf in &sdecl.fields {
-                        expanded_params.push(Param {
-                            ty: sf.ty.clone(),
-                            name: format!("__st_{}_{}", p.name, sf.name),
-                            is_private: p.is_private,
-                            is_storage_ref: false,
-                        });
-                    }
-                    continue;
-                }
-            }
-            expanded_params.push(p.clone());
-        }
-        f.sig.params = expanded_params;
-        if let Some(Type::Named(sname)) = &f.sig.returns {
-            if let Some(sdecl) = env.structs.get(sname) {
-                let tys: Vec<Type> = sdecl.fields.iter().map(|sf| sf.ty.clone()).collect();
-                f.sig.returns = Some(if tys.len() == 1 {
-                    tys[0].clone()
-                } else {
-                    Type::Tuple(tys)
-                });
-            }
-        }
+        let mut local_structs = flatten_sig_structs(&mut f.sig, &env.structs);
         if let Some(b) = &mut f.body {
-            lower_struct_and_array_stmts(
+            lower_struct_and_array_stmts_inner(
                 b,
                 &specials,
                 &env.structs,
                 &mut local_structs,
                 &mut tmp_counter,
                 &mut used_arr_upds,
+                expected_ret_struct.as_deref(),
+                &fn_ret_structs,
             )?;
         }
     }
@@ -4319,13 +4920,15 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
     Ok(())
 }
 
-fn lower_struct_and_array_stmts(
+fn lower_struct_and_array_stmts_inner(
     stmts: &mut Vec<Stmt>,
     specials: &HashMap<String, StorageSpecial>,
     structs: &HashMap<String, StructDecl>,
     local_structs: &mut HashMap<String, String>,
     tmp_counter: &mut usize,
     used_arr_upds: &mut HashSet<String>,
+    expected_ret_struct: Option<&str>,
+    fn_ret_structs: &HashMap<String, String>,
 ) -> Result<()> {
     let mut out = Vec::with_capacity(stmts.len());
     for stmt in stmts.drain(..) {
@@ -4353,6 +4956,56 @@ fn lower_struct_and_array_stmts(
                 }
                 let sdecl = &structs[sname];
                 local_structs.insert(name.clone(), sname.clone());
+                if let Some(e) = init {
+                    let is_fn_call = matches!(e, Expr::MethodCall { .. } | Expr::Call { .. })
+                        && !matches!(e, Expr::Call { callee, .. } if callee == sname)
+                        && resolve_struct_expr_name(e, specials, structs, local_structs).is_none();
+                    if is_fn_call {
+                        if let Expr::Call { callee, .. } = e {
+                            if let Some(ret_sn) = fn_ret_structs.get(callee) {
+                                if ret_sn != sname {
+                                    bail!(
+                                        "type mismatch in struct initialization `{sname} memory {name}`: call `{callee}` returns struct `{ret_sn}`"
+                                    );
+                                }
+                            }
+                        }
+                        let mut call_e = e.clone();
+                        rewrite_struct_array_expr(
+                            &mut call_e,
+                            specials,
+                            structs,
+                            local_structs,
+                            used_arr_upds,
+                            Some((&mut out, tmp_counter)),
+                        )?;
+                        if sdecl.fields.len() == 1 {
+                            out.push(Stmt::VarDecl {
+                                ty: sdecl.fields[0].ty.clone(),
+                                name: format!("__st_{name}_{}", sdecl.fields[0].name),
+                                init: Some(call_e),
+                                is_storage_ref: false,
+                            });
+                        } else {
+                            let mut targets = Vec::with_capacity(sdecl.fields.len());
+                            for sf in &sdecl.fields {
+                                let fname = format!("__st_{name}_{}", sf.name);
+                                out.push(Stmt::VarDecl {
+                                    ty: sf.ty.clone(),
+                                    name: fname.clone(),
+                                    init: None,
+                                    is_storage_ref: false,
+                                });
+                                targets.push(TupleTarget::Existing(LValue::Var(fname)));
+                            }
+                            out.push(Stmt::TupleAssign {
+                                targets,
+                                value: call_e,
+                            });
+                        }
+                        continue;
+                    }
+                }
                 let field_vals = match init {
                     None => vec![None; sdecl.fields.len()],
                     Some(e) => extract_struct_field_exprs(
@@ -4362,6 +5015,7 @@ fn lower_struct_and_array_stmts(
                         structs,
                         local_structs,
                         used_arr_upds,
+                        Some((&mut out, tmp_counter)),
                     )?
                     .into_iter()
                     .map(Some)
@@ -4376,6 +5030,7 @@ fn lower_struct_and_array_stmts(
                             structs,
                             local_structs,
                             used_arr_upds,
+                            Some((&mut out, tmp_counter)),
                         )?;
                     }
                     out.push(Stmt::VarDecl {
@@ -4390,39 +5045,117 @@ fn lower_struct_and_array_stmts(
             Stmt::Assign {
                 target,
                 op: AssignOp::Assign,
-                value,
+                mut value,
             } if resolve_struct_lvalue(&target, specials, local_structs).is_some() => {
                 let (sname, kind) = resolve_struct_lvalue(&target, specials, local_structs).unwrap();
                 // `Grok FORLICA-001`: reject post-declaration `S memory b; b = a;` local memory
                 // struct aliasing (Forlica flattens memory structs by value copy, not heap pointer)!
+                // `FORLICA-011`: exempt compiler-synthesized modifier epilogue return temps (`__mod_ret_*`),
+                // which copy once before `break` and return immediately after the epilogue.
                 if let StructTargetKind::Local(ref dst_name) = kind {
-                    if let Expr::Ident(ref src_name) = value {
-                        if local_structs.contains_key(src_name) {
-                            bail!(
-                                "aliased memory struct assignment `{dst_name} = {src_name}` of struct `{sname}` is not supported in Forlica (memory structs use value copy semantics, so mutations to `{dst_name}` would not update `{src_name}`); mutate `{src_name}` directly or construct a fresh `{sname}(...)`"
-                            );
+                    let is_epilogue_ret_tmp = dst_name.starts_with("__mod_ret_")
+                        || dst_name.contains("___mod_ret_");
+                    if !is_epilogue_ret_tmp {
+                        if let Expr::Ident(ref src_name) = value {
+                            if local_structs.contains_key(src_name) {
+                                bail!(
+                                    "aliased memory struct assignment `{dst_name} = {src_name}` of struct `{sname}` is not supported in Forlica (memory structs use value copy semantics, so mutations to `{dst_name}` would not update `{src_name}`); mutate `{src_name}` directly or construct a fresh `{sname}(...)`"
+                                );
+                            }
                         }
                     }
                 }
                 let sdecl = &structs[&sname];
-                let field_vals = extract_struct_field_exprs(
-                    &value,
-                    sdecl,
-                    specials,
-                    structs,
-                    local_structs,
-                    used_arr_upds,
-                )?;
-                for (sf, mut fv) in sdecl.fields.iter().zip(field_vals.into_iter()) {
+                let is_fn_call = matches!(value, Expr::MethodCall { .. } | Expr::Call { .. })
+                    && resolve_struct_expr_name(&value, specials, structs, local_structs).is_none();
+                let mut rhs_tmps = Vec::with_capacity(sdecl.fields.len());
+                if is_fn_call {
+                    if let Expr::Call { callee, .. } = &value {
+                        if let Some(ret_sn) = fn_ret_structs.get(callee) {
+                            if ret_sn != &sname {
+                                bail!(
+                                    "type mismatch in struct assignment: target expects `{sname}`, call `{callee}` returns `{ret_sn}`"
+                                );
+                            }
+                        }
+                    }
                     rewrite_struct_array_expr(
-                        &mut fv,
+                        &mut value,
                         specials,
                         structs,
                         local_structs,
                         used_arr_upds,
+                        Some((&mut out, tmp_counter)),
                     )?;
+                    if sdecl.fields.len() == 1 {
+                        *tmp_counter += 1;
+                        let rtmp = format!("__srhs_{}", *tmp_counter);
+                        out.push(Stmt::VarDecl {
+                            ty: sdecl.fields[0].ty.clone(),
+                            name: rtmp.clone(),
+                            init: Some(value),
+                            is_storage_ref: false,
+                        });
+                        rhs_tmps.push(rtmp);
+                    } else {
+                        let mut targets = Vec::with_capacity(sdecl.fields.len());
+                        for sf in &sdecl.fields {
+                            *tmp_counter += 1;
+                            let rtmp = format!("__srhs_{}", *tmp_counter);
+                            targets.push(TupleTarget::Decl {
+                                ty: sf.ty.clone(),
+                                name: rtmp.clone(),
+                                is_storage_ref: false,
+                            });
+                            rhs_tmps.push(rtmp);
+                        }
+                        out.push(Stmt::TupleAssign { targets, value });
+                    }
+                } else {
+                    // `FORLICA-004`: Evaluate ALL RHS fields into fresh temporaries BEFORE mutating
+                    // any target fields (so `p = Pair(p.b, p.a)` swaps cleanly without clobbering),
+                    // and hoist any `StructMap` target index expressions once before writing all fields!
+                    let field_vals = extract_struct_field_exprs(
+                        &value,
+                        sdecl,
+                        specials,
+                        structs,
+                        local_structs,
+                        used_arr_upds,
+                        Some((&mut out, tmp_counter)),
+                    )?;
+                    for (sf, mut fv) in sdecl.fields.iter().zip(field_vals.into_iter()) {
+                        rewrite_struct_array_expr(
+                            &mut fv,
+                            specials,
+                            structs,
+                            local_structs,
+                            used_arr_upds,
+                            Some((&mut out, tmp_counter)),
+                        )?;
+                        *tmp_counter += 1;
+                        let rtmp = format!("__srhs_{}", *tmp_counter);
+                        out.push(Stmt::VarDecl {
+                            ty: sf.ty.clone(),
+                            name: rtmp.clone(),
+                            init: Some(fv),
+                            is_storage_ref: false,
+                        });
+                        rhs_tmps.push(rtmp);
+                    }
+                }
+                let hoisted_kind = hoist_struct_map_kind(
+                    kind,
+                    specials,
+                    structs,
+                    local_structs,
+                    used_arr_upds,
+                    tmp_counter,
+                    &mut out,
+                )?;
+                for (sf, rtmp) in sdecl.fields.iter().zip(rhs_tmps.into_iter()) {
                     let flv = build_struct_field_lvalue(
-                        &kind,
+                        &hoisted_kind,
                         &sf.name,
                         specials,
                         structs,
@@ -4432,7 +5165,7 @@ fn lower_struct_and_array_stmts(
                     out.push(Stmt::Assign {
                         target: flv,
                         op: AssignOp::Assign,
-                        value: fv,
+                        value: Expr::Ident(rtmp),
                     });
                 }
             }
@@ -4453,6 +5186,7 @@ fn lower_struct_and_array_stmts(
                     structs,
                     local_structs,
                     used_arr_upds,
+                    tmp_counter,
                     &mut out,
                 )?;
             }
@@ -4475,6 +5209,7 @@ fn lower_struct_and_array_stmts(
                     structs,
                     local_structs,
                     used_arr_upds,
+                    tmp_counter,
                     &mut out,
                 )?;
             }
@@ -4491,7 +5226,14 @@ fn lower_struct_and_array_stmts(
             {
                 let LValue::Index { base, mut index } = *target else { unreachable!() };
                 let arr_name = lvalue_state_var_name(&base).unwrap().to_string();
-                rewrite_struct_array_expr(&mut index, specials, structs, local_structs, used_arr_upds)?;
+                rewrite_struct_array_expr(
+                    &mut index,
+                    specials,
+                    structs,
+                    local_structs,
+                    used_arr_upds,
+                    Some((&mut out, tmp_counter)),
+                )?;
                 *tmp_counter += 1;
                 let idx_tmp = format!("__arr_idx_{}", *tmp_counter);
                 let (data_id, bound_expr) = match specials.get(&arr_name).unwrap() {
@@ -4535,9 +5277,18 @@ fn lower_struct_and_array_stmts(
             Stmt::Delete(lv) => {
                 if let Some((sname, kind)) = resolve_struct_lvalue(&lv, specials, local_structs) {
                     let sdecl = &structs[&sname];
+                    let hoisted_kind = hoist_struct_map_kind(
+                        kind,
+                        specials,
+                        structs,
+                        local_structs,
+                        used_arr_upds,
+                        tmp_counter,
+                        &mut out,
+                    )?;
                     for sf in &sdecl.fields {
                         let flv = build_struct_field_lvalue(
-                            &kind,
+                            &hoisted_kind,
                             &sf.name,
                             specials,
                             structs,
@@ -4596,6 +5347,7 @@ fn lower_struct_and_array_stmts(
                                     structs,
                                     local_structs,
                                     used_arr_upds,
+                                    Some((&mut out, tmp_counter)),
                                 )?;
                                 *tmp_counter += 1;
                                 let idx_tmp = format!("__arr_idx_{}", *tmp_counter);
@@ -4636,11 +5388,25 @@ fn lower_struct_and_array_stmts(
                         }
                     }
                     let mut nlv = LValue::Index { base, index };
-                    rewrite_lvalue(&mut nlv, specials, structs, local_structs, used_arr_upds)?;
+                    rewrite_lvalue(
+                        &mut nlv,
+                        specials,
+                        structs,
+                        local_structs,
+                        used_arr_upds,
+                        Some((&mut out, tmp_counter)),
+                    )?;
                     out.push(Stmt::Delete(nlv));
                 } else {
                     let mut nlv = lv;
-                    rewrite_lvalue(&mut nlv, specials, structs, local_structs, used_arr_upds)?;
+                    rewrite_lvalue(
+                        &mut nlv,
+                        specials,
+                        structs,
+                        local_structs,
+                        used_arr_upds,
+                        Some((&mut out, tmp_counter)),
+                    )?;
                     out.push(Stmt::Delete(nlv));
                 }
             }
@@ -4648,6 +5414,19 @@ fn lower_struct_and_array_stmts(
             Stmt::Return(Some(mut expr)) => {
                 if let Some(sname) = resolve_struct_expr_name(&expr, specials, structs, local_structs)
                 {
+                    match expected_ret_struct {
+                        Some(exp) if exp != sname => {
+                            bail!(
+                                "type mismatch in return: expected struct `{exp}`, found `{sname}`"
+                            );
+                        }
+                        None => {
+                            bail!(
+                                "cannot return struct `{sname}` from non-struct return function"
+                            );
+                        }
+                        Some(_) => {}
+                    }
                     let sdecl = &structs[&sname];
                     let mut fvals = extract_struct_field_exprs(
                         &expr,
@@ -4656,6 +5435,7 @@ fn lower_struct_and_array_stmts(
                         structs,
                         local_structs,
                         used_arr_upds,
+                        Some((&mut out, tmp_counter)),
                     )?;
                     for fv in &mut fvals {
                         rewrite_struct_array_expr(
@@ -4664,6 +5444,7 @@ fn lower_struct_and_array_stmts(
                             structs,
                             local_structs,
                             used_arr_upds,
+                            Some((&mut out, tmp_counter)),
                         )?;
                     }
                     let tup = if fvals.len() == 1 {
@@ -4673,12 +5454,41 @@ fn lower_struct_and_array_stmts(
                     };
                     out.push(Stmt::Return(Some(tup)));
                 } else {
+                    if let Expr::Call { callee, .. } = &expr {
+                        if let Some(ret_sn) = fn_ret_structs.get(callee) {
+                            match expected_ret_struct {
+                                Some(exp) if exp != ret_sn => {
+                                    bail!(
+                                        "type mismatch in return: expected struct `{exp}`, call `{callee}` returns `{ret_sn}`"
+                                    );
+                                }
+                                None => {
+                                    bail!(
+                                        "cannot return struct `{ret_sn}` from `{callee}` in non-struct return function"
+                                    );
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                    } else if let Some(exp) = expected_ret_struct {
+                        if matches!(
+                            expr,
+                            Expr::IntLit(_)
+                                | Expr::BoolLit(_)
+                                | Expr::StrLit(_)
+                                | Expr::HexLit(_)
+                                | Expr::Tuple(_)
+                        ) {
+                            bail!("type mismatch in return: expected struct `{exp}`");
+                        }
+                    }
                     rewrite_struct_array_expr(
                         &mut expr,
                         specials,
                         structs,
                         local_structs,
                         used_arr_upds,
+                        Some((&mut out, tmp_counter)),
                     )?;
                     out.push(Stmt::Return(Some(expr)));
                 }
@@ -4695,22 +5505,52 @@ fn lower_struct_and_array_stmts(
                 .is_some_and(|sp| matches!(sp, StorageSpecial::DynArray(_) | StorageSpecial::FixedArray(_, _))) =>
             {
                 let arr_name = lvalue_state_var_name(&base).unwrap().to_string();
-                rewrite_struct_array_expr(&mut index, specials, structs, local_structs, used_arr_upds)?;
-                rewrite_struct_array_expr(&mut timestamp, specials, structs, local_structs, used_arr_upds)?;
+                rewrite_struct_array_expr(
+                    &mut index,
+                    specials,
+                    structs,
+                    local_structs,
+                    used_arr_upds,
+                    Some((&mut out, tmp_counter)),
+                )?;
+                rewrite_struct_array_expr(
+                    &mut timestamp,
+                    specials,
+                    structs,
+                    local_structs,
+                    used_arr_upds,
+                    Some((&mut out, tmp_counter)),
+                )?;
                 if let Some(ref mut g) = gas_limit {
-                    rewrite_struct_array_expr(g, specials, structs, local_structs, used_arr_upds)?;
+                    rewrite_struct_array_expr(
+                        g,
+                        specials,
+                        structs,
+                        local_structs,
+                        used_arr_upds,
+                        Some((&mut out, tmp_counter)),
+                    )?;
                 }
                 if let Some(ref mut g) = guard {
-                    rewrite_struct_array_expr(g, specials, structs, local_structs, used_arr_upds)?;
+                    rewrite_struct_array_expr(
+                        g,
+                        specials,
+                        structs,
+                        local_structs,
+                        used_arr_upds,
+                        Some((&mut out, tmp_counter)),
+                    )?;
                 }
                 let mut ls = local_structs.clone();
-                lower_struct_and_array_stmts(
+                lower_struct_and_array_stmts_inner(
                     &mut body,
                     specials,
                     structs,
                     &mut ls,
                     tmp_counter,
                     used_arr_upds,
+                    None,
+                    fn_ret_structs,
                 )?;
                 *tmp_counter += 1;
                 let idx_tmp = format!("__arr_idx_{}", *tmp_counter);
@@ -4786,7 +5626,14 @@ fn lower_struct_and_array_stmts(
                     unreachable!();
                 };
                 let arr_name = expr_state_var_name(&target).unwrap().to_string();
-                rewrite_struct_array_expr(&mut index, specials, structs, local_structs, used_arr_upds)?;
+                rewrite_struct_array_expr(
+                    &mut index,
+                    specials,
+                    structs,
+                    local_structs,
+                    used_arr_upds,
+                    Some((&mut out, tmp_counter)),
+                )?;
                 *tmp_counter += 1;
                 let idx_tmp = format!("__arr_idx_{}", *tmp_counter);
                 let (data_id, bound_expr) = match specials.get(&arr_name).unwrap() {
@@ -4839,8 +5686,22 @@ fn lower_struct_and_array_stmts(
                 .is_some_and(|sp| matches!(sp, StorageSpecial::DynArray(_) | StorageSpecial::FixedArray(_, _))) =>
             {
                 let arr_name = lvalue_state_var_name(&base).unwrap().to_string();
-                rewrite_struct_array_expr(&mut index, specials, structs, local_structs, used_arr_upds)?;
-                rewrite_struct_array_expr(&mut value, specials, structs, local_structs, used_arr_upds)?;
+                rewrite_struct_array_expr(
+                    &mut index,
+                    specials,
+                    structs,
+                    local_structs,
+                    used_arr_upds,
+                    Some((&mut out, tmp_counter)),
+                )?;
+                rewrite_struct_array_expr(
+                    &mut value,
+                    specials,
+                    structs,
+                    local_structs,
+                    used_arr_upds,
+                    Some((&mut out, tmp_counter)),
+                )?;
                 *tmp_counter += 1;
                 let idx_tmp = format!("__arr_idx_{}", *tmp_counter);
                 let (data_id, bound_expr) = match specials.get(&arr_name).unwrap() {
@@ -4882,7 +5743,14 @@ fn lower_struct_and_array_stmts(
             }
             // `FORLICA-008`: TupleAssign targeting storage array elements `(arr[i], x) = foo();`
             Stmt::TupleAssign { targets, mut value } => {
-                rewrite_struct_array_expr(&mut value, specials, structs, local_structs, used_arr_upds)?;
+                rewrite_struct_array_expr(
+                    &mut value,
+                    specials,
+                    structs,
+                    local_structs,
+                    used_arr_upds,
+                    Some((&mut out, tmp_counter)),
+                )?;
                 let mut new_targets = Vec::with_capacity(targets.len());
                 let mut post_writes: Vec<Stmt> = Vec::new();
                 for t in targets {
@@ -4899,6 +5767,7 @@ fn lower_struct_and_array_stmts(
                                 structs,
                                 local_structs,
                                 used_arr_upds,
+                                Some((&mut post_writes, tmp_counter)),
                             )?;
                             *tmp_counter += 1;
                             let val_tmp = format!("__tup_val_{}", *tmp_counter);
@@ -4948,7 +5817,14 @@ fn lower_struct_and_array_stmts(
                             });
                         }
                         TupleTarget::Existing(mut lv) => {
-                            rewrite_lvalue(&mut lv, specials, structs, local_structs, used_arr_upds)?;
+                            rewrite_lvalue(
+                                &mut lv,
+                                specials,
+                                structs,
+                                local_structs,
+                                used_arr_upds,
+                                Some((&mut out, tmp_counter)),
+                            )?;
                             new_targets.push(TupleTarget::Existing(lv));
                         }
                         other => new_targets.push(other),
@@ -4964,18 +5840,53 @@ fn lower_struct_and_array_stmts(
                 // Recurse into sub-blocks & rewrite all expressions / lvalues
                 match &mut other {
                     Stmt::VarDecl { init: Some(e), .. } => {
-                        rewrite_struct_array_expr(e, specials, structs, local_structs, used_arr_upds)?;
+                        rewrite_struct_array_expr(
+                            e,
+                            specials,
+                            structs,
+                            local_structs,
+                            used_arr_upds,
+                            Some((&mut out, tmp_counter)),
+                        )?;
                     }
                     Stmt::Assign { target, value, .. } => {
-                        rewrite_lvalue(target, specials, structs, local_structs, used_arr_upds)?;
-                        rewrite_struct_array_expr(value, specials, structs, local_structs, used_arr_upds)?;
+                        rewrite_lvalue(
+                            target,
+                            specials,
+                            structs,
+                            local_structs,
+                            used_arr_upds,
+                            Some((&mut out, tmp_counter)),
+                        )?;
+                        rewrite_struct_array_expr(
+                            value,
+                            specials,
+                            structs,
+                            local_structs,
+                            used_arr_upds,
+                            Some((&mut out, tmp_counter)),
+                        )?;
                     }
                     Stmt::Require { cond, .. } | Stmt::Assert { cond } => {
-                        rewrite_struct_array_expr(cond, specials, structs, local_structs, used_arr_upds)?;
+                        rewrite_struct_array_expr(
+                            cond,
+                            specials,
+                            structs,
+                            local_structs,
+                            used_arr_upds,
+                            Some((&mut out, tmp_counter)),
+                        )?;
                     }
                     Stmt::Emit { args, .. } | Stmt::RevertCustom { args, .. } => {
                         for a in args {
-                            rewrite_struct_array_expr(a, specials, structs, local_structs, used_arr_upds)?;
+                            rewrite_struct_array_expr(
+                                a,
+                                specials,
+                                structs,
+                                local_structs,
+                                used_arr_upds,
+                                Some((&mut out, tmp_counter)),
+                            )?;
                         }
                     }
                     Stmt::If {
@@ -4983,36 +5894,56 @@ fn lower_struct_and_array_stmts(
                         then_body,
                         else_body,
                     } => {
-                        rewrite_struct_array_expr(cond, specials, structs, local_structs, used_arr_upds)?;
+                        rewrite_struct_array_expr(
+                            cond,
+                            specials,
+                            structs,
+                            local_structs,
+                            used_arr_upds,
+                            Some((&mut out, tmp_counter)),
+                        )?;
                         let mut ls1 = local_structs.clone();
                         let mut ls2 = local_structs.clone();
-                        lower_struct_and_array_stmts(
+                        lower_struct_and_array_stmts_inner(
                             then_body,
                             specials,
                             structs,
                             &mut ls1,
                             tmp_counter,
                             used_arr_upds,
+                            expected_ret_struct,
+                            fn_ret_structs,
                         )?;
-                        lower_struct_and_array_stmts(
+                        lower_struct_and_array_stmts_inner(
                             else_body,
                             specials,
                             structs,
                             &mut ls2,
                             tmp_counter,
                             used_arr_upds,
+                            expected_ret_struct,
+                            fn_ret_structs,
                         )?;
                     }
                     Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
-                        rewrite_struct_array_expr(cond, specials, structs, local_structs, used_arr_upds)?;
+                        rewrite_struct_array_expr(
+                            cond,
+                            specials,
+                            structs,
+                            local_structs,
+                            used_arr_upds,
+                            None,
+                        )?;
                         let mut ls = local_structs.clone();
-                        lower_struct_and_array_stmts(
+                        lower_struct_and_array_stmts_inner(
                             body,
                             specials,
                             structs,
                             &mut ls,
                             tmp_counter,
                             used_arr_upds,
+                            expected_ret_struct,
+                            fn_ret_structs,
                         )?;
                     }
                     Stmt::Defer {
@@ -5023,34 +5954,66 @@ fn lower_struct_and_array_stmts(
                         target,
                     } => {
                         if let Some(lv) = target {
-                            rewrite_lvalue(lv, specials, structs, local_structs, used_arr_upds)?;
+                            rewrite_lvalue(
+                                lv,
+                                specials,
+                                structs,
+                                local_structs,
+                                used_arr_upds,
+                                Some((&mut out, tmp_counter)),
+                            )?;
                         }
-                        rewrite_struct_array_expr(timestamp, specials, structs, local_structs, used_arr_upds)?;
+                        rewrite_struct_array_expr(
+                            timestamp,
+                            specials,
+                            structs,
+                            local_structs,
+                            used_arr_upds,
+                            Some((&mut out, tmp_counter)),
+                        )?;
                         if let Some(g) = gas_limit {
-                            rewrite_struct_array_expr(g, specials, structs, local_structs, used_arr_upds)?;
+                            rewrite_struct_array_expr(
+                                g,
+                                specials,
+                                structs,
+                                local_structs,
+                                used_arr_upds,
+                                Some((&mut out, tmp_counter)),
+                            )?;
                         }
                         if let Some(g) = guard {
-                            rewrite_struct_array_expr(g, specials, structs, local_structs, used_arr_upds)?;
+                            rewrite_struct_array_expr(
+                                g,
+                                specials,
+                                structs,
+                                local_structs,
+                                used_arr_upds,
+                                Some((&mut out, tmp_counter)),
+                            )?;
                         }
                         let mut ls = local_structs.clone();
-                        lower_struct_and_array_stmts(
+                        lower_struct_and_array_stmts_inner(
                             body,
                             specials,
                             structs,
                             &mut ls,
                             tmp_counter,
                             used_arr_upds,
+                            None,
+                            fn_ret_structs,
                         )?;
                     }
                     Stmt::For { body, .. } => {
                         let mut ls = local_structs.clone();
-                        lower_struct_and_array_stmts(
+                        lower_struct_and_array_stmts_inner(
                             body,
                             specials,
                             structs,
                             &mut ls,
                             tmp_counter,
                             used_arr_upds,
+                            expected_ret_struct,
+                            fn_ret_structs,
                         )?;
                     }
                     Stmt::GeneralFor {
@@ -5062,13 +6025,15 @@ fn lower_struct_and_array_stmts(
                         let mut ls = local_structs.clone();
                         if let Some(i) = init {
                             let mut v = vec![(**i).clone()];
-                            lower_struct_and_array_stmts(
+                            lower_struct_and_array_stmts_inner(
                                 &mut v,
                                 specials,
                                 structs,
                                 &mut ls,
                                 tmp_counter,
                                 used_arr_upds,
+                                expected_ret_struct,
+                                fn_ret_structs,
                             )?;
                             *i = Box::new(if v.len() == 1 {
                                 v.into_iter().next().unwrap()
@@ -5077,17 +6042,26 @@ fn lower_struct_and_array_stmts(
                             });
                         }
                         if let Some(c) = cond {
-                            rewrite_struct_array_expr(c, specials, structs, &ls, used_arr_upds)?;
+                            rewrite_struct_array_expr(
+                                c,
+                                specials,
+                                structs,
+                                &ls,
+                                used_arr_upds,
+                                None,
+                            )?;
                         }
                         if let Some(p) = post {
                             let mut v = vec![(**p).clone()];
-                            lower_struct_and_array_stmts(
+                            lower_struct_and_array_stmts_inner(
                                 &mut v,
                                 specials,
                                 structs,
                                 &mut ls,
                                 tmp_counter,
                                 used_arr_upds,
+                                expected_ret_struct,
+                                fn_ret_structs,
                             )?;
                             *p = Box::new(if v.len() == 1 {
                                 v.into_iter().next().unwrap()
@@ -5095,24 +6069,28 @@ fn lower_struct_and_array_stmts(
                                 Stmt::Block(v)
                             });
                         }
-                        lower_struct_and_array_stmts(
+                        lower_struct_and_array_stmts_inner(
                             body,
                             specials,
                             structs,
                             &mut ls,
                             tmp_counter,
                             used_arr_upds,
+                            expected_ret_struct,
+                            fn_ret_structs,
                         )?;
                     }
                     Stmt::Unchecked(b) | Stmt::Block(b) => {
                         let mut ls = local_structs.clone();
-                        lower_struct_and_array_stmts(
+                        lower_struct_and_array_stmts_inner(
                             b,
                             specials,
                             structs,
                             &mut ls,
                             tmp_counter,
                             used_arr_upds,
+                            expected_ret_struct,
+                            fn_ret_structs,
                         )?;
                     }
                     Stmt::TryCatch {
@@ -5121,15 +6099,24 @@ fn lower_struct_and_array_stmts(
                         catch_clauses,
                         ..
                     } => {
-                        rewrite_struct_array_expr(call, specials, structs, local_structs, used_arr_upds)?;
+                        rewrite_struct_array_expr(
+                            call,
+                            specials,
+                            structs,
+                            local_structs,
+                            used_arr_upds,
+                            Some((&mut out, tmp_counter)),
+                        )?;
                         let mut ls1 = local_structs.clone();
-                        lower_struct_and_array_stmts(
+                        lower_struct_and_array_stmts_inner(
                             then_body,
                             specials,
                             structs,
                             &mut ls1,
                             tmp_counter,
                             used_arr_upds,
+                            expected_ret_struct,
+                            fn_ret_structs,
                         )?;
                         for cl in catch_clauses {
                             let mut lsc = local_structs.clone();
@@ -5137,20 +6124,29 @@ fn lower_struct_and_array_stmts(
                                 CatchClause::Error { body, .. }
                                 | CatchClause::Bytes { body, .. }
                                 | CatchClause::Any { body } => {
-                                    lower_struct_and_array_stmts(
+                                    lower_struct_and_array_stmts_inner(
                                         body,
                                         specials,
                                         structs,
                                         &mut lsc,
                                         tmp_counter,
                                         used_arr_upds,
+                                        expected_ret_struct,
+                                        fn_ret_structs,
                                     )?;
                                 }
                             }
                         }
                     }
                     Stmt::ExprStmt(e) => {
-                        rewrite_struct_array_expr(e, specials, structs, local_structs, used_arr_upds)?;
+                        rewrite_struct_array_expr(
+                            e,
+                            specials,
+                            structs,
+                            local_structs,
+                            used_arr_upds,
+                            Some((&mut out, tmp_counter)),
+                        )?;
                     }
                     _ => {}
                 }
@@ -5177,6 +6173,7 @@ fn emit_dyn_array_push_pop(
     structs: &HashMap<String, StructDecl>,
     local_structs: &HashMap<String, String>,
     used_arr_upds: &mut HashSet<String>,
+    tmp_counter: &mut usize,
     out: &mut Vec<Stmt>,
 ) -> Result<()> {
     let len_id = format!("__arrlen_{arr_name}");
@@ -5188,7 +6185,14 @@ fn emit_dyn_array_push_pop(
             }
             if let Some(val_e) = args.first() {
                 let mut v = val_e.clone();
-                rewrite_struct_array_expr(&mut v, specials, structs, local_structs, used_arr_upds)?;
+                rewrite_struct_array_expr(
+                    &mut v,
+                    specials,
+                    structs,
+                    local_structs,
+                    used_arr_upds,
+                    Some((out, tmp_counter)),
+                )?;
                 out.push(Stmt::Assign {
                     target: LValue::Index {
                         base: Box::new(LValue::Var(data_id)),
@@ -5355,6 +6359,48 @@ fn resolve_struct_expr_name(
     }
 }
 
+fn hoist_struct_map_kind(
+    kind: StructTargetKind,
+    specials: &HashMap<String, StorageSpecial>,
+    structs: &HashMap<String, StructDecl>,
+    local_structs: &HashMap<String, String>,
+    used_arr_upds: &mut HashSet<String>,
+    tmp_counter: &mut usize,
+    pre_stmts: &mut Vec<Stmt>,
+) -> Result<StructTargetKind> {
+    match kind {
+        StructTargetKind::StateMap(name, idxs) => {
+            let key_types = match specials.get(&name) {
+                Some(StorageSpecial::StructMap { key_types, .. }) => key_types.clone(),
+                _ => return Ok(StructTargetKind::StateMap(name, idxs)),
+            };
+            let mut hoisted = Vec::with_capacity(idxs.len());
+            for (k_i, mut idx) in idxs.into_iter().enumerate() {
+                rewrite_struct_array_expr(
+                    &mut idx,
+                    specials,
+                    structs,
+                    local_structs,
+                    used_arr_upds,
+                    Some((pre_stmts, tmp_counter)),
+                )?;
+                *tmp_counter += 1;
+                let ktmp = format!("__smap_key_{}", *tmp_counter);
+                let kty = key_types.get(k_i).cloned().unwrap_or(Type::Uint(256));
+                pre_stmts.push(Stmt::VarDecl {
+                    ty: kty,
+                    name: ktmp.clone(),
+                    init: Some(idx),
+                    is_storage_ref: false,
+                });
+                hoisted.push(Expr::Ident(ktmp));
+            }
+            Ok(StructTargetKind::StateMap(name, hoisted))
+        }
+        other => Ok(other),
+    }
+}
+
 fn build_struct_field_lvalue(
     kind: &StructTargetKind,
     field: &str,
@@ -5370,7 +6416,14 @@ fn build_struct_field_lvalue(
             let mut lv = LValue::Var(format!("__sm_{name}_{field}"));
             for idx in idxs {
                 let mut ie = idx.clone();
-                rewrite_struct_array_expr(&mut ie, specials, structs, local_structs, used_arr_upds)?;
+                rewrite_struct_array_expr(
+                    &mut ie,
+                    specials,
+                    structs,
+                    local_structs,
+                    used_arr_upds,
+                    None,
+                )?;
                 lv = LValue::Index {
                     base: Box::new(lv),
                     index: ie,
@@ -5388,6 +6441,7 @@ fn extract_struct_field_exprs(
     structs: &HashMap<String, StructDecl>,
     local_structs: &HashMap<String, String>,
     used_arr_upds: &mut HashSet<String>,
+    mut hoist: Option<(&mut Vec<Stmt>, &mut usize)>,
 ) -> Result<Vec<Expr>> {
     match e {
         Expr::StructLit { name, fields } if name == &sdecl.name => {
@@ -5443,21 +6497,42 @@ fn extract_struct_field_exprs(
                 }) = specials.get(&root)
                 {
                     if struct_name == &sdecl.name && idxs.len() == key_types.len() {
+                        let mut resolved_idxs = Vec::with_capacity(idxs.len());
+                        for (k_i, idx) in idxs.iter().enumerate() {
+                            let mut ie = idx.clone();
+                            rewrite_struct_array_expr(
+                                &mut ie,
+                                specials,
+                                structs,
+                                local_structs,
+                                used_arr_upds,
+                                match hoist {
+                                    Some((ref mut s, ref mut c)) => Some((&mut **s, &mut **c)),
+                                    None => None,
+                                },
+                            )?;
+                            if let Some((ref mut pre_stmts, ref mut tmp_counter)) = hoist {
+                                **tmp_counter += 1;
+                                let ktmp = format!("__smap_key_{}", **tmp_counter);
+                                let kty = key_types.get(k_i).cloned().unwrap_or(Type::Uint(256));
+                                pre_stmts.push(Stmt::VarDecl {
+                                    ty: kty,
+                                    name: ktmp.clone(),
+                                    init: Some(ie),
+                                    is_storage_ref: false,
+                                });
+                                resolved_idxs.push(Expr::Ident(ktmp));
+                            } else {
+                                resolved_idxs.push(ie);
+                            }
+                        }
                         let mut out = Vec::with_capacity(sdecl.fields.len());
                         for sf in &sdecl.fields {
                             let mut ex = Expr::Ident(format!("__sm_{root}_{}", sf.name));
-                            for idx in &idxs {
-                                let mut ie = idx.clone();
-                                rewrite_struct_array_expr(
-                                    &mut ie,
-                                    specials,
-                                    structs,
-                                    local_structs,
-                                    used_arr_upds,
-                                )?;
+                            for ie in &resolved_idxs {
                                 ex = Expr::Index {
                                     target: Box::new(ex),
-                                    index: Box::new(ie),
+                                    index: Box::new(ie.clone()),
                                 };
                             }
                             out.push(ex);
@@ -5477,12 +6552,26 @@ fn rewrite_lvalue(
     structs: &HashMap<String, StructDecl>,
     local_structs: &HashMap<String, String>,
     used_arr_upds: &mut HashSet<String>,
+    mut hoist: Option<(&mut Vec<Stmt>, &mut usize)>,
 ) -> Result<()> {
     match lv {
         LValue::Member { base, field } => {
             if let Some((_, kind)) = resolve_struct_lvalue(base, specials, local_structs) {
+                let final_kind = if let Some((ref mut pre_stmts, ref mut tmp_counter)) = hoist {
+                    hoist_struct_map_kind(
+                        kind,
+                        specials,
+                        structs,
+                        local_structs,
+                        used_arr_upds,
+                        tmp_counter,
+                        pre_stmts,
+                    )?
+                } else {
+                    kind
+                };
                 *lv = build_struct_field_lvalue(
-                    &kind,
+                    &final_kind,
                     field,
                     specials,
                     structs,
@@ -5496,7 +6585,17 @@ fn rewrite_lvalue(
             }
         }
         LValue::Index { base, index } => {
-            rewrite_struct_array_expr(index, specials, structs, local_structs, used_arr_upds)?;
+            rewrite_struct_array_expr(
+                index,
+                specials,
+                structs,
+                local_structs,
+                used_arr_upds,
+                match hoist {
+                    Some((ref mut s, ref mut c)) => Some((&mut **s, &mut **c)),
+                    None => None,
+                },
+            )?;
             if let Some(name) = lvalue_state_var_name(base).map(str::to_string) {
                 match specials.get(&name) {
                     Some(StorageSpecial::DynArray(_)) => {
@@ -5518,7 +6617,7 @@ fn rewrite_lvalue(
                     _ => {}
                 }
             } else {
-                rewrite_lvalue(base, specials, structs, local_structs, used_arr_upds)?;
+                rewrite_lvalue(base, specials, structs, local_structs, used_arr_upds, hoist)?;
             }
         }
         LValue::Var(_) => {}
@@ -5532,6 +6631,7 @@ fn rewrite_struct_array_expr(
     structs: &HashMap<String, StructDecl>,
     local_structs: &HashMap<String, String>,
     used_arr_upds: &mut HashSet<String>,
+    mut hoist: Option<(&mut Vec<Stmt>, &mut usize)>,
 ) -> Result<()> {
     // Bottom-up rewrite
     match e {
@@ -5580,6 +6680,10 @@ fn rewrite_struct_array_expr(
                                 structs,
                                 local_structs,
                                 used_arr_upds,
+                                match hoist {
+                                    Some((ref mut s, ref mut c)) => Some((&mut **s, &mut **c)),
+                                    None => None,
+                                },
                             )?;
                             ex = Expr::Index {
                                 target: Box::new(ex),
@@ -5591,10 +6695,27 @@ fn rewrite_struct_array_expr(
                     }
                 }
             }
-            rewrite_struct_array_expr(object, specials, structs, local_structs, used_arr_upds)?;
+            rewrite_struct_array_expr(
+                object,
+                specials,
+                structs,
+                local_structs,
+                used_arr_upds,
+                hoist,
+            )?;
         }
         Expr::Index { target, index } => {
-            rewrite_struct_array_expr(index, specials, structs, local_structs, used_arr_upds)?;
+            rewrite_struct_array_expr(
+                index,
+                specials,
+                structs,
+                local_structs,
+                used_arr_upds,
+                match hoist {
+                    Some((ref mut s, ref mut c)) => Some((&mut **s, &mut **c)),
+                    None => None,
+                },
+            )?;
             if let Some(name) = expr_state_var_name(target).map(str::to_string) {
                 // `[COMP-H03]` Route storage `T[]`/`T[N]` reads through bounds-checked internal helpers!
                 match specials.get(&name) {
@@ -5623,7 +6744,14 @@ fn rewrite_struct_array_expr(
                     _ => {}
                 }
             }
-            rewrite_struct_array_expr(target, specials, structs, local_structs, used_arr_upds)?;
+            rewrite_struct_array_expr(
+                target,
+                specials,
+                structs,
+                local_structs,
+                used_arr_upds,
+                hoist,
+            )?;
         }
         Expr::Call { args, .. } => {
             let mut new_args = Vec::with_capacity(args.len());
@@ -5637,6 +6765,10 @@ fn rewrite_struct_array_expr(
                         structs,
                         local_structs,
                         used_arr_upds,
+                        match hoist {
+                            Some((ref mut s, ref mut c)) => Some((&mut **s, &mut **c)),
+                            None => None,
+                        },
                     )?;
                     for fv in &mut fvals {
                         rewrite_struct_array_expr(
@@ -5645,6 +6777,10 @@ fn rewrite_struct_array_expr(
                             structs,
                             local_structs,
                             used_arr_upds,
+                            match hoist {
+                                Some((ref mut s, ref mut c)) => Some((&mut **s, &mut **c)),
+                                None => None,
+                            },
                         )?;
                     }
                     new_args.extend(fvals);
@@ -5655,6 +6791,10 @@ fn rewrite_struct_array_expr(
                         structs,
                         local_structs,
                         used_arr_upds,
+                        match hoist {
+                            Some((ref mut s, ref mut c)) => Some((&mut **s, &mut **c)),
+                            None => None,
+                        },
                     )?;
                     new_args.push(a);
                 }
@@ -5687,6 +6827,7 @@ fn rewrite_struct_array_expr(
                                 structs,
                                 local_structs,
                                 used_arr_upds,
+                                hoist,
                             )?;
                             used_arr_upds.insert(format!("cancel:{arr_name}"));
                             *e = Expr::Call {
@@ -5701,29 +6842,133 @@ fn rewrite_struct_array_expr(
                     }
                 }
             }
-            rewrite_struct_array_expr(receiver, specials, structs, local_structs, used_arr_upds)?;
+            rewrite_struct_array_expr(
+                receiver,
+                specials,
+                structs,
+                local_structs,
+                used_arr_upds,
+                match hoist {
+                    Some((ref mut s, ref mut c)) => Some((&mut **s, &mut **c)),
+                    None => None,
+                },
+            )?;
             if let Some(v) = value_opt {
-                rewrite_struct_array_expr(v, specials, structs, local_structs, used_arr_upds)?;
+                rewrite_struct_array_expr(
+                    v,
+                    specials,
+                    structs,
+                    local_structs,
+                    used_arr_upds,
+                    match hoist {
+                        Some((ref mut s, ref mut c)) => Some((&mut **s, &mut **c)),
+                        None => None,
+                    },
+                )?;
             }
             if let Some(g) = gas_opt {
-                rewrite_struct_array_expr(g, specials, structs, local_structs, used_arr_upds)?;
+                rewrite_struct_array_expr(
+                    g,
+                    specials,
+                    structs,
+                    local_structs,
+                    used_arr_upds,
+                    match hoist {
+                        Some((ref mut s, ref mut c)) => Some((&mut **s, &mut **c)),
+                        None => None,
+                    },
+                )?;
             }
-            for a in args {
-                rewrite_struct_array_expr(a, specials, structs, local_structs, used_arr_upds)?;
+            let mut new_args = Vec::with_capacity(args.len());
+            for mut a in args.drain(..) {
+                if let Some(sn) = resolve_struct_expr_name(&a, specials, structs, local_structs) {
+                    let sdecl = &structs[&sn];
+                    let mut fvals = extract_struct_field_exprs(
+                        &a,
+                        sdecl,
+                        specials,
+                        structs,
+                        local_structs,
+                        used_arr_upds,
+                        match hoist {
+                            Some((ref mut s, ref mut c)) => Some((&mut **s, &mut **c)),
+                            None => None,
+                        },
+                    )?;
+                    for fv in &mut fvals {
+                        rewrite_struct_array_expr(
+                            fv,
+                            specials,
+                            structs,
+                            local_structs,
+                            used_arr_upds,
+                            match hoist {
+                                Some((ref mut s, ref mut c)) => Some((&mut **s, &mut **c)),
+                                None => None,
+                            },
+                        )?;
+                    }
+                    new_args.extend(fvals);
+                } else {
+                    rewrite_struct_array_expr(
+                        &mut a,
+                        specials,
+                        structs,
+                        local_structs,
+                        used_arr_upds,
+                        match hoist {
+                            Some((ref mut s, ref mut c)) => Some((&mut **s, &mut **c)),
+                            None => None,
+                        },
+                    )?;
+                    new_args.push(a);
+                }
             }
+            *args = new_args;
         }
         Expr::Ternary {
             cond,
             then_expr,
             else_expr,
         } => {
-            rewrite_struct_array_expr(cond, specials, structs, local_structs, used_arr_upds)?;
-            rewrite_struct_array_expr(then_expr, specials, structs, local_structs, used_arr_upds)?;
-            rewrite_struct_array_expr(else_expr, specials, structs, local_structs, used_arr_upds)?;
+            rewrite_struct_array_expr(
+                cond,
+                specials,
+                structs,
+                local_structs,
+                used_arr_upds,
+                hoist,
+            )?;
+            rewrite_struct_array_expr(
+                then_expr,
+                specials,
+                structs,
+                local_structs,
+                used_arr_upds,
+                None,
+            )?;
+            rewrite_struct_array_expr(
+                else_expr,
+                specials,
+                structs,
+                local_structs,
+                used_arr_upds,
+                None,
+            )?;
         }
         Expr::Tuple(es) => {
             for ex in es {
-                rewrite_struct_array_expr(ex, specials, structs, local_structs, used_arr_upds)?;
+                rewrite_struct_array_expr(
+                    ex,
+                    specials,
+                    structs,
+                    local_structs,
+                    used_arr_upds,
+                    match hoist {
+                        Some((ref mut s, ref mut c)) => Some((&mut **s, &mut **c)),
+                        None => None,
+                    },
+                )?;
             }
         }
         Expr::Update {
@@ -5748,6 +6993,7 @@ fn rewrite_struct_array_expr(
                             structs,
                             local_structs,
                             used_arr_upds,
+                            hoist,
                         )?;
                         used_arr_upds.insert(arr_name.clone());
                         *e = Expr::Call {
@@ -5765,14 +7011,46 @@ fn rewrite_struct_array_expr(
                     }
                 }
             }
-            rewrite_lvalue(target, specials, structs, local_structs, used_arr_upds)?;
+            rewrite_lvalue(
+                target,
+                specials,
+                structs,
+                local_structs,
+                used_arr_upds,
+                hoist,
+            )?;
         }
         Expr::Unary { expr, .. } => {
-            rewrite_struct_array_expr(expr, specials, structs, local_structs, used_arr_upds)?;
+            rewrite_struct_array_expr(
+                expr,
+                specials,
+                structs,
+                local_structs,
+                used_arr_upds,
+                hoist,
+            )?;
         }
-        Expr::Binary { lhs, rhs, .. } => {
-            rewrite_struct_array_expr(lhs, specials, structs, local_structs, used_arr_upds)?;
-            rewrite_struct_array_expr(rhs, specials, structs, local_structs, used_arr_upds)?;
+        Expr::Binary { op, lhs, rhs } => {
+            let is_short_circuit = matches!(op, BinaryOp::And | BinaryOp::Or);
+            rewrite_struct_array_expr(
+                lhs,
+                specials,
+                structs,
+                local_structs,
+                used_arr_upds,
+                match hoist {
+                    Some((ref mut s, ref mut c)) => Some((&mut **s, &mut **c)),
+                    None => None,
+                },
+            )?;
+            rewrite_struct_array_expr(
+                rhs,
+                specials,
+                structs,
+                local_structs,
+                used_arr_upds,
+                if is_short_circuit { None } else { hoist },
+            )?;
         }
         _ => {}
     }
@@ -5993,18 +7271,142 @@ fn collect_local_types_in_stmts(stmts: &[Stmt], locals: &mut HashMap<String, Typ
     }
 }
 
+fn parse_scalar_or_bytes_cast(name: &str) -> Option<Type> {
+    match name {
+        "bool" => Some(Type::Bool),
+        "bytes" => Some(Type::Bytes),
+        "string" => Some(Type::String),
+        "tag32" | "address" => Some(Type::Tag32),
+        "bytes4" => Some(Type::Bytes4),
+        "bytes32" => Some(Type::Bytes32),
+        "uint" => Some(Type::Uint(256)),
+        "int" => Some(Type::Int(256)),
+        _ => {
+            if let Some(rest) = name.strip_prefix("uint") {
+                if let Ok(bits) = rest.parse::<u16>() {
+                    if (8..=256).contains(&bits) && bits % 8 == 0 {
+                        return Some(Type::Uint(bits));
+                    }
+                }
+            } else if let Some(rest) = name.strip_prefix("int") {
+                if let Ok(bits) = rest.parse::<u16>() {
+                    if (8..=256).contains(&bits) && bits % 8 == 0 {
+                        return Some(Type::Int(bits));
+                    }
+                }
+            } else if let Some(rest) = name.strip_prefix("bytes") {
+                if let Ok(n) = rest.parse::<u8>() {
+                    if (1..=31).contains(&n) {
+                        return Some(Type::FixedBytes(n));
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
 fn quick_infer_type(
     e: &Expr,
     locals: &HashMap<String, Type>,
     svs: &HashMap<String, Type>,
+    fn_returns: &HashMap<String, Type>,
+    unit: &SourceUnit,
+    env: &TypeEnv,
 ) -> Option<Type> {
     match e {
         Expr::Ident(n) => locals.get(n).or_else(|| svs.get(n)).cloned(),
-        Expr::Member { object, field }
-            if matches!(object.as_ref(), Expr::Ident(o) if o == "this") =>
-        {
-            svs.get(field).cloned()
+        Expr::Member { object, field } => {
+            if matches!(object.as_ref(), Expr::Ident(o) if o == "this") {
+                svs.get(field).cloned()
+            } else if matches!(object.as_ref(), Expr::Ident(o) if o == "msg") && field == "sender"
+            {
+                Some(Type::Tag32)
+            } else if matches!(object.as_ref(), Expr::Ident(o) if o == "block")
+                && (field == "number" || field == "timestamp")
+            {
+                Some(Type::Uint(64))
+            } else if let Some(Type::Named(sname)) =
+                quick_infer_type(object, locals, svs, fn_returns, unit, env)
+            {
+                env.structs
+                    .get(&sname)
+                    .and_then(|sdecl| sdecl.fields.iter().find(|f| f.name == *field))
+                    .and_then(|f| env.resolve_type(&f.ty).ok())
+            } else {
+                None
+            }
         }
+        Expr::Index { target, .. } => {
+            match quick_infer_type(target, locals, svs, fn_returns, unit, env)? {
+                Type::Array(inner) | Type::FixedArray(inner, _) | Type::Mapping(_, inner) => {
+                    Some(*inner)
+                }
+                Type::Bytes => Some(Type::FixedBytes(1)),
+                _ => None,
+            }
+        }
+        Expr::Call { callee, .. } => fn_returns
+            .get(callee)
+            .cloned()
+            .or_else(|| {
+                if env.structs.contains_key(callee) {
+                    Some(Type::Named(callee.clone()))
+                } else {
+                    parse_scalar_or_bytes_cast(callee)
+                }
+            }),
+        Expr::MethodCall {
+            receiver, method, ..
+        } => {
+            if let Some(Type::ContractRef(cname)) =
+                quick_infer_type(receiver, locals, svs, fn_returns, unit, env)
+            {
+                if let Some(iface) = unit.interfaces.iter().find(|i| i.name == cname) {
+                    return iface
+                        .functions
+                        .iter()
+                        .find(|f| f.name == *method)
+                        .and_then(|f| f.returns.as_ref())
+                        .and_then(|r| env.resolve_type(r).ok());
+                }
+                if let Some(ct) = unit.contracts.iter().find(|c| c.name == cname) {
+                    return ct
+                        .functions
+                        .iter()
+                        .find(|f| f.sig.name == *method)
+                        .and_then(|f| f.sig.returns.as_ref())
+                        .and_then(|r| env.resolve_type(r).ok());
+                }
+            }
+            None
+        }
+        Expr::StructLit { name, .. } => Some(Type::Named(name.clone())),
+        Expr::NewArray { ty, .. } => Some(ty.clone()),
+        Expr::Ternary {
+            then_expr,
+            else_expr,
+            ..
+        } => quick_infer_type(then_expr, locals, svs, fn_returns, unit, env)
+            .or_else(|| quick_infer_type(else_expr, locals, svs, fn_returns, unit, env)),
+        Expr::Unary { op, expr } => match op {
+            UnaryOp::Not => Some(Type::Bool),
+            UnaryOp::Neg | UnaryOp::BitNot => {
+                quick_infer_type(expr, locals, svs, fn_returns, unit, env)
+            }
+        },
+        Expr::Binary { op, lhs, rhs } => match op {
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge
+            | BinaryOp::And
+            | BinaryOp::Or => Some(Type::Bool),
+            _ => quick_infer_type(lhs, locals, svs, fn_returns, unit, env)
+                .or_else(|| quick_infer_type(rhs, locals, svs, fn_returns, unit, env)),
+        },
         Expr::BoolLit(_) => Some(Type::Bool),
         Expr::StrLit(_) => Some(Type::String),
         Expr::HexLit(_) => Some(Type::Bytes),

@@ -217,15 +217,25 @@ impl BftVote {
     }
 
     /// Canonical SHA3-256 key over the full voted statement `(protocol_version, committee_root,
-    /// block_hash, timestamp_ms, roots, manifest_hash)` so vote pools cannot be poisoned by
-    /// mismatched roots, committee roots, or timestamps under the same `block_hash` (`[A-C04]`, `[A-M02]`).
+    /// profile, block_hash, timestamp_ms, roots, manifest_hash)` so vote pools cannot be poisoned by
+    /// mismatched roots, committee roots, profiles, or timestamps under the same `block_hash` (`[A-C04]`, `[A-M02]`, `CONSENSUS-002`).
     pub fn statement_key(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(280);
-        buf.extend_from_slice(b"fort:bft:stmt-key:v1:");
+        let mut buf = Vec::with_capacity(320);
+        buf.extend_from_slice(b"fort:bft:stmt-key:v2:");
         buf.extend_from_slice(&self.protocol_version.to_le_bytes());
-        if let Some(ref croot) = self.committee_root {
-            buf.push(1);
-            buf.extend_from_slice(croot);
+        match self.committee_root {
+            Some(ref croot) => {
+                buf.push(1);
+                buf.extend_from_slice(croot);
+            }
+            None => buf.push(0),
+        }
+        match self.profile {
+            Some(ref prof) => {
+                buf.push(1);
+                buf.extend_from_slice(prof);
+            }
+            None => buf.push(0),
         }
         buf.extend_from_slice(&self.block_hash);
         buf.extend_from_slice(&self.timestamp_ms.to_le_bytes());
@@ -458,14 +468,24 @@ impl QuorumCertificate {
         )
     }
 
-    /// Canonical statement key matching `BftVote::statement_key()` for `RoundVotePool::emitted_qcs` (`[L-01]`).
+    /// Canonical statement key matching `BftVote::statement_key()` for `RoundVotePool::emitted_qcs` (`[L-01]`, `CONSENSUS-002`).
     pub fn statement_key(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(280);
-        buf.extend_from_slice(b"fort:bft:stmt-key:v1:");
+        let mut buf = Vec::with_capacity(320);
+        buf.extend_from_slice(b"fort:bft:stmt-key:v2:");
         buf.extend_from_slice(&self.protocol_version.to_le_bytes());
-        if let Some(ref croot) = self.committee_root {
-            buf.push(1);
-            buf.extend_from_slice(croot);
+        match self.committee_root {
+            Some(ref croot) => {
+                buf.push(1);
+                buf.extend_from_slice(croot);
+            }
+            None => buf.push(0),
+        }
+        match self.profile {
+            Some(ref prof) => {
+                buf.push(1);
+                buf.extend_from_slice(prof);
+            }
+            None => buf.push(0),
         }
         buf.extend_from_slice(&self.block_hash);
         buf.extend_from_slice(&self.timestamp_ms.to_le_bytes());
@@ -1022,6 +1042,14 @@ impl TimeoutCertificate {
             Some(set) => strict_bft_quorum(set.len()),
             None => 1,
         };
+        let expected_croot = if !active_committee.is_empty()
+            && self.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V16_089
+        {
+            Some(compute_committee_root(active_committee))
+        } else {
+            None
+        };
+        let mut expected_profile: Option<[u8; 32]> = None;
         let mut valid_signers = HashSet::new();
         for v in &self.votes {
             ensure!(
@@ -1031,6 +1059,24 @@ impl TimeoutCertificate {
                     && v.protocol_version == self.protocol_version,
                 "TC contains mismatched vote entry"
             );
+            if let Some(exp_cr) = expected_croot {
+                ensure!(
+                    v.committee_root == Some(exp_cr),
+                    "CONSENSUS-005: V16+ TC vote committee_root mismatch against active committee"
+                );
+            }
+            if self.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V16_089 {
+                let Some(prof) = v.profile else {
+                    bail!("CONSENSUS-005: V16+ TC vote missing profile digest");
+                };
+                match expected_profile {
+                    Some(exp_p) => ensure!(
+                        prof == exp_p,
+                        "CONSENSUS-005: V16+ TC contains mixed profile digests"
+                    ),
+                    None => expected_profile = Some(prof),
+                }
+            }
             if let Some(ref set) = committee_set {
                 ensure!(
                     set.contains(&v.sig.validator),
@@ -1108,6 +1154,12 @@ impl TimeoutCertificate {
         }
         ensure!(total_weight > 0, "weighted committee total_weight must be > 0");
 
+        let expected_croot = if self.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V16_089 {
+            Some(crate::committee::compute_weighted_committee_root(seats))
+        } else {
+            None
+        };
+        let mut expected_profile: Option<[u8; 32]> = None;
         let mut seen_signers = HashSet::new();
         let mut signed_weight: u128 = 0;
         for v in &self.votes {
@@ -1118,6 +1170,24 @@ impl TimeoutCertificate {
                     && v.protocol_version == self.protocol_version,
                 "weighted TC contains mismatched vote entry"
             );
+            if let Some(exp_cr) = expected_croot {
+                ensure!(
+                    v.committee_root == Some(exp_cr),
+                    "CONSENSUS-005: V16+ weighted TC vote committee_root mismatch against active weighted committee"
+                );
+            }
+            if self.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V16_089 {
+                let Some(prof) = v.profile else {
+                    bail!("CONSENSUS-005: V16+ weighted TC vote missing profile digest");
+                };
+                match expected_profile {
+                    Some(exp_p) => ensure!(
+                        prof == exp_p,
+                        "CONSENSUS-005: V16+ weighted TC contains mixed profile digests"
+                    ),
+                    None => expected_profile = Some(prof),
+                }
+            }
             if excluded_set.contains(&v.sig.validator) {
                 bail!(
                     "CONSENSUS-003: weighted TC voter {} is excluded for equivocation",
@@ -1705,5 +1775,127 @@ mod tests {
             compute_committee_root(&committee),
             compute_committee_root(&next_committee)
         );
+    }
+
+    #[test]
+    fn consensus_002_and_005_statement_key_includes_profile_and_tc_validates_v16_v17_bindings() {
+        use crate::upgrade::{ProtocolParams, PROTOCOL_VERSION_V16_089, PROTOCOL_VERSION_V17_090};
+        let chain_id = 4314u64;
+        let genesis = default_genesis_hash(chain_id);
+        let kps: Vec<PqKeypair> = (0..4)
+            .map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap())
+            .collect();
+        let committee = active_bft_committee(
+            &kps.iter().map(|k| k.address()).collect::<Vec<_>>(),
+            &[],
+        );
+        let croot = compute_committee_root(&committee);
+        let prof_a = ProtocolParams::v16_089_hardened().consensus_profile_digest();
+        let prof_b = [0xEE; 32];
+        let signer = fort_crypto::LocalKeypairSigner::new(kps[0].clone());
+        let v_a = BftVote::sign_with_signer(
+            chain_id,
+            genesis,
+            PROTOCOL_VERSION_V16_089,
+            Some(croot),
+            Some(prof_a),
+            1,
+            0,
+            BftVoteType::Prepare,
+            [0x11; 32],
+            1000,
+            StateRoots::default(),
+            [0x22; 32],
+            None,
+            &signer,
+        )
+        .unwrap();
+        let v_b = BftVote::sign_with_signer(
+            chain_id,
+            genesis,
+            PROTOCOL_VERSION_V16_089,
+            Some(croot),
+            Some(prof_b),
+            1,
+            0,
+            BftVoteType::Prepare,
+            [0x11; 32],
+            1000,
+            StateRoots::default(),
+            [0x22; 32],
+            None,
+            &signer,
+        )
+        .unwrap();
+        assert_ne!(
+            v_a.statement_key(),
+            v_b.statement_key(),
+            "CONSENSUS-002: statement_key MUST distinguish differing profiles"
+        );
+
+        // CONSENSUS-005: V16/V17 TC rejects wrong committee_root or mixed profiles.
+        for proto in [PROTOCOL_VERSION_V16_089, PROTOCOL_VERSION_V17_090] {
+            let tvotes: Vec<BftVote> = kps[0..3]
+                .iter()
+                .map(|kp| {
+                    let s = fort_crypto::LocalKeypairSigner::new(kp.clone());
+                    BftVote::sign_with_signer(
+                        chain_id,
+                        genesis,
+                        proto,
+                        Some(croot),
+                        Some(prof_a),
+                        5,
+                        1,
+                        BftVoteType::Timeout,
+                        [0u8; 32],
+                        0,
+                        StateRoots::default(),
+                        [0u8; 32],
+                        None,
+                        &s,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let valid_tc = TimeoutCertificate {
+                chain_id,
+                genesis_hash: genesis,
+                protocol_version: proto,
+                height: 5,
+                round: 1,
+                votes: tvotes.clone(),
+            };
+            valid_tc.verify(chain_id, genesis, &committee).unwrap();
+
+            let mut wrong_croot_votes = tvotes.clone();
+            let s2 = fort_crypto::LocalKeypairSigner::new(kps[2].clone());
+            wrong_croot_votes[2] = BftVote::sign_with_signer(
+                chain_id,
+                genesis,
+                proto,
+                Some([0x99; 32]),
+                Some(prof_a),
+                5,
+                1,
+                BftVoteType::Timeout,
+                [0u8; 32],
+                0,
+                StateRoots::default(),
+                [0u8; 32],
+                None,
+                &s2,
+            )
+            .unwrap();
+            let bad_tc = TimeoutCertificate {
+                chain_id,
+                genesis_hash: genesis,
+                protocol_version: proto,
+                height: 5,
+                round: 1,
+                votes: wrong_croot_votes,
+            };
+            assert!(bad_tc.verify(chain_id, genesis, &committee).is_err());
+        }
     }
 }

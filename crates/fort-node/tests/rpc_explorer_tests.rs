@@ -852,7 +852,14 @@ async fn audit_v052_rpc06_finalized_tag_and_sync02_relay_hex() {
     assert_eq!(node.finalized_height(), 0);
 
     // [NODE-01]: record_readiness_vote returns Ok(true) once, then Ok(false) on duplicate
-    let vote = fort_node::SignedReadinessVote::sign(node.chain_id(), 9, 1, &v1).unwrap();
+    let vote = fort_node::SignedReadinessVote::sign_with_genesis(
+        node.chain_id(),
+        Some(node.genesis_hash()),
+        9,
+        1,
+        &v1,
+    )
+    .unwrap();
     assert_eq!(node.record_readiness_vote(vote.clone()).unwrap(), true);
     assert_eq!(node.record_readiness_vote(vote).unwrap(), false);
 
@@ -1011,7 +1018,7 @@ async fn audit_v052_rpc06_finalized_tag_and_sync02_relay_hex() {
 
 #[tokio::test]
 async fn v070_certified_supply_and_cursor_notes_envelope() {
-    use fort_crypto::{EncryptedNote, ShieldedWallet, NATIVE_FORT_ASSET_ID};
+    use fort_crypto::{EncryptedNote, KemAlg, ShieldedWallet, NATIVE_FORT_ASSET_ID};
     use fort_node::{BftVote, BftVoteType, QuorumCertificate};
     use fort_state::{StateProvider, StateWriteBatch};
 
@@ -1026,7 +1033,7 @@ async fn v070_certified_supply_and_cursor_notes_envelope() {
     };
     let provider = Arc::new(MemoryStateProvider::new());
     // Seed 5 shielded notes to exercise cursor pagination (limit=2 -> 3 pages: 2, 2, 1)
-    let alice = ShieldedWallet::generate().unwrap();
+    let alice = ShieldedWallet::from_master_seed_with_kem(&[0x11; 32], KemAlg::MlKem768).unwrap();
     let mut seed_batch = StateWriteBatch::default();
     for i in 0..5u128 {
         let (n, enc) =

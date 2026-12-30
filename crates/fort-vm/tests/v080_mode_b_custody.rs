@@ -2,7 +2,7 @@
 //! & Cross-Contract Forwarding Adversarial Test Suite.
 
 use fort_crypto::{
-    compute_value_commitment, derive_custody_transform_public, prove_custody_transform,
+    compute_value_commitment, derive_custody_transform_public, prove_custody_transform_for_protocol,
     try_koala_compute_custody_note_commitment_bytes, Address, CustodyNoteWitness,
     CustodyTransformWitness, CustodyUserOutputWitness, EncryptedNote, KemKeypair,
     ShieldedPaymentAddress, NATIVE_FORT_ASSET_ID,
@@ -191,10 +191,10 @@ fn build_mode_b_component() -> Vec<u8> {
       ;;   1..33       : in_cm (32)
       ;;   33..65      : out_val_cm (32)
       ;;   65..97      : user_cm (32)
-      ;;   97..1666    : kem_alg(1) || kem_ct(1568) = 1569
-      ;;   1666..1846  : aead (180)
-      ;;   1846..1862  : burn_le (16)
-      ;;   1862..len   : stark_proof
+      ;;   97..1186    : kem_alg(1) || kem_ct(1088) = 1089 (Protocol V13 ML-KEM-768 per PQ-006)
+      ;;   1186..1366  : aead (180)
+      ;;   1366..1382  : burn_le (16)
+      ;;   1382..len   : stark_proof
       (if (i32.eq (local.get $cmd) (i32.const 5))
         (then
           ;; in-note-cms list descriptor at 3000 (1 element: ptr, len)
@@ -207,8 +207,8 @@ fn build_mode_b_component() -> Vec<u8> {
           (i32.store (i32.const 3032) (i32.add (local.get $ptr) (i32.const 65)))
           (i32.store (i32.const 3036) (i32.const 32))
           (i32.store (i32.const 3040) (i32.add (local.get $ptr) (i32.const 97)))
-          (i32.store (i32.const 3044) (i32.const 1569))
-          (i32.store (i32.const 3048) (i32.add (local.get $ptr) (i32.const 1666)))
+          (i32.store (i32.const 3044) (i32.const 1089))
+          (i32.store (i32.const 3048) (i32.add (local.get $ptr) (i32.const 1186)))
           (i32.store (i32.const 3052) (i32.const 180))
 
           (call $transform
@@ -216,8 +216,8 @@ fn build_mode_b_component() -> Vec<u8> {
             (i32.const 0)
             (i32.const 3016) (i32.const 1)
             (i32.const 3032) (i32.const 1)
-            (i32.add (local.get $ptr) (i32.const 1846)) (i32.const 16)
-            (i32.add (local.get $ptr) (i32.const 1862)) (i32.sub (local.get $len) (i32.const 1862))
+            (i32.add (local.get $ptr) (i32.const 1366)) (i32.const 16)
+            (i32.add (local.get $ptr) (i32.const 1382)) (i32.sub (local.get $len) (i32.const 1382))
             (i32.const 2400)
           )
           (if (i32.ne (i32.load8_u (i32.const 2400)) (i32.const 0))
@@ -390,10 +390,10 @@ async fn fip115_mode_b_end_to_end_stark_forward_rollback_and_sqlite_parity() {
 
     let user_val = 3_000_000_000_000_000_000u128;
     let user_blind_raw = [0x44u8; 32];
-    let user_kem = KemKeypair::generate().unwrap();
+    let user_kem = KemKeypair::generate_with_alg(fort_crypto::KemAlg::MlKem768).unwrap();
     let user_spend_pk = koala_digest_to_bytes32(&bytes32_to_koala_hashed(&[0x55u8; 32]));
     let recipient = ShieldedPaymentAddress {
-        kem_alg: fort_crypto::KemAlg::MlKem1024,
+        kem_alg: fort_crypto::KemAlg::MlKem768,
         display_id: Address::ZERO,
         spend_pk: user_spend_pk,
         viewing_ek: user_kem.encapsulation_key.clone(),
@@ -449,7 +449,9 @@ async fn fip115_mode_b_end_to_end_stark_forward_rollback_and_sqlite_parity() {
         burn_amount: burn_amt,
     };
     let pub_in = derive_custody_transform_public(&witness, addr_a.as_bytes(), &ctx_hash);
-    let stark_proof = prove_custody_transform(&witness, &pub_in, [0x77u8; 32]).unwrap();
+    let stark_proof =
+        prove_custody_transform_for_protocol(&witness, &pub_in, [0x77u8; 32], vm.protocol_version())
+            .unwrap();
 
     let build_transform_payload = |pf: &[u8]| -> Vec<u8> {
         let mut p = vec![0x05];

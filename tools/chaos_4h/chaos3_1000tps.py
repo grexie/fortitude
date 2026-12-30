@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Fortitude v0.8.3 — Chaos III Global 1,000+ TPS Proof-Network Campaign Orchestrator.
+Fortitude v0.9.0 — Chaos III Global 1,000+ TPS Proof-Network Campaign Orchestrator.
 
 Topology (11 AWS Regions, 5 Continents, Strict $25.00 Budget Cap):
-  - 10x c7g.xlarge global Protocol V14 BFT Validators (10 regions, 10% weight each, 7-of-10 quorum,
-    each with its own unique shielded proposer reward wallet).
-  - 2x c7g.large eu-west-1 Bootstrap/Archive RPC Followers (--role full --protocol-v14 --p2p-max-validator-peers 16).
+  - 10x c7g.xlarge global Protocol V17 BFT Validators (10 regions, 10% weight each, 7-of-10 quorum,
+    `--role validator`, each with its own unique shielded proposer reward wallet).
+  - 2x c7g.large eu-west-1 Bootstrap/Archive RPC Followers (--role rpc --p2p-max-validator-peers 4).
   - 4x c7a.16xlarge (64 AMD EPYC Genoa AVX-512 cores each = 256 cores) Spot Prover Workers
     (each with its own unique `prover_payout` address), terminated immediately after Phase 3.
   - 1x t4g.medium true zero-genesis --role rpc FORTSS02 cold-joiner in Phase 4.
@@ -47,8 +47,8 @@ import provision_and_watchdog as paw
 CHAIN_ID = 431403
 BULK_ACCOUNTS = 250_000
 AMOUNT_ATOMIC = 10_000_000_000_000_000_000  # 10 FORT
-S3_BUCKET = "testnet-maranaia"
-S3_PREFIX = "chaos-3-1000tps"
+S3_BUCKET = os.environ.get("CHAOS_S3_BUCKET", "fortitude-chaos-logs")
+S3_PREFIX = os.environ.get("CHAOS_S3_PREFIX", "chaos-3-1000tps")
 FORT_ATOMIC = 10**18
 BUDGET_SOFT_CAP_USD = 25.0
 BUDGET_HARD_CAP_USD = 50.0
@@ -220,13 +220,18 @@ def build_node_userdata(
     slot_ms: int = 1000,
     max_lifetime_min: int = 75,
     compact_blocks: bool = False,
+    *,
+    bulk_seed_secret_id: Optional[str] = None,
+    validator_seed_secret_id: Optional[str] = None,
+    proposer_seed_secret_id: Optional[str] = None,
+    secrets_region: str = paw.BOT_REGION,
 ) -> str:
     peers_csv = ",".join(p2p_peers)
     roster_csv = ",".join(trusted_validators)
     env_lines = [
         f"FORT_CHAIN_ID={chain_id}",
         "FORT_CONSENSUS=bft",
-        "FORT_PROTOCOL_V14=true",
+        "FORT_PROTOCOL_V17=true",
         "FORT_PROTOCOL_V14_SEALS_TIER=16",
         "FORT_SQLITE_WAL=1",
         f"FORT_VALIDATOR_COMPACT_BLOCKS={'1' if compact_blocks else '0'}",
@@ -239,21 +244,33 @@ def build_node_userdata(
         env_lines += [
             f"FORT_GENESIS_BULK_ACCOUNTS={bulk_accounts}",
             f"FORT_GENESIS_BULK_AMOUNT={AMOUNT_ATOMIC}",
-            f"FORT_GENESIS_BULK_SEED_HEX={bulk_seed_hex}",
         ]
-    if validator_seed_hex:
-        env_lines.append(f"FORT_VALIDATOR_SEED_HEX={validator_seed_hex}")
-    if proposer_shielded_seed_hex:
-        env_lines.append(f"FORT_PROPOSER_SHIELDED_SEED_HEX={proposer_shielded_seed_hex}")
+
+    # Never embed raw seed hex strings in UserData: always resolve via Secrets Manager + IAM Instance Profile.
+    secret_fetch_lines = ["umask 077", ": > /etc/fortitude/secrets.env"]
+    eff_bulk_sec = bulk_seed_secret_id or (f"fortitude/chaos/{chain_id}/bulk-seed" if bulk_accounts > 0 else None)
+    eff_val_sec = validator_seed_secret_id or (f"fortitude/chaos/{chain_id}/validator-seed" if role == "validator" and validator_seed_hex else None)
+    eff_prop_sec = proposer_seed_secret_id or (f"fortitude/chaos/{chain_id}/proposer-seed" if role == "validator" and proposer_shielded_seed_hex else None)
+    if eff_bulk_sec:
+        secret_fetch_lines.append(
+            f'echo "FORT_GENESIS_BULK_SEED_HEX=$(aws secretsmanager get-secret-value --region {secrets_region} --secret-id {eff_bulk_sec} --query SecretString --output text)" >> /etc/fortitude/secrets.env'
+        )
+    if eff_val_sec:
+        secret_fetch_lines.append(
+            f'echo "FORT_VALIDATOR_SEED_HEX=$(aws secretsmanager get-secret-value --region {secrets_region} --secret-id {eff_val_sec} --query SecretString --output text)" >> /etc/fortitude/secrets.env'
+        )
+    if eff_prop_sec:
+        secret_fetch_lines.append(
+            f'echo "FORT_PROPOSER_SHIELDED_SEED_HEX=$(aws secretsmanager get-secret-value --region {secrets_region} --secret-id {eff_prop_sec} --query SecretString --output text)" >> /etc/fortitude/secrets.env'
+        )
+    secret_fetch_lines.append("chmod 600 /etc/fortitude/secrets.env")
+    secret_fetch_block = "\n".join(secret_fetch_lines)
 
     env_content = "\n".join(env_lines)
     extra_args = []
     if role == "validator":
-        # `--role full` keeps BFT consensus + validator-plane P2P + HTTP RPC (:8545) enabled
-        # (since `--role validator` turns public RPC off!). Consensus participation is strictly
-        # gated by `FORT_VALIDATOR_SEED_HEX` belonging to `FORT_TRUSTED_VALIDATORS`.
         extra_args += [
-            "--role", "full",
+            "--role", "validator",
             "--require-durable-signer",
             "--slot-ms", str(slot_ms),
             "--bft-base-timeout-ms", "6000",
@@ -265,23 +282,13 @@ def build_node_userdata(
             "--max-inflight", "128",
             "--max-per-client", "64",
         ]
-    elif role == "full":
-        extra_args += [
-            "--role", "full",
-            "--p2p-max-validator-peers", "16",
-            "--serve-history", "true",
-            "--sync-bind", "0.0.0.0:9090",
-            "--min-quorum", "7",
-            "--rpc-requests-per-second", "120",
-            "--max-inflight", "128",
-            "--max-per-client", "64",
-        ]
     else:
-        # True zero-genesis `--role rpc` cold-joiner syncing via FORTSS02 P2P snapshot!
+        # Non-validator / zero-genesis `--role rpc` follower syncing via FORTSS02 P2P snapshot
         extra_args += [
             "--role", "rpc",
             "--p2p-max-validator-peers", "4",
             "--require-quorum-readiness",
+            "--serve-history", "true" if role == "full" else "false",
             "--min-quorum", "7",
             "--rpc-requests-per-second", "120",
         ]
@@ -290,7 +297,7 @@ def build_node_userdata(
     return f"""#!/bin/bash
 set -euo pipefail
 systemd-run --on-active={max_lifetime_min}m /sbin/poweroff || (sleep {max_lifetime_min*60} && /sbin/poweroff) &
-dnf install -y docker >/dev/null 2>&1 || yum install -y docker >/dev/null 2>&1
+dnf install -y docker awscli >/dev/null 2>&1 || yum install -y docker awscli >/dev/null 2>&1
 systemctl enable --now docker
 mkdir -p /data /etc/fortitude
 chmod 777 /data
@@ -298,6 +305,9 @@ cat >/etc/fortitude/node.env <<'ENVEOF'
 {env_content}
 ENVEOF
 chmod 600 /etc/fortitude/node.env
+{secret_fetch_block}
+cat /etc/fortitude/secrets.env >> /etc/fortitude/node.env
+rm -f /etc/fortitude/secrets.env
 IMDS_TOKEN=$(curl -fsS -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60" || true)
 PUB_IP=$(curl -fsS -H "X-aws-ec2-metadata-token: ${{IMDS_TOKEN}}" http://169.254.169.254/latest/meta-data/public-ipv4 || curl -fsS https://checkip.amazonaws.com || true)
 PUB_IP=$(echo "$PUB_IP" | tr -d '[:space:]')
@@ -347,6 +357,9 @@ def build_prover_userdata(
     payout_hex: str,
     ctrl_token: str,
     max_lifetime_min: int = 55,
+    *,
+    bulk_seed_secret_id: Optional[str] = None,
+    secrets_region: str = paw.BOT_REGION,
 ) -> str:
     server_py = r'''
 import concurrent.futures, glob, hmac, http.client, http.server, json, os, shutil, subprocess, threading, time, urllib.error, urllib.parse, urllib.request
@@ -636,15 +649,19 @@ threading.Thread(target=run_seal, daemon=True).start()
 http.server.ThreadingHTTPServer(("0.0.0.0", 9750), Handler).serve_forever()
 '''
     srv_b64 = base64.b64encode(server_py.encode()).decode()
+    eff_bulk_sec = bulk_seed_secret_id or f"fortitude/chaos/{chain_id}/bulk-seed"
     return f"""#!/bin/bash
 set -euo pipefail
 systemd-run --on-active={max_lifetime_min}m /sbin/poweroff || (sleep {max_lifetime_min*60} && /sbin/poweroff) &
-dnf install -y docker python3 >/dev/null 2>&1 || yum install -y docker python3 >/dev/null 2>&1
+dnf install -y docker python3 awscli >/dev/null 2>&1 || yum install -y docker python3 awscli >/dev/null 2>&1
 systemctl enable --now docker
-mkdir -p /data
+mkdir -p /data /etc/fortitude
 chmod 777 /data
 docker pull "{image}" >/dev/null 2>&1
 echo '{srv_b64}' | base64 -d > /usr/local/bin/prover_ctrl.py
+umask 077
+echo "FORT_BULK_SEED=$(aws secretsmanager get-secret-value --region {secrets_region} --secret-id {eff_bulk_sec} --query SecretString --output text)" > /etc/fortitude/prover-secret.env
+chmod 600 /etc/fortitude/prover-secret.env
 cat >/etc/systemd/system/prover-ctrl.service <<SVCEOF
 [Unit]
 Description=Fortitude Chaos III Prover Controller
@@ -653,9 +670,9 @@ Requires=docker.service
 
 [Service]
 Restart=always
+EnvironmentFile=/etc/fortitude/prover-secret.env
 Environment=FORT_IMAGE={image}
 Environment=FORT_CHAIN_ID={chain_id}
-Environment=FORT_BULK_SEED={bulk_seed_hex}
 Environment=FORT_BULK_ACCOUNTS={BULK_ACCOUNTS}
 Environment=FORT_START_IDX={start_index}
 Environment=FORT_BATCHES={batches}
@@ -684,6 +701,7 @@ def launch_instance(
     role: str,
     ebs_gb: int = 25,
     spot: bool = False,
+    iam_profile: Optional[str] = None,
 ) -> tuple[str, str]:
     import gzip
     ud_b64 = base64.b64encode(gzip.compress(userdata.encode("utf-8"))).decode("ascii")
@@ -705,6 +723,8 @@ def launch_instance(
         "--query", "Instances[0].InstanceId",
         "--output", "text",
     ]
+    if iam_profile:
+        args += ["--iam-instance-profile", f"Name={iam_profile}"]
     if spot:
         try:
             iid = paw.aws(
@@ -731,6 +751,7 @@ def teardown_chaos3(run_id: str) -> dict:
         paw.aws(["scheduler", "delete-schedule", "--name", f"fort-chaos2-reap-{run_id}"], region=paw.BOT_REGION)
     except Exception:
         pass
+    paw.delete_run_secrets(run_id, region=paw.BOT_REGION)
     for region in paw.ALL_REGIONS:
         try:
             ids = paw.aws([
@@ -955,8 +976,10 @@ def main():
     ap = argparse.ArgumentParser(description="Fortitude Chaos III 1,000+ TPS Global Orchestrator")
     ap.add_argument("--action", required=True, choices=["run", "teardown", "verify-clean"])
     ap.add_argument("--run-id", default=None)
-    ap.add_argument("--image", default="ghcr.io/grexie/fortitude:v0.8.7")
+    ap.add_argument("--image", default="ghcr.io/grexie/fortitude:v0.9.0")
     ap.add_argument("--fort-bin", default="/Users/tim/src/grexie/fort/target/release/fort")
+    ap.add_argument("--iam-profile", default=os.environ.get("CHAOS_IAM_PROFILE"))
+    ap.add_argument("--reaper-role-arn", default=os.environ.get("CHAOS_REAPER_ROLE_ARN"))
     ap.add_argument("--batches-per-worker", type=int, default=16)
     ap.add_argument("--batch-size", type=int, default=1024)
     ap.add_argument(
@@ -988,29 +1011,33 @@ def main():
     if args.action == "verify-clean":
         print(json.dumps(verify_clean_chaos3(run_id), indent=2))
         return
+    if not args.iam_profile:
+        raise SystemExit("--iam-profile or CHAOS_IAM_PROFILE is required (AWS-006: Secrets Manager access)")
 
     print(f"=== Starting Chaos III 1,000+ TPS Global Campaign: {run_id} ===", flush=True)
     t_campaign_start = time.time()
     bulk_seed_hex = secrets.token_hex(32)
+    bulk_seed_secret_arn = paw.store_secret(f"fortitude/chaos/{run_id}/bulk-seed", bulk_seed_hex, run_id, paw.BOT_REGION)
 
     # Install independent AWS EventBridge Reaper Watchdog (90 min hard ceiling!)
     try:
-        wd = paw.deploy_aws_reaper_watchdog(run_id, fire_after_mins=90)
+        wd = paw.deploy_aws_reaper_watchdog(run_id, fire_after_mins=90, role_arn=args.reaper_role_arn)
         print(f"[watchdog] Installed AWS EventBridge reaper: {wd}", flush=True)
     except Exception as e:
         print(f"[warn] EventBridge watchdog setup skipped ({e}); relying on on-instance systemd poweroff + finally teardown.", flush=True)
 
-    # Derive 10 independent validator keys + 10 independent shielded proposer reward wallets
-    val_seeds: List[str] = []
+    # Derive 10 independent validator keys + 10 independent shielded proposer reward wallets (stored in Secrets Manager)
+    val_seed_secret_arns: List[str] = []
     val_addrs: List[str] = []
-    val_shielded_seeds: List[str] = []
+    val_shielded_secret_arns: List[str] = []
     val_map: Dict[str, str] = {}
     for i, region in enumerate(paw.GLOBAL_REGIONS):
         seed_hex = secrets.token_hex(32)
         addr = bm.derive_validator_address_env(args.fort_bin, seed_hex)
-        val_seeds.append(seed_hex)
+        prop_seed_hex = secrets.token_hex(32)
+        val_seed_secret_arns.append(paw.store_secret(f"fortitude/chaos/{run_id}/val-{i}-seed", seed_hex, run_id, paw.BOT_REGION))
         val_addrs.append(addr)
-        val_shielded_seeds.append(secrets.token_hex(32))
+        val_shielded_secret_arns.append(paw.store_secret(f"fortitude/chaos/{run_id}/val-{i}-proposer-seed", prop_seed_hex, run_id, paw.BOT_REGION))
         val_map[addr] = f"val-{i}-{region}"
 
     prover_payouts = [hashlib.sha256(f"{run_id}:prover:{i}".encode()).hexdigest() for i in range(4)]
@@ -1049,14 +1076,16 @@ def main():
                 image=args.image,
                 worker_idx=i,
                 chain_id=CHAIN_ID,
-                bulk_seed_hex=bulk_seed_hex,
+                bulk_seed_hex="",
                 start_index=i * args.batches_per_worker * args.batch_size,
                 batches=args.batches_per_worker,
                 batch_size=args.batch_size,
                 payout_hex=prover_payouts[i],
                 ctrl_token=prover_ctrl_token,
+                bulk_seed_secret_id=bulk_seed_secret_arn,
+                secrets_region=paw.BOT_REGION,
             )
-            iid, market = launch_instance(pr, prover_amis[i], PROVER_INSTANCE_TYPE, sgs[pr], ud, run_id, f"chaos3-prover-{i}", "prover", ebs_gb=35, spot=True)
+            iid, market = launch_instance(pr, prover_amis[i], PROVER_INSTANCE_TYPE, sgs[pr], ud, run_id, f"chaos3-prover-{i}", "prover", ebs_gb=35, spot=True, iam_profile=args.iam_profile)
             prover_instances.append((pr, iid, f"prover-{i}"))
             prover_markets.append(market)
         print(f"  Prover fleet markets: {prover_markets}", flush=True)
@@ -1068,28 +1097,32 @@ def main():
         val_nodes: List[Dict[str, Any]] = []
         # Step 3a: Launch val-0 (eu-west-2) first so val-1..9 & RPCs all have a live validator-plane seed!
         ud0 = build_node_userdata(
-            args.image, "validator", CHAIN_ID, bulk_seed_hex, BULK_ACCOUNTS,
+            args.image, "validator", CHAIN_ID, "", BULK_ACCOUNTS,
             val_addrs, [],
-            validator_seed_hex=val_seeds[0],
-            proposer_shielded_seed_hex=val_shielded_seeds[0],
             slot_ms=1000,
             compact_blocks=args.compact_blocks,
+            bulk_seed_secret_id=bulk_seed_secret_arn,
+            validator_seed_secret_id=val_seed_secret_arns[0],
+            proposer_seed_secret_id=val_shielded_secret_arns[0],
+            secrets_region=paw.BOT_REGION,
         )
-        iid0, _ = launch_instance(paw.GLOBAL_REGIONS[0], amis_arm[paw.GLOBAL_REGIONS[0]], "c7g.xlarge", sgs[paw.GLOBAL_REGIONS[0]], ud0, run_id, f"chaos3-val-0-{paw.GLOBAL_REGIONS[0]}", "validator", 35, False)
+        iid0, _ = launch_instance(paw.GLOBAL_REGIONS[0], amis_arm[paw.GLOBAL_REGIONS[0]], "c7g.xlarge", sgs[paw.GLOBAL_REGIONS[0]], ud0, run_id, f"chaos3-val-0-{paw.GLOBAL_REGIONS[0]}", "validator", 35, False, iam_profile=args.iam_profile)
         time.sleep(8)
         ip0 = paw.aws(["ec2", "describe-instances", "--instance-ids", iid0, "--query", "Reservations[0].Instances[0].PublicIpAddress", "--output", "text"], region=paw.GLOBAL_REGIONS[0])
         val_nodes.append({"idx": 0, "region": paw.GLOBAL_REGIONS[0], "instance_id": iid0, "name": f"val-0-{paw.GLOBAL_REGIONS[0]}", "address": val_addrs[0], "ip": ip0, "rpc": f"http://{ip0}:8545"})
 
         # Step 3b: Launch val-1 (eu-central-1) peering with val-0 so we have 2 redundant validator seeds
         ud1 = build_node_userdata(
-            args.image, "validator", CHAIN_ID, bulk_seed_hex, BULK_ACCOUNTS,
+            args.image, "validator", CHAIN_ID, "", BULK_ACCOUNTS,
             val_addrs, [f"{ip0}:9665"],
-            validator_seed_hex=val_seeds[1],
-            proposer_shielded_seed_hex=val_shielded_seeds[1],
             slot_ms=1000,
             compact_blocks=args.compact_blocks,
+            bulk_seed_secret_id=bulk_seed_secret_arn,
+            validator_seed_secret_id=val_seed_secret_arns[1],
+            proposer_seed_secret_id=val_shielded_secret_arns[1],
+            secrets_region=paw.BOT_REGION,
         )
-        iid1, _ = launch_instance(paw.GLOBAL_REGIONS[1], amis_arm[paw.GLOBAL_REGIONS[1]], "c7g.xlarge", sgs[paw.GLOBAL_REGIONS[1]], ud1, run_id, f"chaos3-val-1-{paw.GLOBAL_REGIONS[1]}", "validator", 35, False)
+        iid1, _ = launch_instance(paw.GLOBAL_REGIONS[1], amis_arm[paw.GLOBAL_REGIONS[1]], "c7g.xlarge", sgs[paw.GLOBAL_REGIONS[1]], ud1, run_id, f"chaos3-val-1-{paw.GLOBAL_REGIONS[1]}", "validator", 35, False, iam_profile=args.iam_profile)
         time.sleep(8)
         ip1 = paw.aws(["ec2", "describe-instances", "--instance-ids", iid1, "--query", "Reservations[0].Instances[0].PublicIpAddress", "--output", "text"], region=paw.GLOBAL_REGIONS[1])
         val_nodes.append({"idx": 1, "region": paw.GLOBAL_REGIONS[1], "instance_id": iid1, "name": f"val-1-{paw.GLOBAL_REGIONS[1]}", "address": val_addrs[1], "ip": ip1, "rpc": f"http://{ip1}:8545"})
@@ -1103,18 +1136,20 @@ def main():
             for i in range(2, len(paw.GLOBAL_REGIONS)):
                 region = paw.GLOBAL_REGIONS[i]
                 ud = build_node_userdata(
-                    args.image, "validator", CHAIN_ID, bulk_seed_hex, BULK_ACCOUNTS,
+                    args.image, "validator", CHAIN_ID, "", BULK_ACCOUNTS,
                     val_addrs, seed_peers,
-                    validator_seed_hex=val_seeds[i],
-                    proposer_shielded_seed_hex=val_shielded_seeds[i],
                     slot_ms=1000,
                     compact_blocks=args.compact_blocks,
+                    bulk_seed_secret_id=bulk_seed_secret_arn,
+                    validator_seed_secret_id=val_seed_secret_arns[i],
+                    proposer_seed_secret_id=val_shielded_secret_arns[i],
+                    secrets_region=paw.BOT_REGION,
                 )
-                vfuts.append((i, region, ex.submit(launch_instance, region, amis_arm[region], "c7g.xlarge", sgs[region], ud, run_id, f"chaos3-val-{i}-{region}", "validator", 35, False)))
+                vfuts.append((i, region, ex.submit(launch_instance, region, amis_arm[region], "c7g.xlarge", sgs[region], ud, run_id, f"chaos3-val-{i}-{region}", "validator", 35, False, args.iam_profile)))
             rfuts = []
             for i in range(2):
-                ud = build_node_userdata(args.image, "full", CHAIN_ID, bulk_seed_hex, BULK_ACCOUNTS, val_addrs, seed_peers, compact_blocks=args.compact_blocks)
-                rfuts.append(ex.submit(launch_instance, "eu-west-1", amis_arm["eu-west-1"], "c7g.large", sgs["eu-west-1"], ud, run_id, f"chaos3-rpc-{i}", "rpc", 30, False))
+                ud = build_node_userdata(args.image, "rpc", CHAIN_ID, "", BULK_ACCOUNTS, val_addrs, seed_peers, compact_blocks=args.compact_blocks, bulk_seed_secret_id=bulk_seed_secret_arn, secrets_region=paw.BOT_REGION)
+                rfuts.append(ex.submit(launch_instance, "eu-west-1", amis_arm["eu-west-1"], "c7g.large", sgs["eu-west-1"], ud, run_id, f"chaos3-rpc-{i}", "rpc", 30, False, args.iam_profile))
             for i, region, f in vfuts:
                 iid, _ = f.result()
                 val_nodes.append({"idx": i, "region": region, "instance_id": iid, "name": f"val-{i}-{region}", "address": val_addrs[i]})
@@ -1336,8 +1371,8 @@ def main():
         sampler_t = threading.Thread(target=sampler_loop, daemon=True)
         sampler_t.start()
 
-        # 4. Wait for all 10 global validators online at V14 + Prover Workers finished folding
-        print("[4/7] Waiting for 10/10 global V14 validators & 4/4 AVX-512 Prover Workers...", flush=True)
+        # 4. Wait for all 10 global validators online at V17 + Prover Workers finished folding
+        print("[4/7] Waiting for 10/10 global V17 validators & 4/4 AVX-512 Prover Workers...", flush=True)
         deadline = time.time() + 1200
         vals_ready = False
         provers_ready = False
@@ -1349,7 +1384,7 @@ def main():
             for v in val_nodes:
                 try:
                     st = http_json(f"{v['rpc']}/status", timeout=4)
-                    if st.get("protocol_version") == 14 and st.get("height", 0) >= 2:
+                    if st.get("protocol_version") == 17 and st.get("height", 0) >= 2:
                         up_vals += 1
                         heights.append(st["height"])
                 except Exception:
@@ -1590,8 +1625,8 @@ def main():
         # 7. Phase 4: True Zero-Genesis `--role rpc` FORTSS02 Cold-Joiner Sync!
         sampler_state["phase"] = "cold_joiner_sync"
         print("[7/7] Launching zero-genesis --role rpc FORTSS02 cold-joiner & collecting exact rewards...", flush=True)
-        cj_ud = build_node_userdata(args.image, "rpc", CHAIN_ID, bulk_seed_hex, 0, val_addrs, seed_peers)
-        cj_iid, _ = launch_instance("eu-west-1", amis_arm["eu-west-1"], "t4g.medium", sgs["eu-west-1"], cj_ud, run_id, "chaos3-cold-joiner", "cold-joiner", ebs_gb=25)
+        cj_ud = build_node_userdata(args.image, "rpc", CHAIN_ID, "", 0, val_addrs, seed_peers)
+        cj_iid, _ = launch_instance("eu-west-1", amis_arm["eu-west-1"], "t4g.medium", sgs["eu-west-1"], cj_ud, run_id, "chaos3-cold-joiner", "cold-joiner", ebs_gb=25, iam_profile=args.iam_profile)
         time.sleep(10)
         cj_ip = paw.aws(["ec2", "describe-instances", "--instance-ids", cj_iid, "--query", "Reservations[0].Instances[0].PublicIpAddress", "--output", "text"], region="eu-west-1")
         cj_rpc = f"http://{cj_ip}:8545"
@@ -1691,11 +1726,11 @@ def main():
                 pass
 
         campaign_manifest = bm.build_campaign_manifest(
-            campaign="Chaos III — Global 5-Continent Protocol V14 Proof-Network Campaign",
+            campaign="Chaos III — Global 5-Continent Protocol V17 Proof-Network Campaign",
             run_id=run_id,
             image=args.image,
             chain_id=CHAIN_ID,
-            protocol_version=14,
+            protocol_version=17,
             seals_tier=16,
             slot_ms=1000,
             min_quorum=7,
@@ -1711,7 +1746,7 @@ def main():
             "run_id": run_id,
             "campaign_manifest": campaign_manifest,
             "chain_id": CHAIN_ID,
-            "protocol_version": 14,
+            "protocol_version": 17,
             "image": args.image,
             "validator_stage_timings": val_stage_timings,
             "duration_secs": round(time.time() - t_campaign_start, 2),

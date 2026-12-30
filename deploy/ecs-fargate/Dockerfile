@@ -37,7 +37,7 @@ FROM ${RUNTIME_BASE_IMAGE}
 ARG FORT_GIT_SHA=unknown
 ARG SOLID_GIT_SHA=unknown
 LABEL org.opencontainers.image.title="Fortitude ECS Fargate Node" \
-      org.opencontainers.image.version="0.8.11" \
+      org.opencontainers.image.version="0.9.0" \
       org.opencontainers.image.revision="${FORT_GIT_SHA}" \
       com.fortitude.solid.revision="${SOLID_GIT_SHA}"
 
@@ -53,6 +53,7 @@ COPY --from=builder /src/fort/deploy/historical-certs/chain-4080 /etc/fortitude/
 COPY --from=builder /src/fort/deploy/genesis/maranaia-v0.8.10.json /etc/fortitude/genesis/maranaia-v0.8.10.json
 RUN mkdir -p /data && chown 65532:65532 /data && \
     chmod 755 /etc/fortitude /etc/fortitude/historical-certs /etc/fortitude/genesis && \
+    echo "0830e04474f014f9ab18707a68437f0cf46c794791b57abba6a48f5d09f0c652  /etc/fortitude/genesis/maranaia-v0.8.10.json" | sha256sum -c - && \
     chmod 644 /etc/fortitude/fir1_token.wasm /etc/fortitude/historical-certs/*.json /etc/fortitude/genesis/*.json
 
 USER 65532:65532
