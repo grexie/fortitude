@@ -6,7 +6,7 @@ Enforces AWS-007, AWS-008, Codex NETWORK-01, SDK-003, G3.1, G5.1, and G5.3:
   is pinned to an immutable 40-char hex git commit SHA (never `@v*`, `@main`, `@master`, `@latest`).
 - `fort` and `solid-wasm` PR CI run on both `ubuntu-24.04` (`x86_64`) and `ubuntu-24.04-arm` (`aarch64`).
 - `fort/.github/workflows/release.yml` gates `sign-and-publish` on `test`, `build-linux`, and
-  `build-darwin` (`macos-14`), includes `darwin-arm64` in `SHA256SUMS.txt` + Cosign + Ed25519
+  `build-darwin` (`macos-15`), includes `darwin-arm64` in `SHA256SUMS.txt` + Cosign + Ed25519
   signatures, validates semver tags, cleans up temp keys via `trap`, fails closed when
   `FORTITUDE_RELEASE_SIGNING_KEY` is missing, scopes job `permissions`, and forbids `--clobber`.
 - `libfortitude/.github/workflows/publish.yml` forbids `npm@latest` and runs `npm run build` +
@@ -161,7 +161,7 @@ class CiSecurityTests(unittest.TestCase):
         rel_yml = (FORT_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         self.assertNotIn("--clobber", rel_yml, "release.yml must never pass --clobber on release upload")
         self.assertNotIn("continue-on-error: true", rel_yml, "build-darwin must not be best-effort/continue-on-error")
-        self.assertIn("macos-14", rel_yml)
+        self.assertIn("macos-15", rel_yml)
         self.assertIn("darwin-arm64", rel_yml)
         self.assertIn("^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$", rel_yml)
         self.assertIn("trap 'rm -f \"$KEYFILE\"' EXIT", rel_yml)
