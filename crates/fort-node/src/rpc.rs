@@ -2365,7 +2365,7 @@ fn allowed_query_params_for_route(method: &Method, path: &str) -> Option<&'stati
     } else if path == "/finality/list" {
         Some(&["after", "after_height", "limit"])
     } else if path == "/blocks" {
-        Some(&["from", "to", "limit", "witnesses"])
+        Some(&["from", "to", "limit", "witnesses", "fields"])
     } else if path == "/storage/sectors"
         || path == "/archive/segments"
         || path == "/prover/status"
@@ -8703,4 +8703,58 @@ async fn zk_004_rpc_and_sync_ingress_allow_10mib_porep_but_reject_3mib_normal_tx
 
     rpc_handle.shutdown().await;
     sync_handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn qs4_blocks_fields_nullifiers_route_allowlist_and_projection() {
+    use http_body_util::BodyExt;
+    use hyper_util::client::legacy::Client;
+    use hyper_util::rt::TokioExecutor;
+
+    let node = crate::FortNode::new(
+        crate::NodeConfig::shared_network_default().unwrap(),
+        Arc::new(fort_state::MemoryStateProvider::new()),
+        fort_vm::FortVm::with_defaults().unwrap(),
+    );
+    let _ = node.produce_block_now().await.unwrap();
+    let rpc_handle = start_rpc_server(
+        node.clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        RpcQueueConfig::default(),
+    )
+    .await
+    .unwrap();
+
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let get = |path_and_q: &str| {
+        let uri = format!("http://{}{}", rpc_handle.local_addr(), path_and_q);
+        let client = client.clone();
+        async move {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(&uri)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp = client.request(req).await.unwrap();
+            let status = resp.status().as_u16();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: Value = serde_json::from_slice(&body).unwrap();
+            (status, json)
+        }
+    };
+
+    let (status, body) = get("/blocks?from=1&to=10&fields=nullifiers").await;
+    assert_eq!(status, 200, "GET /blocks?fields=nullifiers must succeed: {body}");
+    assert_eq!(body["count"], 1);
+    assert_eq!(body["blocks"][0]["height"], 1);
+    assert!(body["blocks"][0]["nullifiers"].is_array());
+    assert!(body["blocks"][0].get("txs").is_none(), "nullifiers projection must omit full block body");
+
+    let (bad_field_status, _) = get("/blocks?from=1&to=10&fields=invalid").await;
+    assert_eq!(bad_field_status, 400);
+
+    let (bad_param_status, _) = get("/blocks?from=1&to=10&bogus=1").await;
+    assert_eq!(bad_param_status, 400);
+
+    rpc_handle.shutdown().await;
 }
