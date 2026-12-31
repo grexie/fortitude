@@ -35,7 +35,7 @@ FROM ${RUNTIME_BASE_IMAGE}
 ARG FORT_GIT_SHA=unknown
 ARG SOLID_GIT_SHA=unknown
 LABEL org.opencontainers.image.title="Fortitude Node & Forlica Compiler" \
-      org.opencontainers.image.version="0.9.1" \
+      org.opencontainers.image.version="0.9.2" \
       org.opencontainers.image.revision="${FORT_GIT_SHA}" \
       com.fortitude.solid.revision="${SOLID_GIT_SHA}"
 
