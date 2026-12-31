@@ -216,6 +216,9 @@ class CiSecurityTests(unittest.TestCase):
         self.assertIn("deploy/test_ci_security.py", ci_sh)
         self.assertIn("tools/chaos_4h/test_chaos_security.py", ci_sh)
         self.assertIn("fort_zk_wasm_sha256", ci_sh)
+        for ex in ("counter-contract", "fir1-token", "treasury-vesting", "fip115-custody-vault", "frc134-settlement"):
+            self.assertIn(ex, ci_sh)
+        self.assertLess(ci_sh.index("frc134-settlement"), ci_sh.index("cargo test --workspace --all-targets"))
 
         rel = json.loads((FORT_ROOT / "release.json").read_text(encoding="utf-8"))
         self.assertEqual(rel["version"], "0.9.0")

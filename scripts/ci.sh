@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "==> 0/6 Release metadata, dependency pins & fort_zk.wasm provenance gate (G5.3)"
+echo "==> 0/7 Release metadata, dependency pins & fort_zk.wasm provenance gate (G5.3)"
 python3 - <<'PY'
 import hashlib, json, os, pathlib, re
 
@@ -54,7 +54,7 @@ if sibling_wasm.is_file():
 print("release.json + dependency pins + fort_zk.wasm OK:", rel["version"], solid_pin[:12], p3_pin[:12])
 PY
 
-echo "==> 1/6 Python deploy, CI & chaos security/benchmark integrity gates"
+echo "==> 1/7 Python deploy, CI & chaos security/benchmark integrity gates"
 python3 -m unittest deploy/test_deploy_security.py
 python3 -m unittest deploy/test_ci_security.py
 python3 -m unittest discover -s deploy/ecs-fargate -p "test_*.py"
@@ -62,7 +62,7 @@ python3 -m unittest tools/chaos_4h/test_bench_integrity.py
 python3 -m unittest tools/chaos_4h/test_chaos_security.py
 python3 tools/chaos_4h/test_restart_and_oracle.py
 
-echo "==> 2/6 Grants portal web & Solid app gates"
+echo "==> 2/7 Grants portal web & Solid app gates"
 (
   cd apps/grants/web
   if [ ! -d node_modules ] || [ "${CI:-}" = "true" ]; then
@@ -73,14 +73,19 @@ echo "==> 2/6 Grants portal web & Solid app gates"
 )
 (cd apps/grants/solid-app && cargo test --lib && cargo check --target wasm32-wasip2 --release)
 
-echo "==> 3/6 ZK-002 Plonky3 FRI Soundness Gate"
+echo "==> 3/7 ZK-002 Plonky3 FRI Soundness Gate"
 cargo test -p fort-zk --lib zk002_p3_security_soundness_gate -- --nocapture
 
-echo "==> 4/6 AWS-008 / ZK-008 Full Overflow- & Debug-Assertion-Checked fort-zk Gate"
+echo "==> 4/7 AWS-008 / ZK-008 Full Overflow- & Debug-Assertion-Checked fort-zk Gate"
 RUSTFLAGS="-C overflow-checks=on -C debug-assertions=on" cargo test -p fort-zk --lib
 cargo check -p fort-zk --target wasm32-unknown-unknown
 
-echo "==> 5/6 Full Workspace Protocol & Compiler Test Suite"
+echo "==> 5/7 Build WASI Preview 2 example contract fixtures for acceptance & node tests"
+for ex in counter-contract fir1-token treasury-vesting fip115-custody-vault frc134-settlement; do
+  cargo build --manifest-path "examples/${ex}/Cargo.toml" --target wasm32-wasip2 --release --locked
+done
+
+echo "==> 6/7 Full Workspace Protocol & Compiler Test Suite"
 cargo test --workspace --all-targets
 
-echo "==> 6/6 CI script complete"
+echo "==> 7/7 CI script complete"
