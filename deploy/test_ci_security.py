@@ -218,6 +218,8 @@ class CiSecurityTests(unittest.TestCase):
         self.assertIn("fort_zk_wasm_sha256", ci_sh)
         for ex in ("counter-contract", "fir1-token", "treasury-vesting", "fip115-custody-vault", "frc134-settlement"):
             self.assertIn(ex, ci_sh)
+        self.assertIn('(cd "examples/${ex}" && cargo build --target wasm32-wasip2 --release --locked)', ci_sh)
+        self.assertNotIn('--manifest-path "examples/${ex}/Cargo.toml"', ci_sh)
         self.assertLess(ci_sh.index("frc134-settlement"), ci_sh.index("cargo test --workspace --all-targets"))
 
         rel = json.loads((FORT_ROOT / "release.json").read_text(encoding="utf-8"))

@@ -80,9 +80,9 @@ echo "==> 4/7 AWS-008 / ZK-008 Full Overflow- & Debug-Assertion-Checked fort-zk 
 RUSTFLAGS="-C overflow-checks=on -C debug-assertions=on" cargo test -p fort-zk --lib
 cargo check -p fort-zk --target wasm32-unknown-unknown
 
-echo "==> 5/7 Build WASI Preview 2 example contract fixtures for acceptance & node tests"
+echo "==> 5/7 Build WASI Preview 2 example contract fixtures (from inside each example dir so .cargo/config.toml applies)"
 for ex in counter-contract fir1-token treasury-vesting fip115-custody-vault frc134-settlement; do
-  cargo build --manifest-path "examples/${ex}/Cargo.toml" --target wasm32-wasip2 --release --locked
+  (cd "examples/${ex}" && cargo build --target wasm32-wasip2 --release --locked)
 done
 
 echo "==> 6/7 Full Workspace Protocol & Compiler Test Suite"
