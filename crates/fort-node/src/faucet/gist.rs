@@ -1396,10 +1396,10 @@ mod tests {
         ])
         .is_ok());
 
-        // Base64 standard encoding check (used for HTTP Basic token revocation)
-        assert_eq!(base64_encode_standard(b"client:secret"), "Y2xpZW50OnNlY3JldA==");
-        assert_eq!(base64_encode_standard(b"a"), "YQ==");
-        assert_eq!(base64_encode_standard(b"ab"), "YWI=");
+        // RFC 4648 Section 10 standard Base64 test vectors (used for HTTP Basic token revocation)
+        assert_eq!(base64_encode_standard(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode_standard(b"f"), "Zg==");
+        assert_eq!(base64_encode_standard(b"fo"), "Zm8=");
 
         // User response parsing rejects bots / zero IDs
         assert_eq!(

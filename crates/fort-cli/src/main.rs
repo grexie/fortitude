@@ -140,8 +140,11 @@ enum Commands {
         rpc: String,
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
-        /// Optionally scan bulk blocks locally to exclude spent nullifiers (zero `/nullifier/{nf}` probes).
+        /// Skip bulk block nullifier scanning (faster offline listing; all notes show `spent=false`).
         #[arg(long, default_value_t = false)]
+        skip_spent: bool,
+        /// Legacy flag (spent-nullifier checking via batched `/blocks` is now enabled by default, `QS-4`).
+        #[arg(long, default_value_t = false, hide = true)]
         check_spent: bool,
     },
     /// Submit an unlinkable shielded FORT transfer (hides sender, recipient, and amount; bulk local Merkle sync).
@@ -1818,13 +1821,25 @@ async fn async_main() -> Result<()> {
             wallet,
             rpc,
             chain_id,
-            check_spent,
+            skip_spent,
+            check_spent: _check_spent,
         } => {
             let w: ShieldedWallet = load_secret_json_file(&wallet, "wallet file")?;
             let (_tree, records) = sync_note_tree_bulk(&rpc).await?;
-            let spent_nfs = if check_spent {
+            let mut owned_notes = Vec::new();
+            for rec in &records {
+                if let Some(note) = open_note_compat(&w, chain_id, &rec.commitment, &rec.encrypted_note) {
+                    owned_notes.push((rec, note));
+                }
+            }
+            let do_check_spent = !skip_spent && !owned_notes.is_empty();
+            let spent_nfs = if do_check_spent {
                 let st = http_get_json(&format!("{}/status", rpc.trim_end_matches('/'))).await?;
-                let tip = st["height"].as_u64().unwrap_or(0);
+                let tip = st["finalized_height"]
+                    .as_u64()
+                    .filter(|&h| h > 0)
+                    .or_else(|| st["height"].as_u64())
+                    .unwrap_or(0);
                 if tip > 0 {
                     collect_spent_nullifiers_bulk(&rpc, 1, tip).await?
                 } else {
@@ -1836,24 +1851,22 @@ async fn async_main() -> Result<()> {
             let mut owned_count = 0usize;
             let mut spent_count = 0usize;
             let mut total: u128 = 0;
-            for rec in &records {
-                if let Some(note) = open_note_compat(&w, chain_id, &rec.commitment, &rec.encrypted_note) {
-                    let nf = w.nullifier_for(&note);
-                    let is_spent = check_spent && spent_nfs.contains(&nf);
-                    if is_spent {
-                        spent_count += 1;
-                    } else {
-                        owned_count += 1;
-                        total = total.saturating_add(note.value);
-                    }
-                    println!(
-                        "leaf={} value={} cm={} spent={}",
-                        rec.leaf_index,
-                        note.value,
-                        hex::encode(rec.commitment),
-                        is_spent
-                    );
+            for (rec, note) in &owned_notes {
+                let nf = w.nullifier_for(note);
+                let is_spent = do_check_spent && spent_nfs.contains(&nf);
+                if is_spent {
+                    spent_count += 1;
+                } else {
+                    owned_count += 1;
+                    total = total.saturating_add(note.value);
                 }
+                println!(
+                    "leaf={} value={} cm={} spent={}",
+                    rec.leaf_index,
+                    note.value,
+                    hex::encode(rec.commitment),
+                    is_spent
+                );
             }
             println!(
                 "Owned unspent notes: {owned_count} (spent: {spent_count}) | Total private balance: {total} base units"

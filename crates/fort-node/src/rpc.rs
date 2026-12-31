@@ -564,6 +564,7 @@ const MAX_RPC_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WS_CONNECTIONS_PER_IP: usize = 8;
 const MAX_WS_SUBSCRIPTIONS_PER_CONN: usize = 16;
 const MAX_BLOCKS_BATCH_RANGE: usize = 100;
+const MAX_NULLIFIER_BLOCKS_RANGE: usize = 1000;
 const MAX_WITNESS_BLOCKS_RANGE: usize = 8;
 const MAX_LOGS_BLOCK_SPAN: u64 = 1_000;
 const MAX_LOGS_RESULT_COUNT: usize = 2_000;
@@ -4208,6 +4209,7 @@ async fn handle_http_route(
         let mut limit_opt: Option<usize> = None;
         // Default to `include_witnesses = false` to avoid unbounded STARK witness amplification (`[RPC-02]`).
         let mut include_witnesses = false;
+        let mut nullifiers_only = false;
         let req_quorum = policy.require_quorum_readiness;
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
@@ -4241,6 +4243,15 @@ async fn handle_http_route(
                     }
                 } else if k == "witnesses" {
                     include_witnesses = v == "true" || v == "1";
+                } else if k == "fields" {
+                    if v == "nullifiers" {
+                        nullifiers_only = true;
+                    } else if !v.is_empty() {
+                        return json_response(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "error": format!("unsupported fields projection: {v}") }),
+                        );
+                    }
                 }
             }
         }
@@ -4262,13 +4273,18 @@ async fn handle_http_route(
             );
         }
         let range_len = (to - from + 1) as usize;
-        if range_len > MAX_BLOCKS_BATCH_RANGE {
+        let max_range = if nullifiers_only {
+            MAX_NULLIFIER_BLOCKS_RANGE
+        } else {
+            MAX_BLOCKS_BATCH_RANGE
+        };
+        if range_len > max_range {
             return json_response(
                 StatusCode::BAD_REQUEST,
-                json!({ "error": format!("block batch exceeds maximum of {MAX_BLOCKS_BATCH_RANGE} blocks") }),
+                json!({ "error": format!("block batch exceeds maximum of {max_range} blocks") }),
             );
         }
-        if include_witnesses && range_len > MAX_WITNESS_BLOCKS_RANGE {
+        if !nullifiers_only && include_witnesses && range_len > MAX_WITNESS_BLOCKS_RANGE {
             return json_response(
                 StatusCode::BAD_REQUEST,
                 json!({ "error": format!("witnesses=true is only permitted for ranges of at most {MAX_WITNESS_BLOCKS_RANGE} blocks") }),
@@ -4288,7 +4304,23 @@ async fn handle_http_route(
                     if count > 0 && blocks_buf.write_raw(b",").is_err() {
                         return Err((413, "response too large".to_string()));
                     }
-                    if write_block_json_capped(&mut blocks_buf, &blk, include_witnesses, Some(fh)).is_err() {
+                    if nullifiers_only {
+                        let mut nfs: Vec<String> = Vec::new();
+                        for tx in &blk.txs {
+                            if let crate::types::TxKind::Shielded(ref sb) = tx.kind {
+                                for nf in &sb.nullifiers {
+                                    nfs.push(format!("0x{}", hex::encode(nf)));
+                                }
+                            }
+                        }
+                        let entry = json!({
+                            "height": blk.header.height,
+                            "nullifiers": nfs,
+                        });
+                        if serde_json::to_writer(&mut blocks_buf, &entry).is_err() {
+                            return Err((413, "response too large".to_string()));
+                        }
+                    } else if write_block_json_capped(&mut blocks_buf, &blk, include_witnesses, Some(fh)).is_err() {
                         return Err((413, "response too large".to_string()));
                     }
                     count += 1;

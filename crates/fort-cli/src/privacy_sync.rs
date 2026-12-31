@@ -324,32 +324,118 @@ pub async fn sync_and_find_commitment(
     Ok((rec.leaf_index, note, merkle_path, anchor_root))
 }
 
-/// Collects spent nullifiers in bulk by scanning finalized blocks (`GET /blocks?from=...&limit=...`
-/// or `GET /block/{h}`) rather than issuing per-note `/nullifier/{nf}` RPC probes (`PRIVACY-001`).
-pub async fn collect_spent_nullifiers_bulk(rpc: &str, from_height: u64, to_height: u64) -> Result<HashSet<[u8; 32]>> {
-    let base = rpc.trim_end_matches('/');
-    let mut spent = HashSet::new();
-    for h in from_height..=to_height {
-        if h == 0 {
-            continue;
+fn parse_nullifier_value(val: &serde_json::Value) -> Option<[u8; 32]> {
+    if let Some(hex_s) = val.as_str() {
+        let raw = hex::decode(hex_s.trim_start_matches("0x").trim_start_matches("0X")).ok()?;
+        return <[u8; 32]>::try_from(raw).ok();
+    }
+    if let Some(arr) = val.as_array() {
+        if arr.len() == 32 {
+            let mut out = [0u8; 32];
+            for (i, v) in arr.iter().enumerate() {
+                out[i] = u8::try_from(v.as_u64()?).ok()?;
+            }
+            return Some(out);
         }
-        let blk = http_get_json(&format!("{base}/block/{h}")).await?;
-        if let Some(txs) = blk.get("txs").and_then(|v| v.as_array()) {
-            for tx in txs {
-                if let Some(nfs) = tx
-                    .pointer("/kind/Shielded/nullifiers")
-                    .and_then(|v| v.as_array())
-                {
-                    for nf_val in nfs {
-                        if let Some(hex_s) = nf_val.as_str() {
-                            if let Ok(raw) = hex::decode(hex_s.trim_start_matches("0x")) {
-                                if let Ok(arr) = <[u8; 32]>::try_from(raw) {
-                                    spent.insert(arr);
-                                }
-                            }
-                        }
+    }
+    None
+}
+
+fn extract_block_nullifiers(blk: &serde_json::Value, spent: &mut HashSet<[u8; 32]>) {
+    if let Some(nfs) = blk.get("nullifiers").and_then(|v| v.as_array()) {
+        for nf_val in nfs {
+            if let Some(arr) = parse_nullifier_value(nf_val) {
+                spent.insert(arr);
+            }
+        }
+        return;
+    }
+    if let Some(txs) = blk.get("txs").and_then(|v| v.as_array()) {
+        for tx in txs {
+            let nfs_opt = tx
+                .pointer("/kind/Shielded/nullifiers")
+                .or_else(|| tx.pointer("/body/kind/Shielded/nullifiers"))
+                .and_then(|v| v.as_array());
+            if let Some(nfs) = nfs_opt {
+                for nf_val in nfs {
+                    if let Some(arr) = parse_nullifier_value(nf_val) {
+                        spent.insert(arr);
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Collects spent nullifiers in bulk using batched `GET /blocks?from=...&to=...`
+/// (`fields=nullifiers` up to 1,000 blocks/request when supported, falling back cleanly
+/// to `witnesses=false` 50-block batches with adaptive halving on 413) — zero per-note
+/// `/nullifier/{nf}` RPC probes (`PRIVACY-001`, `QS-4`).
+pub async fn collect_spent_nullifiers_bulk(
+    rpc: &str,
+    from_height: u64,
+    to_height: u64,
+) -> Result<HashSet<[u8; 32]>> {
+    let base = rpc.trim_end_matches('/');
+    let mut spent = HashSet::new();
+    let start = from_height.max(1);
+    if to_height < start {
+        return Ok(spent);
+    }
+
+    let mut cursor = start;
+    let mut use_nullifiers_projection = true;
+    let mut batch_size: u64 = 1000;
+
+    while cursor <= to_height {
+        let end = cursor.saturating_add(batch_size.saturating_sub(1)).min(to_height);
+        let url = if use_nullifiers_projection {
+            format!("{base}/blocks?from={cursor}&to={end}&fields=nullifiers")
+        } else {
+            format!("{base}/blocks?from={cursor}&to={end}&witnesses=false")
+        };
+
+        match http_get_json(&url).await {
+            Ok(resp) => {
+                if let Some(blocks) = resp.get("blocks").and_then(|v| v.as_array()) {
+                    // Older nodes ignore unknown query params and return full block objects; detect and clamp batch size.
+                    if use_nullifiers_projection
+                        && blocks
+                            .first()
+                            .is_some_and(|b| b.get("nullifiers").is_none())
+                    {
+                        use_nullifiers_projection = false;
+                        batch_size = 50;
+                    }
+                    for blk in blocks {
+                        extract_block_nullifiers(blk, &mut spent);
+                    }
+                    cursor = end.saturating_add(1);
+                    continue;
+                }
+                // Fallback if a custom mock does not return a `blocks` array
+                let blk = http_get_json(&format!("{base}/block/{cursor}")).await?;
+                extract_block_nullifiers(&blk, &mut spent);
+                cursor = cursor.saturating_add(1);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if use_nullifiers_projection && (msg.contains("400") || msg.contains("413") || msg.contains("exceeds maximum")) {
+                    use_nullifiers_projection = false;
+                    batch_size = 50;
+                    continue;
+                }
+                if batch_size > 1 && (msg.contains("413") || msg.contains("too large") || msg.contains("exceeds maximum")) {
+                    batch_size = (batch_size / 2).max(1);
+                    continue;
+                }
+                if batch_size == 1 {
+                    let blk = http_get_json(&format!("{base}/block/{cursor}")).await?;
+                    extract_block_nullifiers(&blk, &mut spent);
+                    cursor = cursor.saturating_add(1);
+                    continue;
+                }
+                return Err(err);
             }
         }
     }
@@ -831,6 +917,53 @@ mod tests {
         let (fallback_root, fallback_mp) =
             select_randomized_historical_anchor(&records, 1, &[]).unwrap();
         assert_eq!(fallback_root, prefix_roots[4]);
+        assert_eq!(mp4.compute_root(&records[4].commitment), prefix_roots[4]);
         assert_eq!(fallback_mp.compute_root(&records[1].commitment), prefix_roots[4]);
+    }
+
+    #[test]
+    fn qs4_extract_block_nullifiers_supports_compact_and_full_block_shapes() {
+        let mut spent = HashSet::new();
+        let nf1 = [0x11u8; 32];
+        let nf2 = [0x22u8; 32];
+        let nf3 = [0x33u8; 32];
+
+        // Compact `GET /blocks?fields=nullifiers` projection
+        let compact = serde_json::json!({
+            "height": 10,
+            "nullifiers": [format!("0x{}", hex::encode(nf1))]
+        });
+        extract_block_nullifiers(&compact, &mut spent);
+        assert!(spent.contains(&nf1));
+
+        // Standard `GET /blocks?witnesses=false` TxBody shape
+        let body_shape = serde_json::json!({
+            "header": { "height": 11 },
+            "txs": [{
+                "kind": {
+                    "Shielded": {
+                        "nullifiers": [format!("0x{}", hex::encode(nf2))]
+                    }
+                }
+            }]
+        });
+        extract_block_nullifiers(&body_shape, &mut spent);
+        assert!(spent.contains(&nf2));
+
+        // Full `TxEnvelope` byte-array shape
+        let env_shape = serde_json::json!({
+            "txs": [{
+                "body": {
+                    "kind": {
+                        "Shielded": {
+                            "nullifiers": [nf3.to_vec()]
+                        }
+                    }
+                }
+            }]
+        });
+        extract_block_nullifiers(&env_shape, &mut spent);
+        assert!(spent.contains(&nf3));
+        assert_eq!(spent.len(), 3);
     }
 }
