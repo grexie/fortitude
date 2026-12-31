@@ -3091,13 +3091,17 @@ fn rate_limited(seconds: u64, body: Value) -> Response<Full<Bytes>> {
 
 fn faucet_error(error: anyhow::Error) -> Response<Full<Bytes>> {
     match error.downcast_ref::<FaucetRejection>() {
-        Some(FaucetRejection::ProofRequired) => json_response(
+        Some(FaucetRejection::ProofRequired | FaucetRejection::OAuthRequired) => json_response(
             StatusCode::FORBIDDEN,
             json!({"ok":false,"error":error.to_string()}),
         ),
         Some(FaucetRejection::Invalid(message)) => json_response(
             StatusCode::BAD_REQUEST,
             json!({"ok":false,"error":message}),
+        ),
+        Some(FaucetRejection::Pending(message)) => json_response(
+            StatusCode::CONFLICT,
+            json!({"ok":false,"pending":true,"error":message}),
         ),
         Some(FaucetRejection::Unavailable(message)) => json_response(
             StatusCode::SERVICE_UNAVAILABLE,

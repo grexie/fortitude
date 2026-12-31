@@ -1018,6 +1018,7 @@ dependencies = [
  "tracing",
  "wat",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]

@@ -155,7 +155,8 @@ enum Commands {
         leaf_index: u64,
         #[arg(long)]
         amount: u128,
-        #[arg(long, default_value_t = 5_000_000)]
+        /// Shielded fee in base units (defaults to the FIP-100 transfer base fee floor: 50,000,000,000).
+        #[arg(long, default_value_t = fort_node::economics::TRANSFER)]
         fee: u128,
         #[arg(long, default_value = "")]
         memo: String,
@@ -178,8 +179,9 @@ enum Commands {
         contract: PathBuf,
         #[arg(long)]
         leaf_index: u64,
-        #[arg(long, default_value_t = 50_000_000)]
-        fee: u128,
+        /// Shielded fee in base units (defaults to the FIP-100 deploy base fee floor for the contract size).
+        #[arg(long)]
+        fee: Option<u128>,
         #[arg(long, default_value_t = 5_000_000)]
         gas_limit: u64,
         #[arg(long, default_value = "http://127.0.0.1:8545")]
@@ -261,7 +263,7 @@ enum Commands {
         leaf_index: u64,
         #[arg(long, default_value = "", conflicts_with = "payload_file")]
         payload_hex: String,
-        /// Optional path to raw binary calldata file (useful for large FIP-114 Level 2 ZK-STARK proofs).
+        /// Optional path to raw binary (or 0x-hex / .hex) calldata file (useful for large FIP-114 Level 2 ZK-STARK proofs).
         #[arg(long, conflicts_with = "payload_hex")]
         payload_file: Option<PathBuf>,
         #[arg(long, default_value_t = 0)]
@@ -269,8 +271,9 @@ enum Commands {
         /// Use contract-scoped pseudonym instead of fresh one-time unlinkable caller_tag.
         #[arg(long, default_value_t = false)]
         scoped: bool,
-        #[arg(long, default_value_t = 20_000_000)]
-        fee: u128,
+        /// Shielded fee in base units (defaults to the FIP-100 call base fee floor for `--gas-limit`).
+        #[arg(long)]
+        fee: Option<u128>,
         #[arg(long, default_value_t = 2_000_000)]
         gas_limit: u64,
         #[arg(long, default_value = "http://127.0.0.1:8545")]
@@ -480,13 +483,13 @@ enum Commands {
         /// Use Protocol V17 (`0.9.0`) hardened FRI/LogUp/FIP-118/DAO-v090 genesis schedule (`G2.3`).
         #[arg(long, env = "FORT_PROTOCOL_V17", default_value_t = false)]
         protocol_v17: bool,
-        /// Optional post-quantum `ML-KEM-768` + `ML-DSA-65` TCP P2P bind address (e.g. `0.0.0.0:9665`).
+        /// Optional post-quantum `ML-KEM-1024` + `ML-DSA-65` TCP P2P bind address (e.g. `0.0.0.0:9665`).
         #[arg(long, env = "FORT_P2P_BIND")]
         p2p_bind: Option<SocketAddr>,
         /// Optional externally reachable P2P host:port advertised via PEX (e.g. `1.2.3.4:9665`).
         #[arg(long, env = "FORT_P2P_ADVERTISE")]
         p2p_advertise: Option<String>,
-        /// Comma-separated static P2P peer `host:port` endpoints for the `ML-KEM-768` mesh.
+        /// Comma-separated static P2P peer `host:port` endpoints for the `ML-KEM-1024` mesh.
         #[arg(long, env = "FORT_P2P_PEERS", default_value = "")]
         p2p_peers: String,
         /// Comma-separated DNS seed `hostname:port` endpoints resolved periodically for P2P discovery.
@@ -1963,6 +1966,15 @@ async fn async_main() -> Result<()> {
             let (genesis_hash, protocol_version) =
                 resolve_tx_genesis_and_protocol(chain_id, genesis_file.as_deref(), &rpc).await?;
             let raw = std::fs::read(&contract)?;
+            let fee = match fee {
+                Some(f) => f,
+                None => fort_node::economics::fixed_base_fee(
+                    fort_node::economics::Operation::ContractDeploy {
+                        code_bytes: raw.len() as u64,
+                    },
+                )
+                .unwrap_or(1_000_000_000_000),
+            };
             // Pre-validate locally via protocol-aware FortVm integer-only gate before paying gas (`LIVE-005`)!
             let vm = prevalidate_vm_for_protocol(protocol_version, chain_id, genesis_hash)?;
             let prepared = vm.prepare_contract(&raw)?;
@@ -2229,11 +2241,20 @@ async fn async_main() -> Result<()> {
                 resolve_tx_genesis_and_protocol(chain_id, genesis_file.as_deref(), &rpc).await?;
             let contract_addr = Address::parse(&contract)?;
             let payload = if let Some(pf) = payload_file {
-                std::fs::read(&pf).with_context(|| format!("failed to read --payload-file {}", pf.display()))?
+                load_calldata_payload_file(&pf)?
             } else if payload_hex.is_empty() {
                 vec![]
             } else {
                 hex::decode(payload_hex.trim_start_matches("0x"))?
+            };
+            let fee = match fee {
+                Some(f) => f,
+                None => fort_node::economics::fixed_base_fee(
+                    fort_node::economics::Operation::ContractCall {
+                        fuel_limit: gas_limit,
+                    },
+                )
+                .unwrap_or(2_000_000_000_000),
             };
 
             // PRIVACY-001: Bulk note sync + local Merkle path (ZERO /note-path/ or limit=1 probes!)
@@ -7468,4 +7489,124 @@ mod tests {
             "default --init-fee must also satisfy legacy gas_limit * gas_price floor"
         );
     }
+
+    #[test]
+    fn qs2_qs5_cli_default_fees_and_payload_file_hex_or_raw_bytes() {
+        let (send_fee, deploy_fee, call_fee) = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let s = Cli::try_parse_from([
+                    "fort",
+                    "shielded-send",
+                    "--wallet",
+                    "/tmp/w.json",
+                    "--to-address",
+                    "forts3:dummy",
+                    "--leaf-index",
+                    "0",
+                    "--amount",
+                    "1",
+                ])
+                .unwrap();
+                let d = Cli::try_parse_from([
+                    "fort",
+                    "deploy",
+                    "--wallet",
+                    "/tmp/w.json",
+                    "--contract",
+                    "/tmp/c.solid",
+                    "--leaf-index",
+                    "0",
+                ])
+                .unwrap();
+                let c = Cli::try_parse_from([
+                    "fort",
+                    "call",
+                    "--wallet",
+                    "/tmp/w.json",
+                    "--contract",
+                    "fort1dummy",
+                    "--leaf-index",
+                    "0",
+                ])
+                .unwrap();
+                let sf = match s.command {
+                    Commands::ShieldedSend { fee, .. } => fee,
+                    _ => unreachable!(),
+                };
+                let df = match d.command {
+                    Commands::Deploy { fee, .. } => fee,
+                    _ => unreachable!(),
+                };
+                let cf = match c.command {
+                    Commands::Call { fee, .. } => fee,
+                    _ => unreachable!(),
+                };
+                (sf, df, cf)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(send_fee, fort_node::economics::TRANSFER);
+        assert!(deploy_fee.is_none(), "deploy fee computes dynamic FIP-100 floor when omitted");
+        assert!(call_fee.is_none(), "call fee computes dynamic FIP-100 floor when omitted");
+
+        let dir = std::env::temp_dir().join(format!(
+            "fort-cli-payload-{}",
+            hex::encode(random_bytes::<8>().unwrap())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Raw binary .bin file stays raw bytes
+        let bin_p = dir.join("call.bin");
+        let raw_bytes = vec![0x94, 0xf4, 0x1d, 0x7f, 0x01, 0x02];
+        std::fs::write(&bin_p, &raw_bytes).unwrap();
+        assert_eq!(load_calldata_payload_file(&bin_p).unwrap(), raw_bytes);
+
+        // 0x-prefixed hex text file is automatically decoded (QS-5)
+        let hex0x_p = dir.join("call.txt");
+        std::fs::write(&hex0x_p, "0x94f41d7f0102\n").unwrap();
+        assert_eq!(load_calldata_payload_file(&hex0x_p).unwrap(), raw_bytes);
+
+        // Plain hex text in a .hex file is automatically decoded (QS-5)
+        let hex_p = dir.join("call.hex");
+        std::fs::write(&hex_p, "94f41d7f0102\n").unwrap();
+        assert_eq!(load_calldata_payload_file(&hex_p).unwrap(), raw_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Reads `--payload-file` accepting raw binary `.bin` files as well as `0x`-prefixed hex text
+/// or `.hex` files (`QS-5`).
+fn load_calldata_payload_file(path: &std::path::Path) -> Result<Vec<u8>> {
+    let raw = std::fs::read(path)
+        .with_context(|| format!("failed to read --payload-file {}", path.display()))?;
+    if let Ok(txt) = std::str::from_utf8(&raw) {
+        let trimmed = txt.trim();
+        if let Some(hex_str) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            if !hex_str.is_empty()
+                && hex_str.len() % 2 == 0
+                && hex_str.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return hex::decode(hex_str)
+                    .with_context(|| format!("invalid hex in --payload-file {}", path.display()));
+            }
+        }
+        let is_hex_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("hex"));
+        if is_hex_ext
+            && !trimmed.is_empty()
+            && trimmed.len() % 2 == 0
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return hex::decode(trimmed)
+                .with_context(|| format!("invalid hex in --payload-file {}", path.display()));
+        }
+    }
+    Ok(raw)
 }

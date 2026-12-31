@@ -70,7 +70,7 @@ pub struct FaucetRequest {
 }
 
 /// Both phases use the existing single-writer, rate-limited POST /faucet.
-/// Do not derive Debug or reflect a claim token in an error.
+/// Do not derive Debug or reflect a claim token / OAuth code in an error.
 #[derive(Deserialize)]
 pub(crate) struct FaucetCommand {
     #[serde(flatten)]
@@ -79,6 +79,15 @@ pub(crate) struct FaucetCommand {
     issue_code: bool,
     claim_token: Option<String>,
     gist_url: Option<String>,
+    /// GitHub OAuth Authorization Code (`github-oauth-v1`).
+    github_code: Option<String>,
+    /// Exact redirect URI used in the GitHub OAuth authorize step (must be in allowlist).
+    redirect_uri: Option<String>,
+    /// Start a GitHub OAuth Device Flow for CLI/terminal users (`github-oauth-v1`).
+    #[serde(default)]
+    github_device_start: bool,
+    /// Claim with a GitHub OAuth Device Flow `device_code` (`github-oauth-v1`).
+    github_device_code: Option<String>,
 }
 
 fn default_asset() -> String {
@@ -121,15 +130,22 @@ impl std::fmt::Debug for TestnetFaucet {
 pub(crate) enum FaucetRejection {
     Invalid(&'static str),
     Unavailable(&'static str),
+    Pending(&'static str),
     Cooldown(u64),
     ProofRequired,
+    OAuthRequired,
 }
 
 impl std::fmt::Display for FaucetRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invalid(message) | Self::Unavailable(message) => f.write_str(message),
+            Self::Invalid(message) | Self::Unavailable(message) | Self::Pending(message) => {
+                f.write_str(message)
+            }
             Self::ProofRequired => f.write_str("A GitHub gist code is required for this claim."),
+            Self::OAuthRequired => {
+                f.write_str("Sign in with GitHub to claim from the testnet faucet.")
+            }
             Self::Cooldown(n) => write!(f, "faucet cooldown active, retry in {n}s"),
         }
     }
@@ -235,6 +251,27 @@ impl TestnetFaucet {
         Ok(self)
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_github_oauth_for_test(
+        mut self,
+        path: &std::path::Path,
+        client_id: &str,
+        client_secret: &str,
+        redirect_uris: Vec<String>,
+        device_flow_enabled: bool,
+    ) -> Result<Self> {
+        let guard = gist::Guard::open(path, self.node.chain_id())?.with_oauth_config(
+            gist::GithubOAuthConfig {
+                client_id: client_id.to_string(),
+                client_secret: zeroize::Zeroizing::new(client_secret.to_string()),
+                redirect_uris,
+                device_flow_enabled,
+            },
+        )?;
+        self.guard = Some(Arc::new(guard));
+        Ok(self)
+    }
+
     fn deployed_fir1_contract(&self) -> Result<Address> {
         let addr = self
             .cfg
@@ -260,6 +297,51 @@ impl TestnetFaucet {
         if matches!(recipient, Recipient::Token(_)) {
             self.deployed_fir1_contract()?;
         }
+        if guard.oauth_config().is_some() {
+            if cmd.issue_code || cmd.claim_token.is_some() || cmd.gist_url.is_some() {
+                return Err(FaucetRejection::Invalid(
+                    "Faucet now uses GitHub login. Sign in with GitHub on fortitude.grexie.com/engineering/faucet/ or /quickstart.",
+                )
+                .into());
+            }
+            if cmd.github_device_start {
+                available(
+                    &self.cooldowns.lock().unwrap(),
+                    &recipient.keys(client),
+                    Instant::now(),
+                    self.cfg.cooldown,
+                )?;
+                return guard.start_device_flow(client).await;
+            }
+            if let Some(device_code) = cmd.github_device_code {
+                available(
+                    &self.cooldowns.lock().unwrap(),
+                    &recipient.keys(client),
+                    Instant::now(),
+                    self.cfg.cooldown,
+                )?;
+                let permit = guard
+                    .verify_device_code(client, &recipient, &device_code)
+                    .await?;
+                let result = self.dispense(client, recipient, Some(permit)).await?;
+                return Ok(serde_json::to_value(result)?);
+            }
+            if let (Some(code), Some(redirect_uri)) = (cmd.github_code, cmd.redirect_uri) {
+                available(
+                    &self.cooldowns.lock().unwrap(),
+                    &recipient.keys(client),
+                    Instant::now(),
+                    self.cfg.cooldown,
+                )?;
+                let permit = guard
+                    .verify_oauth_code(client, &recipient, &code, &redirect_uri)
+                    .await?;
+                let result = self.dispense(client, recipient, Some(permit)).await?;
+                return Ok(serde_json::to_value(result)?);
+            }
+            return Err(FaucetRejection::OAuthRequired.into());
+        }
+
         match (cmd.issue_code, cmd.claim_token, cmd.gist_url) {
             (true, None, None) => guard.issue(&recipient),
             (false, Some(token), Some(link)) => {
@@ -283,9 +365,15 @@ impl TestnetFaucet {
             .and_then(|acct| acct.code_hash)
             .map(hex::encode);
         let frc20_enabled = code_hash_hex.is_some();
-        serde_json::json!({
+        let oauth = self.guard.as_deref().and_then(gist::Guard::oauth_config);
+        let verification = if oauth.is_some() {
+            "github-oauth-v1"
+        } else {
+            "github-gist-v1"
+        };
+        let mut out = serde_json::json!({
             "enabled": self.guard.is_some(),
-            "verification": "github-gist-v1",
+            "verification": verification,
             "code_ttl_seconds": gist::TTL,
             "github_account_cooldown_seconds": gist::ACCOUNT_SECONDS,
             "network": format!("fortitude-testnet-v{}", env!("CARGO_PKG_VERSION")),
@@ -304,7 +392,28 @@ impl TestnetFaucet {
             "frc20_code_hash": code_hash_hex,
             "fir1_contract": self.cfg.fir1_contract.map(|a| a.to_bech32m()),
             "cooldown_seconds": self.cfg.cooldown.as_secs(),
-        })
+        });
+        if let Some(cfg) = oauth {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "github_oauth_client_id".into(),
+                    serde_json::Value::String(cfg.client_id.clone()),
+                );
+                obj.insert(
+                    "github_oauth_authorize_url".into(),
+                    serde_json::Value::String(gist::GITHUB_OAUTH_AUTHORIZE_URL.into()),
+                );
+                obj.insert(
+                    "github_oauth_redirect_uris".into(),
+                    serde_json::json!(cfg.redirect_uris),
+                );
+                obj.insert(
+                    "github_device_flow_enabled".into(),
+                    serde_json::Value::Bool(cfg.device_flow_enabled),
+                );
+            }
+        }
+        out
     }
 
     fn check_and_record_cooldown(&self, ip:String, target:String) -> Result<()> {
@@ -945,4 +1054,126 @@ async fn live001_faucet_rejects_frc20_when_contract_has_no_deployed_code_on_chai
     .await;
     assert_eq!(st_ok, 200);
     assert!(body_ok["claim_token"].is_string());
+}
+
+#[tokio::test]
+async fn github_oauth_faucet_info_and_http_rejection_paths() {
+    use crate::node::NodeConfig;
+    use crate::rpc::{start_rpc_server, RpcQueueConfig};
+    use fort_crypto::SigAlg;
+    use fort_state::MemoryStateProvider;
+    use fort_vm::FortVm;
+    use http_body_util::{BodyExt, Full};
+
+    let provider = Arc::new(MemoryStateProvider::new());
+    let node = FortNode::new(
+        NodeConfig::shared_network_default().unwrap(),
+        provider,
+        FortVm::with_defaults().unwrap(),
+    );
+    let faucet = TestnetFaucet::new(
+        node.clone(),
+        FaucetConfig {
+            faucet_key: PqKeypair::generate(SigAlg::MlDsa65).unwrap(),
+            fort_drip_amount: MAX_FORT_DRIP,
+            fir1_contract: None,
+            cooldown: Duration::from_secs(30),
+            upstream_sync_peers: vec![],
+        },
+    )
+    .with_github_oauth_for_test(
+        std::path::Path::new(":memory:"),
+        "Ov23liPublicClientId",
+        "super_secret_oauth_value_never_exposed",
+        vec![
+            "https://fortitude.grexie.com/engineering/faucet/".into(),
+            "https://fortitude.grexie.com/quickstart".into(),
+        ],
+        true,
+    )
+    .unwrap();
+
+    let info = faucet.info();
+    assert_eq!(info["enabled"], true);
+    assert_eq!(info["verification"], "github-oauth-v1");
+    assert_eq!(info["github_oauth_client_id"], "Ov23liPublicClientId");
+    assert_eq!(
+        info["github_oauth_authorize_url"],
+        "https://github.com/login/oauth/authorize"
+    );
+    assert_eq!(info["github_device_flow_enabled"], true);
+    assert!(!info.to_string().contains("super_secret_oauth_value"));
+
+    let srv = start_rpc_server(
+        node,
+        "127.0.0.1:0".parse().unwrap(),
+        RpcQueueConfig {
+            faucet: Some(faucet),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let addr = srv.local_addr();
+    let post = |body: serde_json::Value| async move {
+        let client =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                .build_http::<Full<bytes::Bytes>>();
+        let res = client
+            .request(
+                http::Request::post(format!("http://{addr}/faucet"))
+                    .header("Content-Type", "application/json")
+                    .body(Full::new(bytes::Bytes::from(body.to_string())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status().as_u16();
+        let json: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        (status, json)
+    };
+
+    let forts3 = ShieldedWallet::generate()
+        .unwrap()
+        .payment_address()
+        .to_forts3()
+        .unwrap();
+
+    // 1. Legacy Gist challenge is rejected cleanly when OAuth is active.
+    let (st_gist, body_gist) = post(serde_json::json!({
+        "asset": "FORT_SHIELDED",
+        "address": forts3,
+        "issue_code": true,
+    }))
+    .await;
+    assert_eq!(st_gist, 400);
+    assert_eq!(body_gist["ok"], false);
+    assert!(body_gist["error"].as_str().unwrap().contains("GitHub login"));
+
+    // 2. Claim with no OAuth proof returns 403 OAuthRequired.
+    let (st_no_auth, body_no_auth) = post(serde_json::json!({
+        "asset": "FORT_SHIELDED",
+        "address": forts3,
+    }))
+    .await;
+    assert_eq!(st_no_auth, 403);
+    assert_eq!(
+        body_no_auth["error"],
+        "Sign in with GitHub to claim from the testnet faucet."
+    );
+
+    // 3. Disallowed redirect_uri returns 400 locally without calling GitHub.
+    let (st_bad_uri, body_bad_uri) = post(serde_json::json!({
+        "asset": "FORT_SHIELDED",
+        "address": forts3,
+        "github_code": "valid_looking_code_12345",
+        "redirect_uri": "https://attacker.example/steal",
+    }))
+    .await;
+    assert_eq!(st_bad_uri, 400);
+    assert_eq!(
+        body_bad_uri["error"],
+        "Unsupported GitHub OAuth redirect URI."
+    );
 }

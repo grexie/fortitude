@@ -2,14 +2,14 @@
 //! The gist contains a public code. Its private counterpart is bound to a
 //! canonical recipient. Keep both the receipt and the GitHub ID out of logs.
 use super::{
-    FaucetRejection::{Cooldown, Invalid},
+    FaucetRejection::{Cooldown, Invalid, Pending, Unavailable},
     Recipient,
 };
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use fort_crypto::random_bytes;
 use hmac::{Hmac, Mac};
-use http_body_util::{BodyExt, Empty, Limited};
+use http_body_util::{BodyExt, Empty, Full, Limited};
 use hyper_util::rt::TokioIo;
 use rusqlite::{Connection, TransactionBehavior};
 use serde::Deserialize;
@@ -25,15 +25,100 @@ use tokio_rustls::{
     rustls::{ClientConfig, RootCertStore},
     TlsConnector,
 };
+use zeroize::Zeroizing;
 
 pub(super) const TTL: u64 = 600;
 pub(super) const ACCOUNT_SECONDS: u64 = 86_400;
 const HOST: &str = "api.github.com";
+const OAUTH_HOST: &str = "github.com";
+pub(super) const GITHUB_OAUTH_AUTHORIZE_URL: &str = "https://github.com/login/oauth/authorize";
+const DEFAULT_OAUTH_REDIRECT_URIS: &[&str] = &[
+    "https://fortitude.grexie.com/engineering/faucet/",
+    "https://fortitude.grexie.com/quickstart",
+    "https://fortitude.grexie.com/quickstart/",
+];
 const INVALID: &str = "Invalid or expired faucet code. Request a fresh code for this recipient.";
+const INVALID_OAUTH: &str = "GitHub login failed or expired. Sign in with GitHub again.";
+const BAD_REDIRECT_URI: &str = "Unsupported GitHub OAuth redirect URI.";
 const WRONG_GIST: &str =
     "Use one public GitHub Gist with only the current code in fortitude.txt or gistfile1.txt.";
 const BAD_URL: &str = "Enter https://gist.github.com/USERNAME/GIST_ID";
 type Hmac256 = Hmac<Sha256>;
+
+#[derive(Clone)]
+pub(super) struct GithubOAuthConfig {
+    pub(super) client_id: String,
+    pub(super) client_secret: Zeroizing<String>,
+    pub(super) redirect_uris: Vec<String>,
+    pub(super) device_flow_enabled: bool,
+}
+
+impl GithubOAuthConfig {
+    pub(super) fn from_env() -> Result<Option<Self>> {
+        let client_id = std::env::var("FORT_FAUCET_GITHUB_CLIENT_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let client_secret = std::env::var("FORT_FAUCET_GITHUB_CLIENT_SECRET")
+            .ok()
+            .map(|s| Zeroizing::new(s.trim().to_string()))
+            .filter(|s| !s.is_empty());
+        match (client_id, client_secret) {
+            (None, None) => Ok(None),
+            (Some(_), None) | (None, Some(_)) => Err(anyhow!(
+                "both FORT_FAUCET_GITHUB_CLIENT_ID and FORT_FAUCET_GITHUB_CLIENT_SECRET must be configured together"
+            )),
+            (Some(client_id), Some(client_secret)) => {
+                let redirect_uris = match std::env::var("FORT_FAUCET_GITHUB_REDIRECT_URIS") {
+                    Ok(raw) if !raw.trim().is_empty() => raw
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>(),
+                    _ => DEFAULT_OAUTH_REDIRECT_URIS
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                };
+                Self::validate_redirect_uris(&redirect_uris)?;
+                let device_flow_enabled = std::env::var("FORT_FAUCET_GITHUB_DEVICE_FLOW")
+                    .ok()
+                    .map(|v| {
+                        let t = v.trim();
+                        !(t.eq_ignore_ascii_case("false") || t == "0" || t.eq_ignore_ascii_case("no"))
+                    })
+                    .unwrap_or(true);
+                Ok(Some(Self {
+                    client_id,
+                    client_secret,
+                    redirect_uris,
+                    device_flow_enabled,
+                }))
+            }
+        }
+    }
+
+    pub(super) fn validate_redirect_uris(uris: &[String]) -> Result<()> {
+        anyhow::ensure!(
+            !uris.is_empty(),
+            "at least one GitHub OAuth redirect URI is required"
+        );
+        for uri in uris {
+            anyhow::ensure!(
+                uri.starts_with("https://")
+                    && !uri.contains('?')
+                    && !uri.contains('#')
+                    && !uri.chars().any(|c| c.is_whitespace() || c.is_control()),
+                "invalid GitHub OAuth redirect URI: must be clean https:// without query or fragment"
+            );
+        }
+        Ok(())
+    }
+
+    fn allows_redirect_uri(&self, uri: &str) -> bool {
+        self.redirect_uris.iter().any(|allowed| allowed == uri)
+    }
+}
 
 pub(super) struct Guard {
     db: Arc<Mutex<Connection>>,
@@ -43,6 +128,8 @@ pub(super) struct Guard {
     tls: TlsConnector,
     /// Optional authenticated GitHub API token (`NETWORK-016`: raises quota from 48/hr to 4,000/hr).
     github_token: Option<String>,
+    /// Optional GitHub OAuth App config (`github-oauth-v1`): replaces public Gists with GitHub login.
+    oauth: Option<GithubOAuthConfig>,
 }
 pub(super) struct Permit {
     account: [u8; 32],
@@ -102,6 +189,76 @@ struct Gist {
     truncated: bool,
     fork_of: Option<serde_json::Value>,
 }
+#[derive(Deserialize)]
+struct GithubOAuthTokenResponse {
+    access_token: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GithubDeviceCodeResponse {
+    device_code: Option<String>,
+    user_code: Option<String>,
+    verification_uri: Option<String>,
+    expires_in: Option<u64>,
+    interval: Option<u64>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GithubUserResponse {
+    id: u64,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+fn valid_oauth_code(code: &str) -> bool {
+    (8..=256).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn parse_github_user(body: &[u8]) -> Result<u64> {
+    let user: GithubUserResponse =
+        serde_json::from_slice(body).map_err(|_| Invalid(INVALID_OAUTH))?;
+    if user.kind != "User" || user.id == 0 {
+        return Err(Invalid("A standard GitHub user account is required to use the faucet.").into());
+    }
+    Ok(user.id)
+}
+
+fn base64_encode_standard(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn oauth_code_digest(domain: &[u8], code: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(domain);
+    h.update(code.as_bytes());
+    h.finalize().into()
+}
+
 fn owner(body: &[u8], login: &str, id: &str, code: &str) -> Result<u64> {
     let g: Gist = serde_json::from_slice(body).map_err(|_| Invalid(WRONG_GIST))?;
     // GitHub calls the first text file gistfile1.txt when the filename
@@ -277,6 +434,7 @@ impl Guard {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let oauth = GithubOAuthConfig::from_env()?;
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
             key,
@@ -284,7 +442,19 @@ impl Guard {
             slots: Semaphore::new(4),
             tls: Arc::new(config).into(),
             github_token,
+            oauth,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_oauth_config(mut self, cfg: GithubOAuthConfig) -> Result<Self> {
+        GithubOAuthConfig::validate_redirect_uris(&cfg.redirect_uris)?;
+        self.oauth = Some(cfg);
+        Ok(self)
+    }
+
+    pub(super) fn oauth_config(&self) -> Option<&GithubOAuthConfig> {
+        self.oauth.as_ref()
     }
     fn binding(&self, r: &Recipient, nonce: &[u8]) -> Hmac256 {
         let mut m = mac(&self.key, b"fortitude/faucet/gist/v1");
@@ -325,6 +495,405 @@ impl Guard {
         }
         Ok((raw, issued + TTL))
     }
+    async fn post_oauth_json(&self, path: &str, payload: &str) -> Result<Bytes> {
+        anyhow::ensure!(
+            matches!(path, "/login/oauth/access_token" | "/login/device/code"),
+            "disallowed github oauth path"
+        );
+        let stream = TcpStream::connect((OAUTH_HOST, 443)).await?;
+        let stream = self.tls.connect(OAUTH_HOST.try_into()?, stream).await?;
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        let request = http::Request::post(path)
+            .header("Host", OAUTH_HOST)
+            .header("User-Agent", "Fortitude-Testnet-Faucet")
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .header("Connection", "close")
+            .body(Full::new(Bytes::copy_from_slice(payload.as_bytes())))?;
+        let response = async {
+            let res = tx.send_request(request).await?;
+            match res.status().as_u16() {
+                200 => Ok(Limited::new(res.into_body(), 64 * 1024)
+                    .collect()
+                    .await
+                    .map_err(|_| anyhow!("github oauth response read failed"))?
+                    .to_bytes()),
+                400 | 401 | 403 | 422 => Err(Invalid(INVALID_OAUTH).into()),
+                429 => {
+                    let seconds = res
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                        .unwrap_or(60)
+                        .clamp(1, 3600);
+                    Err(Cooldown(seconds).into())
+                }
+                _ => Err(anyhow!("github oauth service unavailable")),
+            }
+        };
+        tokio::pin!(response);
+        tokio::select! {
+            result=&mut response=>result,
+            result=conn=>{result?;response.await}
+        }
+    }
+
+    async fn fetch_github_user(&self, access_token: &str) -> Result<u64> {
+        let stream = TcpStream::connect((HOST, 443)).await?;
+        let stream = self.tls.connect(HOST.try_into()?, stream).await?;
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        let request = http::Request::get("/user")
+            .header("Host", HOST)
+            .header("User-Agent", "Fortitude-Testnet-Faucet")
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("Authorization", format!("Bearer {access_token}"))
+            .header("Connection", "close")
+            .body(Empty::<Bytes>::new())?;
+        let response = async {
+            let res = tx.send_request(request).await?;
+            match res.status().as_u16() {
+                200 => {
+                    let body = Limited::new(res.into_body(), 64 * 1024)
+                        .collect()
+                        .await
+                        .map_err(|_| anyhow!("github user read failed"))?
+                        .to_bytes();
+                    parse_github_user(&body)
+                }
+                401 | 403 => Err(Invalid(INVALID_OAUTH).into()),
+                429 => {
+                    let seconds = res
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                        .unwrap_or(60)
+                        .clamp(1, 3600);
+                    Err(Cooldown(seconds).into())
+                }
+                _ => Err(anyhow!("github api unavailable")),
+            }
+        };
+        tokio::pin!(response);
+        tokio::select! {
+            result=&mut response=>result,
+            result=conn=>{result?;response.await}
+        }
+    }
+
+    /// Best-effort revocation of the single-use OAuth bearer token so no live GitHub token lingers
+    /// after verifying the user's numeric GitHub ID (preserves the app grant for fast repeat logins).
+    async fn revoke_oauth_token(&self, oauth: &GithubOAuthConfig, access_token: &str) {
+        let Ok(stream) = TcpStream::connect((HOST, 443)).await else {
+            return;
+        };
+        let Ok(server_name) = HOST.try_into() else {
+            return;
+        };
+        let Ok(stream) = self.tls.connect(server_name, stream).await else {
+            return;
+        };
+        let Ok((mut tx, conn)) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
+        else {
+            return;
+        };
+        let basic = Zeroizing::new(base64_encode_standard(
+            format!("{}:{}", oauth.client_id, oauth.client_secret.as_str()).as_bytes(),
+        ));
+        let body = Zeroizing::new(
+            serde_json::json!({ "access_token": access_token }).to_string(),
+        );
+        let Ok(request) = http::Request::delete(format!("/applications/{}/token", oauth.client_id))
+            .header("Host", HOST)
+            .header("User-Agent", "Fortitude-Testnet-Faucet")
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("Authorization", format!("Basic {}", basic.as_str()))
+            .header("Content-Type", "application/json")
+            .header("Connection", "close")
+            .body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
+        else {
+            return;
+        };
+        let _ = tokio::select! {
+            res = tx.send_request(request) => res.ok().map(|_| ()),
+            res = conn => res.ok(),
+        };
+    }
+
+    async fn reserve_oauth_lookup(
+        &self,
+        client: &str,
+        code_digest: Option<[u8; 32]>,
+        min_gap_secs: i64,
+        per_ip_cap: i64,
+    ) -> Result<()> {
+        let mut m = mac(&self.key, b"fortitude/faucet/lookup/v1");
+        m.update(client.as_bytes());
+        let client: [u8; 32] = m.finalize().into_bytes().into();
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut db = db.lock().map_err(|_| anyhow!("faucet store unavailable"))?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current = now()?;
+            if let Some(code) = code_digest {
+                if tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM spent WHERE key=? AND until>?)",
+                    rusqlite::params![code.as_slice(), i64::try_from(current)?],
+                    |row| row.get::<_, bool>(0),
+                )? {
+                    return Err(Invalid(INVALID_OAUTH).into());
+                }
+            }
+            Self::admit_oauth_lookup(&tx, &client, i64::try_from(current)?, min_gap_secs, per_ip_cap)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?
+    }
+
+    fn admit_oauth_lookup(
+        tx: &rusqlite::Transaction<'_>,
+        client: &[u8; 32],
+        at: i64,
+        min_gap_secs: i64,
+        per_ip_cap: i64,
+    ) -> Result<()> {
+        tx.execute("DELETE FROM lookups WHERE at<=?", [at.saturating_sub(3600)])?;
+        let (count, oldest, newest): (i64, i64, i64) = tx.query_row(
+            "SELECT count(*),coalesce(min(at),0),coalesce(max(at),0) FROM lookups WHERE client=?",
+            [client.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let (total, first): (i64, i64) = tx.query_row(
+            "SELECT count(*),coalesce(min(at),0) FROM lookups",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let global_cap = 4_000i64;
+        let mut retry = 0i64;
+        if count > 0 {
+            retry = newest.saturating_add(min_gap_secs).saturating_sub(at);
+        }
+        if count >= per_ip_cap {
+            retry = retry.max(oldest.saturating_add(3600).saturating_sub(at));
+        }
+        if total >= global_cap {
+            retry = retry.max(first.saturating_add(3600).saturating_sub(at));
+        }
+        if retry > 0 {
+            return Err(Cooldown(u64::try_from(retry)?).into());
+        }
+        tx.execute(
+            "INSERT INTO lookups(client,at) VALUES(?,?)",
+            rusqlite::params![client.as_slice(), at],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn permit_for_oauth_uid(
+        &self,
+        r: &Recipient,
+        uid: u64,
+        code_digest: [u8; 32],
+        expires: u64,
+    ) -> Permit {
+        let mut m = mac(&self.key, b"fortitude/faucet/account/v1");
+        m.update(&self.chain.to_be_bytes());
+        m.update(&uid.to_be_bytes());
+        m.update(&[u8::from(matches!(r, Recipient::Native(_)))]);
+        Permit {
+            account: m.finalize().into_bytes().into(),
+            code: code_digest,
+            expires,
+        }
+    }
+
+    pub(super) async fn verify_oauth_code(
+        &self,
+        client: &str,
+        r: &Recipient,
+        code: &str,
+        redirect_uri: &str,
+    ) -> Result<Permit> {
+        let oauth = self
+            .oauth
+            .as_ref()
+            .ok_or(Unavailable("GitHub OAuth login is not configured on this faucet"))?;
+        let code = code.trim();
+        let redirect_uri = redirect_uri.trim();
+        if !valid_oauth_code(code) {
+            return Err(Invalid(INVALID_OAUTH).into());
+        }
+        if !oauth.allows_redirect_uri(redirect_uri) {
+            return Err(Invalid(BAD_REDIRECT_URI).into());
+        }
+        let code_digest = oauth_code_digest(b"fortitude/faucet/oauth-code/v1:", code);
+        let _slot = self.slots.try_acquire().map_err(|_| Cooldown(3))?;
+        self.reserve_oauth_lookup(client, Some(code_digest), 5, 12)
+            .await?;
+        let payload = Zeroizing::new(
+            serde_json::json!({
+                "client_id": oauth.client_id,
+                "client_secret": oauth.client_secret.as_str(),
+                "code": code,
+                "redirect_uri": redirect_uri,
+            })
+            .to_string(),
+        );
+        let body = timeout(
+            Duration::from_secs(7),
+            self.post_oauth_json("/login/oauth/access_token", &payload),
+        )
+        .await??;
+        let tok: GithubOAuthTokenResponse =
+            serde_json::from_slice(&body).map_err(|_| Invalid(INVALID_OAUTH))?;
+        if let Some(err) = tok.error.as_deref() {
+            return match err {
+                "bad_verification_code" | "expired_token" | "incorrect_client_credentials" => {
+                    Err(Invalid(INVALID_OAUTH).into())
+                }
+                "redirect_uri_mismatch" => Err(Invalid(BAD_REDIRECT_URI).into()),
+                _ => Err(Invalid(INVALID_OAUTH).into()),
+            };
+        }
+        let access_token = Zeroizing::new(
+            tok.access_token
+                .filter(|t| !t.trim().is_empty())
+                .ok_or(Invalid(INVALID_OAUTH))?,
+        );
+        let uid = timeout(
+            Duration::from_secs(7),
+            self.fetch_github_user(access_token.as_str()),
+        )
+        .await??;
+        let _ = timeout(
+            Duration::from_secs(3),
+            self.revoke_oauth_token(oauth, access_token.as_str()),
+        )
+        .await;
+        drop(access_token);
+        let expires = now()?.saturating_add(TTL);
+        let permit = self.permit_for_oauth_uid(r, uid, code_digest, expires);
+        self.check_or_spend(&permit, false).await?;
+        Ok(permit)
+    }
+
+    pub(super) async fn start_device_flow(&self, client: &str) -> Result<serde_json::Value> {
+        let oauth = self
+            .oauth
+            .as_ref()
+            .filter(|o| o.device_flow_enabled)
+            .ok_or(Unavailable("GitHub Device Flow is not enabled on this faucet"))?;
+        let _slot = self.slots.try_acquire().map_err(|_| Cooldown(3))?;
+        self.reserve_oauth_lookup(client, None, 5, 12).await?;
+        let payload = serde_json::json!({
+            "client_id": oauth.client_id,
+        })
+        .to_string();
+        let body = timeout(
+            Duration::from_secs(7),
+            self.post_oauth_json("/login/device/code", &payload),
+        )
+        .await??;
+        let resp: GithubDeviceCodeResponse =
+            serde_json::from_slice(&body).map_err(|_| anyhow!("invalid github device response"))?;
+        if resp.error.is_some() {
+            return Err(Unavailable("GitHub Device Flow is unavailable on this OAuth app").into());
+        }
+        let device_code = resp
+            .device_code
+            .filter(|s| valid_oauth_code(s))
+            .ok_or_else(|| anyhow!("missing device_code"))?;
+        let user_code = resp
+            .user_code
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow!("missing user_code"))?;
+        let verification_uri = resp
+            .verification_uri
+            .filter(|u| u.starts_with("https://github.com/"))
+            .unwrap_or_else(|| "https://github.com/login/device".to_string());
+        Ok(serde_json::json!({
+            "ok": true,
+            "device_code": device_code,
+            "user_code": user_code,
+            "verification_uri": verification_uri,
+            "expires_in": resp.expires_in.unwrap_or(900),
+            "interval": resp.interval.unwrap_or(5).max(5),
+        }))
+    }
+
+    pub(super) async fn verify_device_code(
+        &self,
+        client: &str,
+        r: &Recipient,
+        device_code: &str,
+    ) -> Result<Permit> {
+        let oauth = self
+            .oauth
+            .as_ref()
+            .filter(|o| o.device_flow_enabled)
+            .ok_or(Unavailable("GitHub Device Flow is not enabled on this faucet"))?;
+        let device_code = device_code.trim();
+        if !valid_oauth_code(device_code) {
+            return Err(Invalid(INVALID_OAUTH).into());
+        }
+        let code_digest = oauth_code_digest(b"fortitude/faucet/oauth-device/v1:", device_code);
+        let _slot = self.slots.try_acquire().map_err(|_| Cooldown(3))?;
+        self.reserve_oauth_lookup(client, Some(code_digest), 4, 60)
+            .await?;
+        let payload = Zeroizing::new(
+            serde_json::json!({
+                "client_id": oauth.client_id,
+                "client_secret": oauth.client_secret.as_str(),
+                "device_code": device_code,
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            })
+            .to_string(),
+        );
+        let body = timeout(
+            Duration::from_secs(7),
+            self.post_oauth_json("/login/oauth/access_token", &payload),
+        )
+        .await??;
+        let tok: GithubOAuthTokenResponse =
+            serde_json::from_slice(&body).map_err(|_| Invalid(INVALID_OAUTH))?;
+        if let Some(err) = tok.error.as_deref() {
+            return match err {
+                "authorization_pending" => Err(Pending(
+                    "Waiting for GitHub sign-in approval. Finish authorizing in your browser and retry.",
+                )
+                .into()),
+                "slow_down" => Err(Cooldown(10).into()),
+                "expired_token" | "access_denied" => Err(Invalid(
+                    "GitHub device authorization expired or was cancelled. Start again.",
+                )
+                .into()),
+                _ => Err(Invalid(INVALID_OAUTH).into()),
+            };
+        }
+        let access_token = Zeroizing::new(
+            tok.access_token
+                .filter(|t| !t.trim().is_empty())
+                .ok_or(Invalid(INVALID_OAUTH))?,
+        );
+        let uid = timeout(
+            Duration::from_secs(7),
+            self.fetch_github_user(access_token.as_str()),
+        )
+        .await??;
+        let _ = timeout(
+            Duration::from_secs(3),
+            self.revoke_oauth_token(oauth, access_token.as_str()),
+        )
+        .await;
+        drop(access_token);
+        let expires = now()?.saturating_add(TTL);
+        let permit = self.permit_for_oauth_uid(r, uid, code_digest, expires);
+        self.check_or_spend(&permit, false).await?;
+        Ok(permit)
+    }
+
     // No arbitrary URLs, redirects, credentials, raw file fetches or proxy settings.
     async fn lookup(&self, id: &str) -> Result<Bytes> {
         let stream = TcpStream::connect((HOST, 443)).await?;
@@ -807,5 +1376,121 @@ mod tests {
             gist_path(" https://gist.github.com/Example/abcde/ ").unwrap(),
             ("Example", "abcde")
         );
+    }
+
+    #[tokio::test]
+    async fn oauth_config_validation_and_shared_account_cooldown_journal() {
+        // Redirect URI allowlist validation
+        assert!(GithubOAuthConfig::validate_redirect_uris(&[]).is_err());
+        assert!(GithubOAuthConfig::validate_redirect_uris(&[
+            "http://fortitude.grexie.com/engineering/faucet/".into()
+        ])
+        .is_err());
+        assert!(GithubOAuthConfig::validate_redirect_uris(&[
+            "https://fortitude.grexie.com/engineering/faucet/?foo=bar".into()
+        ])
+        .is_err());
+        assert!(GithubOAuthConfig::validate_redirect_uris(&[
+            "https://fortitude.grexie.com/engineering/faucet/".into(),
+            "https://fortitude.grexie.com/quickstart".into(),
+        ])
+        .is_ok());
+
+        // Base64 standard encoding check (used for HTTP Basic token revocation)
+        assert_eq!(base64_encode_standard(b"client:secret"), "Y2xpZW50OnNlY3JldA==");
+        assert_eq!(base64_encode_standard(b"a"), "YQ==");
+        assert_eq!(base64_encode_standard(b"ab"), "YWI=");
+
+        // User response parsing rejects bots / zero IDs
+        assert_eq!(
+            parse_github_user(br#"{"id":12345,"type":"User","login":"alice"}"#).unwrap(),
+            12345
+        );
+        assert!(parse_github_user(br#"{"id":12345,"type":"Bot"}"#).is_err());
+        assert!(parse_github_user(br#"{"id":0,"type":"User"}"#).is_err());
+
+        // OAuth and Gist share the EXACT same HMAC account cooldown key per numeric GitHub UID & asset!
+        let g = mem()
+            .with_oauth_config(GithubOAuthConfig {
+                client_id: "Ov23liTestClient".into(),
+                client_secret: Zeroizing::new("test_secret_value".into()),
+                redirect_uris: vec![
+                    "https://fortitude.grexie.com/engineering/faucet/".into(),
+                    "https://fortitude.grexie.com/quickstart".into(),
+                ],
+                device_flow_enabled: true,
+            })
+            .unwrap();
+        let exp = now().unwrap() + TTL;
+        let native = Recipient::Native(
+            fort_crypto::ShieldedWallet::from_master_seed(&[9; 32])
+                .unwrap()
+                .payment_address(),
+        );
+        let oauth_permit = g.permit_for_oauth_uid(
+            &native,
+            999,
+            oauth_code_digest(b"fortitude/faucet/oauth-code/v1:", "oauth_code_123456"),
+            exp,
+        );
+        g.check_or_spend(&oauth_permit, true).await.unwrap();
+
+        // Same GitHub UID trying again with a fresh OAuth code (or Gist permit) hits 24h cooldown!
+        let second_oauth = g.permit_for_oauth_uid(
+            &native,
+            999,
+            oauth_code_digest(b"fortitude/faucet/oauth-code/v1:", "oauth_code_789012"),
+            exp,
+        );
+        assert!(matches!(
+            g.check_or_spend(&second_oauth, false)
+                .await
+                .unwrap_err()
+                .downcast_ref(),
+            Some(Cooldown(_))
+        ));
+        let gist_same_uid = g.permit(&native, 999, &[4; 56], exp);
+        assert!(matches!(
+            g.check_or_spend(&gist_same_uid, false)
+                .await
+                .unwrap_err()
+                .downcast_ref(),
+            Some(Cooldown(_))
+        ));
+
+        // Different asset (tFRC20) for the same GitHub UID has its own 24h timer.
+        let token_permit = g.permit_for_oauth_uid(
+            &sample(),
+            999,
+            oauth_code_digest(b"fortitude/faucet/oauth-code/v1:", "oauth_code_token_1"),
+            exp,
+        );
+        g.check_or_spend(&token_permit, true).await.unwrap();
+
+        // Replaying an already-spent OAuth code fails BEFORE hitting GitHub!
+        let replay = g
+            .verify_oauth_code(
+                "127.0.0.1",
+                &native,
+                "oauth_code_123456",
+                "https://fortitude.grexie.com/quickstart",
+            )
+            .await
+            .err()
+            .expect("expected replay error");
+        assert!(matches!(replay.downcast_ref(), Some(Invalid(_))));
+
+        // Disallowed redirect_uri fails locally BEFORE touching SQLite or GitHub!
+        let bad_redir = g
+            .verify_oauth_code(
+                "127.0.0.1",
+                &native,
+                "fresh_code_123456",
+                "https://evil.example/callback",
+            )
+            .await
+            .err()
+            .expect("expected bad redirect_uri error");
+        assert!(matches!(bad_redir.downcast_ref(), Some(Invalid(_))));
     }
 }
