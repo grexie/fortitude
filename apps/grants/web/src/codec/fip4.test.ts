@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { sha3_256 } from "@noble/hashes/sha3";
 import {
+  encodeBridgePool4ToL1Calldata,
   encodeRegisterParticipantCalldata,
+  encodeUpdateReceivingAddressCalldata,
   isGrantAuthorityCaller,
 } from "../api/daoClient";
 import { parseSafeHttpUrl, tokenizeTextWithLinks } from "../components/ExternalLinkGuard";
@@ -191,6 +193,46 @@ describe("FIP-4 FortitudeGrantsDAO selectors & forts3 validation", () => {
 
     // Legacy forts2: must be rejected on Protocol V16
     expect(() => parseAndValidateForts3(`forts2:${"A".repeat(1627)}`)).toThrow(/rejected on Protocol V16/i);
+
+    // Live Maranaia 4314 genesis DAO ABI compatibility (v0.8.10 6-arg / 3-arg / 2-arg selectors by default)
+    const regDefault = encodeRegisterParticipantCalldata({
+      handle: "grexie",
+      profileUri: "https://grexie.com",
+      forts3Address: forts3,
+    });
+    expect(regDefault.slice(0, 10)).toBe("0x851df4ef");
+    expect(isSponsorAllowlistedCalldata(regDefault)).toBe(true);
+
+    const regZk = encodeRegisterParticipantCalldata({
+      handle: "grexie",
+      profileUri: "https://grexie.com",
+      forts3Address: forts3,
+      callerTagHex: "0x" + "11".repeat(32),
+      zkProofHex: "0xdeadbeef",
+    });
+    expect(regZk.slice(0, 10)).toBe("0xca046b13");
+    expect(isSponsorAllowlistedCalldata(regZk)).toBe(true);
+
+    const updDefault = encodeUpdateReceivingAddressCalldata(forts3);
+    expect(updDefault.slice(0, 10)).toBe("0x6999bdde");
+    expect(isSponsorAllowlistedCalldata(updDefault)).toBe(true);
+
+    const updZk = encodeUpdateReceivingAddressCalldata(forts3, "0x" + "11".repeat(32), "0xdeadbeef");
+    expect(updZk.slice(0, 10)).toBe("0xa4f0d263");
+    expect(isSponsorAllowlistedCalldata(updZk)).toBe(true);
+
+    const bridgeDefault = encodeBridgePool4ToL1Calldata("0x" + "22".repeat(32), "0x" + "33".repeat(32));
+    expect(bridgeDefault.slice(0, 10)).toBe("0x8e1ea9c3");
+    expect(isSponsorAllowlistedCalldata(bridgeDefault)).toBe(true);
+
+    const bridgePop = encodeBridgePool4ToL1Calldata(
+      "0x" + "22".repeat(32),
+      "0x" + "33".repeat(32),
+      "0xaa",
+      "0xbb"
+    );
+    expect(bridgePop.slice(0, 10)).toBe("0x261ab15d");
+    expect(isSponsorAllowlistedCalldata(bridgePop)).toBe(true);
   });
 
   it("computes exact integer per-grant vesting matching FortitudeGrantsDAO.for", () => {

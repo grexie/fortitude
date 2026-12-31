@@ -11,6 +11,7 @@ import {
   lookupCallerTagByDisplayAddr,
   normalizeTag32Hex,
   setSavedDaoContract,
+  waitForTxReceipt,
 } from "./api/daoClient";
 import { subscribeFortitudeHead, type WsStreamStatus } from "./api/wsClient";
 import {
@@ -365,6 +366,11 @@ export const App: React.FC = () => {
       sponsorUrl: canSponsor ? sponsorStatus?.sign_url : undefined,
       payoutSlots,
     });
+    const receipt = await waitForTxReceipt(chainId, txHash);
+    if (receipt && !receipt.success) {
+      throw new Error(`Transaction reverted on-chain (${txHash}): ${receipt.status}`);
+    }
+    void reloadState({ force: true });
     window.setTimeout(() => void reloadState(), 1800);
     return txHash;
   };

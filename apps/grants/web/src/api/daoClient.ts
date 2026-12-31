@@ -324,19 +324,32 @@ export function encodeRegisterParticipantCalldata(args: {
 }): string {
   const parsed = parseAndValidateForts3(args.forts3Address);
   const zeroDisplay = new Uint8Array(32);
-  const callerTag = args.callerTagHex ? encodeBytes32(args.callerTagHex) : new Uint8Array(32);
-  const zkProof = args.zkProofHex ? hexToBytes(args.zkProofHex) : new Uint8Array(0);
+  if (args.zkProofHex && args.zkProofHex.trim()) {
+    const callerTag = args.callerTagHex ? encodeBytes32(args.callerTagHex) : new Uint8Array(32);
+    const zkProof = hexToBytes(args.zkProofHex);
+    const payload = concatBytes(
+      fip4Selector("registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)"),
+      encodeString(args.handle.trim()),
+      encodeString(args.profileUri.trim()),
+      zeroDisplay,
+      parsed.spendPk,
+      encodeBytes(parsed.viewingEk),
+      parsed.checksum,
+      callerTag,
+      encodeU32Le(zkProof.length),
+      zkProof
+    );
+    return bytesToHex(payload, true);
+  }
+  // Live Maranaia 4314 genesis DAO ABI (v0.8.10): 6-arg `registerParticipant(..., bytes4)` (`0x851df4ef`).
   const payload = concatBytes(
-    fip4Selector("registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)"),
+    fip4Selector("registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)"),
     encodeString(args.handle.trim()),
     encodeString(args.profileUri.trim()),
     zeroDisplay,
     parsed.spendPk,
     encodeBytes(parsed.viewingEk),
-    parsed.checksum,
-    callerTag,
-    encodeU32Le(zkProof.length),
-    zkProof
+    parsed.checksum
   );
   return bytesToHex(payload, true);
 }
@@ -395,15 +408,25 @@ export function encodeBridgePool4ToL1Calldata(
   const targetBytes = targetContract.trim().toLowerCase().startsWith("fort1")
     ? decodeFortAddress(targetContract)
     : encodeBytes32(targetContract);
-  const spkBytes = sponsorPubkeyHex ? hexToBytes(sponsorPubkeyHex) : new Uint8Array(0);
-  const ssigBytes = sponsorPopSigHex ? hexToBytes(sponsorPopSigHex) : new Uint8Array(0);
+  if (sponsorPubkeyHex.trim() || sponsorPopSigHex.trim()) {
+    const spkBytes = sponsorPubkeyHex ? hexToBytes(sponsorPubkeyHex) : new Uint8Array(0);
+    const ssigBytes = sponsorPopSigHex ? hexToBytes(sponsorPopSigHex) : new Uint8Array(0);
+    return bytesToHex(
+      concatBytes(
+        fip4Selector("bridgePool4ToL1(bytes32,bytes32,bytes,bytes)"),
+        targetBytes,
+        encodeBytes32(sponsorIdHex),
+        encodeBytes(spkBytes),
+        encodeBytes(ssigBytes)
+      ),
+      true
+    );
+  }
   return bytesToHex(
     concatBytes(
-      fip4Selector("bridgePool4ToL1(bytes32,bytes32,bytes,bytes)"),
+      fip4Selector("bridgePool4ToL1(bytes32,bytes32)"),
       targetBytes,
-      encodeBytes32(sponsorIdHex),
-      encodeBytes(spkBytes),
-      encodeBytes(ssigBytes)
+      encodeBytes32(sponsorIdHex)
     ),
     true
   );
@@ -415,16 +438,25 @@ export function encodeUpdateReceivingAddressCalldata(
   zkProofHex = ""
 ): string {
   const parsed = parseAndValidateForts3(forts3Address);
-  const callerTag = callerTagHex ? encodeBytes32(callerTagHex) : new Uint8Array(32);
-  const zkProof = zkProofHex ? hexToBytes(zkProofHex) : new Uint8Array(0);
+  if (zkProofHex.trim()) {
+    const callerTag = callerTagHex ? encodeBytes32(callerTagHex) : new Uint8Array(32);
+    const zkProof = hexToBytes(zkProofHex);
+    const payload = concatBytes(
+      fip4Selector("updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)"),
+      parsed.spendPk,
+      encodeBytes(parsed.viewingEk),
+      parsed.checksum,
+      callerTag,
+      encodeU32Le(zkProof.length),
+      zkProof
+    );
+    return bytesToHex(payload, true);
+  }
   const payload = concatBytes(
-    fip4Selector("updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)"),
+    fip4Selector("updateReceivingAddress(bytes32,bytes,bytes4)"),
     parsed.spendPk,
     encodeBytes(parsed.viewingEk),
-    parsed.checksum,
-    callerTag,
-    encodeU32Le(zkProof.length),
-    zkProof
+    parsed.checksum
   );
   return bytesToHex(payload, true);
 }
@@ -1107,4 +1139,48 @@ export async function fetchProposalsRange(
     }
   }
   return { proposals, sponsoredContracts };
+}
+
+export interface TxReceiptResult {
+  success: boolean;
+  status: string;
+  blockHeight?: number;
+}
+
+/**
+ * Polls `/rpc/receipt/<txHash>` briefly after wallet broadcast so on-chain contract
+ * reverts (e.g. ABI mismatch or guard failure) surface immediately in the UI instead of
+ * silently showing a green "submitted" banner.
+ */
+export async function waitForTxReceipt(
+  chainId: NetworkId,
+  txHash: string,
+  timeoutMs = 15_000
+): Promise<TxReceiptResult | null> {
+  const clean = txHash.trim().replace(/^0x/i, "").toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(clean)) return null;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(rpcUrl(chainId, `/receipt/0x${clean}`), { cache: "no-store" });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          success?: boolean;
+          status?: string;
+          block_height?: number;
+        };
+        if (typeof data.success === "boolean") {
+          return {
+            success: data.success,
+            status: typeof data.status === "string" ? data.status : data.success ? "Success" : "Reverted",
+            blockHeight: typeof data.block_height === "number" ? data.block_height : undefined,
+          };
+        }
+      }
+    } catch {
+      // Transient network error — retry until deadline
+    }
+    await new Promise((resolve) => setTimeout(resolve, 700));
+  }
+  return null;
 }

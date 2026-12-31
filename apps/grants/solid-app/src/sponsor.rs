@@ -45,8 +45,10 @@ const FIXED_CALL_BASE: u128 = 100_000_000_000;
 /// `transferGrantAuthority`, `enablePermissionlessDaoMode`, `revokeGrant`,
 /// `recordSponsoredUsage`, `fundPool`) and `init` (`0x00000000`) are NEVER gas-sponsored.
 const ALLOWED_DAO_SIGNATURES: &[&str] = &[
+    "registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)",
     "registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)",
     "linkDisplayAddress(bytes32,bytes,bytes)",
+    "updateReceivingAddress(bytes32,bytes,bytes4)",
     "updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)",
     "syncDecayedReputation(tag32)",
     "refreshMyActivity()",
@@ -62,6 +64,7 @@ const ALLOWED_DAO_SIGNATURES: &[&str] = &[
     "challengeMilestone(u64)",
     "claimGrantVested(u64,uint128,bytes)",
     "voteRevokeGrant(u64,bool)",
+    "bridgePool4ToL1(bytes32,bytes32)",
     "bridgePool4ToL1(bytes32,bytes32,bytes,bytes)",
     "reclaimExpiredSponsorship(bytes32)",
 ];
