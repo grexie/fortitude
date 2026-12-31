@@ -72,6 +72,9 @@ echo "==> 2/7 Grants portal web & Solid app gates"
   npm run build
 )
 (cd apps/grants/solid-app && cargo test --lib && cargo check --target wasm32-wasip2 --release)
+if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+  rm -rf apps/grants/solid-app/target
+fi
 
 echo "==> 3/7 ZK-002 Plonky3 FRI Soundness Gate"
 cargo test -p fort-zk --lib zk002_p3_security_soundness_gate -- --nocapture
