@@ -211,6 +211,13 @@ class CiSecurityTests(unittest.TestCase):
             'RUSTFLAGS="-C overflow-checks=on -C debug-assertions=on" cargo test -p fort-zk --lib',
             ci_sh,
         )
+        cargo_toml = (FORT_ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        self.assertNotIn(
+            "overflow-checks = false",
+            cargo_toml,
+            "CAN-006/NEW-003: Cargo.toml must not disable overflow-checks on p3-*/winter-* crates",
+        )
+        self.assertIn("[profile.release]\noverflow-checks = true", cargo_toml)
         self.assertNotIn("cargo test -p fort-zk --lib koala::custody_air::tests", ci_sh)
         self.assertIn("deploy/test_deploy_security.py", ci_sh)
         self.assertIn("deploy/test_ci_security.py", ci_sh)

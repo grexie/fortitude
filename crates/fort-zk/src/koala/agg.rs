@@ -4557,9 +4557,9 @@ mod descriptor_audit_tests {
             ..GrindingSites::NONE
         };
         let standalone_inst_cases = [
-            ("CustodyTransformAir", super::super::custody_air::CUSTODY_LOG_ROWS + 1, 250usize, 5usize, 4usize, 260usize),
-            ("KoalaSdrSealAir", super::super::storage_seal::KOALA_SDR_LOG_ROWS + 1, 400usize, 5usize, 4usize, 460usize),
-            ("Fip114L2Air(2048)", super::super::l2::MAX_L2_LOG_ROWS + 1, 500usize, 5usize, 4usize, 480usize),
+            ("CustodyTransformAir", super::super::custody_air::CUSTODY_LOG_ROWS + 1, 250usize, 5usize, 16usize, 260usize),
+            ("KoalaSdrSealAir", super::super::storage_seal::KOALA_SDR_LOG_ROWS + 1, 400usize, 5usize, 16usize, 460usize),
+            ("Fip114L2Air(2048)", super::super::l2::MAX_L2_LOG_ROWS + 1, 500usize, 5usize, 16usize, 480usize),
         ];
         for (name, deg_bits, num_constraints, max_deg, q_chunks, batched) in standalone_inst_cases {
             let air_s = StarkAirParams {
