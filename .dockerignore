@@ -1,0 +1,9 @@
+target/
+**/target/
+.git/
+node_modules/
+**/node_modules/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store

@@ -2289,3 +2289,90 @@ fn sqlite_cool_history_reclaims_main_db_pages_immediately_under_wal() {
     drop(legacy);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_v091_atomic_update_chain_meta_no_lost_supply_snapshot_under_concurrent_backfill() {
+    let dir = temp_dir("atomic_update_chain_meta_race");
+    let db_path = dir.join("state.sqlite");
+    let db = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
+
+    db.commit_chain_meta(ChainMeta {
+        height: 100,
+        finalized_height: 100,
+        history_synced_floor: 100,
+        supply_snapshot: Some(SupplyState {
+            total_base_fee_burned: 100,
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Direct stale commit_chain_meta MUST fail closed rather than regressing height/supply_snapshot.
+    assert!(
+        db.commit_chain_meta(ChainMeta {
+            height: 99,
+            history_synced_floor: 50,
+            ..Default::default()
+        })
+        .is_err(),
+        "commit_chain_meta must refuse height regression"
+    );
+
+    // Concurrent block commits (advancing height + supply_snapshot) vs async FORTAR01 history
+    // backfill lowering history_synced_floor via update_chain_meta MUST never lose a supply update.
+    let db_blocks = db.clone();
+    let db_backfill = db.clone();
+    let t_blocks = std::thread::spawn(move || {
+        for h in 101u64..=160 {
+            let mut batch = StateWriteBatch::default();
+            let mut meta = db_blocks.get_chain_meta().unwrap();
+            meta.height = h;
+            meta.finalized_height = h;
+            meta.supply_snapshot = Some(SupplyState {
+                total_base_fee_burned: u128::from(h),
+                ..Default::default()
+            });
+            batch.meta = Some(meta);
+            db_blocks.commit_batch(batch).unwrap();
+        }
+    });
+    let t_backfill = std::thread::spawn(move || {
+        for floor in (1u64..100).rev() {
+            db_backfill
+                .update_chain_meta(&mut |meta| {
+                    if meta.history_synced_floor == 0 || floor < meta.history_synced_floor {
+                        meta.history_synced_floor = floor;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap();
+        }
+    });
+
+    t_blocks.join().unwrap();
+    t_backfill.join().unwrap();
+
+    let final_meta = db.get_chain_meta().unwrap();
+    assert_eq!(final_meta.height, 160);
+    assert_eq!(final_meta.history_synced_floor, 1);
+    assert_eq!(
+        final_meta.supply_snapshot.as_ref().unwrap().total_base_fee_burned,
+        160,
+        "concurrent history_synced_floor updates must never clobber latest supply_snapshot"
+    );
+
+    drop(db);
+    let reopened = SqliteStateProvider::open(&db_path).unwrap();
+    let persisted = reopened.get_chain_meta().unwrap();
+    assert_eq!(persisted.height, 160);
+    assert_eq!(persisted.history_synced_floor, 1);
+    assert_eq!(
+        persisted.supply_snapshot.as_ref().unwrap().total_base_fee_burned,
+        160
+    );
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}

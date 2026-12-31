@@ -1269,7 +1269,7 @@ fn build_status_value(node: &FortNode) -> Result<Value, String> {
     .map(|a| a.to_bech32m());
     serde_json::to_value(StatusResponse {
         version: env!("CARGO_PKG_VERSION"),
-        min_sdk_version: "0.8.7",
+        min_sdk_version: "0.9.1",
         shielded_digest_version: if next_params.allow_fip115_mode_b { 3 } else { 2 },
         chain_id: node.chain_id(),
         genesis_hash: hex::encode(node.genesis_hash()),
@@ -3099,6 +3099,10 @@ fn faucet_error(error: anyhow::Error) -> Response<Full<Bytes>> {
             StatusCode::BAD_REQUEST,
             json!({"ok":false,"error":message}),
         ),
+        Some(FaucetRejection::Unavailable(message)) => json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"ok":false,"error":message}),
+        ),
         Some(FaucetRejection::Cooldown(seconds)) => rate_limited(
             *seconds,
             json!({"ok":false,"error":error.to_string()}),
@@ -3121,6 +3125,13 @@ fn faucet_status_and_retry_headers() {
     assert_eq!(
         limited.headers()["access-control-expose-headers"],
         "Retry-After"
+    );
+    assert_eq!(
+        faucet_error(
+            FaucetRejection::Unavailable("tFRC20 contract is not deployed on-chain").into()
+        )
+        .status(),
+        StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(
         faucet_error(anyhow::anyhow!("internal error")).status(),

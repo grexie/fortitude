@@ -1837,6 +1837,19 @@ pub trait StateProvider: Send + Sync {
     fn state_roots(&self) -> Result<StateRoots>;
     fn get_chain_meta(&self) -> Result<ChainMeta>;
     fn commit_chain_meta(&self, meta: ChainMeta) -> Result<()>;
+    /// Atomically reads, mutates, and persists `ChainMeta` under the provider's exclusive write lock
+    /// so non-consensus metadata updates (e.g. async `FORTAR01` `history_synced_floor` backfill,
+    /// `cert_sync_cursor`, `finalized_height`) can NEVER race with `commit_batch` and clobber newer
+    /// consensus fields (`height`, `supply_snapshot`, `last_block_hash`).
+    ///
+    /// The closure returns `true` if `ChainMeta` was modified and must be persisted.
+    fn update_chain_meta(&self, mutate: &mut dyn FnMut(&mut ChainMeta) -> bool) -> Result<()> {
+        let mut meta = self.get_chain_meta()?;
+        if mutate(&mut meta) {
+            self.commit_chain_meta(meta)?;
+        }
+        Ok(())
+    }
     /// Loads persisted extended `ChainMeta` consensus fields (`signaling_voters`, `prev_committee`, `active_committee`).
     fn get_chain_meta_ext(&self) -> Result<ChainMetaExt> {
         Ok(ChainMetaExt::default())
@@ -5043,6 +5056,30 @@ impl MemoryStateInner {
                     merged.retained_epoch_note_roots.push(*r);
                 }
             }
+            // Preserve monotonic non-consensus local sync cursors updated concurrently via
+            // `update_chain_meta` (e.g. async `FORTAR01` backfill lowering `history_synced_floor`
+            // or peer cert sync advancing cursors) so block commits never regress background sync!
+            if self.meta.history_synced_floor > 0
+                && (merged.history_synced_floor == 0
+                    || self.meta.history_synced_floor < merged.history_synced_floor)
+            {
+                merged.history_synced_floor = self.meta.history_synced_floor;
+            }
+            if self.meta.cert_sync_cursor > merged.cert_sync_cursor {
+                merged.cert_sync_cursor = self.meta.cert_sync_cursor;
+            }
+            for (peer, &cur) in &self.meta.cert_sync_peer_cursors {
+                let e = merged.cert_sync_peer_cursors.entry(peer.clone()).or_insert(0);
+                if cur > *e {
+                    *e = cur;
+                }
+            }
+            for (peer, &cur) in &self.meta.cert_reconcile_peer_cursors {
+                merged
+                    .cert_reconcile_peer_cursors
+                    .entry(peer.clone())
+                    .or_insert(cur);
+            }
             self.meta = merged;
         }
         if prev_proto_for_hist < 17
@@ -5687,8 +5724,23 @@ impl StateProvider for MemoryStateProvider {
 
     fn commit_chain_meta(&self, meta: ChainMeta) -> Result<()> {
         let mut guard = self.inner.write().unwrap();
+        if meta.height < guard.meta.height {
+            anyhow::bail!(
+                "commit_chain_meta refused to regress ChainMeta height ({} < {})",
+                meta.height,
+                guard.meta.height
+            );
+        }
         guard.meta = meta;
         guard.recompute_state_root_in_place();
+        Ok(())
+    }
+
+    fn update_chain_meta(&self, mutate: &mut dyn FnMut(&mut ChainMeta) -> bool) -> Result<()> {
+        let mut guard = self.inner.write().unwrap();
+        if mutate(&mut guard.meta) {
+            guard.recompute_state_root_in_place();
+        }
         Ok(())
     }
 
@@ -10702,9 +10754,17 @@ impl StateProvider for SqliteStateProvider {
     }
 
     fn commit_chain_meta(&self, meta: ChainMeta) -> Result<()> {
-        let json = serde_json::to_string(&meta)?;
         let _writer = self.writer_lock.lock().unwrap();
         let _snap_guard = self.snapshot_barrier.write().unwrap();
+        let cur_height = self.cache.inner.read().unwrap().meta.height;
+        if meta.height < cur_height {
+            anyhow::bail!(
+                "commit_chain_meta refused to regress ChainMeta height ({} < {})",
+                meta.height,
+                cur_height
+            );
+        }
+        let json = serde_json::to_string(&meta)?;
         {
             let mut conn = self.conn.lock().unwrap();
             self.verify_and_renew_lease_locked(&conn)?;
@@ -10713,9 +10773,39 @@ impl StateProvider for SqliteStateProvider {
                 "INSERT OR REPLACE INTO chain_meta (id, meta_json) VALUES (1, ?1)",
                 params![json],
             )?;
+            tx.commit()?;
+        }
+        let mut guard = self.cache.inner.write().unwrap();
+        guard.meta = meta;
+        guard.recompute_state_root_in_place();
+        Ok(())
+    }
 
-
-        tx.commit()?;
+    fn update_chain_meta(&self, mutate: &mut dyn FnMut(&mut ChainMeta) -> bool) -> Result<()> {
+        let _writer = self.writer_lock.lock().unwrap();
+        let _snap_guard = self.snapshot_barrier.write().unwrap();
+        let mut meta = self.cache.inner.read().unwrap().meta.clone();
+        let cur_height = meta.height;
+        if !mutate(&mut meta) {
+            return Ok(());
+        }
+        if meta.height < cur_height {
+            anyhow::bail!(
+                "update_chain_meta refused to regress ChainMeta height ({} < {})",
+                meta.height,
+                cur_height
+            );
+        }
+        let json = serde_json::to_string(&meta)?;
+        {
+            let mut conn = self.conn.lock().unwrap();
+            self.verify_and_renew_lease_locked(&conn)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO chain_meta (id, meta_json) VALUES (1, ?1)",
+                params![json],
+            )?;
+            tx.commit()?;
         }
         let mut guard = self.cache.inner.write().unwrap();
         guard.meta = meta;

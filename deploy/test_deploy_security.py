@@ -1,4 +1,4 @@
-"""Security & release-hygiene regression linter for Fortitude v0.9.0 deployment configs.
+"""Security & release-hygiene regression linter for Fortitude v0.9.1 deployment configs.
 
 Enforces:
 - NETWORK-008: Public RPC services never mount or load validator.env / validator seeds.
@@ -6,7 +6,7 @@ Enforces:
   strict quorum >= 3 (never --min-quorum 1 or 2) and non-root execution.
 - NETWORK-014 / BUILD-001 / RELEASE-001 / NETWORK-003: Dockerfiles pin base images by
   @sha256 digest, pass --locked to cargo build, build standalone from public grexie/solid
-  pinned in Cargo.toml & release.json, and Compose/ECS manifests ship v0.9.0.
+  pinned in Cargo.toml & release.json, and Compose/ECS manifests ship v0.9.1.
 - NETWORK-002 / NETWORK-005 / AWS-010: Baked maranaia-v0.8.10.json genesis checksum check,
   --genesis-file / FORT_GENESIS_FILE, forts3: payment scheme, localhost-bound :9090 sync,
   FORT_SYNC_AUTH_TOKEN, readonlyRootFilesystem: true + isolated faucet + >=2048/4096 replica.
@@ -28,7 +28,7 @@ class DeploySecurityLinterTests(unittest.TestCase):
     def test_network008_compose_rpc_never_loads_validator_env(self):
         compose = (DEPLOY_DIR / "docker" / "docker-compose.yml").read_text()
         self.assertIn("\n  fort-rpc:\n", compose)
-        self.assertIn(":v0.9.0", compose)
+        self.assertIn(":v0.9.1", compose)
         validator_section, rpc_section = compose.split("\n  fort-rpc:\n", 1)
         self.assertNotIn("validator.env", rpc_section)
         self.assertIn("./rpc.env", rpc_section)
@@ -48,7 +48,7 @@ class DeploySecurityLinterTests(unittest.TestCase):
 
         # NETWORK-005: docker-compose.rpc.yml must bind :9090 to 127.0.0.1 only (never 0.0.0.0 / "9090:9090/tcp")
         rpc_compose = (DEPLOY_DIR / "docker" / "docker-compose.rpc.yml").read_text()
-        self.assertIn(":v0.9.0", rpc_compose)
+        self.assertIn(":v0.9.1", rpc_compose)
         self.assertNotIn('"9090:9090/tcp"', rpc_compose)
         self.assertIn('"127.0.0.1:9090:9090/tcp"', rpc_compose)
         self.assertIn("127.0.0.1:9090", rpc_compose)
@@ -137,7 +137,16 @@ class DeploySecurityLinterTests(unittest.TestCase):
             # Updated log prefix (no stale v051 / v089)
             prefix = container["logConfiguration"]["options"]["awslogs-stream-prefix"]
             self.assertNotIn("v051", prefix, name)
-            self.assertIn("v090", prefix, name)
+            self.assertIn("v091", prefix, name)
+
+        # NEW-007: Distinct per-validator taskRoleArn placeholders (no shared EFS validator role)
+        root_td = json.loads((DEPLOY_DIR / "ecs-fargate" / "root-node-task-def.json").read_text())
+        replica_td = json.loads((DEPLOY_DIR / "ecs-fargate" / "root-replica-task-def.json").read_text())
+        self.assertNotEqual(
+            root_td["taskRoleArn"],
+            replica_td["taskRoleArn"],
+            "NEW-007: validator task definitions must bind per-validator IAM roles, not a shared role",
+        )
 
         # AWS-010: Verify edge/render.py documents sha3_256 vs sha2(256) hashing parity
         render_py = (DEPLOY_DIR / "ecs-fargate" / "edge" / "render.py").read_text()
@@ -152,7 +161,7 @@ class DeploySecurityLinterTests(unittest.TestCase):
         for rel in ("docker/Dockerfile", "ecs-fargate/Dockerfile"):
             text = (DEPLOY_DIR / rel).read_text()
             self.assertIn(genesis_sha256, text, f"{rel}: missing SHA-256 verification for maranaia-v0.8.10.json")
-            self.assertIn('version="0.9.0"', text, rel)
+            self.assertIn('version="0.9.1"', text, rel)
             args = {}
             from_lines = []
             for raw in text.splitlines():
@@ -225,7 +234,7 @@ class DeploySecurityLinterTests(unittest.TestCase):
         self.assertIn(f"--genesis-file {EXPECTED_GENESIS_FILE}", rpc_unit)
         self.assertIn("NoNewPrivileges=true", rpc_unit)
         self.assertIn("ProtectSystem=strict", rpc_unit)
-        self.assertIn("v0.9.0", rpc_unit)
+        self.assertIn("v0.9.1", rpc_unit)
 
         val_unit = (DEPLOY_DIR / "systemd" / "fort-validator.service").read_text()
         self.assertIn("--min-quorum 3", val_unit)
@@ -233,7 +242,7 @@ class DeploySecurityLinterTests(unittest.TestCase):
         self.assertIn("--require-durable-signer", val_unit)
         self.assertIn(f"--genesis-file {EXPECTED_GENESIS_FILE}", val_unit)
         self.assertIn("NoNewPrivileges=true", val_unit)
-        self.assertIn("v0.9.0", val_unit)
+        self.assertIn("v0.9.1", val_unit)
 
         rpc_env = (DEPLOY_DIR / "systemd" / "fort-rpc.env.example").read_text()
         val_env = (DEPLOY_DIR / "systemd" / "fort-validator.env.example").read_text()

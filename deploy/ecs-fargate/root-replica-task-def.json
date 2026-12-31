@@ -9,7 +9,7 @@
     "operatingSystemFamily": "LINUX"
   },
   "executionRoleArn": "${ECS_EXECUTION_ROLE_ARN}",
-  "taskRoleArn": "${FORT_ROOT_TASK_ROLE_ARN}",
+  "taskRoleArn": "${FORT_REPLICA_TASK_ROLE_ARN}",
   "volumes": [
     {
       "name": "fort-data",
@@ -100,7 +100,7 @@
         "options": {
           "awslogs-group": "/ecs/fortitude-testnet-maranaia",
           "awslogs-region": "eu-west-2",
-          "awslogs-stream-prefix": "root-replica-v090"
+          "awslogs-stream-prefix": "root-replica-v091"
         }
       }
     }

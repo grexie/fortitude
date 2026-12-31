@@ -1,5 +1,5 @@
 {
-  "version": "0.9.0",
+  "version": "0.9.1",
   "active_network": {
     "chain_id": 4314,
     "genesis_hash": "d3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad",
@@ -54,78 +54,95 @@
     "proof_network_target_protocol_version": 17,
     "archive_prefix": "testnet-maranaia",
     "live_tfrc20": {
-      "address": "fort1t3quaxxvfrmlk9rtvftddn7wv7khzfsdntv76tq7wnvpz77vhdpq2cy7kj",
+      "address": "fort16pjddt6qg889d0cfch0mt4vhzn0ztzs0yt0g44wq44960fucq58sjp2lkz",
       "interface_id": "0xb03c3088",
-      "size_bytes": 23243,
-      "code_hash": "ee31fea4e9467211aa36a2bbc3f8779e07f955dc0f0e80adda8e1994a826e8eb",
-      "deploy_tx": "83b0a3db0d627e512af6385e8276f9d0f49da7c6f0670f3c7e4b198e7e2e23aa",
-      "deploy_block_height": 32,
-      "init_block_height": 34,
-      "configure_faucet_block_height": 37
+      "size_bytes": 26139,
+      "code_hash": "0fb40885728d8ec4c4d531c51330059569ab739885e8290d9225609e2f50c7ba",
+      "deploy_tx": "9af98e77d56f00854a19ff50ace5bf47462e42a5256288b4d8f440181993a737",
+      "deploy_block_height": 1142,
+      "init_tx": "551c29c01e5fe495c253a54361f5fd2bd05f65a3dd060c7f0612b94dd239721c",
+      "init_block_height": 1145,
+      "configure_faucet_tx": "2f75fd429eaef2f18c217682b558e360a2c2f2d4f7ade64f86f9b46e45bb1f84",
+      "configure_faucet_block_height": 1148
     },
     "live_private_frc_deployments": {
       "FRC34": {
-        "address": "fort10dsd0e8dcrxlhzct95d588gruu3nusvjz0dkdlame4mkteyqm00stc3jd0",
+        "address": "fort13lthfwl04lewakv70cx9j8a0q09avx0tf7c3hnx839q8e7gxdhwqakqksa",
         "interface_id": "0x8aca7b37",
-        "size_bytes": 30654,
-        "block_height": 40,
-        "deploy_tx": "2ed4a51803c5f695a375873cd718041849310a9ca5a33fa85e310372facbd540"
+        "size_bytes": 22348,
+        "code_hash": "ab5a1f7313508ba3015731cd5657476773cb92f3bdae456648cf6ec5ee7b4d17",
+        "block_height": 1151,
+        "deploy_tx": "62ebd876947fd92eee6cb898c49e756d4e7acbf3814f3bcb210632f5924f0d86",
+        "init_block_height": 1154,
+        "init_tx": "68886ac09663fde1ce62b52ee6d95b9ad2968be468a10f9776172c6fba3d539e"
       },
       "FRC734": {
-        "address": "fort1rwetfyjg34s6uwu65k7syy5uycr8n22mnzsmj6ec6vtxduneywmsuelhum",
+        "address": "fort1fmwq0ggywkj4fsfr99757mhvwdk6pjypc5qq7xfcz7lmkdggxhcqjneqw2",
         "interface_id": "0x08239655",
-        "size_bytes": 24509,
-        "block_height": 45,
-        "deploy_tx": "c78ea1949fa57f491e48a4a12acc67e7a1f6b364779941c83c50c95f901a23c6"
+        "size_bytes": 16782,
+        "code_hash": "324846f42fbcb69149801bc478d347beeb77ef3c6ec913fb6203328b6537c1b9",
+        "block_height": 1157,
+        "deploy_tx": "ea99004b8b4a3f5701660765d471eac10aae06ad990f5627830463254566fb6a",
+        "init_block_height": 1160,
+        "init_tx": "1e31f9b3525a5c389c8ae4c9382af109cefd2f3b36c4e4c36feb74506b530545"
       },
       "FRC3455": {
-        "address": "fort1f9rfhyy3mwxypx96h3cd08ght9f6dr4mtys5lzmq9gsq0sp5jdhs2za20k",
+        "address": "fort1dknncz44s5ttc2qfxp9h3pypd33hek6u0xwx54u3kuh35vhzlf6svj0qj7",
         "interface_id": "0x3460c4e6",
-        "size_bytes": 29563,
-        "block_height": 51,
-        "deploy_tx": "a9c8a7da77a023e05711a25490cfa2e162bdce16ddd4b6a40ef58f09a80d7a3b"
+        "size_bytes": 21401,
+        "code_hash": "c4cd6e80d18802c16c79f7ffa3b3c515af184930e3702ce3b770c640d388bb9a",
+        "block_height": 1163,
+        "deploy_tx": "0138d8bcb47a4567b097a66ab112b6f9eeca01e9a46c4d6ec5cf0749f4b4c5b9",
+        "init_block_height": 1166,
+        "init_tx": "ad8df36e56a5acc3c518346ea25e2132b36841ce3cf5bb4a6e8cf610bb9e8a2b"
       },
       "FRC2634": {
-        "address": "fort1cc4gy5tk68h6wt5yk0cmcu643az90t0ua3c02flgw4rhnapgk3mqvmsvkl",
+        "address": "fort1gxw5jknk2xhtdapsdn6rxznlz8fuvwu2hyh8a2fu2ylg8smyh5gquz5v69",
         "interface_id": "0xccd20671",
-        "size_bytes": 22953,
-        "block_height": 56,
-        "deploy_tx": "9a280b96884a4ba4ad5d0be29afc2bd8f3882f7dc95a7a6a3170b7e3ddb9120b"
+        "size_bytes": 15553,
+        "code_hash": "691290a55227ba370cd753b59e2c1e5db2281789f9e74b18f3a662daf8d1da86",
+        "block_height": 1169,
+        "deploy_tx": "8f737892457a93de8bdabcdf08c8132175f7b94517d604331b362e03cd4073b9",
+        "init_block_height": 1172,
+        "init_tx": "641c269e718270cd0a65ff39a956bfb2739321816f8debe8a0cc2d3811937f33"
       },
       "FRC4634": {
-        "address": "fort1tc4f0972djk76ul8prm3wmgvzljd8yl9wzym4knq26n8qhafdfpqynjvmd",
+        "address": "fort1kq2dj647hq5ajrew37gjm9p769gu5khfjwtrmxywlq0c0wg4x5kqx3n2gr",
         "interface_id": "0xd01e70db",
-        "size_bytes": 32442,
-        "block_height": 62,
-        "deploy_tx": "c44a1530930130755fd7c0371c99fc7efe32e2a8eb48727df9478610001c9af3"
+        "size_bytes": 24669,
+        "code_hash": "88f549847977e7188441ae7b11085c50e34a9807af219fe7db4f2b06a55f11fe",
+        "block_height": 1175,
+        "deploy_tx": "49b387d7ef510c313253e276513f34b4cbd7f0ea5e5913fb0bc2dce32962d0a0",
+        "init_block_height": 1178,
+        "init_tx": "2c8fbbc80b58a7757a608682b8011f10188140063911ce29c9adbce9cc083954"
       }
     },
     "live_fip115_custody_vault": {
-      "address": "fort1gr3jq8hs4a87vyjkekd420dwdtvcm2a3fem3nhj23990hzmkggeqchhlyv",
-      "deploy_block_height": 68,
-      "deploy_tx": "6b7941fcc64008a80154700326b2c8977c3d435fe8f260db626a1476cef0b79b",
-      "custody_balance_base": "100000000000000000",
-      "reserved_total_base": "50000000000000000"
+      "address": "fort1kgfcfpsshch5qv855naprmjmgn0ccxujpqp0m94tj27xr4g8yarqdn6qwn",
+      "size_bytes": 19453,
+      "code_hash": "e91e3d392f4535705864f35d5adae061f9edb12c02d4c5997ec8e226807cc95c",
+      "deploy_block_height": 1181,
+      "deploy_tx": "eaaafb4ca2e9cbef8a31e816bb2d5fb1f13d6441b61026394a8a5f8e52f8e0ae"
     },
     "live_frc134_settlement": {
-      "address": "fort1sesp0nste8p2r8uu5gl5v5cayu6z3z9jjlr3wlhnr59ecrexwqjqdrrdwk",
+      "address": "fort1lzwuzjtu0dxly763c6jkc62q52q88c2z68scjcw8mpj4p37uwugq57ctdp",
       "interface_id": "0xb198c790",
-      "size_bytes": 56413,
-      "deploy_block_height": 73,
-      "deploy_tx": "2560233f729f1113968d7d3d1c35013be2926f71086fcd716e176d2cf03181da"
+      "size_bytes": 64363,
+      "code_hash": "edde3d8b53cd04b9334d6118a6c8f2829f6391c8d7b0e51588a259dc0d714e91",
+      "deploy_block_height": 1184,
+      "deploy_tx": "03b149c6c12a10c3d94db3a3a7f639ae7b60c1bedf89b03b67dcce2eca21193a",
+      "init_block_height": 1187,
+      "init_tx": "efd91dc1ca600360d04f7acf063c1e339b297cf845207b2c8608bafb22c2ab4d"
     },
     "live_frc135_alias_registry": {
-      "address": "fort1xzg4m55cxrxar0prhw5k4zp7d3jwylukq6rph59l4xc57z0xjyqq372n2t",
+      "address": "fort1cclxyl2znrl29vhc7ut8uh6rskrcnvt9nfk0p059erxdmumk0jrsfhdktc",
       "interface_id": "0xfcee43e3",
-      "size_bytes": 36790,
-      "deploy_block_height": 79,
-      "deploy_tx": "94e26d39c1ac34cfcab5259b2d5b7eb0f766cb740aeb119b39f044c2108f6688"
-    },
-    "live_v12_clone_demo": {
-      "template_address": "fort1t3quaxxvfrmlk9rtvftddn7wv7khzfsdntv76tq7wnvpz77vhdpq2cy7kj",
-      "clone_address": "fort1tzedfcga2hd8wnm5zeynwya8yqehpe8ff79gqkjssqgek225fd2q75yezq",
-      "clone_block_height": 84,
-      "clone_tx": "b82d6e80d4d365efb152f0d006a51dcf1c825af0665f7ad0bffd63a03a963897"
+      "size_bytes": 25836,
+      "code_hash": "d0d755ca075a3cc414cd6375f8509878f55a8b859d772057e680930d9679b9f7",
+      "deploy_block_height": 1190,
+      "deploy_tx": "d873454db3a3065e338b19016804906de4ebbe56fb40678265ce3226f8bf7c6f",
+      "init_block_height": 1193,
+      "init_tx": "1133ef61e62d425dafbd5c7e4820e31f9b23d8b1444b68bfe2db8c0ea0c32796"
     },
     "note": "Maranaia Testnet (Chain 4314, initial_protocol_version=16 at genesis, active V17 in v0.9.0). Enforces >100-bit honest LogUp-adjusted composite union-sum FRI soundness across every V17 stage via in-circuit batch_pow_bits + ood_pow_bits + lookup_pow_bits verification (110.92b proven LDR / 114.97b conjectured single-leaf at q=54, log_blowup=4; 100.39b proven / 104.75b conjectured Batch1024 union sum under p3-security), FIP-118 cryptographic agility with single-KEM ML-KEM-1024 shielded notes (forts3:, kem_alg=0x02, 1,568B CT, 1,813B FIP-115 sealed envelopes, KEM-bound v3/v4 AEAD), Block-0 automatic 1M FORT Grexie Treasury initial tranche release, max_koala_leaf_bytes=262144, fip114_l2_max_proof_bytes=262144, max_stark_proof_bytes=524544, FTL2ST02/FTL2PF02 automatic (chain_id, this.address) domain binding, 11-layer Stacked DRG + Feistel Expander KoalaSdrSealAir (FTSEAL03, >=176 samples, q=54, log_blowup=4), host-backed TxOverlay-checkpointed tload/tstore, hedged FIPS 204/205 signing, all 11 SystemTxAction epoch transitions, 5-pool 40M DAO v2 monetary policy (15M/6M/7M/2M DAO + 10M Grexie) with transparent FORT101V DAO vesting auto-claim, FORT103F PoP / FORT103R reclamation & Mode B0 creator init, FIP-117 Native Deferred Execution (Option 1 timer-fee custody-refund exclusion unless funded_from_custody == true), mandatory fort:bft:vote:v3: and genesis-bound DoubleProposal/SystemTx, and FortitudeGrantsDAO.v090 ahead of v1.0.0 Mainnet Genesis (Chain 4134).",
     "koala_storage_seal_verifier_id": "a8ffff0ff217606f0ca20d7c4fe440a6761667918cef17345f6717f10284ffc8",

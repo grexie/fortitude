@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproducible local & CI security/protocol gate for Fortitude v0.9.0
+# Reproducible local & CI security/protocol gate for Fortitude v0.9.1
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"

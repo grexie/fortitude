@@ -120,6 +120,7 @@ impl std::fmt::Debug for TestnetFaucet {
 #[derive(Debug)]
 pub(crate) enum FaucetRejection {
     Invalid(&'static str),
+    Unavailable(&'static str),
     Cooldown(u64),
     ProofRequired,
 }
@@ -127,7 +128,7 @@ pub(crate) enum FaucetRejection {
 impl std::fmt::Display for FaucetRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invalid(message) => f.write_str(message),
+            Self::Invalid(message) | Self::Unavailable(message) => f.write_str(message),
             Self::ProofRequired => f.write_str("A GitHub gist code is required for this claim."),
             Self::Cooldown(n) => write!(f, "faucet cooldown active, retry in {n}s"),
         }
@@ -234,11 +235,30 @@ impl TestnetFaucet {
         Ok(self)
     }
 
+    fn deployed_fir1_contract(&self) -> Result<Address> {
+        let addr = self
+            .cfg
+            .fir1_contract
+            .ok_or_else(|| FaucetRejection::Unavailable("tFRC20 unavailable"))?;
+        let has_code = self
+            .node
+            .get_account(&addr)
+            .ok()
+            .and_then(|acct| acct.code_hash)
+            .is_some();
+        if !has_code {
+            return Err(
+                FaucetRejection::Unavailable("tFRC20 contract is not deployed on-chain").into(),
+            );
+        }
+        Ok(addr)
+    }
+
     pub(crate) async fn rpc_claim(&self, client: &str, cmd: FaucetCommand) -> Result<serde_json::Value> {
         let guard = self.guard.as_deref().ok_or_else(|| anyhow!("no faucet verifier"))?;
         let recipient = cmd.target.recipient()?;
-        if matches!(recipient, Recipient::Token(_)) && self.cfg.fir1_contract.is_none() {
-            return Err(anyhow!("tFRC20 unavailable"));
+        if matches!(recipient, Recipient::Token(_)) {
+            self.deployed_fir1_contract()?;
         }
         match (cmd.issue_code, cmd.claim_token, cmd.gist_url) {
             (true, None, None) => guard.issue(&recipient),
@@ -262,6 +282,7 @@ impl TestnetFaucet {
             .and_then(|addr| self.node.get_account(&addr).ok())
             .and_then(|acct| acct.code_hash)
             .map(hex::encode);
+        let frc20_enabled = code_hash_hex.is_some();
         serde_json::json!({
             "enabled": self.guard.is_some(),
             "verification": "github-gist-v1",
@@ -277,7 +298,8 @@ impl TestnetFaucet {
             "shielded_verifier": "plonky3-koalabear-poseidon2-v3",
             "faucet_address": self.cfg.faucet_key.address().to_bech32m(),
             "fort_drip_amount": self.cfg.fort_drip_amount.to_string(),
-            "frc20_drip_amount": self.cfg.fir1_contract.map(|_| TFRC20_DRIP.to_string()),
+            "frc20_enabled": frc20_enabled,
+            "frc20_drip_amount": frc20_enabled.then(|| TFRC20_DRIP.to_string()),
             "frc20_contract": self.cfg.fir1_contract.map(|a| a.to_bech32m()),
             "frc20_code_hash": code_hash_hex,
             "fir1_contract": self.cfg.fir1_contract.map(|a| a.to_bech32m()),
@@ -370,8 +392,8 @@ impl TestnetFaucet {
     }
 
     async fn dispense(&self, client_ip: &str, recipient: Recipient, permit: Option<gist::Permit>) -> Result<FaucetResponse> {
-        if matches!(recipient, Recipient::Token(_)) && self.cfg.fir1_contract.is_none() {
-            return Err(anyhow!("FRC-20 testnet token contract is not configured on this node"));
+        if matches!(recipient, Recipient::Token(_)) {
+            self.deployed_fir1_contract()?;
         }
         let [ip, target] = recipient.keys(client_ip);
         // Check cooldown BEFORE scanning/locking, but record it ONLY after note selection succeeds (`[NODE-M07]`)!
@@ -530,9 +552,7 @@ impl TestnetFaucet {
                 })
             }
             Recipient::Token(owner_tag) => {
-                let contract = self.cfg.fir1_contract.ok_or_else(|| {
-                    anyhow!("FRC-20 testnet token contract is not configured on this node")
-                })?;
+                let contract = self.deployed_fir1_contract()?;
 
                 let payload = token_transfer(&owner_tag);
 
@@ -787,4 +807,142 @@ fn faucet_accepts_checksummed_forts3_and_rejects_legacy_forts2_and_forts1() {
         };
         assert!(req_old.recipient().is_err());
     }
+}
+
+#[tokio::test]
+async fn live001_faucet_rejects_frc20_when_contract_has_no_deployed_code_on_chain() {
+    use crate::node::NodeConfig;
+    use crate::rpc::{start_rpc_server, RpcQueueConfig};
+    use fort_crypto::SigAlg;
+    use fort_state::{Account, MemoryStateProvider, StateProvider, StateWriteBatch};
+    use fort_vm::FortVm;
+    use http_body_util::{BodyExt, Full};
+
+    let provider = Arc::new(MemoryStateProvider::new());
+    let node = FortNode::new(
+        NodeConfig::shared_network_default().unwrap(),
+        provider.clone(),
+        FortVm::with_defaults().unwrap(),
+    );
+    let fir1_addr = Address([0x42; 32]);
+    let faucet = TestnetFaucet::new(
+        node.clone(),
+        FaucetConfig {
+            faucet_key: PqKeypair::generate(SigAlg::MlDsa65).unwrap(),
+            fort_drip_amount: MAX_FORT_DRIP,
+            fir1_contract: Some(fir1_addr),
+            cooldown: Duration::from_secs(30),
+            upstream_sync_peers: vec![],
+        },
+    )
+    .with_gist_verification(std::path::Path::new(":memory:"))
+    .unwrap();
+
+    // Before code is deployed on-chain, /faucet/info must report frc20_enabled=false and null drip/code_hash.
+    let info_undeployed = faucet.info();
+    assert_eq!(info_undeployed["frc20_enabled"], false);
+    assert!(info_undeployed["frc20_drip_amount"].is_null());
+    assert!(info_undeployed["frc20_code_hash"].is_null());
+    assert_eq!(info_undeployed["frc20_contract"], fir1_addr.to_bech32m());
+
+    let srv = start_rpc_server(
+        node.clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        RpcQueueConfig {
+            faucet: Some(faucet.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let addr = srv.local_addr();
+    let post = |body: serde_json::Value| async move {
+        let client =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                .build_http::<Full<bytes::Bytes>>();
+        let res = client
+            .request(
+                http::Request::post(format!("http://{addr}/faucet"))
+                    .header("Content-Type", "application/json")
+                    .body(Full::new(bytes::Bytes::from(body.to_string())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status().as_u16();
+        let json: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        (status, json)
+    };
+
+    // 1. POST /faucet issue_code:true for FRC20 MUST fail closed when contract has no code on-chain.
+    let (st_issue, body_issue) = post(serde_json::json!({
+        "asset": "FRC20",
+        "owner_tag_hex": "11".repeat(32),
+        "issue_code": true,
+    }))
+    .await;
+    assert_eq!(st_issue, 503);
+    assert_eq!(body_issue["ok"], false);
+    assert_eq!(
+        body_issue["error"],
+        "tFRC20 contract is not deployed on-chain"
+    );
+
+    // 2. Claim submission for FRC20 MUST also fail closed before touching GitHub.
+    let (st_claim, body_claim) = post(serde_json::json!({
+        "asset": "FRC20",
+        "owner_tag_hex": "11".repeat(32),
+        "claim_token": "00".repeat(56),
+        "gist_url": "https://gist.github.com/test/12345",
+    }))
+    .await;
+    assert_eq!(st_claim, 503);
+    assert_eq!(
+        body_claim["error"],
+        "tFRC20 contract is not deployed on-chain"
+    );
+
+    // 3. Shielded FORT issue_code:true still succeeds normally.
+    let forts3 = ShieldedWallet::generate()
+        .unwrap()
+        .payment_address()
+        .to_forts3()
+        .unwrap();
+    let (st_fort, body_fort) = post(serde_json::json!({
+        "asset": "FORT_SHIELDED",
+        "address": forts3,
+        "issue_code": true,
+    }))
+    .await;
+    assert_eq!(st_fort, 200);
+    assert!(body_fort["claim_token"].is_string());
+
+    // 4. Once code IS deployed at fir1_addr, info() enables FRC20 and issue_code:true succeeds.
+    let code_hash = [0xAB; 32];
+    let mut batch = StateWriteBatch::default();
+    batch.accounts.insert(
+        fir1_addr,
+        Account {
+            nonce: 0,
+            balance: 0,
+            code_hash: Some(code_hash),
+            storage_root: [0; 32],
+        },
+    );
+    provider.commit_batch(batch).unwrap();
+
+    let info_deployed = faucet.info();
+    assert_eq!(info_deployed["frc20_enabled"], true);
+    assert_eq!(info_deployed["frc20_drip_amount"], TFRC20_DRIP.to_string());
+    assert_eq!(info_deployed["frc20_code_hash"], hex::encode(code_hash));
+
+    let (st_ok, body_ok) = post(serde_json::json!({
+        "asset": "FRC20",
+        "owner_tag_hex": "11".repeat(32),
+        "issue_code": true,
+    }))
+    .await;
+    assert_eq!(st_ok, 200);
+    assert!(body_ok["claim_token"].is_string());
 }

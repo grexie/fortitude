@@ -1913,9 +1913,10 @@ impl FortNode {
             .iter()
             .map(serde_json::to_string)
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let mut meta = self.provider.get_chain_meta()?;
-        meta.pending_upgrade_votes_json = votes_json;
-        self.provider.commit_chain_meta(meta)?;
+        self.provider.update_chain_meta(&mut |meta| {
+            meta.pending_upgrade_votes_json = votes_json.clone();
+            true
+        })?;
         let mut hist = self.history.write().unwrap();
         if !hist
             .readiness_votes
@@ -2068,10 +2069,15 @@ impl FortNode {
         self.provider.persist_finality_certificate(h, &cert_json)?;
         let current_finalized = self.history.read().unwrap().finalized_height;
         if h >= current_finalized {
-            let mut meta = self.provider.get_chain_meta()?;
-            meta.finalized_height = h;
-            meta.finalized_block_hash = bh;
-            self.provider.commit_chain_meta(meta)?;
+            self.provider.update_chain_meta(&mut |meta| {
+                if h >= meta.finalized_height {
+                    meta.finalized_height = h;
+                    meta.finalized_block_hash = bh;
+                    true
+                } else {
+                    false
+                }
+            })?;
         }
         let mut hist = self.history.write().unwrap();
         hist.finality_certs.insert(h, cert.clone());
@@ -2814,16 +2820,18 @@ impl FortNode {
     /// cross-validator `manifest_hash` (`[A07]`).
     pub fn set_cert_sync_peer_cursor(&self, peer_base_url: &str, cursor: u64) -> Result<()> {
         let key = peer_base_url.trim_end_matches('/').to_string();
-        let mut meta = self.provider.get_chain_meta()?;
-        let cur = meta.cert_sync_peer_cursors.get(&key).copied().unwrap_or(0);
-        if cursor > cur {
-            meta.cert_sync_peer_cursors.insert(key, cursor);
-            if cursor > meta.cert_sync_cursor {
-                meta.cert_sync_cursor = cursor;
+        self.provider.update_chain_meta(&mut |meta| {
+            let cur = meta.cert_sync_peer_cursors.get(&key).copied().unwrap_or(0);
+            if cursor > cur {
+                meta.cert_sync_peer_cursors.insert(key.clone(), cursor);
+                if cursor > meta.cert_sync_cursor {
+                    meta.cert_sync_cursor = cursor;
+                }
+                true
+            } else {
+                false
             }
-            self.provider.commit_chain_meta(meta)?;
-        }
-        Ok(())
+        })
     }
 
     pub(crate) fn certificate_index(&self) -> Result<fort_state::provider::CertificateIndex> {
@@ -2847,13 +2855,19 @@ impl FortNode {
     /// Persists the durable per-peer rotating reconciliation cursor (permits wrapping back to `0` at EOF `[A07]`).
     pub fn set_cert_reconcile_peer_cursor(&self, peer_base_url: &str, cursor: u64) -> Result<()> {
         let key = peer_base_url.trim_end_matches('/').to_string();
-        let mut meta = self.provider.get_chain_meta()?;
-        let prev = meta.cert_reconcile_peer_cursors.get(&key).copied().unwrap_or(0);
-        if cursor != prev {
-            meta.cert_reconcile_peer_cursors.insert(key, cursor);
-            self.provider.commit_chain_meta(meta)?;
-        }
-        Ok(())
+        self.provider.update_chain_meta(&mut |meta| {
+            let prev = meta
+                .cert_reconcile_peer_cursors
+                .get(&key)
+                .copied()
+                .unwrap_or(0);
+            if cursor != prev {
+                meta.cert_reconcile_peer_cursors.insert(key.clone(), cursor);
+                true
+            } else {
+                false
+            }
+        })
     }
 
     /// Registers or replaces a FIP-103 fee-sponsor budget durably (`[A15]`).
@@ -3437,13 +3451,15 @@ impl FortNode {
             }
         };
         if advanced {
-            if let Ok(mut meta) = self.provider.get_chain_meta() {
+            let _ = self.provider.update_chain_meta(&mut |meta| {
                 if height > meta.finalized_height {
                     meta.finalized_height = height;
                     meta.finalized_block_hash = block_hash;
-                    let _ = self.provider.commit_chain_meta(meta);
+                    true
+                } else {
+                    false
                 }
-            }
+            });
         }
     }
 
@@ -3874,12 +3890,14 @@ impl FortNode {
                 hist.history_synced_floor = next_floor;
             }
         }
-        if let Ok(mut meta) = self.provider.get_chain_meta() {
+        let _ = self.provider.update_chain_meta(&mut |meta| {
             if meta.history_synced_floor == 0 || next_floor < meta.history_synced_floor {
                 meta.history_synced_floor = next_floor;
-                let _ = self.provider.commit_chain_meta(meta);
+                true
+            } else {
+                false
             }
-        }
+        });
         Some((lowest, lowest_parent))
     }
 
@@ -3892,12 +3910,14 @@ impl FortNode {
                 hist.history_synced_floor = floor;
             }
         }
-        if let Ok(mut meta) = self.provider.get_chain_meta() {
+        let _ = self.provider.update_chain_meta(&mut |meta| {
             if meta.history_synced_floor == 0 || floor < meta.history_synced_floor {
                 meta.history_synced_floor = floor;
-                let _ = self.provider.commit_chain_meta(meta);
+                true
+            } else {
+                false
             }
-        }
+        });
     }
 
     /// Cold-restores and verifies an entire contiguous chain of archived blocks (`1..=N`)

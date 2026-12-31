@@ -37,6 +37,25 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+const DEFAULT_CLI_PROTOCOL_VERSION: u32 = 17;
+const DEFAULT_DEPLOY_INIT_GAS_LIMIT: u64 = 5_000_000;
+/// Exact FIP-100 `fixed-fort-v1` base fee floor for a `5_000_000`-fuel creator-init call (`LIVE-006`):
+/// `CALL * (DEFAULT_DEPLOY_INIT_GAS_LIMIT / SIMPLE_CALL_FUEL) = 5_000_000_000_000` base units.
+const DEFAULT_DEPLOY_INIT_FEE: u128 = fort_node::economics::CALL
+    * (DEFAULT_DEPLOY_INIT_GAS_LIMIT as u128 / fort_node::economics::SIMPLE_CALL_FUEL as u128);
+
+/// Builds a protocol-aware `FortVm` for local CLI contract prevalidation (`LIVE-005`), ensuring
+/// Protocol V15+ `FIP-117` (`solid:chain-ctx/deferred@0.1.0`) and earlier host imports link cleanly.
+fn prevalidate_vm_for_protocol(
+    protocol_version: u32,
+    chain_id: u64,
+    genesis_hash: [u8; 32],
+) -> Result<FortVm> {
+    Ok(FortVm::with_defaults()?
+        .for_protocol(protocol_version)
+        .with_chain_context(chain_id, genesis_hash))
+}
+
 #[derive(Parser)]
 #[command(
     name = "fort",
@@ -85,7 +104,7 @@ enum Commands {
         #[arg(long, env = "FORT_KEYGEN_SEED_HEX", hide = true)]
         seed_hex: Option<String>,
     },
-    /// Generate a full privacy-preserving ShieldedWallet (spend key + ML-KEM-768 viewing key).
+    /// Generate a full privacy-preserving ShieldedWallet (spend key + ML-KEM-1024 viewing key, FIP-118).
     WalletInit {
         #[arg(long)]
         out: Option<PathBuf>,
@@ -129,7 +148,7 @@ enum Commands {
     ShieldedSend {
         #[arg(long)]
         wallet: PathBuf,
-        /// Recipient `forts2:...` / `forts1:...` address OR path to ShieldedPaymentAddress JSON file.
+        /// Recipient `forts3:...` shielded payment address (FIP-118 ML-KEM-1024) OR path to ShieldedPaymentAddress JSON file.
         #[arg(long)]
         to_address: String,
         #[arg(long)]
@@ -183,10 +202,11 @@ enum Commands {
         #[arg(long, conflicts_with = "init_calldata")]
         init_calldata_file: Option<PathBuf>,
         /// Gas limit for the follow-up `--init-calldata` transaction (default 5,000,000).
-        #[arg(long, default_value_t = 5_000_000)]
+        #[arg(long, default_value_t = DEFAULT_DEPLOY_INIT_GAS_LIMIT)]
         init_gas_limit: u64,
-        /// Shielded fee in base units for the follow-up `--init-calldata` transaction.
-        #[arg(long, default_value_t = 50_000_000)]
+        /// Shielded fee in base units for the follow-up `--init-calldata` transaction
+        /// (default 5,000,000,000,000 — exact FIP-100 base fee floor for `init_gas_limit = 5,000,000`).
+        #[arg(long, default_value_t = DEFAULT_DEPLOY_INIT_FEE)]
         init_fee: u128,
         /// Optional 32-byte (64-hex) deterministic deploy salt (random if omitted).
         #[arg(long)]
@@ -405,7 +425,7 @@ enum Commands {
         /// Optional mode-0600 file containing the 64-hex faucet seed (`NETWORK-016`).
         #[arg(long)]
         faucet_seed_file: Option<PathBuf>,
-        /// Optional public shielded payment address (`forts2:...` or `forts1:...`) funded deterministically at
+        /// Optional public shielded payment address (`forts3:...`, FIP-118 ML-KEM-1024) funded deterministically at
         /// height-0 BFT testnet genesis so validators never require the private faucet seed (`[D-CRIT-02]`).
         #[arg(long, env = "FORT_GENESIS_TREASURY_ADDRESS")]
         genesis_treasury_address: Option<String>,
@@ -569,7 +589,7 @@ enum Commands {
         /// Network chain ID bound into the recursive seal statement (default `4314`).
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
-        /// Optional `forts1:...` shielded payout address or 64-char hex commitment bound into outer seal context.
+        /// Optional `forts3:...` shielded payout address or 64-char hex commitment bound into outer seal context.
         #[arg(long)]
         payout: Option<String>,
         /// Optional file path to write the canonical `postcard`-encoded `KoalaBatchSeal`.
@@ -594,39 +614,40 @@ enum Commands {
         /// Path to JSON request file (`{ program, init_regs_hex, digests_hex, values, active_flag, merkle_paths, public_blocks_hex, zk_blinding_seed_hex }`).
         #[arg(long)]
         request: PathBuf,
-        /// Optional output path to write raw `FTL2PF01` binary proof bytes.
+        /// Optional output path to write raw `FTL2PF02` binary proof bytes.
         #[arg(long)]
         out_proof: Option<PathBuf>,
-        /// Optional output path to write raw `FTL2ST01` binary statement envelope bytes.
+        /// Optional output path to write raw `FTL2ST02` binary statement envelope bytes.
         #[arg(long)]
         out_statement: Option<PathBuf>,
     },
-    /// Cold-verify a `FIP-114` Level 2 `FTL2PF01` proof offline against its `FTL2ST01` statement envelope and pinned `verifier_id`.
+    /// Cold-verify a `FIP-114` Level 2 `FTL2PF02` proof offline against its `FTL2ST02` statement envelope and pinned `verifier_id`.
     VerifyL2 {
         /// 64-char hex `verifier_id` (`SHA3-256("fort:fip114:l2:verifier:v1:" || FTL2DS01)`).
         #[arg(long)]
         verifier_id: String,
-        /// Path to raw `FTL2PF01` binary proof file.
+        /// Path to raw `FTL2PF02` binary proof file.
         #[arg(long)]
         proof: PathBuf,
-        /// Path to raw `FTL2ST01` binary statement envelope file.
+        /// Path to raw `FTL2ST02` binary statement envelope file.
         #[arg(long)]
         statement: PathBuf,
     },
-    /// Air-gapped `FIP-101` KoalaBear `forts2:` mainnet treasury custody ceremony (`v0.7.0`).
-    /// Generates 4 independent shielded wallets (`0600` secret files in `--secrets-dir`), verifies
-    /// round-trip restore, and writes the public `forts2:` manifest to `--out-manifest`.
+    /// Air-gapped 5-pool `FIP-101` DAO v2 KoalaBear `forts3:` mainnet treasury custody ceremony.
+    /// Generates the `grexie_treasury` `forts3:` shielded wallet (`0600` secret file in `--secrets-dir`),
+    /// verifies round-trip restore, and writes the public 5-pool `fip101-dao-v2` manifest (1 `grexie_treasury`
+    /// `forts3:` pool + 4 `FortitudeGrantsDAO` pools) to `--out-manifest`.
     TreasuryCeremony {
-        /// Output path for the public 4-role `FIP-101` KoalaBear `forts2:` manifest JSON.
+        /// Output path for the public 5-pool `FIP-101` DAO v2 KoalaBear `forts3:` manifest JSON.
         #[arg(long)]
         out_manifest: PathBuf,
-        /// Directory where the 4 private custody key files will be created atomically (`0600`).
+        /// Directory where the `grexie_treasury` private custody key file will be created atomically (`0600`).
         #[arg(long)]
         secrets_dir: PathBuf,
     },
-    /// Offline verification of a 4-role `FIP-101` KoalaBear `forts2:` mainnet treasury manifest.
+    /// Offline verification of a 5-pool `FIP-101` DAO v2 KoalaBear `forts3:` mainnet treasury manifest.
     TreasuryVerify {
-        /// Path to the `FIP-101` KoalaBear `forts2:` manifest JSON file.
+        /// Path to the 5-pool `FIP-101` DAO v2 KoalaBear `forts3:` manifest JSON file.
         #[arg(long)]
         manifest: PathBuf,
     },
@@ -687,7 +708,7 @@ enum Commands {
         /// Batch tree size for live daemon folding (`2`, `16`, `256`, or `1024`).
         #[arg(long, default_value_t = 256)]
         batch_size: u32,
-        /// Shielded `forts3:` / `forts2:` payout address (preferred, `PRIVACY-002` / `PQ-008`) or 64-char hex commitment (anti-front-running).
+        /// Shielded `forts3:` payout address (preferred, `FIP-118` / `PRIVACY-002` / `PQ-008`) or 64-char hex commitment (anti-front-running).
         #[arg(long, default_value = "0101010101010101010101010101010101010101010101010101010101010101")]
         payout_hex: String,
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
@@ -1942,9 +1963,8 @@ async fn async_main() -> Result<()> {
             let (genesis_hash, protocol_version) =
                 resolve_tx_genesis_and_protocol(chain_id, genesis_file.as_deref(), &rpc).await?;
             let raw = std::fs::read(&contract)?;
-            // Pre-validate locally via FortVm integer-only gate (Protocol V13 feature set) before paying gas!
-            let vm = FortVm::with_v13_defaults()?
-                .with_chain_context(chain_id, genesis_hash);
+            // Pre-validate locally via protocol-aware FortVm integer-only gate before paying gas (`LIVE-005`)!
+            let vm = prevalidate_vm_for_protocol(protocol_version, chain_id, genesis_hash)?;
             let prepared = vm.prepare_contract(&raw)?;
             println!(
                 "Validated integer-only contract (code_hash={})",
@@ -3146,7 +3166,7 @@ async fn async_main() -> Result<()> {
             let parsed_genesis_treasury: Option<ShieldedPaymentAddress> = match genesis_treasury_address {
                 Some(ref s) if !s.trim().is_empty() => Some(
                     ShieldedPaymentAddress::from_shielded_str(s.trim()).with_context(|| {
-                        "invalid --genesis-treasury-address (expected canonical forts2:... or forts1:...)"
+                        "invalid --genesis-treasury-address (expected canonical forts3:... shielded address)"
                     })?,
                 ),
                 _ => None,
@@ -6458,8 +6478,11 @@ async fn async_main() -> Result<()> {
                     )
                 })?;
             let raw = std::fs::read(&contract)?;
-            let vm = FortVm::with_v13_defaults()?
-                .with_chain_context(chain_id, default_genesis_hash(chain_id));
+            let vm = prevalidate_vm_for_protocol(
+                DEFAULT_CLI_PROTOCOL_VERSION,
+                chain_id,
+                default_genesis_hash(chain_id),
+            )?;
             let prepared = vm.prepare_contract(&raw)?;
             let res = fortscan::publish_verified_contract(fortscan::PublishParams {
                 fortscan_url: &fortscan_url,
@@ -7316,5 +7339,133 @@ mod tests {
                 .prepare_contract(&fir1_raw)
                 .expect("fir1_token.wasm must prepare cleanly on protocol=16");
         }
+    }
+
+    #[test]
+    fn live005_fip117_deferred_contract_prevalidates_under_v15_to_v17_and_rejects_v13() {
+        let wat = r#"
+        (component
+          (import "solid:chain-ctx/deferred@0.1.0"
+            (instance $def
+              (export "in-deferred-context" (func (result bool)))
+              (export "enter-deferred-opcode" (func (param "opcode" u32) (result bool)))
+              (export "deferred"
+                (func
+                  (param "timestamp" u64)
+                  (param "guard-opcode" (option u32))
+                  (param "body-opcode" u32)
+                  (param "parameters" (list u8))
+                  (param "gas-limit" u64)
+                  (result (result (list u8) (error string)))
+                )
+              )
+            )
+          )
+          (alias export $def "in-deferred-context" (func $in_def))
+          (alias export $def "enter-deferred-opcode" (func $enter_op))
+          (alias export $def "deferred" (func $defer_fn))
+          (core module $mem_mod
+            (memory (export "memory") 20 32)
+            (global $bump (mut i32) (i32.const 65536))
+            (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+              (local $ptr i32)
+              (local.set $ptr (global.get $bump))
+              (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
+              (local.get $ptr)
+            )
+          )
+          (core instance $mem_inst (instantiate $mem_mod))
+          (alias core export $mem_inst "memory" (core memory $mem))
+          (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+          (core func $c_in_def (canon lower (func $in_def)))
+          (core func $c_enter_op (canon lower (func $enter_op)))
+          (core func $c_defer (canon lower (func $defer_fn) (memory $mem) (realloc $realloc)))
+          (core module $logic
+            (import "env" "memory" (memory 20 32))
+            (import "host" "in-deferred-context" (func $in_deferred_context (result i32)))
+            (import "host" "enter-deferred-opcode" (func $enter_deferred_opcode (param i32) (result i32)))
+            (import "host" "deferred" (func $deferred (param i64 i32 i32 i32 i32 i32 i64 i32)))
+            (func (export "execute") (param i32 i32) (result i32)
+              (drop (call $in_deferred_context))
+              (drop (call $enter_deferred_opcode (i32.const 1)))
+              (i32.store (i32.const 4096) (i32.const 0))
+              (i32.store (i32.const 4100) (i32.const 0))
+              (i32.store (i32.const 4104) (i32.const 0))
+              (i32.const 4096)
+            )
+          )
+          (core instance $logic_inst (instantiate $logic
+            (with "env" (instance (export "memory" (memory $mem))))
+            (with "host" (instance
+              (export "in-deferred-context" (func $c_in_def))
+              (export "enter-deferred-opcode" (func $c_enter_op))
+              (export "deferred" (func $c_defer))
+            ))
+          ))
+          (func $exec (param "payload" (list u8)) (result (result (list u8) (error string)))
+            (canon lift (core func $logic_inst "execute") (memory $mem) (realloc $realloc))
+          )
+          (export "execute" (func $exec))
+        )"#;
+
+        let gh = default_genesis_hash(4314);
+        for old_pv in [13u32, 14] {
+            let vm_old = prevalidate_vm_for_protocol(old_pv, 4314, gh).unwrap();
+            assert!(
+                vm_old.prepare_contract(wat.as_bytes()).is_err(),
+                "protocol={old_pv} must reject FIP-117 deferred@0.1.0 imports"
+            );
+        }
+        for pv in [15u32, 16, DEFAULT_CLI_PROTOCOL_VERSION] {
+            let vm = prevalidate_vm_for_protocol(pv, 4314, gh).unwrap();
+            vm.prepare_contract(wat.as_bytes()).unwrap_or_else(|e| {
+                panic!("protocol={pv} must link solid:chain-ctx/deferred@0.1.0 cleanly: {e}")
+            });
+        }
+    }
+
+    #[test]
+    fn live006_deploy_default_init_fee_meets_fip100_call_fee_floor() {
+        let (init_gas_limit, init_fee) = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let parsed = Cli::try_parse_from([
+                    "fort",
+                    "deploy",
+                    "--wallet",
+                    "/tmp/w.json",
+                    "--contract",
+                    "/tmp/c.wasm",
+                    "--leaf-index",
+                    "0",
+                    "--creator-init",
+                ])
+                .unwrap();
+                match parsed.command {
+                    Commands::Deploy {
+                        init_gas_limit,
+                        init_fee,
+                        ..
+                    } => (init_gas_limit, init_fee),
+                    _ => panic!("expected Commands::Deploy"),
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        let fip100_floor = fort_node::economics::fixed_base_fee(
+            fort_node::economics::Operation::ContractCall {
+                fuel_limit: init_gas_limit,
+            },
+        )
+        .unwrap();
+        assert_eq!(init_gas_limit, 5_000_000);
+        assert_eq!(fip100_floor, 5_000_000_000_000);
+        assert_eq!(init_fee, fip100_floor);
+        assert!(
+            init_fee >= (init_gas_limit as u128) * STANDARD_SHIELDED_GAS_PRICE,
+            "default --init-fee must also satisfy legacy gas_limit * gas_price floor"
+        );
     }
 }

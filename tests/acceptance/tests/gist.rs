@@ -3,16 +3,31 @@ use fort_crypto::{Address, PqKeypair, ShieldedWallet, SigAlg};
 use fort_node::{
     start_rpc_server, FaucetConfig, FortNode, NodeConfig, RpcQueueConfig, TestnetFaucet,
 };
-use fort_state::MemoryStateProvider;
+use fort_state::{Account, MemoryStateProvider, StateProvider, StateWriteBatch};
 use fort_vm::FortVm;
 use http_body_util::{BodyExt, Full};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 #[tokio::test]
 async fn http_writer_requires_bound_gist_for_either_asset() {
+    let provider = Arc::new(MemoryStateProvider::new());
+    let fir1_addr = Address([1; 32]);
+    {
+        let mut batch = StateWriteBatch::default();
+        batch.accounts.insert(
+            fir1_addr,
+            Account {
+                nonce: 0,
+                balance: 0,
+                code_hash: Some([0xAB; 32]),
+                storage_root: [0; 32],
+            },
+        );
+        provider.commit_batch(batch).unwrap();
+    }
     let node = FortNode::new(
         NodeConfig::shared_network_default().unwrap(),
-        Arc::new(MemoryStateProvider::new()),
+        provider,
         FortVm::with_defaults().unwrap(),
     );
     let faucet = TestnetFaucet::new(
@@ -20,7 +35,7 @@ async fn http_writer_requires_bound_gist_for_either_asset() {
         FaucetConfig {
             faucet_key: PqKeypair::generate(SigAlg::MlDsa65).unwrap(),
             fort_drip_amount: u128::MAX, // even stale operator settings cannot raise the cap
-            fir1_contract: Some(Address([1; 32])),
+            fir1_contract: Some(fir1_addr),
             cooldown: Duration::from_secs(30),
             upstream_sync_peers: vec![],
         },
