@@ -70,8 +70,26 @@ const URL_PROPERTY_KEYS = new Set([
 
 const PATH_PROPERTY_KEYS = new Set([
   "$pathname",
+  "$session_entry_pathname",
   "$prev_pageview_pathname",
   "pathname",
+]);
+
+const PRESERVED_SYSTEM_KEYS = new Set([
+  "$lib",
+  "$lib_version",
+  "$browser",
+  "$browser_version",
+  "$os",
+  "$os_version",
+  "$raw_user_agent",
+  "$session_id",
+  "$window_id",
+  "$device_id",
+  "distinct_id",
+  "$insert_id",
+  "$host",
+  "$session_entry_host",
 ]);
 
 const SESSION_REPLAY_BLOCK_SELECTOR =
@@ -79,6 +97,7 @@ const SESSION_REPLAY_BLOCK_SELECTOR =
 const SESSION_REPLAY_MASK_TEXT_SELECTOR = ".ph-mask, [data-pii-text]";
 
 let analyticsInitialized = false;
+let activeProjectToken: string | null = null;
 
 function readMetaContent(
   doc: Pick<Document, "querySelector"> | null | undefined,
@@ -194,12 +213,28 @@ function sanitizeValue(key: string, val: unknown, depth: number): unknown {
   return val;
 }
 
-export function sanitizePostHogEvent(event: CaptureResult): CaptureResult | null {
+export function sanitizePostHogEvent(
+  event: CaptureResult,
+  configuredToken?: string,
+): CaptureResult | null {
   if (!event) return null;
+  const expectedToken = configuredToken ?? activeProjectToken;
   const next: CaptureResult = { ...event };
   if (next.properties && typeof next.properties === "object") {
     const cleanProps: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(next.properties)) {
+      if (
+        k === "token" &&
+        typeof v === "string" &&
+        (expectedToken ? v === expectedToken : /^phc_[A-Za-z0-9_-]{12,}$/.test(v))
+      ) {
+        cleanProps[k] = v;
+        continue;
+      }
+      if (PRESERVED_SYSTEM_KEYS.has(k) && typeof v === "string") {
+        cleanProps[k] = v;
+        continue;
+      }
       cleanProps[k] = sanitizeValue(k, v, 0);
     }
     next.properties = cleanProps;
@@ -323,6 +358,7 @@ export function initPostHog(options: InitPostHogOptions = {}): boolean {
     return false;
   }
 
+  activeProjectToken = config.token;
   client.init(config.token, {
     api_host: config.host,
     ...(config.uiHost ? { ui_host: config.uiHost } : {}),
@@ -354,4 +390,5 @@ export function initPostHog(options: InitPostHogOptions = {}): boolean {
 
 export function resetPostHogInitForTests(): void {
   analyticsInitialized = false;
+  activeProjectToken = null;
 }
