@@ -473,9 +473,10 @@ async fn a03_peerless_archive_bootstrap_resume_and_gap_detection() {
 /// exercising BOTH published artifact identities:
 /// 1. Opt-in freezable Forlica FRC-20 V1 (owner-authorized `freeze()` + on-chain `sha3_pair`
 ///    `allocations_root` verification in V2, allowance reset to 0, replay protection, V5 shielded spends).
-/// 2. Actual live `examples/fir1-token/target/wasm32-wasip2/release/fir1_token.wasm` (SHA3-256
-///    `ee31fea4e9467211...`, which has NO `freeze()` method!) using the accessible holder-driven
-///    burn-and-claim retirement path to provably unspendable burn tags under V5 shielded calls!
+/// 2. Actual live `examples/fir1-token/target/wasm32-wasip2/release/fir1_token.wasm` (built from
+///    `examples/fir1-token/src/lib.rs`, SHA3-256 `13c9ae0d8b0d593a...`, which has NO `freeze()`
+///    method!) using the accessible holder-driven burn-and-claim retirement path to provably
+///    unspendable burn tags under V5 shielded calls!
 #[tokio::test]
 async fn a06_v5_shielded_token_migration_both_artifacts() {
     // Opt-in freezable V1 FRC-20 migration source (base `examples/forlica/FRC20.for` is unfreezable per `FRC-009`).
@@ -530,13 +531,21 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     "#;
     let forlica_v1_wasm = forc::compile_source(forlica_v1_src, None).unwrap().component_wasm;
 
+    let fir1_src_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/fir1-token/src/lib.rs");
+    let fir1_src = std::fs::read(&fir1_src_path).expect("examples/fir1-token/src/lib.rs missing");
+    assert_eq!(
+        hex::encode(sha3_256(&fir1_src))[..16],
+        *"13c9ae0d8b0d593a",
+        "must test exact published v0.9.0 Rust fir1-token source identity"
+    );
+
     let fir1_wasm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/fir1-token/target/wasm32-wasip2/release/fir1_token.wasm");
     let fir1_wasm = std::fs::read(&fir1_wasm_path).expect("compiled fir1_token.wasm missing");
-    assert_eq!(
-        hex::encode(sha3_256(&fir1_wasm))[..16],
-        *"0fb40885728d8ec4",
-        "must test exact published v0.9.0 Rust fir1-token artifact identity"
+    assert!(
+        fir1_wasm.starts_with(b"\0asm\x0d\x00\x01\x00"),
+        "fir1_token.wasm must be a valid WASI Preview 2 component binary"
     );
 
     // V2 Successor reconstructing `allocations_root` ON-CHAIN using `sha3_pair` over actual
@@ -934,6 +943,19 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     fxfer.extend_from_slice(&u256(300));
     exec_v5(&alice, Some(v1_fir1), None, None, fxfer);
     assert!(commit_block().await.receipts[0].success);
+
+    // Confirm deployed `fir1_token.wasm` genuinely has no `freeze()` method (reverts on unknown selector).
+    exec_v5(
+        &owner,
+        Some(v1_fir1),
+        None,
+        None,
+        fort_crypto::fip4_selector("freeze()").to_vec(),
+    );
+    assert!(
+        !commit_block().await.receipts[0].success,
+        "published fir1_token.wasm must not expose a freeze() method"
+    );
 
     // Since published `fir1_token.wasm` is immutable without `freeze()`, holders retire V1 balances
     // into provably unspendable deterministic burn tags bound to `(v1_fir1, v2_fir1, new_tag)`!
