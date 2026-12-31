@@ -17,10 +17,14 @@ use transfers::build_shielded_tx;
 
 #[tokio::test]
 async fn verify_v6_tip_settlement_zero_public_credit_and_shielded_note() {
+    let legacy_wallet = || {
+        let seed = fort_crypto::random_bytes::<32>().unwrap();
+        ShieldedWallet::from_master_seed_with_kem(&seed, fort_crypto::KemAlg::MlKem768).unwrap()
+    };
     let mut cfg = NodeConfig::shared_network_default().unwrap();
     cfg.validator_key = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
     cfg.protocol_schedule = ProtocolSchedule::v5_to_v6_at(2, false);
-    let proposer_wallet = ShieldedWallet::generate().unwrap();
+    let proposer_wallet = legacy_wallet();
     cfg.proposer_shielded_address = Some(proposer_wallet.payment_address());
 
     let node = FortNode::new(
@@ -28,8 +32,8 @@ async fn verify_v6_tip_settlement_zero_public_credit_and_shielded_note() {
         Arc::new(MemoryStateProvider::new()),
         FortVm::with_defaults().unwrap(),
     );
-    let from = ShieldedWallet::generate().unwrap();
-    let to = ShieldedWallet::generate().unwrap();
+    let from = legacy_wallet();
+    let to = legacy_wallet();
     let (_, idx0, _) = node
         .mint_genesis_shielded_note(&from.payment_address(), 4_000_000_000, b"tip-genesis")
         .unwrap();
@@ -72,7 +76,7 @@ async fn verify_v6_tip_settlement_zero_public_credit_and_shielded_note() {
         .proposer_tip_note
         .as_ref()
         .expect("V6 block must emit exactly 1 verifiable ProposerTipNote");
-    assert!(tip_note.verify_value(r2.priority_tip));
+    assert!(tip_note.verify_value_for_protocol(r2.priority_tip, b2.header.protocol_version));
     let decrypted = proposer_wallet
         .try_open_note(&tip_note.commitment, &tip_note.encrypted_note)
         .expect("proposer wallet must decrypt its V6 shielded tip note");

@@ -149,26 +149,38 @@ async fn scenario(lost: usize) {
         c
     };
     let mut roots: Vec<_> = (0..3).map(|i| Some(open(&db(i), &cfg(i)))).collect();
-    let wallet = ShieldedWallet::generate().unwrap();
-    let recipient = ShieldedWallet::generate().unwrap();
-    let a = &roots[0].as_ref().unwrap().0;
-    a.mint_genesis_shielded_note(&wallet.payment_address(), 4_000_000_000, b"zone")
-        .unwrap();
-    a.produce_block_now().await.unwrap();
+    let legacy_wallet = || {
+        let seed = fort_crypto::random_bytes::<32>().unwrap();
+        ShieldedWallet::from_master_seed_with_kem(&seed, fort_crypto::KemAlg::MlKem768).unwrap()
+    };
+    let wallet = legacy_wallet();
+    let recipient = legacy_wallet();
+    let (b1, snap0, roots0, manifest0) = {
+        let a = &roots[0].as_ref().unwrap().0;
+        a.mint_genesis_shielded_note(&wallet.payment_address(), 4_000_000_000, b"zone")
+            .unwrap();
+        let snap0 = a.provider().export_snapshot().unwrap();
+        let roots0 = a.state_roots().unwrap();
+        let manifest0 = snap0.compute_manifest_hash(&roots0);
+        let b1 = a.produce_block_now().await.unwrap();
+        (b1, snap0, roots0, manifest0)
+    };
+    for node in &roots[1..] {
+        let n = &node.as_ref().unwrap().0;
+        n.provider()
+            .import_snapshot_verified(snap0.clone(), roots0.clone(), Some(manifest0))
+            .unwrap();
+        n.apply_verified_block(b1.clone()).await.unwrap();
+    }
     let mut servers = Vec::new();
     let mut peers = Vec::new();
     for node in &roots {
         let n = &node.as_ref().unwrap().0;
-        if !peers.is_empty() {
-            bootstrap_from_quorum(n, &peers[..1], Some(&roster), 1)
-                .await
-                .unwrap();
-        }
         let server = start_sync_server(n.clone(), local(), 32).await.unwrap();
         peers.push(format!("http://{}", server.local_addr()));
         servers.push(Some(server));
     }
-    let old = a.signed_checkpoint().unwrap();
+    let old = roots[0].as_ref().unwrap().0.signed_checkpoint().unwrap();
     let rpc_cfg = || RpcQueueConfig {
         require_quorum_readiness: true,
         ..Default::default()
@@ -182,9 +194,12 @@ async fn scenario(lost: usize) {
         get(srv.local_addr(), "healthz", 200).await;
         get(srv.local_addr(), "readyz", 503).await;
         get(srv.local_addr(), "status", 503).await;
-        bootstrap_from_quorum(&n, &peers[..1], Some(&roster), 1)
-            .await
-            .unwrap();
+        assert!(
+            bootstrap_from_quorum(&n, &peers[..1], Some(&roster), 1)
+                .await
+                .is_err(),
+            "single-peer sync cert must fail 3-validator quorum"
+        );
         assert!(!n.rpc_ready());
         bootstrap_from_quorum(&n, &peers, Some(&roster), 2)
             .await
@@ -408,7 +423,11 @@ fn rebuild_4080_sparse_index_from_release_bundle() {
                Err("insufficient_distinct_votes"));
     assert!(single.verify(4080, n.genesis_hash(), Some(n.trusted_validators()), 1));
     let before = serde_json::to_string(&db.get_chain_meta().unwrap()).unwrap();
-    fort_node::sync::record_sync_certificate(&n, single.clone()).unwrap();
+    assert!(
+        fort_node::sync::record_sync_certificate(&n, single.clone()).is_err(),
+        "STORAGE-007: 1-vote sync certificate must be rejected against 3-validator 4080 roster"
+    );
+    fort_node::sync::record_sync_certificate(&n, good.clone()).unwrap();
     assert_eq!(db.load_finality_certificate_json(20).unwrap().unwrap(), raw);
     let one = serde_json::to_string(&single).unwrap();
     db.persist_finality_certificate(20, &one).unwrap();

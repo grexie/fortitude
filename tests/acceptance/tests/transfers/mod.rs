@@ -11,6 +11,9 @@ pub(super) fn build_shielded_tx(
     recipient: (&ShieldedPaymentAddress, u128),
     fee: u128,
 ) -> TxEnvelope {
+    let proto = node
+        .active_protocol_params(node.latest_height() + 1)
+        .protocol_version;
     let rec = node
         .list_notes(leaf_idx, 1)
         .unwrap()
@@ -60,8 +63,10 @@ pub(super) fn build_shielded_tx(
             fee_sponsor: None,
         }),
     };
-    let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
-    let proof = StarkShieldedEngine::prove(
+    let pub_inputs = body
+        .shielded_public_inputs_for_protocol(node.genesis_hash(), proto)
+        .unwrap();
+    let proof = StarkShieldedEngine::prove_for_protocol(
         wallet,
         &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
         &[out0, out1],
@@ -69,6 +74,7 @@ pub(super) fn build_shielded_tx(
         &val_blinding,
         Some([42u8; 32]),
         &pub_inputs,
+        proto,
     )
     .unwrap();
     TxEnvelope {

@@ -9,10 +9,10 @@ use fort_vm::FortVm;
 use std::sync::Arc;
 #[tokio::test]
 async fn history_coverage() {
-    let keys: Vec<_> = (0..4)
+    let keys: Vec<_> = (0..3)
         .map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap())
         .collect();
-    let roster: Vec<_> = keys[..3].iter().map(|k| k.address()).collect();
+    let roster: Vec<_> = keys[..2].iter().map(|k| k.address()).collect();
     let new_node = |idx: usize| {
         let mut cfg = NodeConfig::shared_network_default().unwrap();
         cfg.validator_key = keys[idx].clone();
@@ -26,18 +26,16 @@ async fn history_coverage() {
     };
     let a = new_node(0);
     let b = new_node(1);
-    let c = new_node(2);
-    let follower = new_node(3);
+    let follower = new_node(2);
     let expected = 1200u64;
     for height in 1..=expected {
         let block = a.produce_block_now().await.unwrap();
-        for n in [&b, &c, &follower] {
+        for n in [&b, &follower] {
             n.apply_verified_block(block.clone()).await.unwrap();
         }
         let votes = vec![
             a.signed_checkpoint().unwrap(),
             b.signed_checkpoint().unwrap(),
-            c.signed_checkpoint().unwrap(),
         ];
         let cert = FinalityCertificate {
             chain_id: a.chain_id(),

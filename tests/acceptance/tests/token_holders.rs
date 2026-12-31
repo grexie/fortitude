@@ -29,7 +29,7 @@ async fn frc20_adds_a_holder_beyond_the_code_and_value_size_limits() {
     ))
     .unwrap();
     fort_vm::check_deploy_code_size(&wasm).unwrap();
-    let vm = FortVm::with_defaults().unwrap();
+    let vm = FortVm::with_v17_defaults().unwrap();
     let prepared = vm.prepare_contract_onchain(&wasm).unwrap();
     let path = std::env::temp_dir().join(format!(
         "fort-balances-{}.sqlite",

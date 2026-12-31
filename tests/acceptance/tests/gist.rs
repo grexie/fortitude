@@ -64,7 +64,7 @@ async fn http_writer_requires_bound_gist_for_either_asset() {
     let payment = ShieldedWallet::generate()
         .unwrap()
         .payment_address()
-        .to_forts1()
+        .to_forts3()
         .unwrap();
     let token = json!({"asset":"TFRC20","owner_tag_hex":"11".repeat(32)});
     let native = json!({"asset":"FORT","address":payment});

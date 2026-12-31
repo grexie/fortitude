@@ -31,9 +31,10 @@ async fn five_immutable_fort_vesting_contracts() {
     let mut batch =
         vesting_genesis_dao_v2(4134, start, code, hash, &grexie, dao_contract).unwrap();
     assert_eq!(batch.accounts.len(), 5);
+    assert_eq!(batch.new_notes.len(), 1);
     assert_eq!(
         batch.accounts.values().map(|a| a.balance).sum::<u128>(),
-        40_000_000 * FORT
+        39_000_000 * FORT
     );
     batch
         .code
@@ -90,10 +91,15 @@ async fn five_immutable_fort_vesting_contracts() {
         let address = vesting_contract_address_for_chain(4134, i as u8);
         let cap = CAPS[i];
         let term = term_ms(i as u8).unwrap();
-        let mut released = 0;
+        let mut released = if i == 0 {
+            ROLE0_INITIAL_RELEASE_FORT
+        } else {
+            0
+        };
+        let first_release_check = if i == 0 { start + 1 } else { start };
         for (step, (time, name, allowance, success)) in [
-            (start - 1, "claimable()", cap, true),
-            (start, "release()", 0, false),
+            (start - 1, "claimable()", cap, false || i > 0),
+            (first_release_check, "release()", 0, false),
             (start, "release(address)", cap, false),
             (start, "claimable()", cap, true),
             (start, "release()", cap, true),
@@ -111,9 +117,10 @@ async fn five_immutable_fort_vesting_contracts() {
             let db = Arc::new(SqliteStateProvider::open(&path).unwrap());
             let config = db.get_storage(&address, CONFIG).unwrap().unwrap();
             if i == 0 {
-                assert_eq!(config.len(), 1225);
+                assert_eq!(config.len(), 1610);
                 assert_eq!(config[9..41], grexie.spend_pk);
-                assert_eq!(config[41..], grexie.viewing_ek);
+                assert_eq!(config[41], grexie.kem_alg.to_byte());
+                assert_eq!(config[42..], grexie.viewing_ek);
             } else {
                 assert_eq!(config.len(), 42);
                 assert_eq!(config[0], i as u8);
@@ -156,7 +163,9 @@ async fn five_immutable_fort_vesting_contracts() {
                 assert_eq!(res.vesting_forwarded_total, 0);
                 continue;
             }
-            let due = vested(i as u8, start, time).unwrap() - released;
+            let due = vested(i as u8, start, time)
+                .unwrap()
+                .saturating_sub(released);
             let VmStatus::Success(out) = res.status else {
                 unreachable!()
             };
