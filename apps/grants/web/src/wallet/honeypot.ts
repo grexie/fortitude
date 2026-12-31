@@ -1,8 +1,8 @@
 /**
  * Honeypot End-to-End Encrypted WalletConnect v2 Client (`https://honeypot.grexie.com`)
  *
- * Implements Honeypot's exact cross-origin E2E protocol:
- * - Ephemeral X25519 ECDH + HKDF-SHA256 + AES-256-GCM (`wcCrypto` compatible)
+ * Implements Honeypot's exact cross-origin Hybrid PQ E2E protocol (`PQ-008` / `WALLET-016`):
+ * - Ephemeral X25519 ECDH + ML-KEM-1024 KEM + transcript-bound HKDF-SHA256 (`honeypot:wc:e2e:pq-v3`) + AES-256-GCM
  * - Relay endpoints: `https://honeypot.grexie.com/api/wc/{publish,poll,ack}` + `wss://honeypot.grexie.com/ws/wc`
  * - Opens Honeypot in its own dedicated tab (`https://honeypot.grexie.com/#wc=<uri>`) so private
  *   keys, spend keys, and viewing keys NEVER leave Honeypot.
@@ -12,6 +12,7 @@
 
 import { x25519 } from "@noble/curves/ed25519";
 import { sha256 } from "@noble/hashes/sha256";
+import { ml_kem1024 } from "@noble/post-quantum/ml-kem";
 import { formatErrorDetails } from "../analytics/consoleSanitizer";
 import { bytesToHex, hexToBytes, toBase64Url } from "../codec/fip4";
 
@@ -36,6 +37,7 @@ export interface HoneypotSession {
   sessionTopic: string;
   sessionKeyHex: string;
   safetyCode: string;
+  e2eSuite?: "x25519-mlkem1024";
   chains: string[];
   methods: string[];
   accounts: string[]; // e.g. ["fortitude:4314:fort1..."]
@@ -101,40 +103,96 @@ async function deriveRelayAuth(keyHex: string): Promise<string> {
   }
 }
 
-async function deriveSessionKey(
-  myPrivHex: string,
-  peerPubHex: string
-): Promise<{ sessionKeyHex: string; sessionTopic: string; safetyCode: string }> {
-  const priv = hexToBytes(myPrivHex);
-  const peerPub = hexToBytes(peerPubHex);
+const ML_KEM_1024_BYTES = 1568;
+
+function buildHybridTranscriptSalt(args: {
+  pairingTopic: string;
+  proposalId: string;
+  proposerX25519PubHex: string;
+  proposerMlKemEkHex: string;
+  responderX25519PubHex: string;
+  mlKemCiphertextHex: string;
+}): Uint8Array {
+  const canonical = [
+    "honeypot:wc:e2e:pq-v3-salt:v1",
+    args.pairingTopic.trim().toLowerCase(),
+    args.proposalId.trim(),
+    args.proposerX25519PubHex.trim().replace(/^0x/i, "").toLowerCase(),
+    args.proposerMlKemEkHex.trim().replace(/^0x/i, "").toLowerCase(),
+    args.responderX25519PubHex.trim().replace(/^0x/i, "").toLowerCase(),
+    args.mlKemCiphertextHex.trim().replace(/^0x/i, "").toLowerCase(),
+  ].join("\n");
+  return sha256(te.encode(canonical));
+}
+
+async function deriveHybridSessionKey(args: {
+  myX25519PrivHex: string;
+  myX25519PubHex: string;
+  peerX25519PubHex: string;
+  myMlKemSkHex: string;
+  myMlKemEkHex: string;
+  mlKemCiphertextHex: string;
+  pairingTopic: string;
+  proposalId: string;
+}): Promise<{ sessionKeyHex: string; sessionTopic: string; safetyCode: string }> {
+  if (!/^[0-9a-fA-F]{64}$/.test(args.peerX25519PubHex.trim())) {
+    throw new Error("Invalid peer X25519 public key (expected 64 hex characters)");
+  }
+  const cleanCt = args.mlKemCiphertextHex.trim().replace(/^0x/i, "");
+  if (cleanCt.length !== ML_KEM_1024_BYTES * 2 || !/^[0-9a-fA-F]+$/.test(cleanCt)) {
+    throw new Error("Security block (PQ-008): invalid ML-KEM-1024 ciphertext (expected 1,568 bytes hex).");
+  }
+  const priv = hexToBytes(args.myX25519PrivHex);
+  const peerPub = hexToBytes(args.peerX25519PubHex.trim());
+  const dk = hexToBytes(args.myMlKemSkHex);
+  const ct = hexToBytes(cleanCt);
+  let xShared: Uint8Array | null = null;
+  let kemShared: Uint8Array | null = null;
+  let ikm: Uint8Array | null = null;
+  let sessionKey: Uint8Array | null = null;
   try {
-    const shared = x25519.getSharedSecret(priv, peerPub);
+    xShared = x25519.getSharedSecret(priv, peerPub);
     let nz = 0;
-    for (let i = 0; i < shared.length; i++) nz |= shared[i];
+    for (let i = 0; i < xShared.length; i++) nz |= xShared[i];
     if (nz === 0) throw new Error("Rejected low-order X25519 peer public key");
-    const hkdfKey = await crypto.subtle.importKey("raw", shared as BufferSource, "HKDF", false, [
+    kemShared = ml_kem1024.decapsulate(ct, dk);
+    ikm = new Uint8Array(xShared.length + kemShared.length);
+    ikm.set(xShared, 0);
+    ikm.set(kemShared, xShared.length);
+    const salt = buildHybridTranscriptSalt({
+      pairingTopic: args.pairingTopic,
+      proposalId: args.proposalId,
+      proposerX25519PubHex: args.myX25519PubHex,
+      proposerMlKemEkHex: args.myMlKemEkHex,
+      responderX25519PubHex: args.peerX25519PubHex,
+      mlKemCiphertextHex: cleanCt,
+    });
+    const hkdfKey = await crypto.subtle.importKey("raw", ikm as BufferSource, "HKDF", false, [
       "deriveBits",
     ]);
     const bits = await crypto.subtle.deriveBits(
       {
         name: "HKDF",
         hash: "SHA-256",
-        salt: new Uint8Array(32),
-        info: te.encode("honeypot:wc:e2e:v2"),
+        salt: salt as BufferSource,
+        info: te.encode("honeypot:wc:e2e:pq-v3"),
       },
       hkdfKey,
       256
     );
-    const sessionKey = new Uint8Array(bits);
+    sessionKey = new Uint8Array(bits);
     const sessionKeyHex = bytesToHex(sessionKey);
     const sessionTopic = bytesToHex(sha256(sessionKey));
     const safetyDigest = bytesToHex(sha256(te.encode(`safety:${sessionTopic}`)));
     const safetyCode = `${safetyDigest.slice(0, 4)}-${safetyDigest.slice(4, 8)}`.toUpperCase();
-    shared.fill(0);
-    sessionKey.fill(0);
     return { sessionKeyHex, sessionTopic, safetyCode };
   } finally {
     priv.fill(0);
+    dk.fill(0);
+    if (xShared) xShared.fill(0);
+    if (kemShared) kemShared.fill(0);
+    if (ikm) ikm.fill(0);
+    if (sessionKey) sessionKey.fill(0);
   }
 }
 
@@ -313,6 +371,11 @@ export class HoneypotGrantsWallet {
     const pubHex = bytesToHex(pub);
     priv.fill(0);
 
+    const kem = ml_kem1024.keygen();
+    const kemEkHex = bytesToHex(kem.publicKey);
+    const kemSkHex = bytesToHex(kem.secretKey);
+    kem.secretKey.fill(0);
+
     const proposalId = csprngId("prop");
     const caipChain = `fortitude:${chainId}`;
     const validTargets = (contractTagTargets ?? [])
@@ -337,6 +400,7 @@ export class HoneypotGrantsWallet {
         type: "wc_session_propose",
         id: proposalId,
         proposerPublicKey: pubHex,
+        proposerMlKemEk: kemEkHex,
         proposer: {
           name: "Fortitude Grants DAO",
           description: "grants.fortitude.grexie.com: On-chain reputation voting, grant applications & shielded payouts",
@@ -388,17 +452,28 @@ export class HoneypotGrantsWallet {
           if (dec.type === "wc_session_reject" && dec.proposalId === proposalId) {
             throw new Error(String(dec.reason || "Connection rejected in Honeypot Wallet"));
           }
-          // `[DAO-015]` Bind settlement strictly to our `proposalId` before accepting.
-          if (
-            dec.type === "wc_session_settle" &&
-            dec.proposalId === proposalId &&
-            typeof dec.responderPublicKey === "string"
-          ) {
+          // `[DAO-015]` + `[PQ-008]` Bind settlement strictly to our `proposalId` and require
+          // ML-KEM-1024 `mlKemCiphertext` (fail closed against classical X25519 downgrade).
+          if (dec.type === "wc_session_settle" && dec.proposalId === proposalId) {
+            if (typeof dec.mlKemCiphertext !== "string" || !dec.mlKemCiphertext.trim()) {
+              throw new Error(
+                "Security block (PQ-008): wc_session_settle missing mandatory ML-KEM-1024 mlKemCiphertext."
+              );
+            }
+            if (typeof dec.responderPublicKey !== "string" || !dec.responderPublicKey.trim()) {
+              throw new Error("wc_session_settle missing responderPublicKey.");
+            }
             if (m.sk) void this.ack(pairingTopic, symKey, [m.sk]);
-            const { sessionKeyHex, sessionTopic, safetyCode } = await deriveSessionKey(
-              privHex,
-              dec.responderPublicKey
-            );
+            const { sessionKeyHex, sessionTopic, safetyCode } = await deriveHybridSessionKey({
+              myX25519PrivHex: privHex,
+              myX25519PubHex: pubHex,
+              peerX25519PubHex: dec.responderPublicKey,
+              myMlKemSkHex: kemSkHex,
+              myMlKemEkHex: kemEkHex,
+              mlKemCiphertextHex: dec.mlKemCiphertext,
+              pairingTopic,
+              proposalId,
+            });
             const accounts = Array.isArray(dec.accounts) ? (dec.accounts as string[]) : [];
             const fortEntry =
               accounts.find((a) => a.startsWith(`${caipChain}:`)) ??
@@ -442,6 +517,7 @@ export class HoneypotGrantsWallet {
               sessionTopic,
               sessionKeyHex,
               safetyCode,
+              e2eSuite: "x25519-mlkem1024",
               chains: Array.isArray(dec.chains) ? (dec.chains as string[]) : [caipChain],
               methods: Array.isArray(dec.methods) ? (dec.methods as string[]) : [...GRANTS_WC_METHODS],
               accounts,
@@ -467,7 +543,12 @@ export class HoneypotGrantsWallet {
             return next;
           }
         } catch (err) {
-          if (err instanceof Error && (err.message.includes("rejected") || err.message.includes("Fortitude"))) {
+          if (
+            err instanceof Error &&
+            (err.message.includes("rejected") ||
+              err.message.includes("Fortitude") ||
+              err.message.includes("PQ-008"))
+          ) {
             throw err;
           }
         }

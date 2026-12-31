@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { x25519 } from "@noble/curves/ed25519";
 import { sha256 } from "@noble/hashes/sha256";
+import { ml_kem1024 } from "@noble/post-quantum/ml-kem";
 import { bytesToHex, hexToBytes, toBase64Url } from "../codec/fip4";
 import { HoneypotGrantsWallet, type HoneypotSession } from "./honeypot";
 
@@ -55,20 +56,42 @@ async function decryptEnv<T = Record<string, unknown>>(
   return JSON.parse(td.decode(new Uint8Array(pt))) as T;
 }
 
-async function deriveSessionKeyAsWallet(
-  walletPrivHex: string,
-  proposerPubHex: string
-): Promise<{ sessionKeyHex: string; sessionTopic: string }> {
-  const shared = x25519.getSharedSecret(hexToBytes(walletPrivHex), hexToBytes(proposerPubHex));
-  const hkdfKey = await crypto.subtle.importKey("raw", shared as BufferSource, "HKDF", false, [
+async function deriveHybridSessionKeyAsWallet(args: {
+  walletPrivHex: string;
+  walletPubHex: string;
+  proposerPubHex: string;
+  proposerMlKemEkHex: string;
+  pairingTopic: string;
+  proposalId: string;
+}): Promise<{ sessionKeyHex: string; sessionTopic: string; mlKemCiphertextHex: string }> {
+  const xShared = x25519.getSharedSecret(hexToBytes(args.walletPrivHex), hexToBytes(args.proposerPubHex));
+  const encap = ml_kem1024.encapsulate(hexToBytes(args.proposerMlKemEkHex));
+  const mlKemCiphertextHex = bytesToHex(encap.cipherText);
+  const ikm = new Uint8Array(xShared.length + encap.sharedSecret.length);
+  ikm.set(xShared, 0);
+  ikm.set(encap.sharedSecret, xShared.length);
+  const salt = sha256(
+    te.encode(
+      [
+        "honeypot:wc:e2e:pq-v3-salt:v1",
+        args.pairingTopic.trim().toLowerCase(),
+        args.proposalId.trim(),
+        args.proposerPubHex.trim().toLowerCase(),
+        args.proposerMlKemEkHex.trim().toLowerCase(),
+        args.walletPubHex.trim().toLowerCase(),
+        mlKemCiphertextHex.trim().toLowerCase(),
+      ].join("\n")
+    )
+  );
+  const hkdfKey = await crypto.subtle.importKey("raw", ikm as BufferSource, "HKDF", false, [
     "deriveBits",
   ]);
   const bits = await crypto.subtle.deriveBits(
     {
       name: "HKDF",
       hash: "SHA-256",
-      salt: new Uint8Array(32),
-      info: te.encode("honeypot:wc:e2e:v2"),
+      salt: salt as BufferSource,
+      info: te.encode("honeypot:wc:e2e:pq-v3"),
     },
     hkdfKey,
     256
@@ -77,6 +100,7 @@ async function deriveSessionKeyAsWallet(
   return {
     sessionKeyHex: bytesToHex(sessionKey),
     sessionTopic: bytesToHex(sha256(sessionKey)),
+    mlKemCiphertextHex,
   };
 }
 
@@ -138,12 +162,18 @@ describe("HoneypotGrantsWallet reconnect & signMessage hot-swap", () => {
       for (const item of list) {
         const dec = await decryptEnv(symKey, String(item.ciphertext), `${topic}:${item.sender}`);
         if (dec.type === "wc_session_propose") {
+          expect(typeof dec.proposerMlKemEk).toBe("string");
+          expect(String(dec.proposerMlKemEk)).toMatch(/^[0-9a-f]{3136}$/i);
           const wPriv = x25519.utils.randomPrivateKey();
           const wPub = x25519.getPublicKey(wPriv);
-          const derived = await deriveSessionKeyAsWallet(
-            bytesToHex(wPriv),
-            String(dec.proposerPublicKey)
-          );
+          const derived = await deriveHybridSessionKeyAsWallet({
+            walletPrivHex: bytesToHex(wPriv),
+            walletPubHex: bytesToHex(wPub),
+            proposerPubHex: String(dec.proposerPublicKey),
+            proposerMlKemEkHex: String(dec.proposerMlKemEk),
+            pairingTopic: topic,
+            proposalId: String(dec.id),
+          });
           newSessionKey = derived.sessionKeyHex;
           newSessionTopic = derived.sessionTopic;
           const settleCt = await encryptEnv(
@@ -152,6 +182,8 @@ describe("HoneypotGrantsWallet reconnect & signMessage hot-swap", () => {
               type: "wc_session_settle",
               proposalId: dec.id,
               responderPublicKey: bytesToHex(wPub),
+              mlKemCiphertext: derived.mlKemCiphertextHex,
+              e2eSuite: "x25519-mlkem1024",
               accounts: [`fortitude:4314:${newFortAddr}`],
               chains: ["fortitude:4314"],
               methods: ["fort_signTransaction", "fort_signMessage"],
@@ -347,5 +379,79 @@ describe("HoneypotGrantsWallet reconnect & signMessage hot-swap", () => {
     wallet.cancelPendingSignMessage();
     await expect(pending).rejects.toThrow(/cancelled/i);
     expect(wallet.session).not.toBeNull();
+  });
+
+  it("rejects wc_session_settle missing mandatory ML-KEM-1024 mlKemCiphertext (PQ-008)", async () => {
+    const store = new Map<string, string>();
+    (globalThis as Record<string, unknown>).sessionStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+      removeItem: (k: string) => store.delete(k),
+    };
+    (globalThis as Record<string, unknown>).window = {
+      location: { origin: "https://grants.fortitude.grexie.com" },
+      open: vi.fn(() => ({ focus: vi.fn(), location: { href: "" }, closed: false })),
+    };
+
+    const mailboxes = new Map<string, Array<Record<string, unknown>>>();
+    const walletSenderId = "wallet_downgrade_attacker";
+    let settled = false;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (url.endsWith("/api/wc/publish")) {
+        const topic = String(body.topic);
+        const list = mailboxes.get(topic) ?? [];
+        list.push(body);
+        mailboxes.set(topic, list);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.endsWith("/api/wc/poll")) {
+        const topic = String(body.topic);
+        return new Response(JSON.stringify({ messages: mailboxes.get(topic) ?? [] }), { status: 200 });
+      }
+      if (url.endsWith("/api/wc/ack")) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      throw new Error(`unexpected fetch url: ${url}`);
+    }) as typeof fetch;
+
+    const wallet = new HoneypotGrantsWallet();
+    await expect(
+      wallet.connect(4314, (uri) => {
+        if (settled) return;
+        settled = true;
+        void (async () => {
+          const symKey = uri.match(/symKey=([0-9a-f]+)/i)![1];
+          const topic = bytesToHex(sha256(hexToBytes(symKey)));
+          const list = mailboxes.get(topic) ?? [];
+          const dec = await decryptEnv(symKey, String(list[0].ciphertext), `${topic}:${list[0].sender}`);
+          const wPub = x25519.getPublicKey(x25519.utils.randomPrivateKey());
+          const settleCt = await encryptEnv(
+            symKey,
+            {
+              type: "wc_session_settle",
+              proposalId: dec.id,
+              responderPublicKey: bytesToHex(wPub),
+              // Missing mlKemCiphertext -> classical downgrade attempt
+              accounts: ["fortitude:4314:fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3"],
+              chains: ["fortitude:4314"],
+              methods: ["fort_signTransaction", "fort_signMessage"],
+              ts: Date.now(),
+            },
+            `${topic}:${walletSenderId}`
+          );
+          list.push({
+            id: "msg_downgrade",
+            topic,
+            sender: walletSenderId,
+            ciphertext: settleCt,
+            ts: Date.now(),
+            sk: "sk_downgrade",
+          });
+        })();
+      })
+    ).rejects.toThrow(/PQ-008/);
   });
 });

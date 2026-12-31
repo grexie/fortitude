@@ -12,6 +12,7 @@
   "dependencies": {
     "@noble/curves": "^1.8.1",
     "@noble/hashes": "^1.7.1",
+    "@noble/post-quantum": "0.4.1",
     "@scure/base": "^1.2.4",
     "lucide-react": "^0.475.0",
     "posthog-js": "^1.468.0",
