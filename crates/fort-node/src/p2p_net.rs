@@ -804,6 +804,69 @@ impl P2pInner {
         should_ban
     }
 
+    fn is_trusted_rpc_peer(&self, peer_id: &Address) -> bool {
+        self.config.trusted_rpc_peers.contains(peer_id)
+    }
+
+    /// Enforces inbound `PublicFollower` outbound-slot reservation and `/24`+`/16` subnet diversity
+    /// caps (`Grok NETWORK-002`). Peers whose authenticated cryptographic node identity is on
+    /// `FORT_TRUSTED_RPC_PEERS` (`trusted_rpc_peers`) are exempt by node key (never by IP/VPC range)
+    /// and do not consume untrusted public follower subnet buckets.
+    fn check_inbound_public_follower_admission(
+        &self,
+        peers: &HashMap<Address, ConnectedPeer>,
+        peer_id: &Address,
+        remote_ip: IpAddr,
+        ip_key: IpAddr,
+        cap: usize,
+    ) -> Result<()> {
+        if ip_key.is_loopback()
+            || self.is_static_peer_ip(ip_key)
+            || self.is_trusted_rpc_peer(peer_id)
+        {
+            return Ok(());
+        }
+        // Reserve 25% of follower slots for outbound dials so inbound eclipse cannot fill all slots.
+        if cap >= 4 {
+            let inbound_count = peers
+                .values()
+                .filter(|p| {
+                    p.plane == PeerPlane::PublicFollower
+                        && !p.is_initiator
+                        && !self.is_trusted_rpc_peer(&p.peer_id)
+                })
+                .count();
+            let inbound_cap = (cap * 3) / 4;
+            if inbound_count >= inbound_cap {
+                bail!(
+                    "P2P inbound PublicFollower cap ({inbound_cap}/{cap}) reached (outbound slots reserved)"
+                );
+            }
+        }
+        // Grok NETWORK-002: Enforce strict `/24` (IPv4) / `/48` (IPv6) AND `/16` (IPv4) / `/32` (IPv6)
+        // inbound subnet diversity caps on untrusted public inbound followers to resist eclipse attacks!
+        let max_per_24 = self.config.max_per_ip.min(MAX_INBOUND_PER_SUBNET_24).max(1);
+        let max_per_16 = self
+            .config
+            .max_per_ip
+            .min(MAX_INBOUND_PER_SLASH16)
+            .max(max_per_24);
+        check_subnet_diversity_caps(
+            peers
+                .values()
+                .filter(|p| {
+                    p.plane == PeerPlane::PublicFollower
+                        && !p.is_initiator
+                        && !self.is_trusted_rpc_peer(&p.peer_id)
+                })
+                .map(|p| p.remote_addr.ip()),
+            remote_ip,
+            max_per_24,
+            max_per_16,
+            "inbound",
+        )
+    }
+
     fn classify_peer(&self, peer_id: &Address, ip_key: IpAddr) -> Result<PeerPlane> {
         if peer_id == &self.node.validator_address() {
             bail!("refusing self-connection");
@@ -1710,34 +1773,13 @@ async fn handle_inbound_conn(
                 if plane_count >= cap {
                     bail!("P2P {plane:?} peer cap ({cap}) reached before handshake crypto");
                 }
-                if plane == PeerPlane::PublicFollower
-                    && !ip_key.is_loopback()
-                    && !inner.is_static_peer_ip(ip_key)
-                {
-                    // Reserve 25% of follower slots for outbound dials so inbound eclipse cannot fill all slots.
-                    if cap >= 4 {
-                        let inbound_count = peers
-                            .values()
-                            .filter(|p| p.plane == PeerPlane::PublicFollower && !p.is_initiator)
-                            .count();
-                        let inbound_cap = (cap * 3) / 4;
-                        if inbound_count >= inbound_cap {
-                            bail!("P2P inbound PublicFollower cap ({inbound_cap}/{cap}) reached (outbound slots reserved)");
-                        }
-                    }
-                    // Grok NETWORK-002: Enforce strict `/24` (IPv4) / `/48` (IPv6) AND `/16` (IPv4) / `/32` (IPv6)
-                    // inbound subnet diversity caps on untrusted public inbound followers to resist eclipse attacks!
-                    let max_per_24 = inner.config.max_per_ip.min(MAX_INBOUND_PER_SUBNET_24).max(1);
-                    let max_per_16 = inner.config.max_per_ip.min(MAX_INBOUND_PER_SLASH16).max(max_per_24);
-                    check_subnet_diversity_caps(
-                        peers
-                            .values()
-                            .filter(|p| p.plane == PeerPlane::PublicFollower && !p.is_initiator)
-                            .map(|p| p.remote_addr.ip()),
+                if plane == PeerPlane::PublicFollower {
+                    inner.check_inbound_public_follower_admission(
+                        &peers,
+                        &peer_id,
                         remote_addr.ip(),
-                        max_per_24,
-                        max_per_16,
-                        "inbound",
+                        ip_key,
+                        cap,
                     )?;
                 }
             }
@@ -1987,6 +2029,18 @@ async fn run_peer_session(
             };
             if plane_count >= cap {
                 bail!("P2P {plane:?} peer cap ({cap}) reached");
+            }
+            // Re-verify inbound follower subnet diversity under the write lock AFTER ML-DSA + ML-KEM
+            // `P2pConfirm` authentication completes (prevents concurrent pre-handshake races and ensures
+            // only cryptographically authenticated `FORT_TRUSTED_RPC_PEERS` keys are exempt).
+            if plane == PeerPlane::PublicFollower && !is_initiator {
+                inner.check_inbound_public_follower_admission(
+                    &peers,
+                    &peer_id,
+                    remote_addr.ip(),
+                    ip_bucket_key(remote_addr.ip()),
+                    cap,
+                )?;
             }
         }
         peers.insert(
@@ -5312,6 +5366,105 @@ mod tests {
             "inbound",
         )
         .is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_v092_trusted_rpc_peer_exempt_by_authenticated_node_key_not_ip_range() {
+        use std::net::Ipv4Addr;
+        let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let val_addr = kp.address();
+        let node = make_node(kp, vec![val_addr]);
+        let trusted_rpc_id = Address([0xAA; 32]);
+        let untrusted_vpc_id = Address([0xBB; 32]);
+
+        let mut cfg = P2pConfig::default_for_bind("127.0.0.1:0".parse().unwrap());
+        cfg.validator_allowlist = Some(vec![val_addr]);
+        cfg.trusted_rpc_peers = vec![trusted_rpc_id];
+        let handle = P2pHandle::start(node, cfg).await.unwrap();
+        let inner = &handle.inner;
+
+        // Fill all 4/4 untrusted inbound slots in RFC1918 172.31.0.0/16 (2 in .1/24 + 2 in .2/24).
+        let (tx, _rx) = mpsc::channel::<WriterCmd>(1);
+        let mut peers = HashMap::new();
+        let ips = [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 31, 1, 10)), 9665),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 31, 1, 11)), 9665),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 31, 2, 10)), 9665),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 31, 2, 11)), 9665),
+        ];
+        for (idx, addr) in ips.into_iter().enumerate() {
+            let pid = Address([idx as u8 + 1; 32]);
+            peers.insert(
+                pid,
+                ConnectedPeer {
+                    peer_id: pid,
+                    remote_addr: addr,
+                    plane: PeerPlane::PublicFollower,
+                    is_initiator: false,
+                    tx: tx.clone(),
+                    score: INITIAL_PEER_SCORE,
+                    advertised_addr: None,
+                },
+            );
+        }
+
+        // 1. An untrusted 5th peer inside 172.31.0.0/16 MUST be rejected (no VPC/IP-range exemption!).
+        let fifth_ip = IpAddr::V4(Ipv4Addr::new(172, 31, 3, 10));
+        assert!(
+            inner
+                .check_inbound_public_follower_admission(
+                    &peers,
+                    &untrusted_vpc_id,
+                    fifth_ip,
+                    ip_bucket_key(fifth_ip),
+                    64,
+                )
+                .is_err(),
+            "untrusted peer inside 172.31/16 must still be blocked at MAX_INBOUND_PER_SLASH16"
+        );
+
+        // 2. An allowlisted trusted RPC peer (authenticated by node key) MUST be admitted even in the
+        //    same /24 and /16 as the 4 untrusted peers (and works on any public mainnet IP too!).
+        let same_24_ip = IpAddr::V4(Ipv4Addr::new(172, 31, 1, 99));
+        assert!(
+            inner
+                .check_inbound_public_follower_admission(
+                    &peers,
+                    &trusted_rpc_id,
+                    same_24_ip,
+                    ip_bucket_key(same_24_ip),
+                    64,
+                )
+                .is_ok(),
+            "authenticated FORT_TRUSTED_RPC_PEERS key must be exempt from /24 and /16 caps"
+        );
+
+        // 3. Connected trusted RPC peers must NOT consume untrusted /16 slots for other followers.
+        peers.remove(&Address([4; 32]));
+        peers.insert(
+            trusted_rpc_id,
+            ConnectedPeer {
+                peer_id: trusted_rpc_id,
+                remote_addr: SocketAddr::new(same_24_ip, 9665),
+                plane: PeerPlane::PublicFollower,
+                is_initiator: false,
+                tx: tx.clone(),
+                score: INITIAL_PEER_SCORE,
+                advertised_addr: None,
+            },
+        );
+        assert!(
+            inner
+                .check_inbound_public_follower_admission(
+                    &peers,
+                    &untrusted_vpc_id,
+                    fifth_ip,
+                    ip_bucket_key(fifth_ip),
+                    64,
+                )
+                .is_ok(),
+            "trusted RPC peer should not consume untrusted /16 bucket (only 3 untrusted peers in /16)"
+        );
     }
 
     #[test]
