@@ -886,10 +886,11 @@ mod tests {
         let resp = client.request(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
 
-        // Wait up to 1s for the 250ms PoA block producer to finalize it.
+        // Wait up to 5s for the 250ms PoA block producer to finalize it, spacing polls at 260ms
+        // so slow CI runners never exhaust the 5 req/s per-client burst window before Step 2.
         let mut confirmed = false;
-        for _ in 0..10 {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(260)).await;
             let r = client
                 .request(
                     Request::builder()
@@ -909,6 +910,9 @@ mod tests {
             }
         }
         assert!(confirmed, "250ms PoA block producer should confirm tx");
+
+        // Wait one burst window so Step 2's single /status check runs on a fresh bucket.
+        tokio::time::sleep(Duration::from_millis(1_050)).await;
 
         // 2. Query /status and /notes over HTTP.
         let st_resp = client

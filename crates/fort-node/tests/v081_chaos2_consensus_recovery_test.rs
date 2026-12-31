@@ -47,12 +47,16 @@ fn make_v13_cluster(n: usize) -> (Vec<FortNode>, Vec<BftEngine>, Vec<Arc<BftRunt
         );
         let stats = Arc::new(BftRuntimeStats::default());
         node.attach_bft_stats(stats.clone());
+        // In single-threaded debug builds, a 10-validator round verifies ~280 ML-DSA-65 signatures
+        // sequentially (~300-600ms on x86_64 CI runners); give N>4 clusters headroom above verification
+        // latency so round 0 commits cleanly without spurious timeouts before Phase B kills a leader.
+        let (base_rt_ms, max_rt_ms) = if n > 4 { (1_500, 4_000) } else { (250, 800) };
         let eng = BftEngine::new(
             node.clone(),
             BftEngineConfig {
                 slot_interval: Duration::from_millis(0),
-                base_round_timeout: Duration::from_millis(250),
-                max_round_timeout: Duration::from_millis(800),
+                base_round_timeout: Duration::from_millis(base_rt_ms),
+                max_round_timeout: Duration::from_millis(max_rt_ms),
                 max_clock_drift_ms: 15_000,
                 produce_empty_blocks: true,
                 empty_block_interval: None,
@@ -229,7 +233,7 @@ async fn chaos2_10validator_v13_weighted_leader_failover_and_quorum_loss_recover
 
     // Phase A: All 10 online -> advance baseline blocks
     let mut online = vec![true; 10];
-    pump_cluster_until(&nodes, &mut engines, &online, 25, 10, |ns| {
+    pump_cluster_until(&nodes, &mut engines, &online, 40, 20, |ns| {
         ns.iter().map(|n| n.latest_height()).min().unwrap() >= 2
     })
     .await;
@@ -255,7 +259,7 @@ async fn chaos2_10validator_v13_weighted_leader_failover_and_quorum_loss_recover
 
     let online_b = online.clone();
     let stats_b = stats.clone();
-    pump_cluster_until(&nodes, &mut engines, &online, 60, 30, |ns| {
+    pump_cluster_until(&nodes, &mut engines, &online, 80, 120, |ns| {
         let min_h = ns
             .iter()
             .enumerate()
@@ -307,7 +311,7 @@ async fn chaos2_10validator_v13_weighted_leader_failover_and_quorum_loss_recover
         .max()
         .unwrap();
     let online_c = online.clone();
-    pump_cluster_until(&nodes, &mut engines, &online, 60, 30, |ns| {
+    pump_cluster_until(&nodes, &mut engines, &online, 80, 120, |ns| {
         ns.iter()
             .enumerate()
             .filter(|(i, _)| online_c[*i])
@@ -361,7 +365,7 @@ async fn chaos2_10validator_v13_weighted_leader_failover_and_quorum_loss_recover
     for &v in &victims {
         online[v] = true;
     }
-    pump_cluster_until(&nodes, &mut engines, &online, 60, 35, |ns| {
+    pump_cluster_until(&nodes, &mut engines, &online, 80, 120, |ns| {
         ns.iter().map(|n| n.latest_height()).min().unwrap() > h_at_quorum_loss + 1
     })
     .await;
