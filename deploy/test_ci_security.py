@@ -245,8 +245,8 @@ class CiSecurityTests(unittest.TestCase):
         self.assertLess(ci_sh.index("frc134-settlement"), ci_sh.index("cargo test --workspace --all-targets"))
 
         rel = json.loads((FORT_ROOT / "release.json").read_text(encoding="utf-8"))
-        self.assertEqual(rel["version"], "0.9.4")
-        self.assertEqual(rel["protocol_version"], 17)
+        self.assertEqual(rel["version"], "0.9.5")
+        self.assertEqual(rel["protocol_version"], 18)
         self.assertEqual(
             rel["fort_zk_wasm_sha256"],
             "4c2f15c523508dffb59af3c3183c78d28ec56125d8eb0b1569d94ee49fc6c0ec",
