@@ -13,7 +13,7 @@ echo "==> 2/4 Building grants.fortitude.grexie.com React SPA"
 echo "==> 3/4 Compiling Solid WASI Preview 2 HTTP server"
 (cd "$ROOT_DIR/solid-app" && cargo build --target wasm32-wasip2 --release)
 
-echo "==> 4/4 Packaging portable grants.solid artifact"
+echo "==> 4/5 Packaging portable grants.solid artifact"
 (
   cd "$ROOT_DIR/solid-app"
   "$SOLID_BIN" build target/wasm32-wasip2/release/fortitude_grants_server.wasm \
@@ -22,5 +22,8 @@ echo "==> 4/4 Packaging portable grants.solid artifact"
   "$SOLID_BIN" pkg solid.toml --bundle -o grants.solid
   "$SOLID_BIN" inspect grants.solid
 )
+
+echo "==> 5/5 Building Solid Hosted health sidecar"
+SOLID_BIN="$SOLID_BIN" "$ROOT_DIR/solid-app/health-sidecar/build.sh"
 
 echo "Done: $ROOT_DIR/solid-app/grants.solid"

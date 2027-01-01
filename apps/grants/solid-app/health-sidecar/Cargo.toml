@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "fortitude-grants-health-sidecar"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasi = { version = "0.14", default-features = false }
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1
