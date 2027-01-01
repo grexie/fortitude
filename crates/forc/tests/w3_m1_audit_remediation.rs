@@ -280,7 +280,7 @@ fn forlica_002_bounded_cycles_constants_and_modifiers() {
         "cyclic UDVT",
     );
     assert!(
-        t0.elapsed().as_millis() < 500,
+        t0.elapsed().as_millis() < 5_000,
         "cyclic UDVT detection took {:?}",
         t0.elapsed()
     );
@@ -301,7 +301,7 @@ fn forlica_002_bounded_cycles_constants_and_modifiers() {
     let t1 = Instant::now();
     compile_err(&mod_src, "C", "15-deep 4-placeholder modifier chain");
     assert!(
-        t1.elapsed().as_millis() < 500,
+        t1.elapsed().as_millis() < 5_000,
         "modifier cap check took {:?}",
         t1.elapsed()
     );

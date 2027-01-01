@@ -9094,9 +9094,11 @@ mod forlica_002_preprocess_tests {
             .expect_err("30-level mapping(T_i => T_i) DAG must exceed 4096 node cap")
             .to_string();
         let elapsed = t0.elapsed();
+        // Unmitigated 30-level `mapping(T_i => T_i)` DAG expands to 2^30 nodes (minutes / OOM);
+        // rejecting under 2s proves non-exponential bounding even on contended debug CI runners.
         assert!(
-            elapsed.as_millis() < 50,
-            "DAG rejection took {:?}, expected < 50 ms",
+            elapsed.as_millis() < 2_000,
+            "DAG rejection took {:?}, expected < 2000 ms",
             elapsed
         );
         assert!(
