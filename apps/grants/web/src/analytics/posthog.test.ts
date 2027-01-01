@@ -70,7 +70,7 @@ describe("PostHog Web Analytics, Hardened Privacy Defaults & Token Redaction", (
     warnSpy.mockRestore();
   });
 
-  it("[WALLET-003][PRIVACY-001] disables session replay, external script loading, console recording, replay bridge, and remote support.js script", () => {
+  it("[WALLET-003][PRIVACY-001] disables PostHog session replay and external script loading while allowing support.js", () => {
     const init = vi.fn();
     const client: PostHogClientLike = { init };
     const doc = makeMockDoc({
@@ -120,9 +120,9 @@ describe("PostHog Web Analytics, Hardened Privacy Defaults & Token Redaction", (
 
     // Replay activation bridge MUST be completely removed
     expect((globalThis as Record<string, unknown>).__grexieSupportReplay).toBeUndefined();
-    // WALLET-003: third-origin remote support.js script MUST NOT be loaded in index.html;
-    // support is linked strictly as a plain external anchor in Layout.tsx.
-    expect(indexHtmlSrc).not.toContain("hello.grexie.com/support.js");
+    // Grexie support widget is loaded in index.html, while PostHog external scripts stay disabled.
+    expect(indexHtmlSrc).toContain('<script src="https://hello.grexie.com/support.js" async></script>');
+    expect(indexHtmlSrc).not.toContain("p.grexie.com");
     expect(layoutSrc).toContain('href="https://hello.grexie.com"');
     expect(layoutSrc).toContain('rel="noopener noreferrer"');
   });
@@ -151,10 +151,10 @@ describe("PostHog Web Analytics, Hardened Privacy Defaults & Token Redaction", (
     );
     expect(
       redactSensitiveText(
-        "Auth link https://grants.fortitude.grexie.com/auth/mcp?id=gma_abcdef0123456789abcdef01 and relative /auth/mcp?id=gma_9988776655443322 with poll_secret=gps_0123456789abcdef0123456789abcdef01234567",
+        "Auth link https://grants.fortitude.grexie.com/auth/mcp?id=gma_abcdef0123456789abcdef01 and relative /auth/mcp?id=gma_9988776655443322 with poll_secret=gps_0123456789abcdef0123456789abcdef01234567 and tag40 ft15ledawwp179ydqloi8l1nprfk57qidevxc26saraespm0die6yt0z32cn04b9l",
       ),
     ).toBe(
-      "Auth link https://grants.fortitude.grexie.com/auth/mcp?id=[redacted] and relative /auth/mcp?id=[redacted] with poll_secret=[redacted]",
+      "Auth link https://grants.fortitude.grexie.com/auth/mcp?id=[redacted] and relative /auth/mcp?id=[redacted] with poll_secret=[redacted] and tag40 [redacted]",
     );
   });
 

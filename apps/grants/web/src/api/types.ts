@@ -15,7 +15,9 @@ export interface NetworkSpec {
 }
 
 export const MARANAIA_DAO_CONTRACT =
-  "fort1jtayf3yme06e4d58znjxgk0yk8znkullhpym23xfypd4jnyj78sq6u4ww7";
+  "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h";
+export const MAINNET_DAO_CONTRACT =
+  "fort1sngsy2vfvywy290mjtsdcps6nmatn96hjk8rasw3lj8gfw75vngsxdwlcg";
 
 export const NETWORKS: Record<NetworkId, NetworkSpec> = {
   4314: {
@@ -25,9 +27,9 @@ export const NETWORKS: Record<NetworkId, NetworkSpec> = {
     rpcBase: "/rpc",
     wsUrl: "wss://rpc.testnet-maranaia.fortitude.grexie.com/ws",
     explorerUrl: "https://fortscan.grexie.com/testnet-maranaia",
-    defaultGenesisHash: "d3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad",
+    defaultGenesisHash: "9052935d74fd616017059ba7fc7b0806faef44e462da5f7f3a28db51668460ec",
     defaultDaoContract: MARANAIA_DAO_CONTRACT,
-    vestingGenesisMs: 1_798_484_400_000,
+    vestingGenesisMs: 1_798_794_000_000,
     isTestnet: true,
     live: true,
   },
@@ -39,7 +41,7 @@ export const NETWORKS: Record<NetworkId, NetworkSpec> = {
     wsUrl: "wss://rpc.mainnet.fortitude.grexie.com/ws",
     explorerUrl: "https://fortscan.grexie.com/mainnet",
     defaultGenesisHash: "",
-    defaultDaoContract: "",
+    defaultDaoContract: MAINNET_DAO_CONTRACT,
     isTestnet: false,
     live: false,
   },
@@ -251,7 +253,7 @@ export interface PoolAccounting {
 }
 
 export interface ParticipantRecord {
-  callerTag: string; // 0x... 32B
+  callerTag: string; // ft1... 65-char Base36 tag40 (40B contract+chain-bound)
   registered: boolean;
   handle: string;
   profileUri: string;

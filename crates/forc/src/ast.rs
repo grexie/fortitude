@@ -141,6 +141,14 @@ pub enum Type {
     Bytes32,
     /// Fixed-size byte array `bytes1`..`bytes31` (stored right-aligned in i64 for <=8B or 32B heap word).
     FixedBytes(u8),
+    /// 32-byte global Fortitude contract/account address (`fort1...` Bech32m).
+    Address,
+    /// Contract-and-chain-bound 40-byte caller tag (`ft1...` Base36: 32B raw tag || 8B SHA3-256 checksum),
+    /// verified automatically at ABI entry by Solid VM `verify-tag40` against `(chain_id, this.address)`.
+    Tag40,
+    /// Raw unverified 40-byte external `tag40` pass-through (designated for another contract).
+    Bytes40,
+    /// Deprecated legacy 32-byte raw tag (kept for historical contract compatibility).
     Tag32,
     /// FIP-117 deferred execution handle (`32-byte` `defer_id`, default all-zero; supports `.cancel()`).
     Timer,
@@ -187,7 +195,10 @@ impl Type {
             Type::Bytes32 | Type::Timer => "bytes32".into(),
             Type::NoteSet => "noteset".into(),
             Type::FixedBytes(n) => format!("bytes{n}"),
-            Type::Tag32 | Type::ContractRef(_) => "tag32".into(),
+            Type::Address | Type::ContractRef(_) => "address".into(),
+            Type::Tag40 => "tag40".into(),
+            Type::Bytes40 => "bytes40".into(),
+            Type::Tag32 => "tag32".into(),
             Type::String => "string".into(),
             Type::Bytes => "bytes".into(),
             Type::Array(inner) => format!("{}[]", inner.canonical_fip4()),
@@ -230,8 +241,17 @@ impl Type {
     pub fn is_bytes32_like(&self) -> bool {
         matches!(
             self,
-            Type::Tag32 | Type::Bytes32 | Type::Timer | Type::ContractRef(_) | Type::FixedBytes(9..=32)
+            Type::Address
+                | Type::Tag32
+                | Type::Bytes32
+                | Type::Timer
+                | Type::ContractRef(_)
+                | Type::FixedBytes(9..=32)
         )
+    }
+
+    pub fn is_bytes40_like(&self) -> bool {
+        matches!(self, Type::Tag40 | Type::Bytes40)
     }
 
     pub fn is_dynamic(&self) -> bool {

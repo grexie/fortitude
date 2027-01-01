@@ -1518,9 +1518,10 @@ async fn r10_a11_real_block_two_height_publication_order_and_fresh_client_verifi
         let (i_out1, i_enc1) = EncryptedNote::seal(&alice.payment_address(), i_note.value - 200_000_000, NATIVE_FORT_ASSET_ID, b"c").unwrap();
         let i_vb = random_bytes::<32>().unwrap();
         let registrar_tag = alice.derive_caller_tag(&reg_addr, None);
-        let mut i_payload = Vec::with_capacity(36);
-        i_payload.extend_from_slice(&fort_crypto::fip4_selector("init(tag32)"));
-        i_payload.extend_from_slice(&registrar_tag);
+        let registrar_tag40 = fort_crypto::derive_tag40(registrar_tag, chain_id, reg_addr);
+        let mut i_payload = Vec::with_capacity(44);
+        i_payload.extend_from_slice(&fort_crypto::fip4_selector("init(tag40)"));
+        i_payload.extend_from_slice(&registrar_tag40);
         let init_key = fort_node::StateKey { contract: reg_addr, key: b"for:sys:init".to_vec() };
         let reg_var_key = fort_node::StateKey { contract: reg_addr, key: b"for:v:registrar".to_vec() };
         let i_body = TxBody {

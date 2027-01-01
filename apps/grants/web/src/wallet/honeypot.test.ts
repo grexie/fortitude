@@ -576,4 +576,95 @@ describe("HoneypotGrantsWallet reconnect & signMessage hot-swap", () => {
     expect(capturedTx!.sponsor_auth_token).toBe(sponsorToken);
     expect(capturedTx!.sponsor_auth_header).toBe(`Bearer ${sponsorToken}`);
   });
+
+  it("supports fort_getTag40 and verifies returned ft1... checksum against target contract and chain", async () => {
+    const store = new Map<string, string>();
+    (globalThis as Record<string, unknown>).sessionStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+      removeItem: (k: string) => store.delete(k),
+    };
+    const key = "55".repeat(32);
+    const topic = bytesToHex(sha256(hexToBytes(key)));
+    const fortAddr = "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3";
+    const daoContract = "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h";
+    const expectedTag40 = "ft15ledawwp179ydqloi8l1nprfk57qidevxc26saraespm0die6yt0z32cn04b9l";
+    store.set(
+      "fortitude_grants:honeypot_session:v1",
+      JSON.stringify({
+        sessionTopic: topic,
+        sessionKeyHex: key,
+        safetyCode: "9876-5432",
+        chains: ["fortitude:4314"],
+        methods: ["fort_signTransaction", "fort_signMessage", "fort_getTag40"],
+        accounts: [`fortitude:4314:${fortAddr}`],
+        fortAddress: fortAddr,
+        chainId: 4314,
+        connectedAt: Date.now(),
+      })
+    );
+
+    const mailboxes = new Map<string, Array<Record<string, unknown>>>();
+    const walletSenderId = "wallet_tag40_test";
+    let returnTag = expectedTag40;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (url.endsWith("/api/wc/publish")) {
+        const t = String(body.topic);
+        const list = mailboxes.get(t) ?? [];
+        list.push(body);
+        mailboxes.set(t, list);
+        const dec = await decryptEnv(key, String(body.ciphertext), `${t}:${body.sender}`);
+        if (dec.type === "wc_session_request" && dec.method === "fort_getTag40") {
+          const p = (dec.params as Array<Record<string, unknown>>)[0];
+          expect(p.contract).toBe(daoContract);
+          expect(p.chainId).toBe(4314);
+          const respCt = await encryptEnv(
+            key,
+            {
+              type: "wc_session_response",
+              id: dec.id,
+              result: {
+                tag40: returnTag,
+                contract: daoContract,
+                chain_id: 4314,
+              },
+              ts: Date.now(),
+            },
+            `${t}:${walletSenderId}`
+          );
+          list.push({
+            id: `msg_tag_resp_${list.length}`,
+            topic: t,
+            sender: walletSenderId,
+            ciphertext: respCt,
+            ts: Date.now(),
+            sk: `sk_tag_${list.length}`,
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.endsWith("/api/wc/poll")) {
+        const t = String(body.topic);
+        return new Response(JSON.stringify({ messages: mailboxes.get(t) ?? [] }), { status: 200 });
+      }
+      if (url.endsWith("/api/wc/ack")) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      throw new Error(`unexpected fetch url: ${url}`);
+    }) as typeof fetch;
+
+    const wallet = new HoneypotGrantsWallet();
+    const res = await wallet.getTag40(4314, daoContract, "FortitudeGrantsDAO");
+    expect(res.tag40).toBe(expectedTag40);
+    expect(res.contract).toBe(daoContract);
+    expect(res.chainId).toBe(4314);
+    expect(wallet.session?.contractTags?.[daoContract]).toBe(expectedTag40);
+
+    // Wrong-contract tag40 (AdvisoryPool admin tag40 returned for DAO) MUST fail checksum verification!
+    returnTag = "ft1bpbohigc6fh1t8wd9njfrlaao6lpcky4k1w04xnlsmymqbb3pup75k0j7swsse";
+    await expect(wallet.getTag40(4314, daoContract)).rejects.toThrow(/checksum mismatch/i);
+  });
 });

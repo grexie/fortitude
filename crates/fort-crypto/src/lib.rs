@@ -8,6 +8,7 @@ pub mod hex_serde;
 pub mod pq;
 pub mod privacy;
 pub mod signer;
+pub mod tag40;
 pub mod webauthn_prf;
 mod payment_address;
 
@@ -99,6 +100,11 @@ pub use fort_zk::{
 };
 
 pub use address::{Address, FORT_ADDRESS_HRP};
+pub use tag40::{
+    decode_tag40_base36, decode_tag40_base36_unchecked, derive_tag40, encode_tag40_base36,
+    format_tag40, tag40_checksum, verify_tag40, verify_tag40_nonzero, Tag40, TAG40_BASE36_LEN,
+    TAG40_BYTE_LEN, TAG40_DOMAIN_SEP, TAG40_PREFIX, TAG40_STR_LEN,
+};
 pub use consensus::{
     bft_proposal_envelope_v2_preimage, bft_proposal_envelope_v2_signing_digest, bft_vote_v3_preimage,
     bft_vote_v3_signing_digest, block_header_v7_preimage, block_header_v7_signing_digest,

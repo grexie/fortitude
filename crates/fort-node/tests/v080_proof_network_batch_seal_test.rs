@@ -86,8 +86,8 @@ async fn v13_proof_network_batch_seal_verify_replay_and_system_tx_gates() {
     let genesis_hash = fort_node::default_genesis_hash(chain_id);
     let provider = Arc::new(MemoryStateProvider::new());
 
-    let alice = ShieldedWallet::from_master_seed_with_kem(&[0xA1; 32], KemAlg::MlKem768).unwrap();
-    let bob = ShieldedWallet::from_master_seed_with_kem(&[0xB2; 32], KemAlg::MlKem768).unwrap();
+    let alice = ShieldedWallet::from_master_seed_with_kem(&[0xA1; 32], KemAlg::MlKem1024).unwrap();
+    let bob = ShieldedWallet::from_master_seed_with_kem(&[0xB2; 32], KemAlg::MlKem1024).unwrap();
 
     // Seed two shielded notes in the NoteCommitmentTree
     let (note_a, enc_a) = EncryptedNote::seal(

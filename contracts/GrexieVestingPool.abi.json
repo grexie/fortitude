@@ -1,0 +1,595 @@
+{
+  "compiler": "forc 0.9.4",
+  "contract": "GrexieVestingPool",
+  "interface_ids": [
+    [
+      "IFRC165",
+      "0x80ada41b"
+    ]
+  ],
+  "entries": [
+    {
+      "kind": "constructor",
+      "name": "init",
+      "signature": "init(u64,tag40,uint128,u64,u64,bool)",
+      "selector": "0x00000000",
+      "inputs": [
+        {
+          "name": "_chainId",
+          "type": "u64"
+        },
+        {
+          "name": "_admin",
+          "type": "tag40"
+        },
+        {
+          "name": "_poolCap",
+          "type": "uint128"
+        },
+        {
+          "name": "_cliffMs",
+          "type": "u64"
+        },
+        {
+          "name": "_termMs",
+          "type": "u64"
+        },
+        {
+          "name": "_revocable",
+          "type": "bool"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "chainId",
+      "signature": "chainId()",
+      "selector": "0x0101332c",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "genesisHash",
+      "signature": "genesisHash()",
+      "selector": "0xab35892b",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "admin",
+      "signature": "admin()",
+      "selector": "0xeb8325fb",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "tag40"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "pendingAdmin",
+      "signature": "pendingAdmin()",
+      "selector": "0xd035871f",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "tag40"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "poolCap",
+      "signature": "poolCap()",
+      "selector": "0x11ebd709",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "cliffMs",
+      "signature": "cliffMs()",
+      "selector": "0x58ec0d95",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "termMs",
+      "signature": "termMs()",
+      "selector": "0xa477fd5a",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "revocable",
+      "signature": "revocable()",
+      "selector": "0xea85954f",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "totalAllocated",
+      "signature": "totalAllocated()",
+      "selector": "0x65591e99",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "totalClaimed",
+      "signature": "totalClaimed()",
+      "selector": "0xd4cc7ff7",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "grantCount",
+      "signature": "grantCount()",
+      "selector": "0xdc63e628",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "initWithGenesis",
+      "signature": "initWithGenesis(bytes32)",
+      "selector": "0x8ea7fa72",
+      "inputs": [
+        {
+          "name": "_genesisHash",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "transferAdmin",
+      "signature": "transferAdmin(tag40)",
+      "selector": "0x25e34ebb",
+      "inputs": [
+        {
+          "name": "newAdmin",
+          "type": "tag40"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "acceptAdmin",
+      "signature": "acceptAdmin()",
+      "selector": "0xe162ada1",
+      "inputs": [],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "addByAddress",
+      "signature": "addByAddress(address,uint128,string)",
+      "selector": "0xcb36a1c2",
+      "inputs": [
+        {
+          "name": "beneficiaryAddr",
+          "type": "address"
+        },
+        {
+          "name": "allocation",
+          "type": "uint128"
+        },
+        {
+          "name": "label",
+          "type": "string"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "addByTag",
+      "signature": "addByTag(tag40,uint128,string)",
+      "selector": "0x589076ad",
+      "inputs": [
+        {
+          "name": "beneficiaryTag",
+          "type": "tag40"
+        },
+        {
+          "name": "allocation",
+          "type": "uint128"
+        },
+        {
+          "name": "label",
+          "type": "string"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "addBeneficiariesBatch",
+      "signature": "addBeneficiariesBatch(bytes)",
+      "selector": "0xd113cae2",
+      "inputs": [
+        {
+          "name": "packed",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "removeBeneficiary",
+      "signature": "removeBeneficiary(u64)",
+      "selector": "0x1fb4a634",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "bindBeneficiaryWallet",
+      "signature": "bindBeneficiaryWallet(address,bytes,bytes)",
+      "selector": "0x0a72d787",
+      "inputs": [
+        {
+          "name": "beneficiaryAddr",
+          "type": "address"
+        },
+        {
+          "name": "pk",
+          "type": "bytes"
+        },
+        {
+          "name": "sig",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "claimVested",
+      "signature": "claimVested(u64,uint128,bytes)",
+      "selector": "0xe4530fe0",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        },
+        {
+          "name": "amount",
+          "type": "uint128"
+        },
+        {
+          "name": "sealedEnvelope",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "bindAndClaimVested",
+      "signature": "bindAndClaimVested(u64,bytes,bytes,uint128,bytes)",
+      "selector": "0x66fd7de5",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        },
+        {
+          "name": "pk",
+          "type": "bytes"
+        },
+        {
+          "name": "sig",
+          "type": "bytes"
+        },
+        {
+          "name": "amount",
+          "type": "uint128"
+        },
+        {
+          "name": "sealedEnvelope",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "vestedOf",
+      "signature": "vestedOf(u64)",
+      "selector": "0x1e8915b4",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "claimableOf",
+      "signature": "claimableOf(u64)",
+      "selector": "0x113968d2",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "poolInfo",
+      "signature": "poolInfo()",
+      "selector": "0x7d02e6c7",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(u64,bytes32,tag40,tag40,uint128,u64,u64,bool,uint128,uint128,u64)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "getGrant",
+      "signature": "getGrant(u64)",
+      "selector": "0x921df809",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(u8,bytes32,uint128,uint128,u64,u64,uint128,bool,string)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "boundTagOf",
+      "signature": "boundTagOf(address)",
+      "selector": "0x527b66f8",
+      "inputs": [
+        {
+          "name": "beneficiaryAddr",
+          "type": "address"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "tag40"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "beneficiaryGrantCount",
+      "signature": "beneficiaryGrantCount(u8,bytes32)",
+      "selector": "0x7274f9bc",
+      "inputs": [
+        {
+          "name": "idKind",
+          "type": "u8"
+        },
+        {
+          "name": "beneficiaryRaw",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "beneficiaryGrantAt",
+      "signature": "beneficiaryGrantAt(u8,bytes32,u64)",
+      "selector": "0x28d225ca",
+      "inputs": [
+        {
+          "name": "idKind",
+          "type": "u8"
+        },
+        {
+          "name": "beneficiaryRaw",
+          "type": "bytes32"
+        },
+        {
+          "name": "idx",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "listGrants",
+      "signature": "listGrants(u64,u64)",
+      "selector": "0x7b132084",
+      "inputs": [
+        {
+          "name": "offset",
+          "type": "u64"
+        },
+        {
+          "name": "limit",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "supportsInterface",
+      "signature": "supportsInterface(bytes4)",
+      "selector": "0x80ada41b",
+      "inputs": [
+        {
+          "name": "interfaceId",
+          "type": "bytes4"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
+    }
+  ]
+}

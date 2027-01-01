@@ -94,24 +94,25 @@ contract FRC135AliasRegistry {
     /// @param forts3Public Exact 1,601-byte raw `kem_alg[1](0x02) || spend_pk[32] || viewing_ek[1568]` payload.
     /// @param forts3Checksum Exact 4-byte `SHA3-256("fort:forts3:v1:" || forts3Public)[0..4]` checksum.
     function register(bytes memory forts3Public, bytes4 forts3Checksum) external returns (bytes32) {
-        bytes32 caller = msg.sender;
-        require(caller != bytes32(0), "FRC135: zero caller_tag (use registerSponsored)");
+        tag40 caller = msg.sender;
+        require(caller != tag40(0), "FRC135: zero caller_tag (use registerSponsored)");
         _validateForts3(forts3Public, forts3Checksum);
+        bytes32 callerRaw = bytes32(caller);
 
-        uint64 nonce = _callerNonce[caller];
-        _callerNonce[caller] = nonce + 1;
+        uint64 nonce = _callerNonce[callerRaw];
+        _callerNonce[callerRaw] = nonce + 1;
 
-        bytes32 shortAddr = _deriveShortAddress(caller, block.timestamp, nonce);
+        bytes32 shortAddr = _deriveShortAddress(callerRaw, block.timestamp, nonce);
         require(_status[shortAddr] == STATUS_NONE, "FRC135: alias collision");
 
         _receivingAddress[shortAddr] = abi.encodePacked(forts3Public, forts3Checksum);
-        _owner[shortAddr] = caller;
+        _owner[shortAddr] = callerRaw;
         _ownerKind[shortAddr] = OWNER_CALLER_TAG;
         _registrationNonce[shortAddr] = nonce;
         _createdAt[shortAddr] = block.timestamp;
         _status[shortAddr] = STATUS_ACTIVE;
 
-        emit AliasRegistered(shortAddr, caller, OWNER_CALLER_TAG, nonce, block.timestamp);
+        emit AliasRegistered(shortAddr, callerRaw, OWNER_CALLER_TAG, nonce, block.timestamp);
         return shortAddr;
     }
 
@@ -125,7 +126,7 @@ contract FRC135AliasRegistry {
         bytes memory ownerPk,
         bytes memory sig
     ) external returns (bytes32) {
-        require(msg.sender != bytes32(0), "FRC135: funded caller required (use registerSponsored)");
+        require(msg.sender != tag40(0), "FRC135: funded caller required (use registerSponsored)");
         return _registerPkOwned(
             forts3Public,
             forts3Checksum,
@@ -148,7 +149,7 @@ contract FRC135AliasRegistry {
         bytes memory sig
     ) external returns (bytes32) {
         // `[HIGH-5]` Strictly restrict Mode A free-quota endpoint to Mode A (`msg.sender == 0`).
-        require(msg.sender == bytes32(0), "FRC135: Mode A only (use registerFor)");
+        require(msg.sender == tag40(0), "FRC135: Mode A only (use registerFor)");
         return _registerPkOwned(
             forts3Public,
             forts3Checksum,
@@ -254,45 +255,49 @@ contract FRC135AliasRegistry {
     ) external {
         require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
         require(_ownerKind[shortAddress] == OWNER_CALLER_TAG, "FRC135: use rotateSigned");
-        require(msg.sender != bytes32(0) && msg.sender == _owner[shortAddress], "FRC135: not owner");
+        bytes32 callerRaw = bytes32(msg.sender);
+        require(msg.sender != tag40(0) && callerRaw == _owner[shortAddress], "FRC135: not owner");
         _validateForts3(newForts3Public, newForts3Checksum);
 
         _receivingAddress[shortAddress] = abi.encodePacked(newForts3Public, newForts3Checksum);
-        emit AliasRotated(shortAddress, msg.sender);
+        emit AliasRotated(shortAddress, callerRaw);
     }
 
     /// @notice Permanently revokes a caller-tag-owned alias. Revoked aliases can never be reused.
     function revoke(bytes32 shortAddress) external {
         require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
         require(_ownerKind[shortAddress] == OWNER_CALLER_TAG, "FRC135: use revokeSigned");
-        require(msg.sender != bytes32(0) && msg.sender == _owner[shortAddress], "FRC135: not owner");
+        bytes32 callerRaw = bytes32(msg.sender);
+        require(msg.sender != tag40(0) && callerRaw == _owner[shortAddress], "FRC135: not owner");
 
         _status[shortAddress] = STATUS_REVOKED;
         delete _receivingAddress[shortAddress];
         delete _pendingOwner[shortAddress];
-        emit AliasRevoked(shortAddress, msg.sender);
+        emit AliasRevoked(shortAddress, callerRaw);
     }
 
     /// @notice `[FRC-006]` Step 1 of two-step ownership transfer for a caller-tag-owned alias.
-    function proposeOwnership(bytes32 shortAddress, tag32 newOwner) external {
+    function proposeOwnership(bytes32 shortAddress, tag40 newOwner) external {
         require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
         require(_ownerKind[shortAddress] == OWNER_CALLER_TAG, "FRC135: use rotateOwnerPk");
-        require(msg.sender != bytes32(0) && msg.sender == _owner[shortAddress], "FRC135: not owner");
+        bytes32 callerRaw = bytes32(msg.sender);
+        require(msg.sender != tag40(0) && callerRaw == _owner[shortAddress], "FRC135: not owner");
         bytes32 next = bytes32(newOwner);
-        require(next != bytes32(0) && next != msg.sender, "FRC135: invalid new owner");
+        require(newOwner != tag40(0) && next != callerRaw, "FRC135: invalid new owner");
         _pendingOwner[shortAddress] = next;
-        emit AliasOwnershipProposed(shortAddress, msg.sender, next);
+        emit AliasOwnershipProposed(shortAddress, callerRaw, next);
     }
 
     /// @notice `[FRC-006]` Step 2 of two-step ownership transfer: pending caller-tag owner accepts control.
     function acceptOwnership(bytes32 shortAddress) external {
         require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
         require(_ownerKind[shortAddress] == OWNER_CALLER_TAG, "FRC135: use rotateOwnerPk");
-        require(msg.sender != bytes32(0) && msg.sender == _pendingOwner[shortAddress], "FRC135: not pending owner");
+        bytes32 callerRaw = bytes32(msg.sender);
+        require(msg.sender != tag40(0) && callerRaw == _pendingOwner[shortAddress], "FRC135: not pending owner");
         bytes32 prev = _owner[shortAddress];
-        _owner[shortAddress] = msg.sender;
+        _owner[shortAddress] = callerRaw;
         _pendingOwner[shortAddress] = bytes32(0);
-        emit AliasOwnershipTransferred(shortAddress, prev, msg.sender);
+        emit AliasOwnershipTransferred(shortAddress, prev, callerRaw);
     }
 
     /// @notice Rotates an ML-DSA-65-owned alias via signed authorization using per-alias `aliasAuthNonce`
@@ -442,8 +447,9 @@ contract FRC135AliasRegistry {
     ) external {
         require(deadline > 0 && block.number <= deadline, "FRC135: invalid or expired deadline");
         require(sig.length == MLDSA65_SIG_LEN, "FRC135: invalid ML-DSA-65 sig");
-        bytes32 caller = msg.sender;
-        require(caller != bytes32(0), "FRC135: zero caller_tag");
+        tag40 caller = msg.sender;
+        require(caller != tag40(0), "FRC135: zero caller_tag");
+        bytes32 callerRaw = bytes32(caller);
         require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
         require(_ownerKind[shortAddress] == OWNER_MLDSA65_PKHASH, "FRC135: already caller-tag owned");
         _verifyAliasPkAuth(shortAddress, ownerPk, expectedNonce);
@@ -455,7 +461,7 @@ contract FRC135AliasRegistry {
                 genesisHash,
                 this.address,
                 shortAddress,
-                caller,
+                callerRaw,
                 expectedNonce,
                 deadline
             )
@@ -465,9 +471,9 @@ contract FRC135AliasRegistry {
             "FRC135: invalid claim signature"
         );
         _aliasAuthNonce[shortAddress] = expectedNonce + 1;
-        _owner[shortAddress] = caller;
+        _owner[shortAddress] = callerRaw;
         _ownerKind[shortAddress] = OWNER_CALLER_TAG;
-        emit AliasOwnershipClaimed(shortAddress, caller);
+        emit AliasOwnershipClaimed(shortAddress, callerRaw);
     }
 
     function maxSponsoredPerBlock() public view returns (uint64) {

@@ -82,6 +82,7 @@ wit_bindgen::generate!({
 use solid::chain_ctx::context;
 use solid::chain_state::kv;
 
+#[allow(dead_code)]
 #[path = "../../../crates/fort-state/src/vesting.rs"]
 mod vesting;
 

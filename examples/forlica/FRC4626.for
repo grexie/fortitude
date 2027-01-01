@@ -1,44 +1,44 @@
 // SPDX-License-Identifier: MIT
-pragma forlica ^0.1.0;
+pragma forlica ^0.8.0;
 
 /// @title FRC-165 Standard Interface Detection
 interface IFRC165 {
     function supportsInterface(bytes4 interfaceId) external view returns (bool);
 }
 
-/// @title FRC-20 Fungible Share Interface (`0xb03c3088`)
+/// @title FRC-20 Fungible Share Interface (tag40-native)
 interface IFRC20 {
-    event Transfer(tag32 indexed from, tag32 indexed to, uint256 value);
-    event Approval(tag32 indexed owner, tag32 indexed spender, uint256 value);
+    event Transfer(tag40 indexed from, tag40 indexed to, uint256 value);
+    event Approval(tag40 indexed owner, tag40 indexed spender, uint256 value);
 
     function name() external view returns (string memory);
     function symbol() external view returns (string memory);
     function decimals() external view returns (uint8);
     function iconUrl() external view returns (string memory);
     function totalSupply() external view returns (uint256);
-    function balanceOf(tag32 owner) external view returns (uint256);
-    function transfer(tag32 to, uint256 amount) external returns (bool);
-    function approve(tag32 spender, uint256 amount) external returns (bool);
-    function allowance(tag32 owner, tag32 spender) external view returns (uint256);
-    function transferFrom(tag32 from, tag32 to, uint256 amount) external returns (bool);
+    function balanceOf(tag40 owner) external view returns (uint256);
+    function transfer(tag40 to, uint256 amount) external returns (bool);
+    function approve(tag40 spender, uint256 amount) external returns (bool);
+    function allowance(tag40 owner, tag40 spender) external view returns (uint256);
+    function transferFrom(tag40 from, tag40 to, uint256 amount) external returns (bool);
 }
 
-/// @title FRC-4626 Tokenized Vault Standard (`0x8f78cd9b`)
+/// @title FRC-4626 Tokenized Vault Standard (tag40-native)
 interface IFRC4626 {
-    event Deposit(tag32 indexed sender, tag32 indexed owner, uint256 assets, uint256 shares);
-    event Withdraw(tag32 indexed sender, tag32 indexed receiver, tag32 indexed owner, uint256 assets, uint256 shares);
+    event Deposit(bytes40 indexed sender, tag40 indexed owner, uint256 assets, uint256 shares);
+    event Withdraw(tag40 indexed sender, bytes40 indexed receiver, tag40 indexed owner, uint256 assets, uint256 shares);
 
-    function asset() external view returns (tag32);
+    function asset() external view returns (address);
     function totalAssets() external view returns (uint256);
     function convertToShares(uint256 assets) external view returns (uint256);
     function convertToAssets(uint256 shares) external view returns (uint256);
-    function deposit(uint256 assets, tag32 receiver) external returns (uint256);
-    function mint(uint256 shares, tag32 receiver) external returns (uint256);
-    function withdraw(uint256 assets, tag32 receiver, tag32 owner) external returns (uint256);
-    function redeem(uint256 shares, tag32 receiver, tag32 owner) external returns (uint256);
+    function deposit(uint256 assets, tag40 receiver) external returns (uint256);
+    function mint(uint256 shares, tag40 receiver) external returns (uint256);
+    function withdraw(uint256 assets, bytes40 receiver, tag40 owner) external returns (uint256);
+    function redeem(uint256 shares, bytes40 receiver, tag40 owner) external returns (uint256);
 }
 
-/// @title Custodial Accounting-Only FRC-4626 Reference (Legacy V8 Bookkeeping Stub)
+/// @title Custodial Accounting-Only FRC-4626 Reference (Legacy Bookkeeping Stub, tag40-native)
 /// @notice WARNING (`FRC-008`): This contract is a **custodian-gated bookkeeping ledger** that
 ///         tracks `totalAssets` in storage and does NOT transfer underlying `IFRC20(asset)` tokens.
 ///         For self-custodial, composable Protocol V13+ tokenized vaults with real `IFRC20` asset
@@ -50,23 +50,23 @@ contract FRC4626 is IFRC4626, IFRC20, IFRC165 {
     string public symbol;
     uint8 public decimals;
     string public iconUrl;
-    tag32 public asset;
-    tag32 public yieldManager;
+    address public asset;
+    tag40 public yieldManager;
     uint256 public totalSupply;
     uint256 public totalAssets;
 
-    mapping(tag32 => uint256) public balanceOf;
-    mapping(tag32 => mapping(tag32 => uint256)) public allowance;
+    mapping(tag40 => uint256) public balanceOf;
+    mapping(tag40 => mapping(tag40 => uint256)) public allowance;
 
     constructor(
         string memory _name,
         string memory _symbol,
         uint8 _decimals,
         string memory _iconUrl,
-        tag32 _asset
+        address _asset
     ) {
-        require(msg.sender != tag32(0), "FRC4626: zero manager");
-        require(_asset != tag32(0), "FRC4626: zero asset");
+        require(msg.sender != tag40(0), "FRC4626: zero manager");
+        require(_asset != address(0), "FRC4626: zero asset");
         name = _name;
         symbol = _symbol;
         decimals = _decimals;
@@ -78,7 +78,7 @@ contract FRC4626 is IFRC4626, IFRC20, IFRC165 {
     }
 
     function accrueYield(uint256 yieldAssets) external returns (bool) {
-        require(msg.sender != tag32(0) && msg.sender == yieldManager, "FRC4626: only manager");
+        require(msg.sender != tag40(0) && msg.sender == yieldManager, "FRC4626: only manager");
         totalAssets += yieldAssets;
         return true;
     }
@@ -123,63 +123,64 @@ contract FRC4626 is IFRC4626, IFRC20, IFRC165 {
         return convertToAssets(shares);
     }
 
-    function maxDeposit(tag32 _receiver) external view returns (uint256) {
-        if (_receiver == tag32(0)) {
+    function maxDeposit(tag40 _receiver) external view returns (uint256) {
+        if (_receiver == tag40(0)) {
             return 0;
         }
         return type(uint256).max;
     }
 
-    function maxMint(tag32 _receiver) external view returns (uint256) {
-        if (_receiver == tag32(0)) {
+    function maxMint(tag40 _receiver) external view returns (uint256) {
+        if (_receiver == tag40(0)) {
             return 0;
         }
         return type(uint256).max;
     }
 
-    function maxWithdraw(tag32 owner) external view returns (uint256) {
+    function maxWithdraw(tag40 owner) external view returns (uint256) {
         uint256 assets = convertToAssets(balanceOf[owner]);
         return assets < totalAssets ? assets : totalAssets;
     }
 
-    function maxRedeem(tag32 owner) external view returns (uint256) {
+    function maxRedeem(tag40 owner) external view returns (uint256) {
         return balanceOf[owner];
     }
 
     /// `[FRC4626-C01]` Accounting-only vault requires authorized `yieldManager` (custodian) to credit deposits.
-    function deposit(uint256 assets, tag32 receiver) external returns (uint256) {
-        require(msg.sender != tag32(0) && msg.sender == yieldManager, "FRC4626: only custodian");
-        require(receiver != tag32(0), "FRC4626: zero receiver");
+    function deposit(uint256 assets, tag40 receiver) external returns (uint256) {
+        require(msg.sender != tag40(0) && msg.sender == yieldManager, "FRC4626: only custodian");
+        require(receiver != tag40(0), "FRC4626: zero receiver");
         require(assets > 0, "FRC4626: zero assets");
         uint256 shares = previewDeposit(assets);
         require(shares > 0, "FRC4626: zero shares");
         totalAssets += assets;
         totalSupply += shares;
         balanceOf[receiver] += shares;
-        emit Transfer(tag32(0), receiver, shares);
-        emit Deposit(msg.sender, receiver, assets, shares);
+        emit Transfer(tag40(0), receiver, shares);
+        emit Deposit(bytes40(msg.sender), receiver, assets, shares);
         return shares;
     }
 
     /// @notice Mint exact `shares` charging ceil(shares * (totalAssets + 1) / (totalSupply + 1000)) assets.
-    function mint(uint256 shares, tag32 receiver) external returns (uint256) {
-        require(msg.sender != tag32(0) && msg.sender == yieldManager, "FRC4626: only custodian");
-        require(receiver != tag32(0), "FRC4626: zero receiver");
+    function mint(uint256 shares, tag40 receiver) external returns (uint256) {
+        require(msg.sender != tag40(0) && msg.sender == yieldManager, "FRC4626: only custodian");
+        require(receiver != tag40(0), "FRC4626: zero receiver");
         require(shares > 0, "FRC4626: zero shares");
         uint256 assets = previewMint(shares);
         totalAssets += assets;
         totalSupply += shares;
         balanceOf[receiver] += shares;
-        emit Transfer(tag32(0), receiver, shares);
-        emit Deposit(msg.sender, receiver, assets, shares);
+        emit Transfer(tag40(0), receiver, shares);
+        emit Deposit(bytes40(msg.sender), receiver, assets, shares);
         return assets;
     }
 
     /// @notice Withdraw exact `assets` burning ceil(assets * (totalSupply + 1000) / (totalAssets + 1)) shares.
-    function withdraw(uint256 assets, tag32 receiver, tag32 owner) external returns (uint256) {
-        require(msg.sender != tag32(0), "FRC4626: zero caller");
-        require(owner != tag32(0), "FRC4626: zero owner");
-        require(receiver != tag32(0), "FRC4626: zero receiver");
+    ///         Verifies `receiver` against `(chainId, asset)` via `tag40.verifyFor` so misaddressed tags revert.
+    function withdraw(uint256 assets, bytes40 receiver, tag40 owner) external returns (uint256) {
+        require(msg.sender != tag40(0), "FRC4626: zero caller");
+        require(owner != tag40(0), "FRC4626: zero owner");
+        require(receiver != bytes40(0) && tag40.verifyFor(receiver, asset), "FRC4626: invalid asset receiver");
         require(assets > 0 && assets <= totalAssets, "FRC4626: invalid assets");
         uint256 shares = previewWithdraw(assets);
         require(shares > 0 && balanceOf[owner] >= shares, "FRC4626: insufficient shares");
@@ -190,15 +191,15 @@ contract FRC4626 is IFRC4626, IFRC20, IFRC165 {
         balanceOf[owner] -= shares;
         totalSupply -= shares;
         totalAssets -= assets;
-        emit Transfer(owner, tag32(0), shares);
+        emit Transfer(owner, tag40(0), shares);
         emit Withdraw(msg.sender, receiver, owner, assets, shares);
         return shares;
     }
 
-    function redeem(uint256 shares, tag32 receiver, tag32 owner) external returns (uint256) {
-        require(msg.sender != tag32(0), "FRC4626: zero caller");
-        require(owner != tag32(0), "FRC4626: zero owner");
-        require(receiver != tag32(0), "FRC4626: zero receiver");
+    function redeem(uint256 shares, bytes40 receiver, tag40 owner) external returns (uint256) {
+        require(msg.sender != tag40(0), "FRC4626: zero caller");
+        require(owner != tag40(0), "FRC4626: zero owner");
+        require(receiver != bytes40(0) && tag40.verifyFor(receiver, asset), "FRC4626: invalid asset receiver");
         require(shares > 0 && balanceOf[owner] >= shares, "FRC4626: insufficient shares");
         uint256 assets = previewRedeem(shares);
         require(assets > 0, "FRC4626: zero assets");
@@ -210,14 +211,14 @@ contract FRC4626 is IFRC4626, IFRC20, IFRC165 {
         balanceOf[owner] -= shares;
         totalSupply -= shares;
         totalAssets -= assets;
-        emit Transfer(owner, tag32(0), shares);
+        emit Transfer(owner, tag40(0), shares);
         emit Withdraw(msg.sender, receiver, owner, assets, shares);
         return assets;
     }
 
-    function transfer(tag32 to, uint256 amount) external returns (bool) {
-        require(msg.sender != tag32(0), "FRC4626: zero caller");
-        require(to != tag32(0), "FRC4626: transfer to zero");
+    function transfer(tag40 to, uint256 amount) external returns (bool) {
+        require(msg.sender != tag40(0), "FRC4626: zero caller");
+        require(to != tag40(0), "FRC4626: transfer to zero");
         require(balanceOf[msg.sender] >= amount, "FRC4626: insufficient balance");
         balanceOf[msg.sender] -= amount;
         balanceOf[to] += amount;
@@ -225,18 +226,18 @@ contract FRC4626 is IFRC4626, IFRC20, IFRC165 {
         return true;
     }
 
-    function approve(tag32 spender, uint256 amount) external returns (bool) {
-        require(msg.sender != tag32(0), "FRC4626: zero caller");
-        require(spender != tag32(0), "FRC4626: approve to zero");
+    function approve(tag40 spender, uint256 amount) external returns (bool) {
+        require(msg.sender != tag40(0), "FRC4626: zero caller");
+        require(spender != tag40(0), "FRC4626: approve to zero");
         allowance[msg.sender][spender] = amount;
         emit Approval(msg.sender, spender, amount);
         return true;
     }
 
-    function transferFrom(tag32 from, tag32 to, uint256 amount) external returns (bool) {
-        require(msg.sender != tag32(0), "FRC4626: zero caller");
-        require(from != tag32(0), "FRC4626: transfer from zero");
-        require(to != tag32(0), "FRC4626: transfer to zero");
+    function transferFrom(tag40 from, tag40 to, uint256 amount) external returns (bool) {
+        require(msg.sender != tag40(0), "FRC4626: zero caller");
+        require(from != tag40(0), "FRC4626: transfer from zero");
+        require(to != tag40(0), "FRC4626: transfer to zero");
         require(allowance[from][msg.sender] >= amount, "FRC4626: insufficient allowance");
         require(balanceOf[from] >= amount, "FRC4626: insufficient balance");
         allowance[from][msg.sender] -= amount;

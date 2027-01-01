@@ -10,6 +10,15 @@ interface context {
     /// Anonymous 32-byte caller tag (one-time unlinkable or contract-scoped pseudonym).
     /// Never reveals the caller's persistent `fort1...` address or static public key.
     caller-tag: func() -> list<u8>;
+    /// Contract-and-chain-bound 40-byte caller tag (`tag40`: `raw_tag[32] || checksum[8]`),
+    /// where `checksum = SHA3-256("fort:tag40:v1:" || u64le(chain_id) || this.address || raw_tag)[0..8]`.
+    caller-tag40: func() -> list<u8>;
+    /// Verifies that `tag` (40 bytes) is either canonical zero `[0; 40]` or carries the valid
+    /// 8-byte checksum for `(chain_id, target-contract)` (empty `target-contract` = `this.address`).
+    verify-tag40: func(tag: list<u8>, target-contract: list<u8>) -> bool;
+    /// Derives the canonical 40-byte `tag40` for `raw-tag` (32 bytes) bound to
+    /// `(chain_id, target-contract)` (empty `target-contract` = `this.address`).
+    derive-tag40: func(raw-tag: list<u8>, target-contract: list<u8>) -> list<u8>;
     /// 32-byte address of the executing contract.
     contract-address: func() -> list<u8>;
     /// 32-byte hiding commitment to shielded FORT value attached to this invocation.

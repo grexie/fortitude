@@ -1,0 +1,809 @@
+{
+  "compiler": "forc 0.9.4",
+  "contract": "FRC135AliasRegistry",
+  "interface_ids": [
+    [
+      "IFRC165",
+      "0x80ada41b"
+    ]
+  ],
+  "entries": [
+    {
+      "kind": "constructor",
+      "name": "init",
+      "signature": "init(u64,bytes32,u64,u64)",
+      "selector": "0x00000000",
+      "inputs": [
+        {
+          "name": "_chainId",
+          "type": "u64"
+        },
+        {
+          "name": "_genesisHash",
+          "type": "bytes32"
+        },
+        {
+          "name": "_sponsorEpochBlocks",
+          "type": "u64"
+        },
+        {
+          "name": "_maxSponsoredPerEpoch",
+          "type": "u64"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "chainId",
+      "signature": "chainId()",
+      "selector": "0x0101332c",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "genesisHash",
+      "signature": "genesisHash()",
+      "selector": "0xab35892b",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "sponsorEpochBlocks",
+      "signature": "sponsorEpochBlocks()",
+      "selector": "0x56ff0cff",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "maxSponsoredPerEpoch",
+      "signature": "maxSponsoredPerEpoch()",
+      "selector": "0x7a736331",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "sponsoredCountInEpoch",
+      "signature": "sponsoredCountInEpoch(u64)",
+      "selector": "0xe2f45472",
+      "inputs": [
+        {
+          "name": "key0",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "sponsoredCountByPkInEpoch",
+      "signature": "sponsoredCountByPkInEpoch(bytes32,u64)",
+      "selector": "0x8a62503a",
+      "inputs": [
+        {
+          "name": "key0",
+          "type": "bytes32"
+        },
+        {
+          "name": "key1",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "sponsoredCountInBlock",
+      "signature": "sponsoredCountInBlock(u64)",
+      "selector": "0x57174d65",
+      "inputs": [
+        {
+          "name": "key0",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "sponsoredCountInSubEpoch",
+      "signature": "sponsoredCountInSubEpoch(u64)",
+      "selector": "0x415a4afe",
+      "inputs": [
+        {
+          "name": "key0",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "sponsoredCountByForts3InEpoch",
+      "signature": "sponsoredCountByForts3InEpoch(bytes32,u64)",
+      "selector": "0x1e0d9fd5",
+      "inputs": [
+        {
+          "name": "key0",
+          "type": "bytes32"
+        },
+        {
+          "name": "key1",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "register",
+      "signature": "register(bytes,bytes4)",
+      "selector": "0x43085cb4",
+      "inputs": [
+        {
+          "name": "forts3Public",
+          "type": "bytes"
+        },
+        {
+          "name": "forts3Checksum",
+          "type": "bytes4"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "registerFor",
+      "signature": "registerFor(bytes,bytes4,u64,bytes,bytes)",
+      "selector": "0xd1b7828b",
+      "inputs": [
+        {
+          "name": "forts3Public",
+          "type": "bytes"
+        },
+        {
+          "name": "forts3Checksum",
+          "type": "bytes4"
+        },
+        {
+          "name": "deadline",
+          "type": "u64"
+        },
+        {
+          "name": "ownerPk",
+          "type": "bytes"
+        },
+        {
+          "name": "sig",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "registerSponsored",
+      "signature": "registerSponsored(bytes,bytes4,u64,bytes,bytes)",
+      "selector": "0x44dbc7df",
+      "inputs": [
+        {
+          "name": "forts3Public",
+          "type": "bytes"
+        },
+        {
+          "name": "forts3Checksum",
+          "type": "bytes4"
+        },
+        {
+          "name": "deadline",
+          "type": "u64"
+        },
+        {
+          "name": "ownerPk",
+          "type": "bytes"
+        },
+        {
+          "name": "sig",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "resolve",
+      "signature": "resolve(bytes32)",
+      "selector": "0x1cd9e610",
+      "inputs": [
+        {
+          "name": "shortAddress",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "rotate",
+      "signature": "rotate(bytes32,bytes,bytes4)",
+      "selector": "0xda8aec2d",
+      "inputs": [
+        {
+          "name": "shortAddress",
+          "type": "bytes32"
+        },
+        {
+          "name": "newForts3Public",
+          "type": "bytes"
+        },
+        {
+          "name": "newForts3Checksum",
+          "type": "bytes4"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "revoke",
+      "signature": "revoke(bytes32)",
+      "selector": "0xd409c048",
+      "inputs": [
+        {
+          "name": "shortAddress",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "proposeOwnership",
+      "signature": "proposeOwnership(bytes32,tag40)",
+      "selector": "0xd314cbd8",
+      "inputs": [
+        {
+          "name": "shortAddress",
+          "type": "bytes32"
+        },
+        {
+          "name": "newOwner",
+          "type": "tag40"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "acceptOwnership",
+      "signature": "acceptOwnership(bytes32)",
+      "selector": "0x892e7c03",
+      "inputs": [
+        {
+          "name": "shortAddress",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "rotateSigned",
+      "signature": "rotateSigned(bytes32,bytes,bytes4,u64,u64,bytes,bytes)",
+      "selector": "0x586560d2",
+      "inputs": [
+        {
+          "name": "shortAddress",
+          "type": "bytes32"
+        },
+        {
+          "name": "newForts3Public",
+          "type": "bytes"
+        },
+        {
+          "name": "newForts3Checksum",
+          "type": "bytes4"
+        },
+        {
+          "name": "expectedNonce",
+          "type": "u64"
+        },
+        {
+          "name": "deadline",
+          "type": "u64"
+        },
+        {
+          "name": "ownerPk",
+          "type": "bytes"
+        },
+        {
+          "name": "sig",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "revokeSigned",
+      "signature": "revokeSigned(bytes32,u64,u64,bytes,bytes)",
+      "selector": "0x63654cb7",
+      "inputs": [
+        {
+          "name": "shortAddress",
+          "type": "bytes32"
+        },
+        {
+          "name": "expectedNonce",
+          "type": "u64"
+        },
+        {
+          "name": "deadline",
+          "type": "u64"
+        },
+        {
+          "name": "ownerPk",
+          "type": "bytes"
+        },
+        {
+          "name": "sig",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "rotateOwnerPk",
+      "signature": "rotateOwnerPk(bytes32,bytes,bytes,u64,u64,bytes,bytes)",
+      "selector": "0x16021fca",
+      "inputs": [
+        {
+          "name": "shortAddress",
+          "type": "bytes32"
+        },
+        {
+          "name": "newOwnerPk",
+          "type": "bytes"
+        },
+        {
+          "name": "newOwnerSig",
+          "type": "bytes"
+        },
+        {
+          "name": "expectedNonce",
+          "type": "u64"
+        },
+        {
+          "name": "deadline",
+          "type": "u64"
+        },
+        {
+          "name": "ownerPk",
+          "type": "bytes"
+        },
+        {
+          "name": "sig",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "claimCallerTagOwnership",
+      "signature": "claimCallerTagOwnership(bytes32,u64,u64,bytes,bytes)",
+      "selector": "0xe406001b",
+      "inputs": [
+        {
+          "name": "shortAddress",
+          "type": "bytes32"
+        },
+        {
+          "name": "expectedNonce",
+          "type": "u64"
+        },
+        {
+          "name": "deadline",
+          "type": "u64"
+        },
+        {
+          "name": "ownerPk",
+          "type": "bytes"
+        },
+        {
+          "name": "sig",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "maxSponsoredPerBlock",
+      "signature": "maxSponsoredPerBlock()",
+      "selector": "0x7b2be236",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "pkAuthNonce",
+      "signature": "pkAuthNonce(bytes32)",
+      "selector": "0xb3acf18d",
+      "inputs": [
+        {
+          "name": "pkHash",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "aliasAuthNonce",
+      "signature": "aliasAuthNonce(bytes32)",
+      "selector": "0x9f78b4c6",
+      "inputs": [
+        {
+          "name": "shortAddress",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "callerNonce",
+      "signature": "callerNonce(bytes32)",
+      "selector": "0x867a4c74",
+      "inputs": [
+        {
+          "name": "caller",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "getAlias",
+      "signature": "getAlias(bytes32)",
+      "selector": "0xcc01fa51",
+      "inputs": [
+        {
+          "name": "shortAddress",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(bytes32,u8,u64,u64,u8)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "isActive",
+      "signature": "isActive(bytes32)",
+      "selector": "0x1e01fba0",
+      "inputs": [
+        {
+          "name": "shortAddress",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "supportsInterface",
+      "signature": "supportsInterface(bytes4)",
+      "selector": "0x80ada41b",
+      "inputs": [
+        {
+          "name": "interfaceId",
+          "type": "bytes4"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "pure"
+    },
+    {
+      "kind": "function",
+      "name": "STATUS_NONE",
+      "signature": "STATUS_NONE()",
+      "selector": "0x9a6f2155",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u8"
+        }
+      ],
+      "mutability": "pure"
+    },
+    {
+      "kind": "function",
+      "name": "STATUS_ACTIVE",
+      "signature": "STATUS_ACTIVE()",
+      "selector": "0xe9bf782e",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u8"
+        }
+      ],
+      "mutability": "pure"
+    },
+    {
+      "kind": "function",
+      "name": "STATUS_REVOKED",
+      "signature": "STATUS_REVOKED()",
+      "selector": "0x2c48d102",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u8"
+        }
+      ],
+      "mutability": "pure"
+    },
+    {
+      "kind": "function",
+      "name": "OWNER_CALLER_TAG",
+      "signature": "OWNER_CALLER_TAG()",
+      "selector": "0x65b6e05b",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u8"
+        }
+      ],
+      "mutability": "pure"
+    },
+    {
+      "kind": "function",
+      "name": "OWNER_MLDSA65_PKHASH",
+      "signature": "OWNER_MLDSA65_PKHASH()",
+      "selector": "0x380dbd08",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u8"
+        }
+      ],
+      "mutability": "pure"
+    },
+    {
+      "kind": "function",
+      "name": "FORTS3_PUBLIC_LEN",
+      "signature": "FORTS3_PUBLIC_LEN()",
+      "selector": "0xa4d07d3c",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "mutability": "pure"
+    },
+    {
+      "kind": "function",
+      "name": "KEM_ALG_MLKEM1024",
+      "signature": "KEM_ALG_MLKEM1024()",
+      "selector": "0xa494b172",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u8"
+        }
+      ],
+      "mutability": "pure"
+    },
+    {
+      "kind": "function",
+      "name": "KOALABEAR_PRIME",
+      "signature": "KOALABEAR_PRIME()",
+      "selector": "0xc0b9d71e",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "pure"
+    },
+    {
+      "kind": "function",
+      "name": "MLDSA65_PK_LEN",
+      "signature": "MLDSA65_PK_LEN()",
+      "selector": "0xcaf5f9d6",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "mutability": "pure"
+    },
+    {
+      "kind": "function",
+      "name": "MLDSA65_SIG_LEN",
+      "signature": "MLDSA65_SIG_LEN()",
+      "selector": "0x2ade3f51",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "mutability": "pure"
+    },
+    {
+      "kind": "function",
+      "name": "MAX_SPONSORED_PER_BLOCK",
+      "signature": "MAX_SPONSORED_PER_BLOCK()",
+      "selector": "0x5a990c93",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "pure"
+    },
+    {
+      "kind": "function",
+      "name": "SPONSOR_SUB_EPOCHS",
+      "signature": "SPONSOR_SUB_EPOCHS()",
+      "selector": "0xb961ed57",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "pure"
+    }
+  ]
+}

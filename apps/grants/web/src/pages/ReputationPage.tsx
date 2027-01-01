@@ -35,7 +35,7 @@ import {
 } from "../api/daoClient";
 import { formatErrorDetails } from "../analytics/consoleSanitizer";
 import { CopyButton } from "../components/StatusPill";
-import { HONEYPOT_ORIGIN, type HoneypotSession } from "../wallet/honeypot";
+import { HONEYPOT_ORIGIN, honeypotWallet, type HoneypotSession } from "../wallet/honeypot";
 
 interface ReputationPageProps {
   snapshot: DaoStateSnapshot;
@@ -81,8 +81,28 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
   const [revokeFraudSlash, setRevokeFraudSlash] = useState(false);
 
   const [busy, setBusy] = useState<string | null>(null);
+  const [fetchingTag40, setFetchingTag40] = useState(false);
   const [txResult, setTxResult] = useState<{ label: string; hash: string } | null>(null);
   const [txError, setTxError] = useState<string | null>(null);
+
+  const handleFetchTag40 = async () => {
+    if (!walletSession || !snapshot.daoContract) return;
+    setTxError(null);
+    setFetchingTag40(true);
+    try {
+      const res = await honeypotWallet.getTag40(
+        snapshot.chainId,
+        snapshot.daoContract,
+        "FortitudeGrantsDAO"
+      );
+      setCallerTagInput(res.tag40);
+    } catch (e: unknown) {
+      console.error("[grants:reputation] fort_getTag40 failed", formatErrorDetails(e));
+      setTxError(e instanceof Error ? e.message : "Failed to fetch DAO tag40 from Honeypot");
+    } finally {
+      setFetchingTag40(false);
+    }
+  };
 
   const forts3Check = useMemo(() => {
     if (!forts3Input.trim()) return null;
@@ -119,7 +139,7 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
     }
     if (!effectiveCallerTag) {
       setTxError(
-        "DAO caller_tag (32-byte hex) is required for hardened v0.9.3+ registerParticipant."
+        "DAO tag40 (ft1... Base36) or 32-byte raw caller tag is required for registerParticipant."
       );
       return;
     }
@@ -154,6 +174,8 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
         validatorBps: repValBps,
         storageUnits: repUnits,
         reviewerBps: repRevBps,
+        chainId: snapshot.chainId,
+        daoContract: snapshot.daoContract,
       });
       await runTx("Update Participant Reputation", data);
     } catch (e: unknown) {
@@ -308,13 +330,25 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label className="fs-label mb-1 block">
-                  DAO Caller Tag (<code className="font-mono">tag32</code>)
-                </label>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label className="fs-label block">
+                    DAO Caller Tag (<code className="font-mono">tag40</code>)
+                  </label>
+                  {walletSession && snapshot.daoContract && (
+                    <button
+                      type="button"
+                      disabled={fetchingTag40}
+                      onClick={() => void handleFetchTag40()}
+                      className="fs-link text-[11px] font-medium"
+                    >
+                      {fetchingTag40 ? "Requesting…" : "Fetch ft1… from Honeypot"}
+                    </button>
+                  )}
+                </div>
                 <input
                   value={callerTagInput || myCallerTag || myParticipant?.callerTag || ""}
                   onChange={(e) => setCallerTagInput(e.target.value)}
-                  placeholder="0x... (64-hex DAO caller_tag bound to spend_pk)"
+                  placeholder="ft1... (65-char DAO tag40 from Honeypot)"
                   data-pii="true"
                   className="ph-no-capture fs-input font-mono text-[11.5px]"
                   required
@@ -467,8 +501,8 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
                           {p.fraudSlashed && <span className="fs-pill-red">Slashed</span>}
                         </div>
                         <div className="mt-0.5 inline-flex items-center gap-1 font-mono text-[11.5px] text-[#71717A] dark:text-[#8B949E]">
-                          <span>tag32: {shortHex(p.callerTag, 14, 10)}</span>
-                          <CopyButton value={p.callerTag} label="Copy caller tag" />
+                          <span>tag40: {shortHex(p.callerTag, 14, 10)}</span>
+                          <CopyButton value={p.callerTag} label="Copy caller tag40" />
                         </div>
                       </td>
                       <td className="text-right font-mono tabular-nums">
@@ -491,7 +525,11 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
                               ev.stopPropagation();
                               void runTx(
                                 "Sync Decayed Reputation",
-                                encodeSyncDecayedReputationCalldata(p.callerTag)
+                                encodeSyncDecayedReputationCalldata(
+                                  p.callerTag,
+                                  snapshot.chainId,
+                                  snapshot.daoContract
+                                )
                               );
                             }}
                             className="mt-1 font-sans text-[10.5px] font-medium text-[#71717A] underline hover:text-[#4E2A9E] dark:text-[#8B949E] dark:hover:text-[#C4B5FD]"
@@ -522,8 +560,8 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
                 {snapshot.bootstrapMode ? "Bootstrap Active" : "Permissionless Mode"})
               </h2>
               <div className="inline-flex flex-wrap items-center gap-2 font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
-                <span>Authority tag32: {shortHex(snapshot.grantAuthority, 16, 10)}</span>
-                <CopyButton value={snapshot.grantAuthority} label="Copy authority tag" />
+                <span>Authority tag40: {shortHex(snapshot.grantAuthority, 16, 10)}</span>
+                <CopyButton value={snapshot.grantAuthority} label="Copy authority tag40" />
                 {snapshot.bootstrapSunsetMs ? (
                   <span>
                     · Hard Sunset: {new Date(snapshot.bootstrapSunsetMs).toLocaleDateString()}
@@ -565,11 +603,11 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
               Assign / Update Reputation
             </h3>
             <div>
-              <label className="fs-label mb-1 block">Participant tag32</label>
+              <label className="fs-label mb-1 block">Participant tag40 (ft1…)</label>
               <input
                 value={repTarget}
                 onChange={(e) => setRepTarget(e.target.value)}
-                placeholder="0x... (or click row above)"
+                placeholder="ft1... (or click row above)"
                 className="fs-input font-mono text-[12px]"
                 required
               />

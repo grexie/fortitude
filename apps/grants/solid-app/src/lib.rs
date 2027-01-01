@@ -15,6 +15,7 @@ mod mcp;
 mod mcp_analytics;
 mod mldsa65_fast;
 mod sponsor;
+mod tag40;
 
 wit_bindgen::generate!({
     path: "wit/db.wit",
@@ -65,7 +66,7 @@ const MAINNET_VESTING_CONTRACTS: &[&str] = &[
     "fort1ws36qfsnf78605j2g70kwqxrsy7868j9tkzm094l449f8yacvfeszalr78",
 ];
 
-const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://p.grexie.com https://honeypot.grexie.com wss://honeypot.grexie.com https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com; worker-src 'self' blob:; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self' https://hello.grexie.com; style-src 'self' 'unsafe-inline' https://hello.grexie.com; img-src 'self' data: https:; connect-src 'self' https://p.grexie.com https://hello.grexie.com wss://hello.grexie.com https://honeypot.grexie.com wss://honeypot.grexie.com https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com; worker-src 'self' blob:; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 struct GrantsServer;
 
@@ -1738,20 +1739,18 @@ mod tests {
     }
 
     #[test]
-    fn posthog_csp_allows_posthog_without_unsafe_inline_or_blob() {
+    fn posthog_csp_allows_support_widget_without_posthog_external_scripts() {
         assert!(!DEFAULT_CSP.contains("us.i.posthog.com"));
         assert!(!DEFAULT_CSP.contains("us-assets.i.posthog.com"));
-        assert!(!DEFAULT_CSP.contains("hello.grexie.com"));
 
         let script_src = DEFAULT_CSP
             .split(';')
             .map(str::trim)
             .find(|d| d.starts_with("script-src "))
             .expect("script-src directive");
-        // WALLET-003: strict first-party `script-src 'self'` (zero remote script origins).
-        assert_eq!(script_src, "script-src 'self'");
+        // Support widget (`hello.grexie.com`) allowed; PostHog external scripts (`p.grexie.com`) remain blocked.
+        assert_eq!(script_src, "script-src 'self' https://hello.grexie.com");
         assert!(!script_src.contains("https://p.grexie.com"));
-        assert!(!script_src.contains("https://hello.grexie.com"));
         assert!(!script_src.contains("'unsafe-inline'"));
         assert!(!script_src.contains("blob:"));
 
@@ -1760,7 +1759,10 @@ mod tests {
             .map(str::trim)
             .find(|d| d.starts_with("style-src "))
             .expect("style-src directive");
-        assert_eq!(style_src, "style-src 'self' 'unsafe-inline'");
+        assert_eq!(
+            style_src,
+            "style-src 'self' 'unsafe-inline' https://hello.grexie.com"
+        );
 
         let connect_src = DEFAULT_CSP
             .split(';')
@@ -1768,7 +1770,8 @@ mod tests {
             .find(|d| d.starts_with("connect-src "))
             .expect("connect-src directive");
         assert!(connect_src.contains("https://p.grexie.com"));
-        assert!(!connect_src.contains("hello.grexie.com"));
+        assert!(connect_src.contains("https://hello.grexie.com"));
+        assert!(connect_src.contains("wss://hello.grexie.com"));
 
         let worker_src = DEFAULT_CSP
             .split(';')

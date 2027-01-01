@@ -235,9 +235,10 @@ async fn frc135_mode_a_disabled_viewing_ek_coeff_validation_and_two_step_ownersh
     };
 
     // Non-owner Charlie cannot proposeOwnership
-    let mut prop_bad = Vec::from(fip4_selector("proposeOwnership(bytes32,tag32)"));
+    let bob_tag40 = fort_crypto::derive_tag40(bob, TEST_CHAIN_ID, addr_active);
+    let mut prop_bad = Vec::from(fip4_selector("proposeOwnership(bytes32,tag40)"));
     prop_bad.extend_from_slice(&short_addr);
-    prop_bad.extend_from_slice(&bob);
+    prop_bad.extend_from_slice(&bob_tag40);
     assert!(
         matches!(
             vm_call(&vm, &provider, addr_active, prep.code_hash, &prep.component_bytes, charlie, 4, prop_bad)
@@ -248,9 +249,9 @@ async fn frc135_mode_a_disabled_viewing_ek_coeff_validation_and_two_step_ownersh
     );
 
     // Alice proposes Bob as pending owner; Bob is not owner yet until acceptOwnership!
-    let mut prop_ok = Vec::from(fip4_selector("proposeOwnership(bytes32,tag32)"));
+    let mut prop_ok = Vec::from(fip4_selector("proposeOwnership(bytes32,tag40)"));
     prop_ok.extend_from_slice(&short_addr);
-    prop_ok.extend_from_slice(&bob);
+    prop_ok.extend_from_slice(&bob_tag40);
     assert!(
         vm_call(&vm, &provider, addr_active, prep.code_hash, &prep.component_bytes, alice, 4, prop_ok)
             .await

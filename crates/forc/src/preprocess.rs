@@ -5436,7 +5436,11 @@ fn infer_hoist_expr_type(
                 "bytes4" => Some(Type::Bytes4),
                 "bytes32" | "sha3" | "keccak256" | "crypto.sha3" | "crypto.poseidon2"
                 | "crypto.poseidon2Compress" => Some(Type::Bytes32),
-                "tag32" | "address" => Some(Type::Tag32),
+                "bytes40" | "tag40.forContract" => Some(Type::Bytes40),
+                "tag40" | "tag40.forSelf" | "tag40.fromBytes" => Some(Type::Tag40),
+                "tag40.verify" | "tag40.verifyFor" => Some(Type::Bool),
+                "address" => Some(Type::Address),
+                "tag32" => Some(Type::Tag32),
                 "timer" => Some(Type::Timer),
                 "bytes" => Some(Type::Bytes),
                 "string" => Some(Type::String),
@@ -8177,7 +8181,10 @@ fn parse_scalar_or_bytes_cast(name: &str) -> Option<Type> {
         "bool" => Some(Type::Bool),
         "bytes" => Some(Type::Bytes),
         "string" => Some(Type::String),
-        "tag32" | "address" => Some(Type::Tag32),
+        "tag40" => Some(Type::Tag40),
+        "bytes40" => Some(Type::Bytes40),
+        "address" => Some(Type::Address),
+        "tag32" => Some(Type::Tag32),
         "bytes4" => Some(Type::Bytes4),
         "bytes32" => Some(Type::Bytes32),
         "uint" => Some(Type::Uint(256)),
@@ -8219,10 +8226,15 @@ fn quick_infer_type(
         Expr::Ident(n) => locals.get(n).or_else(|| svs.get(n)).cloned(),
         Expr::Member { object, field } => {
             if matches!(object.as_ref(), Expr::Ident(o) if o == "this") {
-                svs.get(field).cloned()
-            } else if matches!(object.as_ref(), Expr::Ident(o) if o == "msg") && field == "sender"
+                if field == "address" {
+                    Some(Type::Address)
+                } else {
+                    svs.get(field).cloned()
+                }
+            } else if matches!(object.as_ref(), Expr::Ident(o) if o == "msg")
+                && (field == "sender" || field == "callerTag")
             {
-                Some(Type::Tag32)
+                Some(Type::Tag40)
             } else if matches!(object.as_ref(), Expr::Ident(o) if o == "block")
                 && (field == "number" || field == "timestamp")
             {

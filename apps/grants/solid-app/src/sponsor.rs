@@ -16,6 +16,7 @@ use crate::http_client;
 use crate::mldsa65_fast::{
     derive_rho_from_seed, verify_mldsa65, FastSigner, PublicAMatrix, PK_LEN, SIG_LEN,
 };
+use crate::tag40;
 use bech32::{Bech32m, Hrp};
 use serde_json::{json, Value};
 use sha3::{Digest, Sha3_256};
@@ -24,7 +25,7 @@ use wasi::random::random as wasi_random;
 use zeroize::{Zeroize, Zeroizing};
 
 pub const DEFAULT_DAO_CONTRACT_4314: &str =
-    "fort1jtayf3yme06e4d58znjxgk0yk8znkullhpym23xfypd4jnyj78sq6u4ww7";
+    "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h";
 pub const DEFAULT_DAO_CONTRACT_4134: &str =
     "fort1sngsy2vfvywy290mjtsdcps6nmatn96hjk8rasw3lj8gfw75vngsxdwlcg";
 
@@ -63,16 +64,16 @@ const EXPIRY_LEAD_BLOCKS: u64 = 40;
 const SIMPLE_CALL_FUEL: u64 = 100_000;
 const FIXED_CALL_BASE: u128 = 100_000_000_000;
 
-/// `[DAO-001]` `[DAO-006]` Strict hardened v0.9.3+ user-only allowlist of `FortitudeGrantsDAO`
-/// write method signatures. Legacy v0.8.10 fallback selectors, privileged/bootstrap admin methods,
-/// and `init` (`0x00000000`) are NEVER gas-sponsored.
+/// `[DAO-001]` `[DAO-006]` Strict hardened v0.9.4 user-only allowlist of `FortitudeGrantsDAO`
+/// write method signatures. Legacy v0.8.10 / v0.9.3 `tag32` selectors, privileged/bootstrap admin
+/// methods, and `init` (`0x00000000`) are NEVER gas-sponsored.
 const ALLOWED_DAO_SIGNATURES: &[&str] = &[
     "registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)",
     "linkDisplayAddress(bytes32,bytes,bytes)",
     "updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)",
-    "syncDecayedReputation(tag32)",
+    "syncDecayedReputation(tag40)",
     "refreshMyActivity()",
-    "proposeGovAction(u8,tag32,u16,u64,u16)",
+    "proposeGovAction(u8,tag40,u16,u64,u16)",
     "govUpdateReputation(u64)",
     "submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)",
     "castVote(u64,u8)",
@@ -1502,14 +1503,49 @@ pub fn handle_mint_sponsor_auth_token(req_bytes: &[u8], auth_header: Option<&str
         Some(c) if c == 4314 || c == 4134 => c,
         _ => return (400, json!({ "ok": false, "error": "unsupported chain_id (expected 4314 or 4134)" })),
     };
-    let caller_tag = match val
-        .get("caller_tag")
-        .ok_or_else(|| "missing caller_tag".to_string())
-        .and_then(|v| parse_bytes32_field(v, "caller_tag"))
-    {
-        Ok(b) if b != [0u8; 32] => b,
-        Ok(_) => return (400, json!({ "ok": false, "error": "caller_tag must be non-zero" })),
-        Err(e) => return (400, json!({ "ok": false, "error": e })),
+    let dao_bytes = configured_dao_contract(chain_id)
+        .and_then(|c| decode_fort_address(&c).ok());
+    let caller_tag: [u8; 32] = match val.get("caller_tag") {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with("ft1") || trimmed.starts_with("FT1") {
+                let Some(db) = dao_bytes else {
+                    return (503, json!({ "ok": false, "error": "DAO contract not configured for chain" }));
+                };
+                match tag40::decode_tag40_base36(trimmed, chain_id, &db) {
+                    Ok(t40) if t40[0..32] != [0u8; 32] => t40[0..32].try_into().unwrap(),
+                    Ok(_) => return (400, json!({ "ok": false, "error": "caller_tag must be non-zero" })),
+                    Err(e) => return (400, json!({ "ok": false, "error": e })),
+                }
+            } else {
+                let clean = trimmed
+                    .strip_prefix("0x")
+                    .or_else(|| trimmed.strip_prefix("0X"))
+                    .unwrap_or(trimmed);
+                if clean.len() == 80 {
+                    let Some(db) = dao_bytes else {
+                        return (503, json!({ "ok": false, "error": "DAO contract not configured for chain" }));
+                    };
+                    match tag40::parse_tag40_for_contract(trimmed, chain_id, &db) {
+                        Ok(t40) if t40[0..32] != [0u8; 32] => t40[0..32].try_into().unwrap(),
+                        Ok(_) => return (400, json!({ "ok": false, "error": "caller_tag must be non-zero" })),
+                        Err(e) => return (400, json!({ "ok": false, "error": e })),
+                    }
+                } else {
+                    match parse_bytes32_field(&Value::String(trimmed.to_string()), "caller_tag") {
+                        Ok(b) if b != [0u8; 32] => b,
+                        Ok(_) => return (400, json!({ "ok": false, "error": "caller_tag must be non-zero" })),
+                        Err(e) => return (400, json!({ "ok": false, "error": e })),
+                    }
+                }
+            }
+        }
+        Some(other) => match parse_bytes32_field(other, "caller_tag") {
+            Ok(b) if b != [0u8; 32] => b,
+            Ok(_) => return (400, json!({ "ok": false, "error": "caller_tag must be non-zero" })),
+            Err(e) => return (400, json!({ "ok": false, "error": e })),
+        },
+        None => return (400, json!({ "ok": false, "error": "missing caller_tag" })),
     };
     let author_id = match comments::verify_session_for_caller_tag(auth_header, chain_id, &caller_tag) {
         Ok(aid) => aid,
@@ -2135,11 +2171,16 @@ mod tests {
         assert!(!is_allowed_dao_selector([0, 0, 0, 0]));
         let forbidden = [
             "authorityAwardGrant(u64)",
+            "setReputation(tag40,u16,u64,u16)",
             "setReputation(tag32,u16,u64,u16)",
+            "slashValidatorStanding(tag40)",
             "slashValidatorStanding(tag32)",
+            "syncDecayedReputation(tag32)",
+            "proposeGovAction(u8,tag32,u16,u64,u16)",
             "fundPool(u8)",
             "setPoolQuarterlyCap(u8,uint128)",
             "setGovernanceParams(u64,u64,u16,u16)",
+            "transferGrantAuthority(tag40)",
             "transferGrantAuthority(tag32)",
             "enablePermissionlessDaoMode()",
             "revokeGrant(u64,bool)",
@@ -2148,14 +2189,16 @@ mod tests {
         for sig in forbidden {
             assert!(
                 !is_allowed_dao_selector(sel(sig)),
-                "privileged method must NOT be gas-sponsored: {sig}"
+                "privileged or retired method must NOT be gas-sponsored: {sig}"
             );
         }
         let allowed = [
             "registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)",
             "linkDisplayAddress(bytes32,bytes,bytes)",
             "updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)",
-            "syncDecayedReputation(tag32)",
+            "syncDecayedReputation(tag40)",
+            "proposeGovAction(u8,tag40,u16,u64,u16)",
+            "govUpdateReputation(u64)",
             "submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)",
             "castVote(u64,u8)",
             "queueProposal(u64)",

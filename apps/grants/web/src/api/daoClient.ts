@@ -15,21 +15,27 @@ import {
   concatBytes,
   decodeFortAddress,
   deriveFip103SponsorId,
+  deriveTag40,
   encodeBool,
   encodeBytes,
   encodeBytes32,
   encodeFortAddress,
   encodeString,
+  encodeTag40Base36,
+  encodeTag40Bytes,
   encodeU16Le,
   encodeU32Le,
   encodeU64Le,
   encodeU8,
   encodeU128Le,
+  extractRawTag32Hex,
+  normalizeTag40Str,
   SEALED_ENVELOPE_BYTES,
   fip4Selector,
   hexToBytes,
   parseAndValidateForts3,
   sha3Hex,
+  verifyTag40NonZero,
 } from "../codec/fip4";
 import {
   DAO_POOLS,
@@ -50,7 +56,7 @@ const FORT_UNIT_WEI = 10n ** 18n;
 const FIP101_TERM_MS_10Y = 315_360_000_000n;
 const FIP101_TERM_MS_20Y = 630_720_000_000n;
 const FIP101_CAPS_WEI: Record<0 | 1 | 2 | 3 | 4, bigint> = {
-  0: 10_000_000n * FORT_UNIT_WEI,
+  0: 8_500_000n * FORT_UNIT_WEI,
   1: 15_000_000n * FORT_UNIT_WEI,
   2: 6_000_000n * FORT_UNIT_WEI,
   3: 7_000_000n * FORT_UNIT_WEI,
@@ -275,18 +281,25 @@ export async function callContractView(
 }
 
 export function normalizeTag32Hex(tag: string | null | undefined): string | null {
-  if (typeof tag !== "string") return null;
-  const clean = tag.trim().toLowerCase().replace(/^0x/, "");
-  if (!/^[a-f0-9]{64}$/.test(clean) || /^0+$/.test(clean)) return null;
-  return `0x${clean}`;
+  return extractRawTag32Hex(tag);
 }
 
 export function isGrantAuthorityCaller(
   callerTag: string | null | undefined,
   grantAuthority: string | null | undefined
 ): boolean {
-  const a = normalizeTag32Hex(callerTag);
-  const b = normalizeTag32Hex(grantAuthority);
+  if (typeof callerTag !== "string" || typeof grantAuthority !== "string") return false;
+  const tc = callerTag.trim();
+  const tg = grantAuthority.trim();
+  if (!tc || !tg) return false;
+  // When both are ft1... tag40 strings, enforce exact canonical tag40 match (binds chain + contract!)
+  if (/^ft1/i.test(tc) && /^ft1/i.test(tg)) {
+    const na = normalizeTag40Str(tc);
+    const nb = normalizeTag40Str(tg);
+    return Boolean(na && nb && na === nb);
+  }
+  const a = extractRawTag32Hex(tc);
+  const b = extractRawTag32Hex(tg);
   return Boolean(a && b && a === b);
 }
 
@@ -302,20 +315,22 @@ export async function lookupCallerTagByDisplayAddr(
     contract,
     concatBytes(fip4Selector("tagByDisplayAddr(bytes32)"), addrBytes)
   );
-  if (out.length < 32) return null;
-  const hex = bytesToHex(out.slice(0, 32), true);
-  return /^0x0+$/.test(hex) ? null : hex;
+  if (out.length < 40) return null;
+  const tag40 = out.slice(0, 40);
+  if (!verifyTag40NonZero(tag40, chainId, contract)) return null;
+  return encodeTag40Base36(tag40);
 }
 
 /**
  * `[DAO-003]` Exchanges the authenticated same-origin `grants_session` cookie bound to
- * `callerTagHex` for a short-lived single-purpose `gs_...` sponsor auth token for Honeypot.
+ * `callerTag` (`ft1...` tag40 or 32B raw hex) for a short-lived single-purpose `gs_...`
+ * sponsor auth token for Honeypot.
  */
 export async function fetchSponsorAuthToken(
   chainId: NetworkId,
-  callerTagHex: string
+  callerTag: string
 ): Promise<string | null> {
-  const normTag = normalizeTag32Hex(callerTagHex);
+  const normTag = extractRawTag32Hex(callerTag);
   if (!normTag) return null;
   try {
     const res = await fetch("/api/sponsor/auth-token", {
@@ -338,15 +353,33 @@ export async function fetchSponsorAuthToken(
 }
 
 // ============================================================================
-// Exact FIP-4 Write Calldata Builders (Matches FortitudeGrantsDAO.for v0.9.3+)
+// Exact FIP-4 Write Calldata Builders (Matches FortitudeGrantsDAO.for v0.9.4)
 // ============================================================================
 
-function requireNonZeroTag32(tagHex: string | undefined, label: string): Uint8Array {
-  const norm = normalizeTag32Hex(tagHex);
+function requireNonZeroTag32(tagInput: string | undefined, label: string): Uint8Array {
+  const norm = extractRawTag32Hex(tagInput);
   if (!norm) {
-    throw new Error(`${label} is required and must be a non-zero 32-byte hex tag32`);
+    throw new Error(`${label} is required and must be a non-zero ft1... tag40 or 32-byte raw tag`);
   }
   return encodeBytes32(norm);
+}
+
+function requireNonZeroTag40(
+  tagInput: string | undefined,
+  label: string,
+  chainId?: NetworkId,
+  daoContract?: string
+): Uint8Array {
+  if (!tagInput || !tagInput.trim()) {
+    throw new Error(`${label} is required (expected 65-char ft1... tag40)`);
+  }
+  const bytes = encodeTag40Bytes(tagInput, chainId, daoContract);
+  let nonZero = 0;
+  for (let i = 0; i < 32; i++) nonZero |= bytes[i];
+  if (nonZero === 0) {
+    throw new Error(`${label} must be a non-zero tag40`);
+  }
+  return bytes;
 }
 
 function requireNonEmptyProofBytes(proofHex: string | undefined, label: string): Uint8Array {
@@ -416,9 +449,75 @@ export function encodeLinkDisplayAddressCalldata(args: {
   );
 }
 
-export function encodeSyncDecayedReputationCalldata(accountTagHex: string): string {
+export function encodeSyncDecayedReputationCalldata(
+  accountTag40: string,
+  chainId?: NetworkId,
+  daoContract?: string
+): string {
   return bytesToHex(
-    concatBytes(fip4Selector("syncDecayedReputation(tag32)"), encodeBytes32(accountTagHex)),
+    concatBytes(
+      fip4Selector("syncDecayedReputation(tag40)"),
+      requireNonZeroTag40(accountTag40, "accountTag40", chainId, daoContract)
+    ),
+    true
+  );
+}
+
+export function encodeTransferGrantAuthorityCalldata(
+  newAuthorityTag40: string,
+  chainId?: NetworkId,
+  daoContract?: string
+): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("transferGrantAuthority(tag40)"),
+      requireNonZeroTag40(newAuthorityTag40, "newAuthorityTag40", chainId, daoContract)
+    ),
+    true
+  );
+}
+
+export function encodeSlashValidatorStandingCalldata(
+  accountTag40: string,
+  chainId?: NetworkId,
+  daoContract?: string
+): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("slashValidatorStanding(tag40)"),
+      requireNonZeroTag40(accountTag40, "accountTag40", chainId, daoContract)
+    ),
+    true
+  );
+}
+
+export function encodeProposeGovActionCalldata(args: {
+  kind: number;
+  targetTag40OrAddr: string;
+  validatorBps: number;
+  storageUnits: number;
+  reviewerBps: number;
+  chainId?: NetworkId;
+  daoContract?: string;
+}): string {
+  // For Tier 4 upgrade (k=5) / freeze (k=6), callers may supply a fort1... implementation address
+  // which is derived into its contract+chain-bound tag40 for the DAO proxy.
+  const targetTrimmed = args.targetTag40OrAddr.trim();
+  const targetBytes =
+    targetTrimmed.toLowerCase().startsWith("fort1") &&
+    args.chainId !== undefined &&
+    args.daoContract
+      ? deriveTag40(decodeFortAddress(targetTrimmed), args.chainId, args.daoContract)
+      : requireNonZeroTag40(targetTrimmed, "targetTag40", args.chainId, args.daoContract);
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("proposeGovAction(u8,tag40,u16,u64,u16)"),
+      encodeU8(args.kind),
+      targetBytes,
+      encodeU16Le(args.validatorBps),
+      encodeU64Le(args.storageUnits),
+      encodeU16Le(args.reviewerBps)
+    ),
     true
   );
 }
@@ -636,11 +735,13 @@ export function encodeSetReputationCalldata(args: {
   validatorBps: number;
   storageUnits: number;
   reviewerBps: number;
+  chainId?: NetworkId;
+  daoContract?: string;
 }): string {
   return bytesToHex(
     concatBytes(
-      fip4Selector("setReputation(tag32,u16,u64,u16)"),
-      encodeBytes32(args.accountTagHex),
+      fip4Selector("setReputation(tag40,u16,u64,u16)"),
+      requireNonZeroTag40(args.accountTagHex, "participant tag40", args.chainId, args.daoContract),
       encodeU16Le(args.validatorBps),
       encodeU64Le(args.storageUnits),
       encodeU16Le(args.reviewerBps)
@@ -671,11 +772,16 @@ export function encodeEnablePermissionlessCalldata(): string {
   return bytesToHex(fip4Selector("enablePermissionlessDaoMode()"), true);
 }
 
-export function encodeSetModeratorCalldata(accountTagHex: string, enabled: boolean): string {
+export function encodeSetModeratorCalldata(
+  accountTag40: string,
+  enabled: boolean,
+  chainId?: NetworkId,
+  daoContract?: string
+): string {
   return bytesToHex(
     concatBytes(
-      fip4Selector("setModerator(tag32,bool)"),
-      encodeBytes32(accountTagHex),
+      fip4Selector("setModerator(tag40,bool)"),
+      requireNonZeroTag40(accountTag40, "moderator tag40", chainId, daoContract),
       encodeBool(enabled)
     ),
     true
@@ -683,13 +789,15 @@ export function encodeSetModeratorCalldata(accountTagHex: string, enabled: boole
 }
 
 export function encodeSetProposalBlacklistCalldata(
-  accountTagHex: string,
-  blacklisted: boolean
+  accountTag40: string,
+  blacklisted: boolean,
+  chainId?: NetworkId,
+  daoContract?: string
 ): string {
   return bytesToHex(
     concatBytes(
-      fip4Selector("setProposalBlacklist(tag32,bool)"),
-      encodeBytes32(accountTagHex),
+      fip4Selector("setProposalBlacklist(tag40,bool)"),
+      requireNonZeroTag40(accountTag40, "participant tag40", chainId, daoContract),
       encodeBool(blacklisted)
     ),
     true
@@ -724,7 +832,7 @@ export async function fetchDaoSnapshot(
   const net = NETWORKS[chainId];
   let blockHeight = 0;
   let blockTimestampMs = Date.now();
-  let protocolVersion = 14;
+  let protocolVersion = 17;
   let activeValidators = 4;
   let totalValidators = 4;
   let quorumThreshold = 3;
@@ -843,7 +951,7 @@ export async function fetchDaoSnapshot(
       callContractView(chainId, daoContract, fip4Selector("proposalCount()")),
     ]);
 
-    const grantAuthority = new Fip4Reader(authOut).readBytes32Hex();
+    const grantAuthority = new Fip4Reader(authOut).readTag40Base36();
     const bootstrapMode = new Fip4Reader(bootOut).readBool();
     const bootstrapSunsetMs =
       sunsetOut && sunsetOut.length >= 8
@@ -939,11 +1047,12 @@ export async function fetchDaoSnapshot(
           daoContract,
           concatBytes(fip4Selector("participantAt(u64)"), encodeU64Le(i))
         );
-        const tag = new Fip4Reader(tagOut).readBytes32Hex();
+        const tagBytes40 = new Fip4Reader(tagOut).readTag40Bytes();
+        const tag = encodeTag40Base36(tagBytes40);
         const infoOut = await callContractView(
           chainId,
           daoContract,
-          concatBytes(fip4Selector("getParticipant(tag32)"), encodeBytes32(tag))
+          concatBytes(fip4Selector("getParticipant(tag40)"), tagBytes40)
         );
         const r = new Fip4Reader(infoOut);
         const rec: ParticipantRecord = {
@@ -1026,7 +1135,7 @@ export function buildEmptySnapshot(
   chainId: NetworkId,
   blockHeight = 0,
   nowMs = Date.now(),
-  protocolVersion = 14,
+  protocolVersion = 17,
   activeValidators = 0,
   totalValidators = 0,
   quorumThreshold = 0,
@@ -1123,8 +1232,8 @@ export async function fetchProposalsRange(
       const poolId = pr.readU8() as PoolId;
       const status = pr.readU8();
       if (poolId < 1 || poolId > 4 || status === 0) continue;
-      const applicant = pr.readBytes32Hex();
-      const recipient = pr.readBytes32Hex();
+      const applicant = pr.readTag40Base36();
+      const recipient = pr.readTag40Base36();
       const title = pr.readString();
       const specUri = pr.readString();
       const specHash = pr.readBytes32Hex();

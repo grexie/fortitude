@@ -1,6 +1,6 @@
 # Standalone Independent Fortitude RPC Node (Chain 4314 Testnet, Protocol V16, Multi-Arch linux/amd64 + linux/arm64)
 #
-# Supports BOTH RPC modes from one official image (`v0.9.3`; pin `@sha256:<digest>` via FORT_IMAGE in production!):
+# Supports BOTH RPC modes from one official image (`v0.9.4`; pin `@sha256:<digest>` via FORT_IMAGE in production!):
 #   1. Standard (pruned, 128-block ring, fast FORTSS02 snapshot bootstrap):
 #        cp rpc.env.example rpc.env
 #        docker compose -f docker-compose.rpc.yml --profile standard up -d
@@ -13,7 +13,7 @@
 services:
   fort-rpc:
     profiles: ["standard"]
-    image: ${FORT_IMAGE:-ghcr.io/grexie/fortitude:v0.9.3}
+    image: ${FORT_IMAGE:-ghcr.io/grexie/fortitude:v0.9.4}
     user: "65532:65532"
     read_only: true
     tmpfs:
@@ -35,7 +35,7 @@ services:
       - --chain-id
       - "4314"
       - --genesis-file
-      - /etc/fortitude/genesis/maranaia-v0.8.10.json
+      - /etc/fortitude/genesis/maranaia-v0.9.4.json
       - --db
       - /data/fort-4314-rpc.sqlite
       - --stateless
@@ -69,7 +69,7 @@ services:
 
   fort-rpc-archive:
     profiles: ["archive"]
-    image: ${FORT_IMAGE:-ghcr.io/grexie/fortitude:v0.9.3}
+    image: ${FORT_IMAGE:-ghcr.io/grexie/fortitude:v0.9.4}
     user: "65532:65532"
     read_only: true
     tmpfs:
@@ -91,7 +91,7 @@ services:
       - --chain-id
       - "4314"
       - --genesis-file
-      - /etc/fortitude/genesis/maranaia-v0.8.10.json
+      - /etc/fortitude/genesis/maranaia-v0.9.4.json
       - --db
       - /data/fort-4314-archive.sqlite
       - --bind

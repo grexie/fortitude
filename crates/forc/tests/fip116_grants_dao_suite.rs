@@ -14,7 +14,7 @@ use forc::{
     compile_for, CompileOutput, StorageTarget,
 };
 use fort_crypto::{
-    compile_l2_program, compute_fip103_sponsor_pop_digest, derive_fip103_sponsor_id,
+    compile_l2_program, compute_fip103_sponsor_pop_digest, derive_fip103_sponsor_id, derive_tag40,
     fip4_selector, hash_bytes_to_koala_bytes32, sha3_256, Address, EncryptedNote,
     Fip114L2Witness, PqKeypair, ShieldedWallet, SigAlg, NATIVE_FORT_ASSET_ID,
 };
@@ -448,15 +448,19 @@ async fn fip116_grants_dao_full_lifecycle_vesting_honeypot_payouts_and_sponsorsh
         &vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, dave_unranked, 12, t0 + 2_200, 0, lookup_pl,
     ).await;
     let VmStatus::Success(out) = r.status else { panic!("lookup failed") };
-    assert_eq!(out.as_slice(), &alice, "display_addr must map back to Alice's caller_tag");
+    assert_eq!(
+        out.as_slice(),
+        &derive_tag40(alice, 4314, dao_addr),
+        "display_addr must map back to Alice's tag40"
+    );
 
     // 5. Grexie (Initial Grant Authority) grants reputation to Bob (3 units @ 100%) and Carol (2 units @ 80% + reviewer 80%)
     for (who, v_bps, units, rev_bps, h) in [
         (bob, 10_000u16, 3u64, 0u16, 13u64),
         (carol, 8_000u16, 2u64, 8_000u16, 14u64),
     ] {
-        let mut pl = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
-        pl.extend_from_slice(&who);
+        let mut pl = fip4_selector("setReputation(tag40,u16,u64,u16)").to_vec();
+        pl.extend_from_slice(&derive_tag40(who, 4314, dao_addr));
         pl.extend_from_slice(&v_bps.to_le_bytes());
         pl.extend_from_slice(&units.to_le_bytes());
         pl.extend_from_slice(&rev_bps.to_le_bytes());
@@ -511,8 +515,8 @@ async fn fip116_grants_dao_full_lifecycle_vesting_honeypot_payouts_and_sponsorsh
     }
 
     // Verify Carol's dissenting NO vote caused ZERO reputation loss
-    let mut ep_pl = fip4_selector("effectiveVotingPower(tag32)").to_vec();
-    ep_pl.extend_from_slice(&carol);
+    let mut ep_pl = fip4_selector("effectiveVotingPower(tag40)").to_vec();
+    ep_pl.extend_from_slice(&derive_tag40(carol, 4314, dao_addr));
     let r = vm_call_with_value(
         &vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, carol, 19, t0 + 7_000, 0, ep_pl,
     ).await;
@@ -804,8 +808,8 @@ async fn fip116_grants_dao_adversarial_veto_quarterly_cap_revocation_and_decay()
 
     // Total voting power: grexie (10k) + majority (50k) + minority_vetoer (40k) = 100k (minority = 40% > 1/3!)
     for (who, units, h) in [(majority_voter, 5u64, 5u64), (minority_vetoer, 4u64, 6u64)] {
-        let mut pl = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
-        pl.extend_from_slice(&who);
+        let mut pl = fip4_selector("setReputation(tag40,u16,u64,u16)").to_vec();
+        pl.extend_from_slice(&derive_tag40(who, 4314, dao_addr));
         pl.extend_from_slice(&10_000u16.to_le_bytes());
         pl.extend_from_slice(&units.to_le_bytes());
         pl.extend_from_slice(&0u16.to_le_bytes());
@@ -876,8 +880,8 @@ async fn fip116_grants_dao_adversarial_veto_quarterly_cap_revocation_and_decay()
     assert!(!vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, applicant, 18, t0 + 14 * DAY_MS, 0, make_prop(1_000 * FORT)).await.status.is_success());
 
     // Freshness decay check: after 135 days (45d into 90d decay), majority_voter (50,000 base) decays to 25,000; after 180d -> 0!
-    let mut ep = fip4_selector("effectiveVotingPower(tag32)").to_vec();
-    ep.extend_from_slice(&majority_voter);
+    let mut ep = fip4_selector("effectiveVotingPower(tag40)").to_vec();
+    ep.extend_from_slice(&derive_tag40(majority_voter, 4314, dao_addr));
     let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 19, t0 + 135 * DAY_MS, 0, ep.clone()).await.status else { panic!() };
     assert_eq!(decode_u128(&out), 25_000, "reputation must decay linearly to 50% at 135 days");
     let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 20, t0 + 180 * DAY_MS, 0, ep).await.status else { panic!() };
@@ -961,8 +965,8 @@ async fn fip116_dao006_400_day_post_genesis_governance_and_milestone_continuity(
 
     // Seed Bob, Carol, Dave as active voters + reviewers during bootstrap
     for (i, who) in [bob, carol, dave].iter().enumerate() {
-        let mut pl = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
-        pl.extend_from_slice(who);
+        let mut pl = fip4_selector("setReputation(tag40,u16,u64,u16)").to_vec();
+        pl.extend_from_slice(&derive_tag40(*who, 4314, dao_addr));
         pl.extend_from_slice(&10_000u16.to_le_bytes());
         pl.extend_from_slice(&3u64.to_le_bytes());
         pl.extend_from_slice(&8_000u16.to_le_bytes());
@@ -1007,8 +1011,8 @@ async fn fip116_dao006_400_day_post_genesis_governance_and_milestone_continuity(
     }
 
     // Retired authority STILL cannot call setReputation post-bootstrap!
-    let mut bad_rep = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
-    bad_rep.extend_from_slice(&newcomer);
+    let mut bad_rep = fip4_selector("setReputation(tag40,u16,u64,u16)").to_vec();
+    bad_rep.extend_from_slice(&derive_tag40(newcomer, 4314, dao_addr));
     bad_rep.extend_from_slice(&10_000u16.to_le_bytes());
     bad_rep.extend_from_slice(&2u64.to_le_bytes());
     bad_rep.extend_from_slice(&8_000u16.to_le_bytes());
@@ -1022,9 +1026,9 @@ async fn fip116_dao006_400_day_post_genesis_governance_and_milestone_continuity(
 
     // At day 365, DAO onboards `newcomer` via passed & timelocked `proposeGovAction` + `govUpdateReputation`!
     let t_365 = t0 + 365 * DAY_MS;
-    let mut gov_prop = fip4_selector("proposeGovAction(u8,tag32,u16,u64,u16)").to_vec();
+    let mut gov_prop = fip4_selector("proposeGovAction(u8,tag40,u16,u64,u16)").to_vec();
     gov_prop.push(1u8); // kind = 1 (updateReputation)
-    gov_prop.extend_from_slice(&newcomer);
+    gov_prop.extend_from_slice(&derive_tag40(newcomer, 4314, dao_addr));
     gov_prop.extend_from_slice(&10_000u16.to_le_bytes());
     gov_prop.extend_from_slice(&2u64.to_le_bytes());
     gov_prop.extend_from_slice(&8_000u16.to_le_bytes());
@@ -1045,8 +1049,8 @@ async fn fip116_dao006_400_day_post_genesis_governance_and_milestone_continuity(
     exec_gov.extend_from_slice(&gov_id.to_le_bytes());
     assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, bob, 67, t_365 + 7 * DAY_MS, 0, exec_gov).await.status.is_success());
 
-    let mut ep_new = fip4_selector("effectiveVotingPower(tag32)").to_vec();
-    ep_new.extend_from_slice(&newcomer);
+    let mut ep_new = fip4_selector("effectiveVotingPower(tag40)").to_vec();
+    ep_new.extend_from_slice(&derive_tag40(newcomer, 4314, dao_addr));
     let VmStatus::Success(out) = vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, bob, 68, t_365 + 7 * DAY_MS, 0, ep_new).await.status else { panic!() };
     assert_eq!(decode_u128(&out), 20_000, "DAO governance must onboard new voter post-bootstrap");
 
@@ -1156,15 +1160,15 @@ async fn fip116_dao001_and_dao003_moderator_expiry_queued_gov_clear_voter_cap_an
     assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 2, t0, 50_000 * FORT, fp).await.status.is_success());
 
     // DAO-001: Bootstrap authority CANNOT self-boost its own weight OR mint >10 units for a sockpuppet!
-    let mut self_boost = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
-    self_boost.extend_from_slice(&grexie);
+    let mut self_boost = fip4_selector("setReputation(tag40,u16,u64,u16)").to_vec();
+    self_boost.extend_from_slice(&derive_tag40(grexie, 4314, dao_addr));
     self_boost.extend_from_slice(&10_000u16.to_le_bytes());
     self_boost.extend_from_slice(&5u64.to_le_bytes());
     self_boost.extend_from_slice(&10_000u16.to_le_bytes());
     assert!(!vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 3, t0, 0, self_boost).await.status.is_success());
 
-    let mut huge_sock = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
-    huge_sock.extend_from_slice(&voters[0]);
+    let mut huge_sock = fip4_selector("setReputation(tag40,u16,u64,u16)").to_vec();
+    huge_sock.extend_from_slice(&derive_tag40(voters[0], 4314, dao_addr));
     huge_sock.extend_from_slice(&10_000u16.to_le_bytes());
     huge_sock.extend_from_slice(&100u64.to_le_bytes());
     huge_sock.extend_from_slice(&0u16.to_le_bytes());
@@ -1172,15 +1176,15 @@ async fn fip116_dao001_and_dao003_moderator_expiry_queued_gov_clear_voter_cap_an
 
     // Seed 5 voters (2 units each -> 6 voters incl. grexie = 110k total); then trying to give voter[4] 10 units (>20%) MUST revert!
     for (i, v) in voters.iter().enumerate() {
-        let mut pl = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
-        pl.extend_from_slice(v);
+        let mut pl = fip4_selector("setReputation(tag40,u16,u64,u16)").to_vec();
+        pl.extend_from_slice(&derive_tag40(*v, 4314, dao_addr));
         pl.extend_from_slice(&10_000u16.to_le_bytes());
         pl.extend_from_slice(&2u64.to_le_bytes());
         pl.extend_from_slice(&8_000u16.to_le_bytes());
         assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 5 + i as u64, t0, 0, pl).await.status.is_success());
     }
-    let mut over_cap = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
-    over_cap.extend_from_slice(&voters[4]);
+    let mut over_cap = fip4_selector("setReputation(tag40,u16,u64,u16)").to_vec();
+    over_cap.extend_from_slice(&derive_tag40(voters[4], 4314, dao_addr));
     over_cap.extend_from_slice(&10_000u16.to_le_bytes());
     over_cap.extend_from_slice(&10u64.to_le_bytes());
     over_cap.extend_from_slice(&8_000u16.to_le_bytes());
@@ -1190,13 +1194,13 @@ async fn fip116_dao001_and_dao003_moderator_expiry_queued_gov_clear_voter_cap_an
     );
 
     // DAO-001: Appoint bootstrap moderator + queue a backdoor governance param right before retiring!
-    let mut sm = fip4_selector("setModerator(tag32,bool)").to_vec();
-    sm.extend_from_slice(&boot_mod);
+    let mut sm = fip4_selector("setModerator(tag40,bool)").to_vec();
+    sm.extend_from_slice(&derive_tag40(boot_mod, 4314, dao_addr));
     sm.push(1u8);
     assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 12, t0, 0, sm).await.status.is_success());
 
-    let mut is_bm = fip4_selector("isModerator(tag32)").to_vec();
-    is_bm.extend_from_slice(&boot_mod);
+    let mut is_bm = fip4_selector("isModerator(tag40)").to_vec();
+    is_bm.extend_from_slice(&derive_tag40(boot_mod, 4314, dao_addr));
     assert_eq!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 12, t0, 0, is_bm.clone()).await.status, VmStatus::Success(vec![1]));
 
     let mut qgov = fip4_selector("setGovernanceParams(u64,u64,u16,u16)").to_vec();
@@ -1217,8 +1221,8 @@ async fn fip116_dao001_and_dao003_moderator_expiry_queued_gov_clear_voter_cap_an
         VmStatus::Success(vec![0]),
         "DAO-001: bootstrap-appointed moderator MUST expire at bootstrap sunset"
     );
-    let mut bl = fip4_selector("setProposalBlacklist(tag32,bool)").to_vec();
-    bl.extend_from_slice(&spammer);
+    let mut bl = fip4_selector("setProposalBlacklist(tag40,bool)").to_vec();
+    bl.extend_from_slice(&derive_tag40(spammer, 4314, dao_addr));
     bl.push(1u8);
     assert!(
         !vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, boot_mod, 16, t0 + 5 * DAY_MS, 0, bl.clone()).await.status.is_success(),
@@ -1227,9 +1231,9 @@ async fn fip116_dao001_and_dao003_moderator_expiry_queued_gov_clear_voter_cap_an
 
     // DAO governance appoints `dao_mod` post-bootstrap -> can blacklist -> DAO revokes `dao_mod` -> can no longer blacklist!
     let t_mod = t0 + 6 * DAY_MS;
-    let mut app_mod = fip4_selector("proposeGovAction(u8,tag32,u16,u64,u16)").to_vec();
+    let mut app_mod = fip4_selector("proposeGovAction(u8,tag40,u16,u64,u16)").to_vec();
     app_mod.push(2u8);
-    app_mod.extend_from_slice(&dao_mod);
+    app_mod.extend_from_slice(&derive_tag40(dao_mod, 4314, dao_addr));
     app_mod.extend_from_slice(&1u16.to_le_bytes());
     app_mod.extend_from_slice(&0u64.to_le_bytes());
     app_mod.extend_from_slice(&0u16.to_le_bytes());
@@ -1548,16 +1552,16 @@ async fn fip116_dao005_decaying_vote_revoke_subthreshold_challengers_and_post_re
 
     // 5 voters @ 100,000 each + 2 small challengers @ 8,000 each (3.10% combined < 4%, total = 516,000)
     for (i, v) in voters.iter().enumerate() {
-        let mut sr = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
-        sr.extend_from_slice(v);
+        let mut sr = fip4_selector("setReputation(tag40,u16,u64,u16)").to_vec();
+        sr.extend_from_slice(&derive_tag40(*v, 4314, dao_addr));
         sr.extend_from_slice(&10_000u16.to_le_bytes());
         sr.extend_from_slice(&10u64.to_le_bytes());
         sr.extend_from_slice(&(if i < 2 { 10_000u16 } else { 0u16 }).to_le_bytes());
         assert!(vm_call_with_value(&vm, &provider, dao_addr, prepared.code_hash, &prepared.component_bytes, grexie, 3 + i as u64, t0, 0, sr).await.status.is_success());
     }
     for (i, c) in [c1, c2].iter().enumerate() {
-        let mut sr = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
-        sr.extend_from_slice(c);
+        let mut sr = fip4_selector("setReputation(tag40,u16,u64,u16)").to_vec();
+        sr.extend_from_slice(&derive_tag40(*c, 4314, dao_addr));
         sr.extend_from_slice(&8_000u16.to_le_bytes());
         sr.extend_from_slice(&1u64.to_le_bytes());
         sr.extend_from_slice(&0u16.to_le_bytes());
@@ -1788,4 +1792,363 @@ async fn fip116_dao007_claim_rejects_static_registered_stealth_pk() {
         panic!("fresh one-time sealedEnvelope claim should succeed");
     };
     assert_eq!(decode_u128(&out), 1_000 * FORT);
+}
+
+/// `v0.9.4` (`FIP-116` §6 / `FIP-1967` §4): Full end-to-end verification of `DaoUpgradeProxy`,
+/// bare-implementation locking (`PROXY-M01` / `FORLICA-009`), Tier 4 upgrade governance (`k == 5`:
+/// `>= 50%` quorum, `> 75%` approval, `1h` Maranaia / `30d` Mainnet timelock, `> 1/3` veto,
+/// `FIP1967_TIMELOCK_SLOT` publication, zero `authorityAwardGrant` bypass, state/custody preservation),
+/// and irreversible `freezeImplementation()` (`k == 6`).
+#[tokio::test]
+async fn fip116_v094_dao_upgrade_proxy_and_tier4_governance_lifecycle() {
+    const PROXY_SRC: &str = include_str!("../../../contracts/DaoUpgradeProxy.for");
+    const PROXY_WASM: &[u8] = include_bytes!("../../../contracts/DaoUpgradeProxy.wasm");
+    const PROXY_SOLID: &[u8] = include_bytes!("../../../contracts/DaoUpgradeProxy.solid");
+
+    let proxy_compiled = compile_for(PROXY_SRC, Some("DaoUpgradeProxy"), StorageTarget::Slots)
+        .expect("compile DaoUpgradeProxy.for");
+    assert!(
+        proxy_compiled.component_wasm.len() <= 8192,
+        "DaoUpgradeProxy.wasm should stay <= 8 KiB, got {}B",
+        proxy_compiled.component_wasm.len()
+    );
+    assert_eq!(
+        sha3_256(&proxy_compiled.component_wasm),
+        sha3_256(PROXY_WASM),
+        "DaoUpgradeProxy.wasm must match DaoUpgradeProxy.for"
+    );
+    assert_eq!(
+        sha3_256(&proxy_compiled.solid_bytes),
+        sha3_256(PROXY_SOLID),
+        "DaoUpgradeProxy.solid must match DaoUpgradeProxy.for"
+    );
+
+    let dao_v1_compiled = compile_for(DAO_SRC, Some("FortitudeGrantsDAO"), StorageTarget::Slots)
+        .expect("compile FortitudeGrantsDAO v1");
+    assert!(
+        dao_v1_compiled.component_wasm.len() <= 65_536,
+        "FortitudeGrantsDAO exceeds 64 KiB cap: {}B",
+        dao_v1_compiled.component_wasm.len()
+    );
+
+    // Build a V2 implementation with an extra `v2Marker() -> uint64` view to prove delegatecall cutover.
+    let v2_src = DAO_SRC.replacen(
+        "    function supportsInterface(bytes4 id) external pure returns (bool) {",
+        "    function v2Marker() external pure returns (uint64) { return 904; }\n\n    function supportsInterface(bytes4 id) external pure returns (bool) {",
+        1,
+    );
+    let dao_v2_compiled = compile_for(&v2_src, Some("FortitudeGrantsDAO"), StorageTarget::Slots)
+        .expect("compile FortitudeGrantsDAO v2");
+    assert!(dao_v2_compiled.component_wasm.len() <= 65_536);
+
+    let dummy_src = "contract NonProxiable { uint64 public x; }";
+    let dummy_compiled = compile_for(dummy_src, Some("NonProxiable"), StorageTarget::Slots).unwrap();
+
+    // Run full lifecycle for BOTH Maranaia (4314 -> 1h Tier 4 timelock) AND Mainnet (4134 -> 30d Tier 4 timelock)!
+    for (chain_id, base_tl_ms, expected_tier4_tl_ms) in [
+        (4314u64, 3 * DAY_MS, 3_600_000u64),
+        (4134u64, 7 * DAY_MS, 30 * DAY_MS),
+    ] {
+        let vm = FortVm::with_v17_defaults().unwrap().with_chain_id(chain_id);
+        let prep_proxy = vm.prepare_contract_onchain(&proxy_compiled.component_wasm).unwrap();
+        let prep_v1 = vm.prepare_contract_onchain(&dao_v1_compiled.component_wasm).unwrap();
+        let prep_v2 = vm.prepare_contract_onchain(&dao_v2_compiled.component_wasm).unwrap();
+        let prep_dummy = vm.prepare_contract_onchain(&dummy_compiled.component_wasm).unwrap();
+
+        let provider = Arc::new(MemoryStateProvider::new());
+        let proxy_addr = fort_state::dao_treasury_address_for_chain(chain_id);
+        let impl_v1_addr = fort_state::dao_implementation_address_for_chain(chain_id);
+        let unlocked_impl_addr = Address(sha3_256(b"fort:test:unlocked-impl"));
+        let impl_v2_addr = Address(sha3_256(b"fort:test:dao-impl-v2"));
+        let dummy_addr = Address(sha3_256(b"fort:test:non-proxiable"));
+        let bad_proxy_addr = Address(sha3_256(b"fort:test:bad-proxy"));
+
+        let mut deploy_batch = StateWriteBatch::default();
+        deploy_batch.code.insert(prep_proxy.code_hash, prep_proxy.component_bytes.clone());
+        deploy_batch.code.insert(prep_v1.code_hash, prep_v1.component_bytes.clone());
+        deploy_batch.code.insert(prep_v2.code_hash, prep_v2.component_bytes.clone());
+        deploy_batch.code.insert(prep_dummy.code_hash, prep_dummy.component_bytes.clone());
+        for (addr, ch) in [
+            (proxy_addr, prep_proxy.code_hash),
+            (bad_proxy_addr, prep_proxy.code_hash),
+            (impl_v1_addr, prep_v1.code_hash),
+            (unlocked_impl_addr, prep_v1.code_hash),
+            (impl_v2_addr, prep_v2.code_hash),
+            (dummy_addr, prep_dummy.code_hash),
+        ] {
+            deploy_batch.accounts.insert(addr, Account { balance: 0, code_hash: Some(ch), ..Default::default() });
+        }
+        provider.commit_batch(deploy_batch).unwrap();
+
+        let grexie = [0xAAu8; 32];
+        let attacker = [0xEEu8; 32];
+        let genesis_hash = sha3_256(format!("v094-test-genesis-{chain_id}").as_bytes());
+        let t0: u64 = 1_950_000_000_000;
+
+        // 1. Unlocked bare impl MUST fail proxiableUUID() and fail DaoUpgradeProxy constructor!
+        let uuid_sel = fip4_selector("proxiableUUID()").to_vec();
+        assert!(
+            !vm_call_with_value(&vm, &provider, unlocked_impl_addr, prep_v1.code_hash, &prep_v1.component_bytes, attacker, 1, t0, 0, uuid_sel.clone()).await.status.is_success(),
+            "unlocked bare impl proxiableUUID() must revert"
+        );
+        let mut bad_ctor = fort_crypto::INIT_SELECTOR.to_vec();
+        bad_ctor.extend_from_slice(unlocked_impl_addr.as_bytes());
+        bad_ctor.extend_from_slice(&0u16.to_le_bytes());
+        assert!(
+            !vm_call_with_value(&vm, &provider, bad_proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, grexie, 1, t0, 0, bad_ctor).await.status.is_success(),
+            "DaoUpgradeProxy constructor must reject unlocked bare impl"
+        );
+
+        // 2. Lock bare impl_v1 & impl_v2 via constructor(0, 0, 0, 0, 0) (`PROXY-M01`)
+        let mut lock_pl = fort_crypto::INIT_SELECTOR.to_vec();
+        lock_pl.extend_from_slice(&[0u8; 28]);
+        assert!(vm_call_with_value(&vm, &provider, impl_v1_addr, prep_v1.code_hash, &prep_v1.component_bytes, grexie, 1, t0, 0, lock_pl.clone()).await.status.is_success());
+        assert!(vm_call_with_value(&vm, &provider, impl_v2_addr, prep_v2.code_hash, &prep_v2.component_bytes, grexie, 1, t0, 0, lock_pl.clone()).await.status.is_success());
+
+        // Direct proxiableUUID() on locked impl_v1 returns exact FIP1967_IMPLEMENTATION_SLOT
+        let VmStatus::Success(uuid_out) = vm_call_with_value(&vm, &provider, impl_v1_addr, prep_v1.code_hash, &prep_v1.component_bytes, attacker, 2, t0, 0, uuid_sel.clone()).await.status else {
+            panic!("locked bare impl proxiableUUID() must succeed");
+        };
+        assert_eq!(uuid_out.as_slice(), &fort_crypto::FIP1967_IMPLEMENTATION_SLOT);
+
+        // Hijacking locked bare impl_v1 via initWithGenesis MUST revert!
+        let mut hijack_pl = fip4_selector("initWithGenesis(u64,bytes32,u64,u64,u16,u16)").to_vec();
+        hijack_pl.extend_from_slice(&chain_id.to_le_bytes());
+        hijack_pl.extend_from_slice(&genesis_hash);
+        hijack_pl.extend_from_slice(&(7 * DAY_MS).to_le_bytes());
+        hijack_pl.extend_from_slice(&base_tl_ms.to_le_bytes());
+        hijack_pl.extend_from_slice(&1500u16.to_le_bytes());
+        hijack_pl.extend_from_slice(&5500u16.to_le_bytes());
+        assert!(
+            !vm_call_with_value(&vm, &provider, impl_v1_addr, prep_v1.code_hash, &prep_v1.component_bytes, attacker, 2, t0, 0, hijack_pl.clone()).await.status.is_success(),
+            "PROXY-M01: bare locked implementation initWithGenesis MUST revert"
+        );
+
+        // 3. Initialize DaoUpgradeProxy at proxy_addr (Stage 2 + Stage 3 genesis sequence)
+        let mut inner_init = fip4_selector("initProxyCore(u64,u64,u64,u16,u16)").to_vec();
+        inner_init.extend_from_slice(&chain_id.to_le_bytes());
+        inner_init.extend_from_slice(&(7 * DAY_MS).to_le_bytes());
+        inner_init.extend_from_slice(&base_tl_ms.to_le_bytes());
+        inner_init.extend_from_slice(&1500u16.to_le_bytes());
+        inner_init.extend_from_slice(&5500u16.to_le_bytes());
+
+        let mut proxy_ctor = fort_crypto::INIT_SELECTOR.to_vec();
+        proxy_ctor.extend_from_slice(impl_v1_addr.as_bytes());
+        proxy_ctor.extend_from_slice(&(inner_init.len() as u16).to_le_bytes());
+        proxy_ctor.extend_from_slice(&inner_init);
+        let proxy_ctor_res = vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, grexie, 2, t0, 0, proxy_ctor.clone()).await;
+        assert!(
+            proxy_ctor_res.status.is_success(),
+            "DaoUpgradeProxy constructor must succeed: {:?}",
+            proxy_ctor_res.status
+        );
+        // Post-init call to proxy constructor (0x00000000) MUST revert!
+        assert!(
+            !vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, attacker, 3, t0, 0, proxy_ctor).await.status.is_success(),
+            "DaoUpgradeProxy constructor re-init MUST revert"
+        );
+        // Bind genesisHash via fallback -> initWithGenesis
+        assert!(
+            vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, grexie, 3, t0, 0, hijack_pl).await.status.is_success(),
+            "proxy initWithGenesis binding must succeed"
+        );
+
+        // Delegated proxy.proxiableUUID() MUST revert (`FORLICA-009` notDelegated)
+        assert!(
+            !vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, attacker, 4, t0, 0, uuid_sel).await.status.is_success(),
+            "FORLICA-009: delegated proxy.proxiableUUID() MUST revert"
+        );
+
+        // Verify FIP-1967 views and slots
+        let VmStatus::Success(cur_impl) = vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, attacker, 4, t0, 0, fip4_selector("implementation()").to_vec()).await.status else { panic!() };
+        assert_eq!(cur_impl.as_slice(), impl_v1_addr.as_bytes());
+        let VmStatus::Success(pend_impl) = vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, attacker, 4, t0, 0, fip4_selector("pendingImplementation()").to_vec()).await.status else { panic!() };
+        assert_eq!(pend_impl.as_slice(), &[0u8; 32]);
+        let VmStatus::Success(frz) = vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, attacker, 4, t0, 0, fip4_selector("isFrozen()").to_vec()).await.status else { panic!() };
+        assert_eq!(frz, vec![0u8]);
+        assert_eq!(
+            provider.get_storage(&proxy_addr, &fort_crypto::FIP1967_ADMIN_SLOT).unwrap().as_deref(),
+            Some(proxy_addr.as_bytes().as_slice()),
+            "FIP1967_ADMIN_SLOT must be bound to dao_addr (self-governed)"
+        );
+
+        // 4. Fund Pool 1 through proxy and add 4 equal voters (total 5 voters = 50,000 power)
+        let mut fp = fip4_selector("fundPool(u8)").to_vec();
+        fp.push(1u8);
+        assert!(vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, grexie, 5, t0, 25_000 * FORT, fp).await.status.is_success());
+
+        let voters: [[u8; 32]; 4] = [[0x11; 32], [0x22; 32], [0x33; 32], [0x44; 32]];
+        for v in voters {
+            let mut sr = fip4_selector("setReputation(tag40,u16,u64,u16)").to_vec();
+            sr.extend_from_slice(&derive_tag40(v, chain_id, proxy_addr));
+            sr.extend_from_slice(&10000u16.to_le_bytes());
+            sr.extend_from_slice(&1u64.to_le_bytes());
+            sr.extend_from_slice(&10000u16.to_le_bytes());
+            assert!(vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, grexie, 6, t0, 0, sr).await.status.is_success());
+        }
+
+        // 5. Reject non-proxiable, self, zero, and same-impl k==5 upgrade proposals
+        for bad_target in [Address::ZERO, proxy_addr, impl_v1_addr, dummy_addr, unlocked_impl_addr] {
+            let mut bp = fip4_selector("proposeGovAction(u8,tag40,u16,u64,u16)").to_vec();
+            bp.push(5u8);
+            bp.extend_from_slice(&derive_tag40(bad_target.0, chain_id, proxy_addr));
+            bp.extend_from_slice(&0u16.to_le_bytes());
+            bp.extend_from_slice(&0u64.to_le_bytes());
+            bp.extend_from_slice(&0u16.to_le_bytes());
+            assert!(
+                !vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, voters[0], 7, t0 + 1_000, 0, bp).await.status.is_success(),
+                "k==5 must reject invalid target {}",
+                bad_target.to_bech32m()
+            );
+        }
+
+        // 6. Propose valid k==5 upgrade to impl_v2; verify authorityAwardGrant MUST revert!
+        let mut p_upg = fip4_selector("proposeGovAction(u8,tag40,u16,u64,u16)").to_vec();
+        p_upg.push(5u8);
+        p_upg.extend_from_slice(&derive_tag40(impl_v2_addr.0, chain_id, proxy_addr));
+        p_upg.extend_from_slice(&0u16.to_le_bytes());
+        p_upg.extend_from_slice(&0u64.to_le_bytes());
+        p_upg.extend_from_slice(&0u16.to_le_bytes());
+        let VmStatus::Success(pid1_out) = vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, voters[0], 8, t0 + 2_000, 0, p_upg.clone()).await.status else {
+            panic!("valid k==5 proposal must succeed");
+        };
+        let pid1 = decode_u64(&pid1_out);
+
+        let mut aw = fip4_selector("authorityAwardGrant(u64)").to_vec();
+        aw.extend_from_slice(&pid1.to_le_bytes());
+        assert!(
+            !vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, grexie, 9, t0 + 3_000, 0, aw).await.status.is_success(),
+            "FIP-116 §6.2: grantAuthority MUST NOT bypass Tier 4 via authorityAwardGrant"
+        );
+
+        // 7. Vote 3 YES / 1 NO (75% exact — NOT > 75%!) -> MUST reject on queueProposal!
+        for (idx, (v, ch)) in [(grexie, 1u8), (voters[0], 1u8), (voters[1], 1u8), (voters[2], 2u8)].into_iter().enumerate() {
+            let mut cv = fip4_selector("castVote(u64,u8)").to_vec();
+            cv.extend_from_slice(&pid1.to_le_bytes());
+            cv.push(ch);
+            assert!(vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, v, 10 + idx as u64, t0 + 10_000, 0, cv).await.status.is_success());
+        }
+        let t_q1 = t0 + 7 * DAY_MS + 10_000;
+        let mut qp1 = fip4_selector("queueProposal(u64)").to_vec();
+        qp1.extend_from_slice(&pid1.to_le_bytes());
+        assert!(vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, voters[0], 15, t_q1, 0, qp1).await.status.is_success());
+        let VmStatus::Success(pend_after_rej) = vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, attacker, 15, t_q1, 0, fip4_selector("pendingImplementation()").to_vec()).await.status else { panic!() };
+        assert_eq!(pend_after_rej.as_slice(), &[0u8; 32], "75.00% approval (<= 75%) must reject");
+
+        // 8. Re-propose k==5, pass with 4/5 YES (80% quorum, 100% approval), queue -> sets FIP1967_TIMELOCK_SLOT,
+        //    verify early finalize reverts, then veto (> 1/3 = 2/5) clears FIP1967_TIMELOCK_SLOT!
+        let VmStatus::Success(pid2_out) = vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, voters[0], 16, t_q1 + 1_000, 0, p_upg.clone()).await.status else { panic!() };
+        let pid2 = decode_u64(&pid2_out);
+        for (idx, v) in [grexie, voters[0], voters[1], voters[2]].into_iter().enumerate() {
+            let mut cv = fip4_selector("castVote(u64,u8)").to_vec();
+            cv.extend_from_slice(&pid2.to_le_bytes());
+            cv.push(1u8);
+            assert!(vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, v, 17 + idx as u64, t_q1 + 10_000, 0, cv).await.status.is_success());
+        }
+        let t_q2 = t_q1 + 7 * DAY_MS + 10_000;
+        let mut qp2 = fip4_selector("queueProposal(u64)").to_vec();
+        qp2.extend_from_slice(&pid2.to_le_bytes());
+        assert!(vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, voters[0], 22, t_q2, 0, qp2).await.status.is_success());
+        let VmStatus::Success(pend_q2) = vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, attacker, 22, t_q2, 0, fip4_selector("pendingImplementation()").to_vec()).await.status else { panic!() };
+        assert_eq!(pend_q2.as_slice(), impl_v2_addr.as_bytes(), "queueProposal must publish impl_v2 in FIP1967_TIMELOCK_SLOT");
+
+        // Concurrent k==5 proposal while one is queued MUST revert
+        assert!(
+            !vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, voters[1], 23, t_q2 + 1_000, 0, p_upg.clone()).await.status.is_success(),
+            "concurrent k==5 proposal while upgrade is queued must revert"
+        );
+        // Finalize 1ms BEFORE Tier 4 timelock expiry MUST revert!
+        let mut fin2 = fip4_selector("finalizeAndAward(u64)").to_vec();
+        fin2.extend_from_slice(&pid2.to_le_bytes());
+        assert!(
+            !vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, voters[0], 24, t_q2 + expected_tier4_tl_ms - 1, 0, fin2).await.status.is_success(),
+            "Tier 4 upgrade must not execute before timelock expiry ({expected_tier4_tl_ms}ms on chain {chain_id})"
+        );
+        // Veto by 2 of 5 voters (40% > 1/3) cancels upgrade and clears FIP1967_TIMELOCK_SLOT!
+        for (idx, v) in [voters[2], voters[3]].into_iter().enumerate() {
+            let mut vt = fip4_selector("vetoProposal(u64)").to_vec();
+            vt.extend_from_slice(&pid2.to_le_bytes());
+            assert!(vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, v, 25 + idx as u64, t_q2 + 60_000, 0, vt).await.status.is_success());
+        }
+        let VmStatus::Success(pend_after_veto) = vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, attacker, 27, t_q2 + 61_000, 0, fip4_selector("pendingImplementation()").to_vec()).await.status else { panic!() };
+        assert_eq!(pend_after_veto.as_slice(), &[0u8; 32], "vetoProposal must clear FIP1967_TIMELOCK_SLOT");
+
+        // 9. Re-propose k==5, pass voting, queue, wait full Tier 4 timelock, and finalize upgrade to V2!
+        let t_p3 = t_q2 + 120_000;
+        let VmStatus::Success(pid3_out) = vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, voters[0], 28, t_p3, 0, p_upg.clone()).await.status else { panic!() };
+        let pid3 = decode_u64(&pid3_out);
+        for (idx, v) in [grexie, voters[0], voters[1], voters[2]].into_iter().enumerate() {
+            let mut cv = fip4_selector("castVote(u64,u8)").to_vec();
+            cv.extend_from_slice(&pid3.to_le_bytes());
+            cv.push(1u8);
+            assert!(vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, v, 29 + idx as u64, t_p3 + 10_000, 0, cv).await.status.is_success());
+        }
+        let t_q3 = t_p3 + 7 * DAY_MS + 10_000;
+        let mut qp3 = fip4_selector("queueProposal(u64)").to_vec();
+        qp3.extend_from_slice(&pid3.to_le_bytes());
+        assert!(vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, voters[0], 34, t_q3, 0, qp3).await.status.is_success());
+
+        let t_exec = t_q3 + expected_tier4_tl_ms;
+        let mut fin3 = fip4_selector("finalizeAndAward(u64)").to_vec();
+        fin3.extend_from_slice(&pid3.to_le_bytes());
+        assert!(
+            vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, voters[0], 35, t_exec, 0, fin3).await.status.is_success(),
+            "Tier 4 upgrade must finalize cleanly at exact timelock expiry on chain {chain_id}"
+        );
+
+        // Verify cutover to V2 + 100% state & custody preservation!
+        let VmStatus::Success(impl_now) = vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, attacker, 36, t_exec, 0, fip4_selector("implementation()").to_vec()).await.status else { panic!() };
+        assert_eq!(impl_now.as_slice(), impl_v2_addr.as_bytes());
+        let VmStatus::Success(v2_out) = vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, attacker, 36, t_exec, 0, fip4_selector("v2Marker()").to_vec()).await.status else {
+            panic!("proxy must now delegate to V2 implementation");
+        };
+        assert_eq!(decode_u64(&v2_out), 904);
+        let mut pa_pl = fip4_selector("poolAvailable(u8)").to_vec();
+        pa_pl.push(1u8);
+        let VmStatus::Success(pa_out) = vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, attacker, 36, t_exec, 0, pa_pl).await.status else { panic!() };
+        assert_eq!(decode_u128(&pa_out), 25_000 * FORT, "poolAvailable[1] must be preserved across upgrade");
+        assert_eq!(
+            provider.get_custody_state(&proxy_addr).unwrap().unwrap().custody_balance,
+            25_000 * FORT,
+            "FIP-115 custody balance must remain on proxy_addr across upgrade"
+        );
+
+        // 10. Tier 4 irreversible freeze (`k == 6`): permanently sets FIP1967_FROZEN_SLOT and blocks future upgrades!
+        let mut p_frz = fip4_selector("proposeGovAction(u8,tag40,u16,u64,u16)").to_vec();
+        p_frz.push(6u8);
+        p_frz.extend_from_slice(&derive_tag40(impl_v2_addr.0, chain_id, proxy_addr));
+        p_frz.extend_from_slice(&0u16.to_le_bytes());
+        p_frz.extend_from_slice(&0u64.to_le_bytes());
+        p_frz.extend_from_slice(&0u16.to_le_bytes());
+        let VmStatus::Success(pid4_out) = vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, voters[0], 37, t_exec + 1_000, 0, p_frz.clone()).await.status else { panic!() };
+        let pid4 = decode_u64(&pid4_out);
+        for (idx, v) in [grexie, voters[0], voters[1], voters[2]].into_iter().enumerate() {
+            let mut cv = fip4_selector("castVote(u64,u8)").to_vec();
+            cv.extend_from_slice(&pid4.to_le_bytes());
+            cv.push(1u8);
+            assert!(vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, v, 38 + idx as u64, t_exec + 10_000, 0, cv).await.status.is_success());
+        }
+        let t_q4 = t_exec + 7 * DAY_MS + 10_000;
+        let mut qp4 = fip4_selector("queueProposal(u64)").to_vec();
+        qp4.extend_from_slice(&pid4.to_le_bytes());
+        assert!(vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, voters[0], 43, t_q4, 0, qp4).await.status.is_success());
+        let mut fin4 = fip4_selector("finalizeAndAward(u64)").to_vec();
+        fin4.extend_from_slice(&pid4.to_le_bytes());
+        assert!(vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, voters[0], 44, t_q4 + expected_tier4_tl_ms, 0, fin4).await.status.is_success());
+
+        let VmStatus::Success(frz_after) = vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, attacker, 45, t_q4 + expected_tier4_tl_ms, 0, fip4_selector("isFrozen()").to_vec()).await.status else { panic!() };
+        assert_eq!(frz_after, vec![1u8], "isFrozen() must be true after k==6 freeze");
+
+        // Any future k==5 upgrade back to impl_v1 MUST revert permanently!
+        let mut p_back = fip4_selector("proposeGovAction(u8,tag40,u16,u64,u16)").to_vec();
+        p_back.push(5u8);
+        p_back.extend_from_slice(&derive_tag40(impl_v1_addr.0, chain_id, proxy_addr));
+        p_back.extend_from_slice(&0u16.to_le_bytes());
+        p_back.extend_from_slice(&0u64.to_le_bytes());
+        p_back.extend_from_slice(&0u16.to_le_bytes());
+        assert!(
+            !vm_call_with_value(&vm, &provider, proxy_addr, prep_proxy.code_hash, &prep_proxy.component_bytes, voters[0], 46, t_q4 + expected_tier4_tl_ms + 1_000, 0, p_back).await.status.is_success(),
+            "frozen proxy must permanently reject k==5 upgrades"
+        );
+    }
 }

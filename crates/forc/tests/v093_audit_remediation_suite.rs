@@ -1138,11 +1138,11 @@ async fn forlica_009_and_frc003_and_dao_contract_regressions() {
     let uuid_direct = call_ok(&provider, &vm, impl_addr, imp_ch, &imp_comp, alice, 2, fip4_selector("proxiableUUID()").to_vec()).await;
     assert_eq!(uuid_direct.len(), 32);
 
-    // UUPSProxy constructor(bytes32 initialImpl, tag32 initialAdmin, bytes memory initData)
+    // UUPSProxy constructor(address initialImpl, tag40 initialAdmin, bytes memory initData)
     // rejects BadImplNoIface (supportsInterface == false)
     let mut bad_p_init = fort_crypto::INIT_SELECTOR.to_vec();
     bad_p_init.extend_from_slice(&bad_impl_addr.0);
-    bad_p_init.extend_from_slice(&alice);
+    bad_p_init.extend_from_slice(&fort_crypto::derive_tag40(alice, 4314, bad_proxy_addr));
     push_bytes(&mut bad_p_init, &[]);
     assert!(
         !vm_exec_ts(&provider, &vm, bad_proxy_addr, bpx_ch, &bpx_comp, alice, 3, 1_900_000_000_000, None, bad_p_init)
@@ -1155,7 +1155,7 @@ async fn forlica_009_and_frc003_and_dao_contract_regressions() {
     // Valid UUPSProxy init succeeds, and delegated `proxy.proxiableUUID()` REVERTS (`notDelegated`)!
     let mut ok_p_init = fort_crypto::INIT_SELECTOR.to_vec();
     ok_p_init.extend_from_slice(&impl_addr.0);
-    ok_p_init.extend_from_slice(&alice);
+    ok_p_init.extend_from_slice(&fort_crypto::derive_tag40(alice, 4314, proxy_addr));
     push_bytes(&mut ok_p_init, &[]);
     call_ok(&provider, &vm, proxy_addr, px_ch, &px_comp, alice, 4, ok_p_init).await;
     assert!(
@@ -1180,15 +1180,15 @@ async fn forlica_009_and_frc003_and_dao_contract_regressions() {
     push_str(&mut init721, "NFT");
     push_str(&mut init721, "https://x");
     call_ok(&provider, &vm, addr721, ch721, &comp721, alice, 10, init721).await;
-    let mut mint721 = fip4_selector("mint(tag32,uint256,string)").to_vec();
-    mint721.extend_from_slice(&alice);
+    let mut mint721 = fip4_selector("mint(tag40,uint256,string)").to_vec();
+    mint721.extend_from_slice(&fort_crypto::derive_tag40(alice, 4314, addr721));
     mint721.extend_from_slice(&u256_le(1));
     push_str(&mut mint721, "u1");
     call_ok(&provider, &vm, addr721, ch721, &comp721, alice, 11, mint721).await;
 
-    let mut safe721_to_dumb = fip4_selector("safeTransferFrom(tag32,tag32,uint256,bytes)").to_vec();
-    safe721_to_dumb.extend_from_slice(&alice);
-    safe721_to_dumb.extend_from_slice(&dumb_addr.0);
+    let mut safe721_to_dumb = fip4_selector("safeTransferFrom(tag40,tag40,uint256,bytes)").to_vec();
+    safe721_to_dumb.extend_from_slice(&fort_crypto::derive_tag40(alice, 4314, addr721));
+    safe721_to_dumb.extend_from_slice(&fort_crypto::derive_tag40(dumb_addr.0, 4314, addr721));
     safe721_to_dumb.extend_from_slice(&u256_le(1));
     push_bytes(&mut safe721_to_dumb, &[]); // EMPTY data!
     assert!(
@@ -1202,15 +1202,15 @@ async fn forlica_009_and_frc003_and_dao_contract_regressions() {
     let mut init1155 = fort_crypto::INIT_SELECTOR.to_vec();
     push_str(&mut init1155, "https://x");
     call_ok(&provider, &vm, addr1155, ch1155, &comp1155, alice, 13, init1155).await;
-    let mut mint1155 = fip4_selector("mint(tag32,uint256,uint256,string)").to_vec();
-    mint1155.extend_from_slice(&alice);
+    let mut mint1155 = fip4_selector("mint(tag40,uint256,uint256,string)").to_vec();
+    mint1155.extend_from_slice(&fort_crypto::derive_tag40(alice, 4314, addr1155));
     mint1155.extend_from_slice(&u256_le(1));
     mint1155.extend_from_slice(&u256_le(10));
     push_str(&mut mint1155, "u1");
     call_ok(&provider, &vm, addr1155, ch1155, &comp1155, alice, 14, mint1155).await;
-    let mut safe1155_to_dumb = fip4_selector("safeTransferFrom(tag32,tag32,uint256,uint256,bytes)").to_vec();
-    safe1155_to_dumb.extend_from_slice(&alice);
-    safe1155_to_dumb.extend_from_slice(&dumb_addr.0);
+    let mut safe1155_to_dumb = fip4_selector("safeTransferFrom(tag40,tag40,uint256,uint256,bytes)").to_vec();
+    safe1155_to_dumb.extend_from_slice(&fort_crypto::derive_tag40(alice, 4314, addr1155));
+    safe1155_to_dumb.extend_from_slice(&fort_crypto::derive_tag40(dumb_addr.0, 4314, addr1155));
     safe1155_to_dumb.extend_from_slice(&u256_le(1));
     safe1155_to_dumb.extend_from_slice(&u256_le(5));
     push_bytes(&mut safe1155_to_dumb, &[]); // EMPTY data!
@@ -1257,8 +1257,9 @@ async fn forlica_009_and_frc003_and_dao_contract_regressions() {
     assert!(r_init.status.is_success(), "initWithGenesis failed: {:?}", r_init.status);
 
     // Give `voter` reputation (`vb=10000, su=10, rb=0` -> raw power 100_000) at t0
-    let mut set_rep = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
-    set_rep.extend_from_slice(&voter);
+    let voter_tag40 = fort_crypto::derive_tag40(voter, 4314, dao_addr);
+    let mut set_rep = fip4_selector("setReputation(tag40,u16,u64,u16)").to_vec();
+    set_rep.extend_from_slice(&voter_tag40);
     set_rep.extend_from_slice(&10000u16.to_le_bytes());
     set_rep.extend_from_slice(&10u64.to_le_bytes());
     set_rep.extend_from_slice(&0u16.to_le_bytes());
@@ -1283,8 +1284,8 @@ async fn forlica_009_and_frc003_and_dao_contract_regressions() {
 
     // Advance to t0 + 95 days (>= QTR_MS from t0, only 45 days since t0+50d):
     // Decay MUST have occurred (`effectiveVotingPower(voter) < 100_000`)!
-    let mut q_pow = fip4_selector("effectiveVotingPower(tag32)").to_vec();
-    q_pow.extend_from_slice(&voter);
+    let mut q_pow = fip4_selector("effectiveVotingPower(tag40)").to_vec();
+    q_pow.extend_from_slice(&voter_tag40);
     let pow_res = vm_exec_ts(&provider, &vm, dao_addr, d_ch, &d_comp, auth, 4, t0 + qtr_ms + 5 * day_ms, None, q_pow).await;
     let VmStatus::Success(pow_bytes) = pow_res.status else {
         panic!("effectiveVotingPower failed: {:?}", pow_res.status);
@@ -1299,8 +1300,8 @@ async fn forlica_009_and_frc003_and_dao_contract_regressions() {
     // so `voter` (100k) dominates 4 small voters (10k + 1k + 1k + 1k = 13k).
     // `totalActiveVotingPower()` MUST equal the effective capped sum (< raw sum 113_000), NEVER raw `_totPow`!
     for (idx, b) in [0x22u8, 0x33, 0x44].into_iter().enumerate() {
-        let mut sr = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
-        sr.extend_from_slice(&[b; 32]);
+        let mut sr = fip4_selector("setReputation(tag40,u16,u64,u16)").to_vec();
+        sr.extend_from_slice(&fort_crypto::derive_tag40([b; 32], 4314, dao_addr));
         sr.extend_from_slice(&1000u16.to_le_bytes());
         sr.extend_from_slice(&1u64.to_le_bytes());
         sr.extend_from_slice(&0u16.to_le_bytes());

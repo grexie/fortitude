@@ -37,7 +37,7 @@ crates/
 ├── fort-crypto/            # StarkShieldedEngine, hedged ML-DSA-65/87 & SLH-DSA, ML-KEM-768, fort1.../forts2:/forts1:, NoteScanner & PqFuelSchedule
 ├── fort-state/             # Incremental SHA3-256 Merkle trie, depth-20 Poseidon2 note tree (epoch rollover), nullifiers, FIP-101 5-pool vesting, FIP-104 supply_root v1-v3, fenced signer WAL & SqliteStateProvider
 ├── fort-vm/                # solid-core Chain Mode wrapper, integer-only gate, kv/slots + host tload/tstore, FIP-114 L1-L3, FIP-115 custody, FIP-1967 delegate-call, .cwasm cache
-├── forc/                   # Standalone Forlica (.for -> .wasm/.solid/ABI) compiler (forc >= 0.8.8: FIP-117 defer(...), host tload/tstore, custody.emitSealedOutput, big-endian bytes32/tag32, exact non-power-of-2 widths, FTL2ST02)
+├── forc/                   # Standalone Forlica (.for -> .wasm/.solid/ABI) compiler (forc >= 0.9.4: native tag40/bytes40/address, FIP-117 defer(...), host tload/tstore, custody.emitSealedOutput, big-endian bytes32, exact non-power-of-2 widths, FTL2ST02)
 ├── fort-node/              # Chained HotStuff BFT consensus (3-of-4 on Chain 4314), EpochEngine & SystemTxAction execution, FIP-115 custody, FIP-104 /supply, FIP-100 fixed fees, FIP-103 Mode B0/FORT103F/FORT103R, ML-KEM-768 P2P & bounded-queue RPC
 └── fort-cli/               # `fort` CLI (keygen, wallet-init, scan, shielded-send, recursive batch-seal benchmarks, deploy, call, prover-daemon, node)
 contracts/                  # Production Forlica contracts: FortitudeGrantsDAO.for (FIP-116), FRC135AliasRegistry.for (FRC-135)

@@ -1637,7 +1637,7 @@ async fn fip117_pass2_compiler_chained_const_struct_loop_and_builtin_capture_reg
     check_u64("outLimit()", 20).await;
     check_u64("outMax()", u64::MAX).await;
     check_u64("cursorSum()", 9).await;
-    check_u64("msgLenSeen()", 5032).await; // 5000 + 32 (abi.encode(msg.sender))
+    check_u64("msgLenSeen()", 5040).await; // 5000 + 40 (abi.encode(msg.sender) as tag40)
     check_u64("yulRuns()", 1).await;
     let p_ok = vm
         .execute_contract(

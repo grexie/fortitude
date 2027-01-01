@@ -7,6 +7,9 @@
 
 import { sha3_256 } from "@noble/hashes/sha3";
 import { bech32m } from "@scure/base";
+import { TAG40_BYTE_LEN, encodeTag40Base36 } from "./tag40";
+
+export * from "./tag40";
 
 export const FORT_HRP = "fort";
 export const FORT_DECIMALS = 18;
@@ -101,8 +104,10 @@ export const SPONSOR_ALLOWLISTED_DAO_SIGNATURES: readonly string[] = [
   "registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)",
   "linkDisplayAddress(bytes32,bytes,bytes)",
   "updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)",
-  "syncDecayedReputation(tag32)",
+  "syncDecayedReputation(tag40)",
   "refreshMyActivity()",
+  "proposeGovAction(u8,tag40,u16,u64,u16)",
+  "govUpdateReputation(u64)",
   "submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)",
   "castVote(u64,u8)",
   "queueProposal(u64)",
@@ -255,6 +260,17 @@ export class Fip4Reader {
     const hex = bytesToHex(this.buf.slice(this.off, this.off + 32), true);
     this.off += 32;
     return hex;
+  }
+
+  readTag40Bytes(): Uint8Array {
+    if (this.off + TAG40_BYTE_LEN > this.buf.length) throw new Error("Truncated tag40");
+    const out = this.buf.slice(this.off, this.off + TAG40_BYTE_LEN);
+    this.off += TAG40_BYTE_LEN;
+    return out;
+  }
+
+  readTag40Base36(): string {
+    return encodeTag40Base36(this.readTag40Bytes());
   }
 
   readString(): string {

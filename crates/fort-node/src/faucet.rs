@@ -32,12 +32,12 @@ pub fn faucet_wallet_from_seed(seed32: &[u8; 32]) -> Result<ShieldedWallet> {
 pub const MAX_FORT_DRIP: u128 = 500_000_000_000_000_000;
 pub const TFRC20_DRIP: u128 = 10_000_000_000_000_000_000;
 
-fn token_transfer(owner: &[u8; 32]) -> Vec<u8> {
+fn token_transfer(owner_tag40: &[u8; 40]) -> Vec<u8> {
     // A reserve transfer specifies the amount in the call itself. Never use
     // the optional mint extension, even on deployments with a legacy rate.
-    let mut payload = Vec::with_capacity(68);
-    payload.extend_from_slice(&fort_crypto::fip4_selector("transfer(tag32,uint256)"));
-    payload.extend_from_slice(owner);
+    let mut payload = Vec::with_capacity(76);
+    payload.extend_from_slice(&fort_crypto::fip4_selector("transfer(tag40,uint256)"));
+    payload.extend_from_slice(owner_tag40);
     payload.extend_from_slice(&TFRC20_DRIP.to_le_bytes());
     payload.extend_from_slice(&[0; 16]); // high half of uint256 LE
     payload
@@ -63,7 +63,8 @@ pub struct FaucetRequest {
     pub asset: String,
     /// Encoded `forts1:` recipient. Transparent addresses are never accepted.
     pub address: Option<String>,
-    /// Optional 32-byte hex `owner_tag` (for `"FIR1"` anonymous token drip).
+    /// Optional `ft1...` Base36 `tag40`, 40-byte hex `tag40`, or legacy 32-byte raw tag hex (for `"FIR1"` anonymous token drip).
+    #[serde(alias = "owner_tag40", alias = "tag40")]
     pub owner_tag_hex: Option<String>,
     /// Optional `ShieldedPaymentAddress` JSON (for `"FORT_SHIELDED"` unlinkable note drip).
     pub shielded_address: Option<ShieldedPaymentAddress>,
@@ -163,7 +164,8 @@ impl std::error::Error for FaucetRejection {}
 
 enum Recipient {
     Native(ShieldedPaymentAddress),
-    Token([u8;32]),
+    /// `(raw_tag32, optional_full_tag40_for_strict_checksum_verification)`
+    Token([u8; 32], Option<[u8; 40]>),
 }
 impl FaucetRequest {
     fn recipient(self) -> Result<Recipient> {
@@ -183,13 +185,39 @@ impl FaucetRequest {
                 if self.address.is_some() || self.shielded_address.is_some() {
                     return Err(Invalid("Provide only a tFRC20 holder tag").into());
                 }
-                let tag=self.owner_tag_hex.ok_or(Invalid(
-                    "non-anonymous public FRC-20 drips are disabled at protocol v5+ (P0-14). Supply owner_tag_hex (32-byte shielded contract tag)"
+                let tag = self.owner_tag_hex.ok_or(Invalid(
+                    "non-anonymous public FRC-20 drips are disabled at protocol v5+ (P0-14). Supply a contract-bound ft1... Base36 tag40 (or 32-byte raw tag hex)"
                 ))?;
-                let mut owner=[0u8;32];
-                hex::decode_to_slice(tag.strip_prefix("0x").unwrap_or(&tag),&mut owner)
-                    .map_err(|_| Invalid("owner_tag_hex must be 32 bytes (64 hex chars)"))?;
-                Ok(Recipient::Token(owner))
+                let trimmed = tag.trim();
+                if trimmed.len() == 65 && trimmed[..3].eq_ignore_ascii_case("ft1") {
+                    let full = fort_crypto::decode_tag40_base36_unchecked(trimmed)
+                        .map_err(|_| Invalid("invalid ft1... Base36 tag40 encoding"))?;
+                    let mut raw = [0u8; 32];
+                    raw.copy_from_slice(&full[..32]);
+                    if raw == [0u8; 32] {
+                        return Err(Invalid("zero tag40 is not allowed").into());
+                    }
+                    return Ok(Recipient::Token(raw, Some(full)));
+                }
+                let clean = trimmed.strip_prefix("0x").unwrap_or(trimmed);
+                if clean.len() == 80 {
+                    let mut full = [0u8; 40];
+                    hex::decode_to_slice(clean, &mut full)
+                        .map_err(|_| Invalid("invalid 40-byte hex tag40"))?;
+                    let mut raw = [0u8; 32];
+                    raw.copy_from_slice(&full[..32]);
+                    if raw == [0u8; 32] {
+                        return Err(Invalid("zero tag40 is not allowed").into());
+                    }
+                    return Ok(Recipient::Token(raw, Some(full)));
+                }
+                let mut owner = [0u8; 32];
+                hex::decode_to_slice(clean, &mut owner)
+                    .map_err(|_| Invalid("owner_tag_hex must be a ft1... Base36 tag40, 40-byte hex tag40, or 32-byte hex tag"))?;
+                if owner == [0u8; 32] {
+                    return Err(Invalid("zero owner tag is not allowed").into());
+                }
+                Ok(Recipient::Token(owner, None))
             }
             _ => Err(Invalid("unsupported faucet asset. Use FORT_SHIELDED or FRC20").into()),
         }
@@ -225,7 +253,7 @@ impl Recipient {
     fn keys(&self, client: &str) -> [String; 2] {
         match self {
             Self::Native(pay) => [format!("ip:{client}:FORT_SHIELDED"),format!("shielded:{}",pay.display_id.to_bech32m())],
-            Self::Token(tag) => [format!("ip:{client}:FRC20"),format!("frc20:{}",hex::encode(tag))],
+            Self::Token(tag, _) => [format!("ip:{client}:FRC20"),format!("frc20:{}",hex::encode(tag))],
         }
     }
 }
@@ -305,8 +333,16 @@ impl TestnetFaucet {
     pub(crate) async fn rpc_claim(&self, client: &str, cmd: FaucetCommand) -> Result<serde_json::Value> {
         let guard = self.guard.as_deref().ok_or_else(|| anyhow!("no faucet verifier"))?;
         let recipient = cmd.target.recipient()?;
-        if matches!(recipient, Recipient::Token(_)) {
-            self.deployed_fir1_contract()?;
+        if let Recipient::Token(_, ref maybe_tag40) = recipient {
+            let contract = self.deployed_fir1_contract()?;
+            if let Some(full_tag40) = maybe_tag40 {
+                if !fort_crypto::verify_tag40_nonzero(full_tag40, self.node.chain_id(), contract) {
+                    return Err(FaucetRejection::Invalid(
+                        "tag40 checksum does not match this chain and tFRC20 contract",
+                    )
+                    .into());
+                }
+            }
         }
         if guard.oauth_config().is_some() {
             if cmd.issue_code || cmd.claim_token.is_some() || cmd.gist_url.is_some() {
@@ -536,7 +572,7 @@ impl TestnetFaucet {
     }
 
     async fn dispense(&self, client_ip: &str, recipient: Recipient, permit: Option<gist::Permit>) -> Result<FaucetResponse> {
-        if matches!(recipient, Recipient::Token(_)) {
+        if matches!(recipient, Recipient::Token(_, _)) {
             self.deployed_fir1_contract()?;
         }
         let [ip, target] = recipient.keys(client_ip);
@@ -695,10 +731,22 @@ impl TestnetFaucet {
                     message: "Submitted canonical KoalaBear + Poseidon2 PQ FRI STARK shielded FORT drip".into(),
                 })
             }
-            Recipient::Token(owner_tag) => {
+            Recipient::Token(owner_tag, maybe_tag40) => {
                 let contract = self.deployed_fir1_contract()?;
+                let chain_id_check = self.node.chain_id();
+                let owner_tag40 = if let Some(full) = maybe_tag40 {
+                    if !fort_crypto::verify_tag40_nonzero(&full, chain_id_check, contract) {
+                        return Err(FaucetRejection::Invalid(
+                            "tag40 checksum does not match this chain and tFRC20 contract",
+                        )
+                        .into());
+                    }
+                    full
+                } else {
+                    fort_crypto::derive_tag40(owner_tag, chain_id_check, contract)
+                };
 
-                let payload = token_transfer(&owner_tag);
+                let payload = token_transfer(&owner_tag40);
 
                 let seed32: [u8; 32] = self
                     .cfg
@@ -899,12 +947,13 @@ fn invalid_faucet_inputs_are_validation_errors() {
 
 #[test]
 fn token_drip_is_an_exact_transfer_with_no_mint() {
-    let call = token_transfer(&[7; 32]);
-    assert_eq!(call.len(), 68);
-    assert_eq!(&call[..4], &[0x3b, 0x1f, 0x03, 0x3a]);
-    assert_eq!(&call[4..36], &[7; 32]);
-    assert_eq!(&call[36..52], &(10 * 10u128.pow(18)).to_le_bytes());
-    assert_eq!(&call[52..], &[0; 16]);
+    let tag40 = fort_crypto::derive_tag40([7; 32], 4314, Address([0x42; 32]));
+    let call = token_transfer(&tag40);
+    assert_eq!(call.len(), 76);
+    assert_eq!(&call[..4], &[0x09, 0x83, 0xa4, 0x8d]);
+    assert_eq!(&call[4..44], &tag40);
+    assert_eq!(&call[44..60], &(10 * 10u128.pow(18)).to_le_bytes());
+    assert_eq!(&call[60..], &[0; 16]);
     assert_eq!(MAX_FORT_DRIP * 2, 10u128.pow(18));
 }
 

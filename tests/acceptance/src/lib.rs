@@ -2021,10 +2021,11 @@ mod tests {
         init_pl.extend_from_slice(&(icon_url.len() as u16).to_le_bytes());
         init_pl.extend_from_slice(icon_url);
         let holder = faucet_wallet.derive_caller_tag(&fir1_addr, None);
+        let holder_t40 = fort_crypto::derive_tag40(holder, root1.chain_id(), fir1_addr);
         let supply = 1_000_000 * 10u128.pow(18);
         init_pl.extend_from_slice(&supply.to_le_bytes());
         init_pl.extend_from_slice(&[0u8; 16]); // uint256 LE (32 bytes)
-        init_pl.extend_from_slice(&holder);
+        init_pl.extend_from_slice(&holder_t40);
         let call_fee = fort_node::economics::fixed_base_fee(
             fort_node::economics::Operation::ContractCall {
                 fuel_limit: 2_000_000,
@@ -2050,9 +2051,9 @@ mod tests {
         let b2 = commit_v17(&root1).await;
         assert!(b2.receipts[0].success, "FRC-20 init failed: {}", b2.receipts[0].status);
 
-        // Verify FRC-165 supportsInterface(0xb03c3088) == true and iconUrl() returns SVG URL!
+        // Verify FRC-165 supportsInterface(0x4b0d7034) == true and iconUrl() returns SVG URL!
         let mut sup_pl = Vec::from(fort_crypto::fip4_selector("supportsInterface(bytes4)"));
-        sup_pl.extend_from_slice(&[0xb0, 0x3c, 0x30, 0x88]);
+        sup_pl.extend_from_slice(&[0x4b, 0x0d, 0x70, 0x34]);
         let (sn, si) = admin_notes.remove(0);
         let sup_tx = make_shielded_contract_call(
             &root1,
@@ -3133,7 +3134,7 @@ mod tests {
         node.credit_genesis_account(alice.address(), 10_000_000_000).unwrap();
         node.credit_genesis_account(bob.address(), 10_000_000_000).unwrap();
 
-        let encode_init = |name: &str, sym: &str, supply: u128, holder_tag: [u8; 32]| {
+        let encode_init = |name: &str, sym: &str, supply: u128, holder_tag: [u8; 40]| {
             let mut pl = Vec::new();
             pl.extend_from_slice(&fort_crypto::INIT_SELECTOR);
             pl.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -3150,27 +3151,28 @@ mod tests {
             pl.extend_from_slice(&holder_tag);
             pl
         };
-        let encode_transfer = |to_tag: [u8; 32], amount: u128| {
+        let encode_transfer = |to_tag: [u8; 40], amount: u128| {
             let mut pl = Vec::new();
-            pl.extend_from_slice(&fort_crypto::fip4_selector("transfer(tag32,uint256)"));
+            pl.extend_from_slice(&fort_crypto::fip4_selector("transfer(tag40,uint256)"));
             pl.extend_from_slice(&to_tag);
             let mut amt = [0u8; 32];
             amt[..16].copy_from_slice(&amount.to_le_bytes());
             pl.extend_from_slice(&amt);
             pl
         };
-        let encode_bal = |tag: [u8; 32]| {
+        let encode_bal = |tag: [u8; 40]| {
             let mut pl = Vec::new();
-            pl.extend_from_slice(&fort_crypto::fip4_selector("balanceOf(tag32)"));
+            pl.extend_from_slice(&fort_crypto::fip4_selector("balanceOf(tag40)"));
             pl.extend_from_slice(&tag);
             pl
         };
-        let tag_for = |addr: Address, contract: Address| -> [u8; 32] {
+        let tag_for = |addr: Address, contract: Address| -> [u8; 40] {
             let mut buf = Vec::with_capacity(80);
             buf.extend_from_slice(b"fort:pub-calltag:v1:");
             buf.extend_from_slice(addr.as_bytes());
             buf.extend_from_slice(contract.as_bytes());
-            fort_crypto::sha3_256(&buf)
+            let raw = fort_crypto::sha3_256(&buf);
+            fort_crypto::derive_tag40(raw, DEFAULT_CHAIN_ID, contract)
         };
 
         // 1. Deploy V1 & V2 (distinct nonces -> distinct contract addresses & distinct scoped tags!)

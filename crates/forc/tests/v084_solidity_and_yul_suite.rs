@@ -538,7 +538,7 @@ contract YulProxy {
     );
 
     // Test Solidity low-level `(bool ok, bytes memory ret) = target.call(data)`!
-    let mut ll_p = fip4_selector("pingLowLevel(tag32,uint256)").to_vec();
+    let mut ll_p = fip4_selector("pingLowLevel(address,uint256)").to_vec();
     ll_p.extend_from_slice(&impl_addr.0);
     ll_p.extend_from_slice(&u256_le(9));
     let r = call_tx(&vm, &provider, proxy_addr, pch, &pcomp, ll_p, None).await;

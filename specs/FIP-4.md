@@ -56,10 +56,29 @@ selector(sig)         = SHA3-256(UTF8(sig))[0..4]   // All other methods (MUST N
 | `uint256` | Little-endian unsigned 256-bit integer (canonical token amount / ID type) | 32 bytes |
 | `int256` | Little-endian signed two's-complement 256-bit integer | 32 bytes |
 | `bytes1`..`bytes32` | Raw fixed big-endian byte arrays (`bytes4` = 4B selector / FRC-165 ID; `bytes32` = 32B digest/commitment) | `1`..`32` bytes |
-| `tag32` | 32-byte big-endian contract-scoped caller tag or Fortitude address payload | 32 bytes |
+| `address` | Canonical 32-byte Fortitude contract/account/validator address (`fort1...` Bech32m) | 32 bytes |
+| `tag40` | **Canonical `v0.9.4+` contract-and-chain-bound caller/beneficiary/holder tag** (`raw_tag[32] \|\| checksum[8]`, human Base36 `ft1...` 65 chars). Checksum = `SHA3-256("fort:tag40:v1:" \|\| u64le(chain_id) \|\| contract_addr[32] \|\| raw_tag[32])[0..8]`; canonical zero sentinel `[0; 40]`. Automatically verified at ABI entry by Solid VM `verify-tag40` against `(chain_id, this.address)` | 40 bytes |
+| `bytes40` | Unverified 40-byte external `tag40` pass-through (used across cross-contract boundaries such as `IFRC20Receiver.onFRC20Received(bytes40 from, ...)` and `FRC4626Vault.withdraw(..., bytes40 receiver, tag40 owner)` where the target contract verifies the checksum) | 40 bytes |
+| `tag32` | *Deprecated pre-`v0.9.4` legacy type* — raw 32-byte unchecksummed caller tag (retained only for historical replay) | 32 bytes |
 | `string` | `u16` LE byte length (0..65535) followed by UTF-8 bytes | `2 + len` bytes |
 | `bytes` | `u16` LE byte length (0..65535) followed by raw bytes (or `u32` LE up to **`262,144` bytes** = `256 KiB` in `v0.8.7` for trailing `FIP-114` Level 2 `zkProof` parameters; see below) | `2 + len` (or `4 + len` for `zkProof`) |
-| `T[]` | `u16` LE element count followed by concatenated fixed-width elements (`uint256[]`, `int256[]`, `uint128[]`, `int128[]`, `u64[]`, `i64[]`, `u32[]`, `i32[]`, `u16[]`, `i16[]`, `u8[]`, `i8[]`, `bool[]`, `bytes4[]`, `bytes32[]`, `tag32[]`, `address[]`) | `2 + count * sizeof(T)` |
+| `T[]` | `u16` LE element count followed by concatenated fixed-width elements (`uint256[]`, `int256[]`, `uint128[]`, `int128[]`, `u64[]`, `i64[]`, `u32[]`, `i32[]`, `u16[]`, `i16[]`, `u8[]`, `i8[]`, `bool[]`, `bytes4[]`, `bytes32[]`, `address[]`, `tag40[]`, `bytes40[]`, `tag32[]`) | `2 + count * sizeof(T)` |
+
+## `tag40` Wire, Checksum & Base36 Human Encoding (`v0.9.4+`)
+1. **Binary Layout (`40` bytes):** `tag40 = raw_tag[32] || checksum[8]`.
+   - **Canonical Zero Sentinel:** `raw_tag == [0; 32]` MUST encode as `[0; 40]` (`tag40(0)`). Any `[0; 32] || nonzero` is invalid and MUST revert.
+   - **Non-Zero Checksum (`64`-bit NIST SHA3-256):**
+     ```text
+     checksum = SHA3-256("fort:tag40:v1:" || u64le(chain_id) || contract_addr[32] || raw_tag[32])[0..8]
+     ```
+2. **Human String Format (`ft1...` Base36, 65 chars):**
+   - Prefix `"ft1"` followed by the exact **62-character** lowercase Base36 (`0-9a-z`, big-endian 320-bit unsigned integer, left-padded with `'0'`; `36^62 > 2^320 > 36^61`).
+   - Zero punctuation (single double-click selection/copy). Decoders accept case-insensitive ASCII Base36 after `"ft1"`/`"FT1"` and MUST reject values `>= 2^320` or mismatched checksums.
+3. **Solid VM Enforcement (`solid:chain-ctx/context@0.1.0`):**
+   - `caller-tag40() -> list<u8>`: returns `(chain_id, this.address)`-bound 40-byte `tag40` for `msg.sender`.
+   - `verify-tag40(tag: list<u8>, target-contract: list<u8>) -> bool`: verifies `tag` against `(chain_id, target_contract)` (empty `target-contract` defaults to `this.address`).
+   - `derive-tag40(raw-tag: list<u8>, target-contract: list<u8>) -> list<u8>`: derives the 40-byte `tag40` for `(chain_id, target_contract)`.
+   - `forc` automatically emits `verify-tag40` on every `tag40` ABI parameter (including `tag40[]` elements, `constructor`, and `abi.decode(..., (tag40))`), preventing cross-contract and cross-chain fund misallocation on-chain while storing only the 32-byte `raw_tag` in 1 storage slot.
 
 ## Calldata Framing
 ```text
@@ -80,11 +99,13 @@ Contracts return either `Ok(encoded_return_value)` or `Err(utf8_revert_reason)`.
 - `SHA3-256("decimals()")[0..4]` = **`0x5d1fb5f9`**
 - `SHA3-256("iconUrl()")[0..4]` = **`0x2ad397d8`**
 - `SHA3-256("totalSupply()")[0..4]` = **`0x1f1881f8`**
-- `SHA3-256("balanceOf(tag32)")[0..4]` = **`0x8dfff6ad`**
-- `SHA3-256("transfer(tag32,uint256)")[0..4]` = **`0x3b1f033a`**
-- `SHA3-256("approve(tag32,uint256)")[0..4]` = **`0x6572bdbb`**
-- `SHA3-256("allowance(tag32,tag32)")[0..4]` = **`0x9078e1e9`**
-- `SHA3-256("transferFrom(tag32,tag32,uint256)")[0..4]` = **`0xbfaf925b`**
+- `SHA3-256("balanceOf(tag40)")[0..4]` = **`0x900a5b6b`**
+- `SHA3-256("transfer(tag40,uint256)")[0..4]` = **`0x0983a48d`**
+- `SHA3-256("approve(tag40,uint256)")[0..4]` = **`0x3ae532dd`**
+- `SHA3-256("allowance(tag40,tag40)")[0..4]` = **`0xc6a48dc1`**
+- `SHA3-256("transferFrom(tag40,tag40,uint256)")[0..4]` = **`0x62bc3bd8`**
+- `SHA3-256("transferAndCall(address,uint256,bytes)")[0..4]` = **`0x5c766278`**
+- `SHA3-256("onFRC20Received(bytes40,uint256,bytes)")[0..4]` = **`0xad537fe0`**
 
 ## Interface ID Derivation (FRC-165)
 An interface ID is the bitwise **XOR** of the 4-byte `SHA3-256` selectors of every core function in that interface (excluding constructors/`init`).

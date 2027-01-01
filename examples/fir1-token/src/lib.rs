@@ -7,27 +7,27 @@
 //! arithmetic (`U256([u64; 4])`) with default **18 decimals**, and every method dispatches on its
 //! **1-for-1 reproducible 4-byte FIP-4 selector** (`SHA3-256(canonical_signature)[0..4]`):
 //!
-//! ### Core FRC-20 (`interfaceId = 0xb03c3088`)
+//! ### Core FRC-20 (`interfaceId = 0x4b0d7034`, `tag40`-native)
 //! - `0x07ba2a17` `name() -> string`
 //! - `0x231782d8` `symbol() -> string`
 //! - `0x5d1fb5f9` `decimals() -> u8`
 //! - `0x2ad397d8` `iconUrl() -> string` (SVG token icon URL)
 //! - `0x1f1881f8` `totalSupply() -> uint256`
-//! - `0x8dfff6ad` `balanceOf(tag32) -> uint256`
-//! - `0x3b1f033a` `transfer(tag32,uint256) -> bool`
-//! - `0x6572bdbb` `approve(tag32,uint256) -> bool`
-//! - `0x9078e1e9` `allowance(tag32,tag32) -> uint256`
-//! - `0xbfaf925b` `transferFrom(tag32,tag32,uint256) -> bool`
+//! - `0x900a5b6b` `balanceOf(tag40) -> uint256`
+//! - `0x0983a48d` `transfer(tag40,uint256) -> bool`
+//! - `0x3ae532dd` `approve(tag40,uint256) -> bool`
+//! - `0xc6a48dc1` `allowance(tag40,tag40) -> uint256`
+//! - `0x62bc3bd8` `transferFrom(tag40,tag40,uint256) -> bool`
 //!
 //! ### FRC-165 (`interfaceId = 0x80ada41b`)
 //! - `0x80ada41b` `supportsInterface(bytes4) -> bool`
 //!
 //! ### Constructor (Protocol V12 reserved `init` opcode `0x00000000`)
-//! - `0x00000000` `init(string,string,u8,string,uint256,tag32) -> bool`
+//! - `0x00000000` `init(string,string,u8,string,uint256,tag40) -> bool`
 //!
 //! ### Optional Non-Standard Testnet Faucet Extension (NOT part of FRC-20 interface ID)
 //! - `0x052d988e` `configureFaucet(uint256,u64)` (+ optional trailing `uint256 globalCap`, admin-only)
-//! - `0x786bbb90` `faucetDrip(tag32) -> uint256` (rate-limited by caller AND recipient + global mint cap)
+//! - `0xa731138a` `faucetDrip(tag40) -> uint256` (rate-limited by caller AND recipient + global mint cap)
 
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
@@ -144,6 +144,32 @@ mod host_mock {
             pub mod context {
                 pub fn caller_tag() -> Vec<u8> {
                     crate::host_mock::CALLER.with(|c| c.borrow().clone())
+                }
+                pub fn caller_tag40() -> Vec<u8> {
+                    derive_tag40(&caller_tag(), &[])
+                }
+                pub fn verify_tag40(tag: &[u8], target_contract: &[u8]) -> bool {
+                    if tag.len() != 40 {
+                        return false;
+                    }
+                    let expected = derive_tag40(&tag[..32], target_contract);
+                    expected.as_slice() == tag
+                }
+                pub fn derive_tag40(raw_tag: &[u8], target_contract: &[u8]) -> Vec<u8> {
+                    let mut out = vec![0u8; 40];
+                    if raw_tag.len() != 32 || raw_tag == [0u8; 32] {
+                        return out;
+                    }
+                    out[..32].copy_from_slice(raw_tag);
+                    let mut acc: u64 = 0x5441_4734_3056_3101;
+                    for &b in target_contract {
+                        acc = acc.wrapping_mul(1099511628211).wrapping_add(b as u64);
+                    }
+                    for &b in raw_tag {
+                        acc = acc.wrapping_mul(1099511628211).wrapping_add(b as u64);
+                    }
+                    out[32..40].copy_from_slice(&acc.to_le_bytes());
+                    out
                 }
                 pub fn block_height() -> u64 {
                     crate::host_mock::HEIGHT.with(|h| *h.borrow())
@@ -292,24 +318,24 @@ const SEL_SYMBOL: [u8; 4] = [0x23, 0x17, 0x82, 0xd8]; // symbol()
 const SEL_DECIMALS: [u8; 4] = [0x5d, 0x1f, 0xb5, 0xf9]; // decimals()
 const SEL_ICON_URL: [u8; 4] = [0x2a, 0xd3, 0x97, 0xd8]; // iconUrl()
 const SEL_TOTAL_SUPPLY: [u8; 4] = [0x1f, 0x18, 0x81, 0xf8]; // totalSupply()
-const SEL_BALANCE_OF: [u8; 4] = [0x8d, 0xff, 0xf6, 0xad]; // balanceOf(tag32)
-const SEL_TRANSFER: [u8; 4] = [0x3b, 0x1f, 0x03, 0x3a]; // transfer(tag32,uint256)
-const SEL_APPROVE: [u8; 4] = [0x65, 0x72, 0xbd, 0xbb]; // approve(tag32,uint256)
-const SEL_ALLOWANCE: [u8; 4] = [0x90, 0x78, 0xe1, 0xe9]; // allowance(tag32,tag32)
-const SEL_TRANSFER_FROM: [u8; 4] = [0xbf, 0xaf, 0x92, 0x5b]; // transferFrom(tag32,tag32,uint256)
-const SEL_TRANSFER_AND_CALL: [u8; 4] = [0xfd, 0x46, 0x56, 0x8b]; // transferAndCall(tag32,uint256,bytes)
-const SEL_ON_FRC20_RECEIVED: [u8; 4] = [0xc6, 0x03, 0xf9, 0x0f]; // onFRC20Received(tag32,uint256,bytes)
+const SEL_BALANCE_OF: [u8; 4] = [0x90, 0x0a, 0x5b, 0x6b]; // balanceOf(tag40)
+const SEL_TRANSFER: [u8; 4] = [0x09, 0x83, 0xa4, 0x8d]; // transfer(tag40,uint256)
+const SEL_APPROVE: [u8; 4] = [0x3a, 0xe5, 0x32, 0xdd]; // approve(tag40,uint256)
+const SEL_ALLOWANCE: [u8; 4] = [0xc6, 0xa4, 0x8d, 0xc1]; // allowance(tag40,tag40)
+const SEL_TRANSFER_FROM: [u8; 4] = [0x62, 0xbc, 0x3b, 0xd8]; // transferFrom(tag40,tag40,uint256)
+const SEL_TRANSFER_AND_CALL: [u8; 4] = [0x5c, 0x76, 0x62, 0x78]; // transferAndCall(address,uint256,bytes)
+const SEL_ON_FRC20_RECEIVED: [u8; 4] = [0xad, 0x53, 0x7f, 0xe0]; // onFRC20Received(bytes40,uint256,bytes)
 const FRC20_RECEIVER_OK: [u8; 4] = [0x15, 0x0b, 0x7a, 0x02];
 const SEL_INIT: [u8; 4] = [0x00, 0x00, 0x00, 0x00]; // Protocol V12 reserved init opcode (FIP-4)
 
 // Separate non-standard Testnet Faucet extension selectors (excluded from FRC-20 interface ID)
 const SEL_CONFIGURE_FAUCET: [u8; 4] = [0x05, 0x2d, 0x98, 0x8e]; // configureFaucet(uint256,u64) [+ optional uint256 globalCap]
-const SEL_FAUCET_DRIP: [u8; 4] = [0x78, 0x6b, 0xbb, 0x90]; // faucetDrip(tag32)
+const SEL_FAUCET_DRIP: [u8; 4] = [0xa7, 0x31, 0x13, 0x8a]; // faucetDrip(tag40)
 
 // Canonical FRC-165 Interface IDs (XOR of core method selectors)
 const IFACE_FRC165: [u8; 4] = [0x80, 0xad, 0xa4, 0x1b];
-const IFACE_FRC20: [u8; 4] = [0xb0, 0x3c, 0x30, 0x88];
-const IFACE_FRC20_PUSH: [u8; 4] = [0xfd, 0x46, 0x56, 0x8b];
+const IFACE_FRC20: [u8; 4] = [0x4b, 0x0d, 0x70, 0x34];
+const IFACE_FRC20_PUSH: [u8; 4] = [0x5c, 0x76, 0x62, 0x78];
 
 // Default global faucet mint cap multiplier when caller uses the 40-byte `configureFaucet(drip, cooldown)` form.
 const DEFAULT_FAUCET_CAP_DRIPS: u64 = 10_000;
@@ -319,15 +345,15 @@ const DEFAULT_FAUCET_WINDOW_BLOCKS: u64 = 100;
 const DEFAULT_FAUCET_WINDOW_MAX_DRIPS: u64 = 10;
 
 // Canonical SHA3-256 event topics for deterministic KV event logs (`e:<u64_le>`, `e:len`).
-// SHA3-256("Transfer(tag32,tag32,uint256)")
+// SHA3-256("Transfer(tag40,tag40,uint256)")
 const TOPIC_TRANSFER: [u8; 32] = [
-    0x00, 0xf2, 0x9b, 0x5f, 0xd1, 0x61, 0xdf, 0xb9, 0x19, 0x3c, 0x09, 0xc3, 0x61, 0x10, 0x5f, 0x80,
-    0xb0, 0xc5, 0x49, 0x3b, 0x0c, 0x1c, 0x9a, 0x6b, 0x95, 0x91, 0x56, 0xb3, 0xcd, 0xdf, 0x66, 0xd4,
+    0x52, 0x84, 0xcf, 0x02, 0xc6, 0xa7, 0x62, 0xd0, 0x44, 0x34, 0x37, 0xf0, 0x6b, 0x06, 0xa8, 0x1f,
+    0x5f, 0x9a, 0xa1, 0xef, 0xb0, 0x5e, 0xbd, 0x3b, 0x04, 0xd3, 0x0c, 0xfc, 0x6c, 0x78, 0x65, 0x28,
 ];
-// SHA3-256("Approval(tag32,tag32,uint256)")
+// SHA3-256("Approval(tag40,tag40,uint256)")
 const TOPIC_APPROVAL: [u8; 32] = [
-    0x08, 0x1c, 0x30, 0xc9, 0x3e, 0xe1, 0x95, 0x3a, 0x87, 0xfa, 0x45, 0x13, 0x45, 0xff, 0x29, 0x8c,
-    0x4f, 0x20, 0xdd, 0x9a, 0x1c, 0x87, 0x71, 0xdf, 0x2c, 0x50, 0xf2, 0x0d, 0x59, 0xb5, 0x49, 0x86,
+    0x3b, 0xd2, 0x02, 0x4f, 0x31, 0x53, 0x34, 0x13, 0x3f, 0x72, 0x56, 0xa9, 0x60, 0x49, 0x98, 0x07,
+    0x03, 0xbe, 0xd2, 0xd1, 0xa8, 0x8b, 0xa2, 0x2f, 0x01, 0x68, 0x37, 0xdc, 0x0b, 0x6d, 0x49, 0x96,
 ];
 
 fn bal_key(owner: &[u8; 32]) -> Vec<u8> {
@@ -440,18 +466,34 @@ fn caller_tag_32() -> Result<[u8; 32], String> {
     Ok(tag)
 }
 
-fn parse_tag(slice: &[u8]) -> Result<[u8; 32], String> {
-    slice
-        .try_into()
-        .map_err(|_| "FRC20: expected 32-byte tag32".to_string())
+fn parse_tag40(slice: &[u8]) -> Result<[u8; 32], String> {
+    if slice.len() != 40 {
+        return Err("FRC20: expected 40-byte tag40".to_string());
+    }
+    if !context::verify_tag40(slice, &[]) {
+        return Err("FRC20: invalid tag40 checksum".to_string());
+    }
+    let mut raw = [0u8; 32];
+    raw.copy_from_slice(&slice[..32]);
+    Ok(raw)
 }
 
-fn parse_nonzero_tag(slice: &[u8], err: &str) -> Result<[u8; 32], String> {
-    let tag = parse_tag(slice)?;
-    if tag == [0u8; 32] {
+fn parse_nonzero_tag40(slice: &[u8], err: &str) -> Result<[u8; 32], String> {
+    let raw = parse_tag40(slice)?;
+    if raw == [0u8; 32] {
         return Err(err.to_string());
     }
-    Ok(tag)
+    Ok(raw)
+}
+
+fn parse_nonzero_address(slice: &[u8], err: &str) -> Result<[u8; 32], String> {
+    let addr: [u8; 32] = slice
+        .try_into()
+        .map_err(|_| "FRC20: expected 32-byte address".to_string())?;
+    if addr == [0u8; 32] {
+        return Err(err.to_string());
+    }
+    Ok(addr)
 }
 
 fn parse_u256(slice: &[u8]) -> Result<U256, String> {
@@ -540,11 +582,11 @@ impl Guest for Frc20Token {
                     return Err("FRC20: decimals > 36".to_string());
                 }
                 let icon_url = read_fip4_str(args, &mut pos, 512)?;
-                if pos + 64 != args.len() {
-                    return Err("FRC20: invalid init trailer length (expected uint256 + tag32)".to_string());
+                if pos + 72 != args.len() {
+                    return Err("FRC20: invalid init trailer length (expected uint256 + tag40)".to_string());
                 }
                 let initial_supply = parse_u256(&args[pos..pos + 32])?;
-                let holder = parse_tag(&args[pos + 32..pos + 64])?;
+                let holder = parse_tag40(&args[pos + 32..pos + 72])?;
                 if !initial_supply.is_zero() && holder == [0u8; 32] {
                     return Err("FRC20: zero initial holder".to_string());
                 }
@@ -609,24 +651,24 @@ impl Guest for Frc20Token {
                 Ok(read_u256(b"m:supply").to_le_bytes().to_vec())
             }
 
-            // FRC-20: balanceOf(tag32) -> uint256
+            // FRC-20: balanceOf(tag40) -> uint256
             SEL_BALANCE_OF => {
-                if args.len() != 32 {
-                    return Err("FRC20: balanceOf expects tag32".to_string());
+                if args.len() != 40 {
+                    return Err("FRC20: balanceOf expects tag40".to_string());
                 }
-                let owner = parse_tag(args)?;
+                let owner = parse_tag40(args)?;
                 Ok(read_u256(&bal_key(&owner)).to_le_bytes().to_vec())
             }
 
-            // FRC-20: transfer(tag32 to, uint256 amount) -> bool
+            // FRC-20: transfer(tag40 to, uint256 amount) -> bool
             SEL_TRANSFER => {
                 require_initialized()?;
-                if args.len() != 64 {
-                    return Err("FRC20: transfer expects (tag32, uint256)".to_string());
+                if args.len() != 72 {
+                    return Err("FRC20: transfer expects (tag40, uint256)".to_string());
                 }
                 let from = caller_tag_32()?;
-                let to = parse_nonzero_tag(&args[0..32], "FRC20: zero recipient tag32")?;
-                let amount = parse_u256(&args[32..64])?;
+                let to = parse_nonzero_tag40(&args[0..40], "FRC20: zero recipient tag40")?;
+                let amount = parse_u256(&args[40..72])?;
                 if !amount.is_zero() {
                     // Always verify `balanceOf[from] >= amount`, even on self-transfer (`from == to`) (`[EX-H07]`).
                     let fk = bal_key(&from);
@@ -648,16 +690,20 @@ impl Guest for Frc20Token {
                 Ok(vec_1u8())
             }
 
-            // IFRC20Push: transferAndCall(tag32 to, uint256 amount, bytes data) -> bool (`0xfd46568b`)
+            // IFRC20Push: transferAndCall(address to, uint256 amount, bytes data) -> bool (`0x5c766278`)
             // `[FRC-009]` Transfers `amount` to `to` in CEI order and atomically invokes
-            // `IFRC20Receiver(to).onFRC20Received(msg.sender, amount, data)` expecting `0x150b7a02`.
+            // `IFRC20Receiver(to).onFRC20Received(bytes40(msg.sender), amount, data)` expecting `0x150b7a02`.
             SEL_TRANSFER_AND_CALL => {
                 require_initialized()?;
                 if args.len() < 66 {
-                    return Err("FRC20: transferAndCall expects (tag32, uint256, bytes)".to_string());
+                    return Err("FRC20: transferAndCall expects (address, uint256, bytes)".to_string());
                 }
                 let from = caller_tag_32()?;
-                let to = parse_nonzero_tag(&args[0..32], "FRC20: zero recipient tag32")?;
+                let from_tag40 = context::caller_tag40();
+                if from_tag40.len() != 40 {
+                    return Err("FRC20: invalid caller_tag40".to_string());
+                }
+                let to = parse_nonzero_address(&args[0..32], "FRC20: zero recipient address")?;
                 let amount = parse_u256(&args[32..64])?;
                 let mut pos = 64usize;
                 let data = read_fip4_str(args, &mut pos, 65_535)?;
@@ -682,9 +728,9 @@ impl Guest for Frc20Token {
                 }
                 emit_kv_event(&TOPIC_TRANSFER, &from, &to, amount);
 
-                let mut cb = Vec::with_capacity(4 + 32 + 32 + 2 + data.len());
+                let mut cb = Vec::with_capacity(4 + 40 + 32 + 2 + data.len());
                 cb.extend_from_slice(&SEL_ON_FRC20_RECEIVED);
-                cb.extend_from_slice(&from);
+                cb.extend_from_slice(&from_tag40);
                 cb.extend_from_slice(&amount.to_le_bytes());
                 cb.extend_from_slice(&(data.len() as u16).to_le_bytes());
                 cb.extend_from_slice(data);
@@ -696,40 +742,40 @@ impl Guest for Frc20Token {
                 Ok(vec_1u8())
             }
 
-            // FRC-20: approve(tag32 spender, uint256 amount) -> bool
+            // FRC-20: approve(tag40 spender, uint256 amount) -> bool
             SEL_APPROVE => {
                 require_initialized()?;
-                if args.len() != 64 {
-                    return Err("FRC20: approve expects (tag32, uint256)".to_string());
+                if args.len() != 72 {
+                    return Err("FRC20: approve expects (tag40, uint256)".to_string());
                 }
                 let owner = caller_tag_32()?;
-                let spender = parse_nonzero_tag(&args[0..32], "FRC20: zero spender tag32")?;
-                let amount = parse_u256(&args[32..64])?;
+                let spender = parse_nonzero_tag40(&args[0..40], "FRC20: zero spender tag40")?;
+                let amount = parse_u256(&args[40..72])?;
                 write_u256(&allow_key(&owner, &spender), amount);
                 emit_kv_event(&TOPIC_APPROVAL, &owner, &spender, amount);
                 Ok(alloc::vec![1u8])
             }
 
-            // FRC-20: allowance(tag32 owner, tag32 spender) -> uint256
+            // FRC-20: allowance(tag40 owner, tag40 spender) -> uint256
             SEL_ALLOWANCE => {
-                if args.len() != 64 {
-                    return Err("FRC20: allowance expects (tag32, tag32)".to_string());
+                if args.len() != 80 {
+                    return Err("FRC20: allowance expects (tag40, tag40)".to_string());
                 }
-                let owner = parse_tag(&args[0..32])?;
-                let spender = parse_tag(&args[32..64])?;
+                let owner = parse_tag40(&args[0..40])?;
+                let spender = parse_tag40(&args[40..80])?;
                 Ok(read_u256(&allow_key(&owner, &spender)).to_le_bytes().to_vec())
             }
 
-            // FRC-20: transferFrom(tag32 from, tag32 to, uint256 amount) -> bool
+            // FRC-20: transferFrom(tag40 from, tag40 to, uint256 amount) -> bool
             SEL_TRANSFER_FROM => {
                 require_initialized()?;
-                if args.len() != 96 {
-                    return Err("FRC20: transferFrom expects (tag32, tag32, uint256)".to_string());
+                if args.len() != 112 {
+                    return Err("FRC20: transferFrom expects (tag40, tag40, uint256)".to_string());
                 }
                 let spender = caller_tag_32()?;
-                let from = parse_nonzero_tag(&args[0..32], "FRC20: zero sender tag32")?;
-                let to = parse_nonzero_tag(&args[32..64], "FRC20: zero recipient tag32")?;
-                let amount = parse_u256(&args[64..96])?;
+                let from = parse_nonzero_tag40(&args[0..40], "FRC20: zero sender tag40")?;
+                let to = parse_nonzero_tag40(&args[40..80], "FRC20: zero recipient tag40")?;
+                let amount = parse_u256(&args[80..112])?;
                 if !amount.is_zero() {
                     let ak = allow_key(&from, &spender);
                     let cur_allow = read_u256(&ak);
@@ -811,21 +857,18 @@ impl Guest for Frc20Token {
                 Ok(vec_1u8())
             }
 
-            // Non-Standard Testnet Faucet Extension: faucetDrip(tag32 to) -> uint256
-            // `[FRC-009]` / `[FRC-003]` Enforces cooldown on BOTH `caller_tag` AND `recipient`,
-            // a per-window global drip rate cap (`f:wlen` / `f:wcap`) so ephemeral `tag_salt`
-            // pairs cannot drain 100% of `f:cap` in a single block, and a lifetime global cap `f:cap`.
+            // Non-Standard Testnet Faucet Extension: faucetDrip(tag40 to) -> uint256
             SEL_FAUCET_DRIP => {
                 require_initialized()?;
-                if args.len() != 32 {
-                    return Err("TestnetFaucet: faucetDrip expects tag32".to_string());
+                if args.len() != 40 {
+                    return Err("TestnetFaucet: faucetDrip expects tag40".to_string());
                 }
                 let drip = read_u256(b"f:amt");
                 if drip.is_zero() {
                     return Err("TestnetFaucet: faucet is disabled on this contract".to_string());
                 }
                 let caller = caller_tag_32()?;
-                let recipient = parse_nonzero_tag(args, "TestnetFaucet: zero recipient tag32")?;
+                let recipient = parse_nonzero_tag40(args, "TestnetFaucet: zero recipient tag40")?;
                 let now_h = context::block_height();
                 let cooldown = read_u64(b"f:cd");
 
@@ -914,6 +957,10 @@ fn vec_1u8() -> Vec<u8> {
 mod tests {
     use super::*;
 
+    fn mock_tag40(raw: [u8; 32]) -> Vec<u8> {
+        context::derive_tag40(&raw, &[])
+    }
+
     fn init_token(admin: [u8; 32], supply: u128) {
         host_mock::reset(admin);
         let mut pl = SEL_INIT.to_vec();
@@ -924,7 +971,7 @@ mod tests {
         let mut sup = [0u8; 32];
         sup[0..16].copy_from_slice(&supply.to_le_bytes());
         pl.extend_from_slice(&sup);
-        pl.extend_from_slice(&admin);
+        pl.extend_from_slice(&mock_tag40(admin));
         assert_eq!(Frc20Token::execute(pl).unwrap(), vec![1]);
     }
 
@@ -933,7 +980,7 @@ mod tests {
         let admin = [0x11u8; 32];
         init_token(admin, 1_000_000);
         let mut drip = SEL_FAUCET_DRIP.to_vec();
-        drip.extend_from_slice(&[0x22u8; 32]);
+        drip.extend_from_slice(&mock_tag40([0x22u8; 32]));
         let err = Frc20Token::execute(drip).unwrap_err();
         assert!(err.contains("disabled"), "unexpected error: {err}");
     }
@@ -956,21 +1003,22 @@ mod tests {
         pl.extend_from_slice(&encode_fip4_str(b"vault-deposit"));
         assert_eq!(Frc20Token::execute(pl.clone()).unwrap(), vec![1]);
 
-        // Verify balances moved and callback payload matched onFRC20Received(tag32,uint256,bytes)
+        // Verify balances moved and callback payload matched onFRC20Received(bytes40,uint256,bytes)
         let mut bal_v = SEL_BALANCE_OF.to_vec();
-        bal_v.extend_from_slice(&vault);
+        bal_v.extend_from_slice(&mock_tag40(vault));
         let got_v = parse_u256(&Frc20Token::execute(bal_v).unwrap()).unwrap();
         assert_eq!(got_v.0, [250, 0, 0, 0]);
 
+        let alice_tag40 = mock_tag40(alice);
         host_mock::CALL_LOG.with(|log| {
             let log = log.borrow();
             assert_eq!(log.len(), 1);
             assert_eq!(log[0].0, vault);
             assert_eq!(&log[0].1[0..4], &SEL_ON_FRC20_RECEIVED);
-            assert_eq!(&log[0].1[4..36], &alice);
-            assert_eq!(&log[0].1[36..68], &amt);
-            assert_eq!(&log[0].1[68..70], &(13u16.to_le_bytes()));
-            assert_eq!(&log[0].1[70..], b"vault-deposit");
+            assert_eq!(&log[0].1[4..44], alice_tag40.as_slice());
+            assert_eq!(&log[0].1[44..76], &amt);
+            assert_eq!(&log[0].1[76..78], &(13u16.to_le_bytes()));
+            assert_eq!(&log[0].1[78..], b"vault-deposit");
         });
 
         // Wrong receiver magic MUST revert!
@@ -1005,7 +1053,7 @@ mod tests {
             let recip = [0xB0u8.wrapping_add(i); 32];
             host_mock::CALLER.with(|c| *c.borrow_mut() = caller.to_vec());
             let mut drip = SEL_FAUCET_DRIP.to_vec();
-            drip.extend_from_slice(&recip);
+            drip.extend_from_slice(&mock_tag40(recip));
             let out = Frc20Token::execute(drip).expect("within window rate cap");
             assert_eq!(parse_u256(&out).unwrap().0, [100, 0, 0, 0]);
         }
@@ -1015,7 +1063,7 @@ mod tests {
         let recip11 = [0xF1u8; 32];
         host_mock::CALLER.with(|c| *c.borrow_mut() = caller11.to_vec());
         let mut drip11 = SEL_FAUCET_DRIP.to_vec();
-        drip11.extend_from_slice(&recip11);
+        drip11.extend_from_slice(&mock_tag40(recip11));
         let err = Frc20Token::execute(drip11.clone()).unwrap_err();
         assert!(
             err.contains("window rate cap"),
@@ -1062,7 +1110,7 @@ mod tests {
         let drip_pair = |tag: u8| {
             host_mock::CALLER.with(|c| *c.borrow_mut() = vec![tag; 32]);
             let mut pl = SEL_FAUCET_DRIP.to_vec();
-            pl.extend_from_slice(&[tag.wrapping_add(100); 32]);
+            pl.extend_from_slice(&mock_tag40([tag.wrapping_add(100); 32]));
             Frc20Token::execute(pl)
         };
 

@@ -1,0 +1,49 @@
+{
+  "compiler": "forc 0.9.4",
+  "contract": "DaoUpgradeProxy",
+  "interface_ids": [
+    [
+      "IFRC165",
+      "0x80ada41b"
+    ]
+  ],
+  "entries": [
+    {
+      "kind": "constructor",
+      "name": "init",
+      "signature": "init(address,bytes)",
+      "selector": "0x00000000",
+      "inputs": [
+        {
+          "name": "initialImpl",
+          "type": "address"
+        },
+        {
+          "name": "initData",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "supportsInterface",
+      "signature": "supportsInterface(bytes4)",
+      "selector": "0x80ada41b",
+      "inputs": [
+        {
+          "name": "interfaceId",
+          "type": "bytes4"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
+    }
+  ]
+}

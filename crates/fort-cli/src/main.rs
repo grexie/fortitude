@@ -956,7 +956,7 @@ enum FortscanCliAction {
         #[arg(long, default_value_t = false)]
         abi_only: bool,
     },
-    /// Universal search across contracts, commitments, nullifiers, and `tag32`.
+    /// Universal search across contracts, commitments, nullifiers, and `tag40`/`tag32`.
     Search { query: String },
     /// Invoke any Fortscan Streamable HTTP MCP tool directly.
     Mcp {
@@ -1098,10 +1098,10 @@ async fn write_secret_file(path: &PathBuf, contents: &str) -> Result<()> {
 /// Built-in pinned validator roster & genesis hash for known Fortitude networks (`NETWORK-011`).
 /// Unknown chains MUST supply explicit `--trusted-validators` and `--genesis-hash` pins (fail closed!).
 const PINNED_MARANAIA_4314_GENESIS_HASH: [u8; 32] = [
-    0xd3, 0xea, 0x96, 0xd2, 0x00, 0x30, 0xba, 0x39,
-    0xd0, 0xaf, 0x8a, 0x32, 0xb6, 0xe3, 0x7e, 0xd7,
-    0xfe, 0xca, 0x0c, 0x63, 0xb5, 0x65, 0x99, 0x21,
-    0x20, 0x58, 0x3c, 0x66, 0x69, 0x00, 0x2a, 0xad,
+    0x90, 0x52, 0x93, 0x5d, 0x74, 0xfd, 0x61, 0x60,
+    0x17, 0x05, 0x9b, 0xa7, 0xfc, 0x7b, 0x08, 0x06,
+    0xfa, 0xef, 0x44, 0xe4, 0x62, 0xda, 0x5f, 0x7f,
+    0x3a, 0x28, 0xdb, 0x51, 0x66, 0x84, 0x60, 0xec,
 ];
 
 fn load_secret_json_file<T: serde::de::DeserializeOwned>(
@@ -3312,54 +3312,61 @@ async fn async_main() -> Result<()> {
                         }
                     }
                 };
-                let (dao_addr, v_addrs, roots) = if let Some((sid, amt)) = bootstrap_sponsor_opt {
-                    let per_tx = fort_state::vesting::FORT / 10_000; // 0.0001 FORT/tx
-                    let per_epoch = 5 * fort_state::vesting::FORT; // 5 FORT/epoch
-                    let expiry_ms = effective_vesting_ms.saturating_add(180 * 86_400 * 1_000);
-                    node.install_monetary_policy_genesis_with_bootstrap_sponsor(
-                        effective_vesting_ms,
-                        EMBEDDED_TREASURY_VESTING_WASM,
-                        grants_dao_wasm,
-                        authority_tag,
-                        sid,
-                        amt,
-                        per_tx,
-                        per_epoch,
-                        None,
-                        expiry_ms,
-                    )
-                    .await?
-                } else {
-                    node.install_monetary_policy_genesis(
-                        effective_vesting_ms,
-                        EMBEDDED_TREASURY_VESTING_WASM,
-                        grants_dao_wasm,
-                        authority_tag,
-                    )
-                    .await?
-                };
-                if let Some(ref doc) = genesis_doc_opt {
-                    if doc.allocations_root != [0u8; 32] {
-                        anyhow::ensure!(
-                            roots.state_root == doc.allocations_root,
-                            "CONSENSUS-006: genesis state_root {} != --genesis-file allocations_root {}",
-                            hex::encode(roots.state_root),
-                            hex::encode(doc.allocations_root)
-                        );
-                    }
-                }
+                let expected_alloc_root = genesis_doc_opt
+                    .as_ref()
+                    .map(|d| d.allocations_root)
+                    .filter(|r| *r != [0u8; 32]);
+                let (dao_addr, v_addrs, alloc_roots, roots) =
+                    if let Some((sid, amt)) = bootstrap_sponsor_opt {
+                        let per_tx = fort_state::vesting::FORT / 10_000; // 0.0001 FORT/tx
+                        let per_epoch = 5 * fort_state::vesting::FORT; // 5 FORT/epoch
+                        let expiry_ms = effective_vesting_ms.saturating_add(180 * 86_400 * 1_000);
+                        node.install_monetary_policy_genesis_with_bootstrap_sponsor_checked(
+                            effective_vesting_ms,
+                            EMBEDDED_TREASURY_VESTING_WASM,
+                            grants_dao_wasm,
+                            authority_tag,
+                            sid,
+                            amt,
+                            per_tx,
+                            per_epoch,
+                            None,
+                            expiry_ms,
+                            expected_alloc_root,
+                        )
+                        .await?
+                    } else {
+                        node.install_monetary_policy_genesis_checked(
+                            effective_vesting_ms,
+                            EMBEDDED_TREASURY_VESTING_WASM,
+                            grants_dao_wasm,
+                            authority_tag,
+                            expected_alloc_root,
+                        )
+                        .await?
+                    };
+                let dao_impl_addr =
+                    fort_state::treasury::dao_implementation_address_for_chain(chain_id);
+                let advisory_pool_addr =
+                    fort_state::treasury::advisory_pool_address_for_chain(chain_id);
+                let investor_pool_addr =
+                    fort_state::treasury::investor_pool_address_for_chain(chain_id);
                 tracing::info!(
                     chain_id,
                     vesting_genesis_ms = effective_vesting_ms,
                     dao_contract = %dao_addr.to_bech32m(),
+                    dao_impl_contract = %dao_impl_addr.to_bech32m(),
+                    advisory_pool_contract = %advisory_pool_addr.to_bech32m(),
+                    investor_pool_contract = %investor_pool_addr.to_bech32m(),
                     initial_authority_tag = %hex::encode(authority_tag),
                     grexie_vesting = %v_addrs[0].to_bech32m(),
                     pool1_ecosystem = %v_addrs[1].to_bech32m(),
                     pool2_community = %v_addrs[2].to_bech32m(),
                     pool3_security = %v_addrs[3].to_bech32m(),
                     pool4_sponsored = %v_addrs[4].to_bech32m(),
+                    allocations_root = %hex::encode(alloc_roots.state_root),
                     state_root = %hex::encode(roots.state_root),
-                    "Installed deterministic FIP-101 / FIP-116 5-pool vesting contracts & FortitudeGrantsDAO at genesis"
+                    "Installed deterministic FIP-101 / FIP-116 5-pool vesting contracts, Grexie Advisory/Investor pools & DaoUpgradeProxy/FortitudeGrantsDAO at genesis"
                 );
             }
 
@@ -3607,7 +3614,7 @@ async fn async_main() -> Result<()> {
                             // 2. Initialize core FRC-20 via shielded STARK call!
                             let mut init_pl = Vec::new();
                             init_pl.extend_from_slice(&fort_crypto::fip4_selector(
-                                "init(string,string,u8,string,uint256,tag32)",
+                                "init(string,string,u8,string,uint256,tag40)",
                             ));
                             let name = b"Fortitude Test Token";
                             init_pl.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -3624,7 +3631,8 @@ async fn async_main() -> Result<()> {
                             );
                             init_pl.extend_from_slice(&[0u8; 16]);
                             let holder_tag = faucet_shielded.derive_caller_tag(&addr, None);
-                            init_pl.extend_from_slice(&holder_tag);
+                            let holder_tag40 = fort_crypto::derive_tag40(holder_tag, chain_id, addr);
+                            init_pl.extend_from_slice(&holder_tag40);
                             let init_tx = build_shielded_tx(
                                 Some(addr),
                                 None,
@@ -4915,12 +4923,14 @@ async fn async_main() -> Result<()> {
             secrets_dir,
         } => {
             use fort_state::treasury::{
-                Fip101DaoV2DaoPool, Fip101DaoV2GrexiePool, Fip101DaoV2Manifest,
-                Fip101DaoV2Pools,
+                Fip101DaoV2BeneficiaryPool, Fip101DaoV2DaoPool, Fip101DaoV2GrexiePool,
+                Fip101DaoV2Manifest, Fip101DaoV2Pools,
             };
             const FIP101_TEMPLATE_MANIFEST: &str =
                 include_str!("../../../specs/FIP-101-treasuries.json");
-            use fort_state::vesting::{TERM_MS_10Y, TERM_MS_20Y};
+            use fort_state::vesting::{
+                POOL_CLIFF_MS_30D, TERM_MS_10Y, TERM_MS_180D, TERM_MS_20Y, TERM_MS_4Y,
+            };
             use zeroize::Zeroizing;
 
             let secret_path = secrets_dir.join("grexie_treasury.wallet.json");
@@ -4965,7 +4975,7 @@ async fn async_main() -> Result<()> {
                 pools: Fip101DaoV2Pools {
                     grexie_treasury: Fip101DaoV2GrexiePool {
                         role_index: 0,
-                        allocation_fort: 10_000_000,
+                        allocation_fort: 8_500_000,
                         vesting_years: 10,
                         term_ms: TERM_MS_10Y.to_string(),
                         beneficiary_kind: "shielded_wallet".to_string(),
@@ -4974,6 +4984,24 @@ async fn async_main() -> Result<()> {
                         display_id: addr.display_id.to_bech32m(),
                         spend_pk: hex::encode(addr.spend_pk),
                         address: forts3.clone(),
+                    },
+                    grexie_advisory_pool: Fip101DaoV2BeneficiaryPool {
+                        allocation_fort: 500_000,
+                        cliff_days_mainnet: 30,
+                        cliff_ms_mainnet: POOL_CLIFF_MS_30D.to_string(),
+                        term_days: 1460,
+                        term_ms: TERM_MS_4Y.to_string(),
+                        revocable_unvested: true,
+                        beneficiary_kind: "grexie_advisory_pool".to_string(),
+                    },
+                    grexie_investor_pool: Fip101DaoV2BeneficiaryPool {
+                        allocation_fort: 1_000_000,
+                        cliff_days_mainnet: 30,
+                        cliff_ms_mainnet: POOL_CLIFF_MS_30D.to_string(),
+                        term_days: 180,
+                        term_ms: TERM_MS_180D.to_string(),
+                        revocable_unvested: false,
+                        beneficiary_kind: "grexie_investor_pool".to_string(),
                     },
                     ecosystem_grants: Fip101DaoV2DaoPool {
                         role_index: 1,
@@ -7316,20 +7344,22 @@ mod tests {
             4314,
             [0u8; 32],
             vec![kp.address()],
-            16,
-            1_798_484_400_000,
+            17,
+            fort_state::treasury::DEFAULT_MARANAIA_VESTING_GENESIS_MS,
             [0x11u8; 32],
         );
         let p_zero = dir.join("genesis_zero.json");
         std::fs::write(&p_zero, serde_json::to_string_pretty(&zero_doc).unwrap()).unwrap();
         assert!(resolve_node_genesis_hash(4314, Some(&p_zero)).is_err());
 
-        // Committed Maranaia v0.8.10 GenesisDocument MUST resolve to a unique non-legacy genesis_hash!
-        let v0810_genesis = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../deploy/genesis/maranaia-v0.8.10.json");
-        let (h_v0810, doc_v0810) = resolve_node_genesis_hash(4314, Some(&v0810_genesis)).unwrap();
-        assert_ne!(h_v0810, default_genesis_hash(4314));
-        assert_eq!(doc_v0810.unwrap().initial_validators.len(), 4);
+        // Committed Maranaia v0.9.4 GenesisDocument MUST resolve to a unique non-legacy genesis_hash!
+        let v094_genesis = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/genesis/maranaia-v0.9.4.json");
+        let (h_v094, doc_v094) = resolve_node_genesis_hash(4314, Some(&v094_genesis)).unwrap();
+        assert_ne!(h_v094, default_genesis_hash(4314));
+        let doc_v094 = doc_v094.unwrap();
+        assert_eq!(doc_v094.initial_validators.len(), 4);
+        assert_eq!(doc_v094.initial_protocol_version, 17);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

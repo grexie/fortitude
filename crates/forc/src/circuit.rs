@@ -954,7 +954,12 @@ impl<'a> CircuitLowering<'a> {
                     .get(name)
                     .ok_or_else(|| anyhow!("poseidon2Bytes(`{name}`) requires a public parameter"))?;
                 let pb = match ty {
-                    Type::Bytes32 | Type::Tag32 | Type::Uint(256) | Type::ContractRef(_) => {
+                    Type::Bytes32
+                    | Type::Address
+                    | Type::Tag40
+                    | Type::Tag32
+                    | Type::Uint(256)
+                    | Type::ContractRef(_) => {
                         PublicBinding::HashedBytes32 {
                             param_name: name.clone(),
                         }
@@ -989,7 +994,7 @@ impl<'a> CircuitLowering<'a> {
                         Type::Bytes32 => PublicBinding::CanonicalDigest {
                             param_name: name.clone(),
                         },
-                        Type::Tag32 | Type::Uint(256) => PublicBinding::HashedBytes32 {
+                        Type::Address | Type::Tag40 | Type::Tag32 | Type::Uint(256) => PublicBinding::HashedBytes32 {
                             param_name: name.clone(),
                         },
                         Type::Uint(128) => PublicBinding::Uint128Limbs {
@@ -1214,7 +1219,11 @@ impl<'a> CircuitLowering<'a> {
                                 Type::Bytes32 => PublicBinding::CanonicalDigest {
                                     param_name: name.clone(),
                                 },
-                                Type::Tag32 | Type::Uint(256) | Type::ContractRef(_) => {
+                                Type::Address
+                                | Type::Tag40
+                                | Type::Tag32
+                                | Type::Uint(256)
+                                | Type::ContractRef(_) => {
                                     PublicBinding::HashedBytes32 {
                                         param_name: name.clone(),
                                     }

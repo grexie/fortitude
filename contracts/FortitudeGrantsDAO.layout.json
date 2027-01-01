@@ -20,13 +20,13 @@
       "name": "grantAuthority",
       "offset": 0,
       "slot": 2,
-      "ty": "tag32"
+      "ty": "tag40"
     },
     {
       "name": "_pendAuth",
       "offset": 0,
       "slot": 3,
-      "ty": "tag32"
+      "ty": "tag40"
     },
     {
       "name": "bootstrapMode",
@@ -140,85 +140,85 @@
       "name": "_pAt",
       "offset": 0,
       "slot": 13,
-      "ty": "mapping(u64=>tag32)"
+      "ty": "mapping(u64=>tag40)"
     },
     {
       "name": "_pR",
       "offset": 0,
       "slot": 14,
-      "ty": "mapping(tag32=>u64)"
+      "ty": "mapping(tag40=>u64)"
     },
     {
       "name": "_pRegAt",
       "offset": 0,
       "slot": 15,
-      "ty": "mapping(tag32=>u64)"
+      "ty": "mapping(tag40=>u64)"
     },
     {
       "name": "_pUpdAt",
       "offset": 0,
       "slot": 16,
-      "ty": "mapping(tag32=>u64)"
+      "ty": "mapping(tag40=>u64)"
     },
     {
       "name": "_pTrkPow",
       "offset": 0,
       "slot": 17,
-      "ty": "mapping(tag32=>u64)"
+      "ty": "mapping(tag40=>u64)"
     },
     {
       "name": "_pPrevBase",
       "offset": 0,
       "slot": 18,
-      "ty": "mapping(tag32=>u64)"
+      "ty": "mapping(tag40=>u64)"
     },
     {
       "name": "_pChgAt",
       "offset": 0,
       "slot": 19,
-      "ty": "mapping(tag32=>u64)"
+      "ty": "mapping(tag40=>u64)"
     },
     {
       "name": "_pHandle",
       "offset": 0,
       "slot": 20,
-      "ty": "mapping(tag32=>string)"
+      "ty": "mapping(tag40=>string)"
     },
     {
       "name": "_pUri",
       "offset": 0,
       "slot": 21,
-      "ty": "mapping(tag32=>string)"
+      "ty": "mapping(tag40=>string)"
     },
     {
       "name": "_pSpk",
       "offset": 0,
       "slot": 22,
-      "ty": "mapping(tag32=>bytes32)"
+      "ty": "mapping(tag40=>bytes32)"
     },
     {
       "name": "_pVek",
       "offset": 0,
       "slot": 23,
-      "ty": "mapping(tag32=>bytes)"
+      "ty": "mapping(tag40=>bytes)"
     },
     {
       "name": "_pDisp",
       "offset": 0,
       "slot": 24,
-      "ty": "mapping(tag32=>bytes32)"
+      "ty": "mapping(tag40=>bytes32)"
     },
     {
       "name": "tagByDisplayAddr",
       "offset": 0,
       "slot": 25,
-      "ty": "mapping(bytes32=>tag32)"
+      "ty": "mapping(bytes32=>tag40)"
     },
     {
       "name": "_spkOwner",
       "offset": 0,
       "slot": 26,
-      "ty": "mapping(bytes32=>tag32)"
+      "ty": "mapping(bytes32=>tag40)"
     },
     {
       "name": "_spkFl",
@@ -242,7 +242,7 @@
       "name": "_prApp",
       "offset": 0,
       "slot": 30,
-      "ty": "mapping(u64=>tag32)"
+      "ty": "mapping(u64=>tag40)"
     },
     {
       "name": "_prTitle",
@@ -374,13 +374,13 @@
       "name": "_govAct",
       "offset": 0,
       "slot": 52,
-      "ty": "mapping(tag32=>u8)"
+      "ty": "mapping(tag40=>u8)"
     },
     {
       "name": "_govOwn",
       "offset": 0,
       "slot": 53,
-      "ty": "mapping(u64=>tag32)"
+      "ty": "mapping(u64=>tag40)"
     },
     {
       "name": "_govP",
@@ -422,25 +422,25 @@
       "name": "_mod",
       "offset": 0,
       "slot": 60,
-      "ty": "mapping(tag32=>u8)"
+      "ty": "mapping(tag40=>u8)"
     },
     {
       "name": "_initAuth",
       "offset": 0,
       "slot": 61,
-      "ty": "tag32"
+      "ty": "tag40"
     },
     {
       "name": "_vAt",
       "offset": 0,
       "slot": 62,
-      "ty": "mapping(u64=>tag32)"
+      "ty": "mapping(u64=>tag40)"
     },
     {
       "name": "_vIdx",
       "offset": 0,
       "slot": 63,
-      "ty": "mapping(tag32=>u64)"
+      "ty": "mapping(tag40=>u64)"
     },
     {
       "name": "_msSnapT",

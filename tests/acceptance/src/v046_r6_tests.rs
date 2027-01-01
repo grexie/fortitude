@@ -369,9 +369,10 @@ async fn r6_a11_replayable_onchain_archive_registration_gzip_and_clean_joiner() 
     let mut blocks_1_5 = vec![blk1];
     {
         let alice_registrar = alice.derive_caller_tag(&reg_addr, None);
-        let mut init_calldata = Vec::with_capacity(4 + 32);
-        init_calldata.extend_from_slice(&fip4_selector("init(tag32)"));
-        init_calldata.extend_from_slice(&alice_registrar);
+        let alice_registrar_tag40 = fort_crypto::derive_tag40(alice_registrar, leader.chain_id(), reg_addr);
+        let mut init_calldata = Vec::with_capacity(4 + 40);
+        init_calldata.extend_from_slice(&fip4_selector("init(tag40)"));
+        init_calldata.extend_from_slice(&alice_registrar_tag40);
         let init_tx = build_shielded_tx(
             &leader,
             &alice,

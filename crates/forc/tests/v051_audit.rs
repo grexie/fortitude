@@ -695,8 +695,8 @@ async fn ex_h06_archive_registry_enforces_registrar_and_nonzero_digest() {
     };
 
     // Init with registrar
-    let mut init_pl = fip4_selector("init(tag32)").to_vec();
-    init_pl.extend_from_slice(&registrar);
+    let mut init_pl = fip4_selector("init(tag40)").to_vec();
+    init_pl.extend_from_slice(&fort_crypto::derive_tag40(registrar, 4314, addr));
     assert!(run(registrar, init_pl).await.status.is_success());
 
     // Unauthorized attacker MUST revert

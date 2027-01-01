@@ -1,0 +1,7 @@
+{
+  "contract": "DaoUpgradeProxy",
+  "deferred_opcodes": [],
+  "format": "forlica-slots-v1",
+  "protocol": 7,
+  "storage": []
+}

@@ -536,8 +536,8 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     let fir1_src = std::fs::read(&fir1_src_path).expect("examples/fir1-token/src/lib.rs missing");
     assert_eq!(
         hex::encode(sha3_256(&fir1_src))[..16],
-        *"dd53315cef2ea0d4",
-        "must test exact published v0.9.3 Rust fir1-token source identity"
+        *"d281c378efdb1ae8",
+        "must test exact published v0.9.4 Rust fir1-token source identity"
     );
 
     let fir1_wasm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -925,6 +925,10 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     let alice_f2 = alice.derive_caller_tag(&v2_fir1, None);
     let bob_f2 = bob.derive_caller_tag(&v2_fir1, None);
 
+    let cid = node.chain_id();
+    let alice_f1_t40 = fort_crypto::derive_tag40(alice_f1, cid, v1_fir1);
+    let bob_f1_t40 = fort_crypto::derive_tag40(bob_f1, cid, v1_fir1);
+
     let mut init_f1 = fort_crypto::INIT_SELECTOR.to_vec();
     for s in ["Fortitude Test Token", "tFRC20"] {
         init_f1.extend_from_slice(&(s.len() as u16).to_le_bytes());
@@ -934,12 +938,12 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     init_f1.extend_from_slice(&(icon.len() as u16).to_le_bytes());
     init_f1.extend_from_slice(icon.as_bytes());
     init_f1.extend_from_slice(&u256(1_000));
-    init_f1.extend_from_slice(&alice_f1);
+    init_f1.extend_from_slice(&alice_f1_t40);
     exec_v5(&owner, Some(v1_fir1), None, None, init_f1);
     assert!(commit_block().await.receipts[0].success);
 
-    let mut fxfer = fort_crypto::fip4_selector("transfer(tag32,uint256)").to_vec();
-    fxfer.extend_from_slice(&bob_f1);
+    let mut fxfer = fort_crypto::fip4_selector("transfer(tag40,uint256)").to_vec();
+    fxfer.extend_from_slice(&bob_f1_t40);
     fxfer.extend_from_slice(&u256(300));
     exec_v5(&alice, Some(v1_fir1), None, None, fxfer);
     assert!(commit_block().await.receipts[0].success);
@@ -969,21 +973,21 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     let alice_burn = burn_tag(&alice_f2);
     let bob_burn = burn_tag(&bob_f2);
 
-    let mut burn_a = fort_crypto::fip4_selector("transfer(tag32,uint256)").to_vec();
-    burn_a.extend_from_slice(&alice_burn);
+    let mut burn_a = fort_crypto::fip4_selector("transfer(tag40,uint256)").to_vec();
+    burn_a.extend_from_slice(&fort_crypto::derive_tag40(alice_burn, cid, v1_fir1));
     burn_a.extend_from_slice(&u256(700));
     exec_v5(&alice, Some(v1_fir1), None, None, burn_a);
     assert!(commit_block().await.receipts[0].success);
 
-    let mut burn_b = fort_crypto::fip4_selector("transfer(tag32,uint256)").to_vec();
-    burn_b.extend_from_slice(&bob_burn);
+    let mut burn_b = fort_crypto::fip4_selector("transfer(tag40,uint256)").to_vec();
+    burn_b.extend_from_slice(&fort_crypto::derive_tag40(bob_burn, cid, v1_fir1));
     burn_b.extend_from_slice(&u256(300));
     exec_v5(&bob, Some(v1_fir1), None, None, burn_b);
     assert!(commit_block().await.receipts[0].success);
 
     // Active holder balances on V1 `fir1_token` are now strictly 0 (cannot spend again on V1)!
-    let mut q_af1 = fort_crypto::fip4_selector("balanceOf(tag32)").to_vec();
-    q_af1.extend_from_slice(&alice_f1);
+    let mut q_af1 = fort_crypto::fip4_selector("balanceOf(tag40)").to_vec();
+    q_af1.extend_from_slice(&alice_f1_t40);
     let af1_after = u128::from_le_bytes(node.call_contract_readonly(v1_fir1, [0; 32], q_af1).await.unwrap()[..16].try_into().unwrap());
     assert_eq!(af1_after, 0, "Alice V1 fir1 balance retired to 0");
 
@@ -1684,7 +1688,7 @@ fn a14_mainnet_treasury_pins_and_vesting_vectors() {
     assert_eq!(grexie_addr.len(), 2147);
     let grexie_pool = &manifest["pools"]["grexie_treasury"];
     assert_eq!(grexie_pool["role_index"], 0);
-    assert_eq!(grexie_pool["allocation_fort"], 10_000_000);
+    assert_eq!(grexie_pool["allocation_fort"], 8_500_000);
     assert_eq!(grexie_pool["vesting_years"], 10);
     assert_eq!(grexie_pool["beneficiary_kind"], "shielded_wallet");
     assert_eq!(grexie_pool["address"], grexie_addr);
@@ -1694,6 +1698,12 @@ fn a14_mainnet_treasury_pins_and_vesting_vectors() {
         grexie_pool["address_sha3_256"],
         hex::encode(sha3_256(grexie_addr.as_bytes()))
     );
+    let adv_pool = &manifest["pools"]["grexie_advisory_pool"];
+    assert_eq!(adv_pool["allocation_fort"], 500_000);
+    assert_eq!(adv_pool["revocable_unvested"], true);
+    let inv_pool = &manifest["pools"]["grexie_investor_pool"];
+    assert_eq!(inv_pool["allocation_fort"], 1_000_000);
+    assert_eq!(inv_pool["revocable_unvested"], false);
     let grexie_section = spec
         .split_once("### 1. Grexie Development Treasury")
         .unwrap()
@@ -1707,8 +1717,10 @@ fn a14_mainnet_treasury_pins_and_vesting_vectors() {
     assert!(grexie_section.contains(&hex::encode(grexie.spend_pk)));
     assert!(grexie_section.contains(&hex::encode(sha3_256(grexie_addr.as_bytes()))));
 
-    // 2. All 5 FIP-101/FIP-116 pools sum to 40,000,000 FORT (10M Grexie 10y + 30M DAO 20y across Pools 1..=4).
-    let mut total: u64 = grexie_pool["allocation_fort"].as_u64().unwrap();
+    // 2. All 7 FIP-101/FIP-116 pools sum to 40,000,000 FORT (8.5M Grexie 10y + 500K Advisory + 1M Investor + 30M DAO 20y).
+    let mut total: u64 = grexie_pool["allocation_fort"].as_u64().unwrap()
+        + adv_pool["allocation_fort"].as_u64().unwrap()
+        + inv_pool["allocation_fort"].as_u64().unwrap();
     for (idx, bucket, cap) in [
         (1u64, "ecosystem_grants", 15_000_000u64),
         (2u64, "community_adoption", 6_000_000u64),
@@ -1754,13 +1766,14 @@ fn a14_mainnet_treasury_pins_and_vesting_vectors() {
         assert!(viewing_keys.insert(recipient.viewing_ek));
     }
 
-    // 4. Multi-horizon 5-pool vesting vectors (10y Grexie + 20y DAO pools).
+    // 4. Multi-horizon 5-role linear vesting vectors (8.5M 10y Grexie Role 0 + 30M 20y DAO Pools 1..=4;
+    //    remaining 1.5M lives in immutable Block-0 GrexieAdvisoryPool 500K + GrexieInvestorPool 1M).
     use fort_state::vesting::{vested, FORT, TERM_MS_10Y, TERM_MS_20Y};
     for (time, amount) in [
-        (0, 4_000_000u128),               // Genesis: 10% of 40M = 4M (1M Grexie + 3M DAO)
-        (TERM_MS_10Y / 2, 15_250_000u128), // Year 5: 5.5M Grexie + 9.75M DAO
-        (TERM_MS_10Y, 26_500_000u128),     // Year 10: 10M Grexie (100%) + 16.5M DAO (55%)
-        (TERM_MS_20Y, 40_000_000u128),     // Year 20: 10M Grexie + 30M DAO (100%)
+        (0, 3_850_000u128),                // Genesis: 850K Grexie + 3M DAO
+        (TERM_MS_10Y / 2, 14_425_000u128), // Year 5: 4.675M Grexie + 9.75M DAO
+        (TERM_MS_10Y, 25_000_000u128),     // Year 10: 8.5M Grexie (100%) + 16.5M DAO (55%)
+        (TERM_MS_20Y, 38_500_000u128),     // Year 20: 8.5M Grexie + 30M DAO (100%)
     ] {
         assert_eq!(
             (0..5u8).map(|role| vested(role, 0, time).unwrap()).sum::<u128>(),

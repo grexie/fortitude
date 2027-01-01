@@ -7,7 +7,7 @@
 
 use forc::layout::check_upgrade_layout;
 use forc::{compile_for, StorageTarget};
-use fort_crypto::{fip4_selector, sha3_256, Address};
+use fort_crypto::{derive_tag40, fip4_selector, sha3_256, Address};
 use fort_state::{
     AccessScope, Account, MemoryStateProvider, StateProvider, StateSnapshot, StateWriteBatch,
 };
@@ -43,6 +43,13 @@ fn push_str(buf: &mut Vec<u8>, s: &str) {
 fn push_bytes(buf: &mut Vec<u8>, b: &[u8]) {
     buf.extend_from_slice(&(b.len() as u16).to_le_bytes());
     buf.extend_from_slice(b);
+}
+
+fn push_b40_array(buf: &mut Vec<u8>, items: &[[u8; 40]]) {
+    buf.extend_from_slice(&(items.len() as u16).to_le_bytes());
+    for it in items {
+        buf.extend_from_slice(it);
+    }
 }
 
 fn push_b32_array(buf: &mut Vec<u8>, items: &[[u8; 32]]) {
@@ -121,14 +128,14 @@ fn epic5_all_contracts_compile_under_64k_with_exact_frc165_ids_and_upgrade_diff(
             out.component_wasm.len()
         );
         if label == "FRC721" {
-            assert_eq!(find_iface(&out.abi.interface_ids, "IFRC721"), Some("0x7e275a3a"));
+            assert_eq!(find_iface(&out.abi.interface_ids, "IFRC721"), Some("0xa5c4de59"));
             assert_eq!(find_iface(&out.abi.interface_ids, "IFRC165"), Some("0x80ada41b"));
         } else if label == "FRC1155" {
-            assert_eq!(find_iface(&out.abi.interface_ids, "IFRC1155"), Some("0x08726523"));
+            assert_eq!(find_iface(&out.abi.interface_ids, "IFRC1155"), Some("0x00fa2733"));
             assert_eq!(find_iface(&out.abi.interface_ids, "IFRC165"), Some("0x80ada41b"));
         } else if label == "FRC4626" {
-            assert_eq!(find_iface(&out.abi.interface_ids, "IFRC4626"), Some("0x8f78cd9b"));
-            assert_eq!(find_iface(&out.abi.interface_ids, "IFRC20"), Some("0xb03c3088"));
+            assert_eq!(find_iface(&out.abi.interface_ids, "IFRC4626"), Some("0xa9c00f7e"));
+            assert_eq!(find_iface(&out.abi.interface_ids, "IFRC20"), Some("0x4b0d7034"));
             assert_eq!(find_iface(&out.abi.interface_ids, "IFRC165"), Some("0x80ada41b"));
         }
     }
@@ -208,8 +215,12 @@ async fn epic5_frc721_frc1155_frc4626_live_vm_execution() {
         .await
         .expect("init721");
 
-    let mut mint721 = Vec::from(fip4_selector("mint(tag32,uint256,string)"));
-    mint721.extend_from_slice(&alice);
+    let a721 = derive_tag40(alice, 4314, addr721);
+    let b721 = derive_tag40(bob, 4314, addr721);
+    let c721_t = derive_tag40(charlie, 4314, addr721);
+
+    let mut mint721 = Vec::from(fip4_selector("mint(tag40,uint256,string)"));
+    mint721.extend_from_slice(&a721);
     mint721.extend_from_slice(&u256_le(42));
     push_str(&mut mint721, "ipfs://fort-42");
     exec_call(&provider, &vm, addr721, p721.code_hash, &p721.component_bytes, alice, 2, mint721)
@@ -217,9 +228,9 @@ async fn epic5_frc721_frc1155_frc4626_live_vm_execution() {
         .expect("mint721");
 
     // Unauthorized transfer by charlie MUST revert
-    let mut bad_xfer = Vec::from(fip4_selector("transferFrom(tag32,tag32,uint256)"));
-    bad_xfer.extend_from_slice(&alice);
-    bad_xfer.extend_from_slice(&bob);
+    let mut bad_xfer = Vec::from(fip4_selector("transferFrom(tag40,tag40,uint256)"));
+    bad_xfer.extend_from_slice(&a721);
+    bad_xfer.extend_from_slice(&b721);
     bad_xfer.extend_from_slice(&u256_le(42));
     assert!(
         exec_call(&provider, &vm, addr721, p721.code_hash, &p721.component_bytes, charlie, 3, bad_xfer.clone())
@@ -228,8 +239,8 @@ async fn epic5_frc721_frc1155_frc4626_live_vm_execution() {
     );
 
     // Approve charlie then transferFrom succeeds
-    let mut appr = Vec::from(fip4_selector("approve(tag32,uint256)"));
-    appr.extend_from_slice(&charlie);
+    let mut appr = Vec::from(fip4_selector("approve(tag40,uint256)"));
+    appr.extend_from_slice(&c721_t);
     appr.extend_from_slice(&u256_le(42));
     exec_call(&provider, &vm, addr721, p721.code_hash, &p721.component_bytes, alice, 4, appr)
         .await
@@ -242,12 +253,12 @@ async fn epic5_frc721_frc1155_frc4626_live_vm_execution() {
     let owner_res = exec_call(&provider, &vm, addr721, p721.code_hash, &p721.component_bytes, alice, 6, owner_q.clone())
         .await
         .expect("ownerOf");
-    assert_eq!(owner_res, bob);
+    assert_eq!(owner_res, b721);
 
     // `[FRC-009]` safeTransferFrom(bob, charlie_eoa, 42, "") succeeds WITHOUT calling onFRC721Received
-    let mut safe_empty = Vec::from(fip4_selector("safeTransferFrom(tag32,tag32,uint256,bytes)"));
-    safe_empty.extend_from_slice(&bob);
-    safe_empty.extend_from_slice(&charlie);
+    let mut safe_empty = Vec::from(fip4_selector("safeTransferFrom(tag40,tag40,uint256,bytes)"));
+    safe_empty.extend_from_slice(&b721);
+    safe_empty.extend_from_slice(&c721_t);
     safe_empty.extend_from_slice(&u256_le(42));
     push_bytes(&mut safe_empty, &[]);
     assert_eq!(
@@ -260,13 +271,13 @@ async fn epic5_frc721_frc1155_frc4626_live_vm_execution() {
         exec_call(&provider, &vm, addr721, p721.code_hash, &p721.component_bytes, charlie, 7, owner_q)
             .await
             .expect("ownerOf after safeTransferFrom"),
-        charlie
+        c721_t
     );
 
     // Non-empty data triggers onFRC721Received callback and reverts when target is an EOA (no code)
-    let mut safe_nonempty = Vec::from(fip4_selector("safeTransferFrom(tag32,tag32,uint256,bytes)"));
-    safe_nonempty.extend_from_slice(&charlie);
-    safe_nonempty.extend_from_slice(&bob);
+    let mut safe_nonempty = Vec::from(fip4_selector("safeTransferFrom(tag40,tag40,uint256,bytes)"));
+    safe_nonempty.extend_from_slice(&c721_t);
+    safe_nonempty.extend_from_slice(&b721);
     safe_nonempty.extend_from_slice(&u256_le(42));
     push_bytes(&mut safe_nonempty, b"cb");
     assert!(
@@ -276,9 +287,9 @@ async fn epic5_frc721_frc1155_frc4626_live_vm_execution() {
         "safeTransferFrom with non-empty data to EOA must fail callback"
     );
 
-    // supportsInterface(0x7e275a3a) == true
+    // supportsInterface(0xa5c4de59) == true
     let mut sup = Vec::from(fip4_selector("supportsInterface(bytes4)"));
-    sup.extend_from_slice(&[0x7e, 0x27, 0x5a, 0x3a]);
+    sup.extend_from_slice(&[0xa5, 0xc4, 0xde, 0x59]);
     assert_eq!(
         exec_call(&provider, &vm, addr721, p721.code_hash, &p721.component_bytes, alice, 7, sup)
             .await
@@ -300,9 +311,11 @@ async fn epic5_frc721_frc1155_frc4626_live_vm_execution() {
     exec_call(&provider, &vm, addr1155, p1155.code_hash, &p1155.component_bytes, alice, 1, init1155)
         .await
         .expect("init1155");
+    let a1155 = derive_tag40(alice, 4314, addr1155);
+    let b1155 = derive_tag40(bob, 4314, addr1155);
     for (id, amt) in [(1u128, 100u128), (2u128, 50u128)] {
-        let mut m = Vec::from(fip4_selector("mint(tag32,uint256,uint256,string)"));
-        m.extend_from_slice(&alice);
+        let mut m = Vec::from(fip4_selector("mint(tag40,uint256,uint256,string)"));
+        m.extend_from_slice(&a1155);
         m.extend_from_slice(&u256_le(id));
         m.extend_from_slice(&u256_le(amt));
         push_str(&mut m, "uri");
@@ -311,9 +324,9 @@ async fn epic5_frc721_frc1155_frc4626_live_vm_execution() {
             .expect("mint1155");
     }
     // Atomic revert test: item 0 succeeds (10 <= 100) but item 1 fails (999 > 50) -> item 0 MUST NOT move!
-    let mut bad_batch = Vec::from(fip4_selector("safeBatchTransferFrom(tag32,tag32,uint256[],uint256[],bytes)"));
-    bad_batch.extend_from_slice(&alice);
-    bad_batch.extend_from_slice(&bob);
+    let mut bad_batch = Vec::from(fip4_selector("safeBatchTransferFrom(tag40,tag40,uint256[],uint256[],bytes)"));
+    bad_batch.extend_from_slice(&a1155);
+    bad_batch.extend_from_slice(&b1155);
     push_b32_array(&mut bad_batch, &[u256_le(1), u256_le(2)]);
     push_b32_array(&mut bad_batch, &[u256_le(10), u256_le(999)]);
     push_bytes(&mut bad_batch, &[]);
@@ -323,17 +336,17 @@ async fn epic5_frc721_frc1155_frc4626_live_vm_execution() {
             .is_err()
     );
     // Valid batch transfer
-    let mut ok_batch = Vec::from(fip4_selector("safeBatchTransferFrom(tag32,tag32,uint256[],uint256[],bytes)"));
-    ok_batch.extend_from_slice(&alice);
-    ok_batch.extend_from_slice(&bob);
+    let mut ok_batch = Vec::from(fip4_selector("safeBatchTransferFrom(tag40,tag40,uint256[],uint256[],bytes)"));
+    ok_batch.extend_from_slice(&a1155);
+    ok_batch.extend_from_slice(&b1155);
     push_b32_array(&mut ok_batch, &[u256_le(1), u256_le(2)]);
     push_b32_array(&mut ok_batch, &[u256_le(40), u256_le(15)]);
     push_bytes(&mut ok_batch, &[]);
     exec_call(&provider, &vm, addr1155, p1155.code_hash, &p1155.component_bytes, alice, 4, ok_batch)
         .await
         .expect("ok_batch");
-    let mut q_batch = Vec::from(fip4_selector("balanceOfBatch(tag32[],uint256[])"));
-    push_b32_array(&mut q_batch, &[alice, bob, alice, bob]);
+    let mut q_batch = Vec::from(fip4_selector("balanceOfBatch(tag40[],uint256[])"));
+    push_b40_array(&mut q_batch, &[a1155, b1155, a1155, b1155]);
     push_b32_array(&mut q_batch, &[u256_le(1), u256_le(1), u256_le(2), u256_le(2)]);
     let q_res = exec_call(&provider, &vm, addr1155, p1155.code_hash, &p1155.component_bytes, alice, 5, q_batch)
         .await
@@ -348,24 +361,29 @@ async fn epic5_frc721_frc1155_frc4626_live_vm_execution() {
     let c4626 = compile_for(FRC4626_FOR, Some("FRC4626"), StorageTarget::Slots).unwrap();
     let p4626 = vm.prepare_contract(&c4626.solid_bytes).unwrap();
     let addr4626 = Address([0x46; 32]);
+    let asset_addr = Address([0x99; 32]);
     let mut b = StateWriteBatch::default();
     b.code.insert(p4626.code_hash, p4626.component_bytes.clone());
     b.accounts.insert(addr4626, Account { code_hash: Some(p4626.code_hash), ..Default::default() });
     provider.commit_batch(b).unwrap();
 
-    let mut init4626 = Vec::from(fip4_selector("init(string,string,u8,string,tag32)"));
+    let mut init4626 = Vec::from(fip4_selector("init(string,string,u8,string,address)"));
     push_str(&mut init4626, "FortVault");
     push_str(&mut init4626, "fvFORT");
     init4626.push(18);
     push_str(&mut init4626, "https://fortitude.grexie.com/vault.svg");
-    init4626.extend_from_slice(&[0x99u8; 32]);
+    init4626.extend_from_slice(asset_addr.as_bytes());
     exec_call(&provider, &vm, addr4626, p4626.code_hash, &p4626.component_bytes, alice, 1, init4626)
         .await
         .expect("init4626");
 
-    let mut dep = Vec::from(fip4_selector("deposit(uint256,tag32)"));
+    let a4626 = derive_tag40(alice, 4314, addr4626);
+    let b4626 = derive_tag40(bob, 4314, addr4626);
+    let b_asset = derive_tag40(bob, 4314, asset_addr);
+
+    let mut dep = Vec::from(fip4_selector("deposit(uint256,tag40)"));
     dep.extend_from_slice(&u256_le(1_000));
-    dep.extend_from_slice(&alice);
+    dep.extend_from_slice(&a4626);
     let dep_res = exec_call(&provider, &vm, addr4626, p4626.code_hash, &p4626.component_bytes, alice, 2, dep)
         .await
         .expect("deposit");
@@ -378,19 +396,31 @@ async fn epic5_frc721_frc1155_frc4626_live_vm_execution() {
         .expect("accrueYield");
 
     // Custodian mints 1000 shares for Bob: ceil(1000 * 1501 / 1001000) = 2 assets (rounded UP favoring vault!)
-    let mut mnt = Vec::from(fip4_selector("mint(uint256,tag32)"));
+    let mut mnt = Vec::from(fip4_selector("mint(uint256,tag40)"));
     mnt.extend_from_slice(&u256_le(1_000));
-    mnt.extend_from_slice(&bob);
+    mnt.extend_from_slice(&b4626);
     let mnt_res = exec_call(&provider, &vm, addr4626, p4626.code_hash, &p4626.component_bytes, alice, 4, mnt)
         .await
         .expect("mint4626");
     assert_eq!(decode_u256(&mnt_res), 2);
 
     // Bob redeems 1000 shares -> floor(1000 * 1503 / 1002000) = 1 asset (rounded DOWN favoring vault!)
-    let mut red = Vec::from(fip4_selector("redeem(uint256,tag32,tag32)"));
+    // Receiver MUST be asset-scoped tag40 (passing vault-scoped b4626 reverts!)
+    let mut bad_red = Vec::from(fip4_selector("redeem(uint256,bytes40,tag40)"));
+    bad_red.extend_from_slice(&u256_le(1_000));
+    bad_red.extend_from_slice(&b4626);
+    bad_red.extend_from_slice(&b4626);
+    assert!(
+        exec_call(&provider, &vm, addr4626, p4626.code_hash, &p4626.component_bytes, bob, 5, bad_red)
+            .await
+            .is_err(),
+        "redeem with vault-scoped receiver tag40 MUST revert"
+    );
+
+    let mut red = Vec::from(fip4_selector("redeem(uint256,bytes40,tag40)"));
     red.extend_from_slice(&u256_le(1_000));
-    red.extend_from_slice(&bob);
-    red.extend_from_slice(&bob);
+    red.extend_from_slice(&b_asset);
+    red.extend_from_slice(&b4626);
     let red_res = exec_call(&provider, &vm, addr4626, p4626.code_hash, &p4626.component_bytes, bob, 5, red)
         .await
         .expect("redeem4626");
@@ -422,17 +452,19 @@ async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
     b.accounts.insert(proxy_addr, Account { code_hash: Some(p_proxy.code_hash), ..Default::default() });
     provider.commit_batch(b).unwrap();
 
+    let admin_p = derive_tag40(admin, 4314, proxy_addr);
+    let session_p = derive_tag40(session, 4314, proxy_addr);
     let mut init_p = Vec::from(fort_crypto::INIT_SELECTOR);
     init_p.extend_from_slice(uups_addr.as_bytes());
-    init_p.extend_from_slice(&admin);
+    init_p.extend_from_slice(&admin_p);
     push_bytes(&mut init_p, &[]);
     exec_call(&provider, &vm, proxy_addr, p_proxy.code_hash, &p_proxy.component_bytes, admin, 10, init_p)
         .await
         .expect("init proxy");
 
     // [AUDIT-H02] Non-admin cannot front-run UUPSUpgradeable.initialize() through UUPSProxy!
-    let mut hijack_init = Vec::from(fip4_selector("initialize(tag32,uint256)"));
-    hijack_init.extend_from_slice(&session);
+    let mut hijack_init = Vec::from(fip4_selector("initialize(tag40,uint256)"));
+    hijack_init.extend_from_slice(&session_p);
     hijack_init.extend_from_slice(&u256_le(777));
     assert!(
         exec_call(&provider, &vm, proxy_addr, p_proxy.code_hash, &p_proxy.component_bytes, session, 10, hijack_init)
@@ -441,13 +473,13 @@ async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
         "attacker must not hijack UUPSProxy initialize()"
     );
     // Admin calling initialize() succeeds, and proposeUpgrade with delayBlocks == 0 MUST revert.
-    let mut ok_init = Vec::from(fip4_selector("initialize(tag32,uint256)"));
-    ok_init.extend_from_slice(&admin);
+    let mut ok_init = Vec::from(fip4_selector("initialize(tag40,uint256)"));
+    ok_init.extend_from_slice(&admin_p);
     ok_init.extend_from_slice(&u256_le(123));
     exec_call(&provider, &vm, proxy_addr, p_proxy.code_hash, &p_proxy.component_bytes, admin, 10, ok_init)
         .await
         .expect("admin initialize");
-    let mut prop_zero = Vec::from(fip4_selector("proposeUpgrade(bytes32,u64)"));
+    let mut prop_zero = Vec::from(fip4_selector("proposeUpgrade(address,u64)"));
     prop_zero.extend_from_slice(uups_v2_addr.as_bytes());
     prop_zero.extend_from_slice(&0u64.to_le_bytes());
     assert!(
@@ -457,7 +489,7 @@ async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
         "proposeUpgrade with zero delay must revert"
     );
 
-    let mut prop = Vec::from(fip4_selector("proposeUpgrade(bytes32,u64)"));
+    let mut prop = Vec::from(fip4_selector("proposeUpgrade(address,u64)"));
     prop.extend_from_slice(uups_v2_addr.as_bytes());
     prop.extend_from_slice(&5u64.to_le_bytes());
     exec_call(&provider, &vm, proxy_addr, p_proxy.code_hash, &p_proxy.component_bytes, admin, 10, prop)
@@ -478,7 +510,7 @@ async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
     exec_call(&provider, &vm, proxy_addr, p_proxy.code_hash, &p_proxy.component_bytes, admin, 16, frz)
         .await
         .expect("freezeImplementation");
-    let mut prop_frozen = Vec::from(fip4_selector("proposeUpgrade(bytes32,u64)"));
+    let mut prop_frozen = Vec::from(fip4_selector("proposeUpgrade(address,u64)"));
     prop_frozen.extend_from_slice(uups_addr.as_bytes());
     prop_frozen.extend_from_slice(&5u64.to_le_bytes());
     assert!(
@@ -487,7 +519,7 @@ async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
             .is_err(),
         "frozen UUPS must reject proposeUpgrade()"
     );
-    let mut up2 = Vec::from(fip4_selector("upgradeTo(bytes32)"));
+    let mut up2 = Vec::from(fip4_selector("upgradeTo(address)"));
     up2.extend_from_slice(uups_addr.as_bytes());
     assert!(
         exec_call(&provider, &vm, proxy_addr, p_proxy.code_hash, &p_proxy.component_bytes, admin, 17, up2)
@@ -514,8 +546,8 @@ async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
             .is_err(),
         "non-deployer must not call disableInitializers()"
     );
-    let mut init_after = Vec::from(fip4_selector("initialize(tag32)"));
-    init_after.extend_from_slice(&admin);
+    let mut init_after = Vec::from(fip4_selector("initialize(tag40)"));
+    init_after.extend_from_slice(&derive_tag40(admin, 4314, init_addr));
     assert!(
         exec_call(&provider, &vm, init_addr, p_init.code_hash, &p_init.component_bytes, admin, 19, init_after)
             .await
@@ -533,17 +565,22 @@ async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
     b.accounts.insert(aa_addr, Account { code_hash: Some(p_aa.code_hash), ..Default::default() });
     provider.commit_batch(b).unwrap();
 
+    let admin_aa = derive_tag40(admin, 4314, aa_addr);
+    let guardian_aa = derive_tag40(guardian, 4314, aa_addr);
+    let session_aa = derive_tag40(session, 4314, aa_addr);
+    let new_owner_aa = derive_tag40(new_owner, 4314, aa_addr);
+
     let mut init_aa = Vec::from(fort_crypto::INIT_SELECTOR);
-    init_aa.extend_from_slice(&admin);
-    init_aa.extend_from_slice(&guardian);
+    init_aa.extend_from_slice(&admin_aa);
+    init_aa.extend_from_slice(&guardian_aa);
     init_aa.extend_from_slice(&4314u64.to_le_bytes());
     init_aa.extend_from_slice(&[0x42u8; 32]);
     exec_call(&provider, &vm_v13, aa_addr, p_aa.code_hash, &p_aa.component_bytes, admin, 20, init_aa)
         .await
         .expect("init AA");
 
-    let mut grant = Vec::from(fip4_selector("grantSessionKey(tag32,bytes32,u64)"));
-    grant.extend_from_slice(&session);
+    let mut grant = Vec::from(fip4_selector("grantSessionKey(tag40,address,u64)"));
+    grant.extend_from_slice(&session_aa);
     grant.extend_from_slice(uups_addr.as_bytes());
     grant.extend_from_slice(&10u64.to_le_bytes());
     exec_call(&provider, &vm_v13, aa_addr, p_aa.code_hash, &p_aa.component_bytes, admin, 20, grant)
@@ -552,7 +589,7 @@ async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
 
     // V13 security hardening: session keys CANNOT call executeDelegate (owner-only!),
     // they MUST use isolated V13 `executeCall(target, data, nonce)`.
-    let mut ex_del_denied = Vec::from(fip4_selector("executeDelegate(bytes32,bytes,u64)"));
+    let mut ex_del_denied = Vec::from(fip4_selector("executeDelegate(address,bytes,u64)"));
     ex_del_denied.extend_from_slice(uups_addr.as_bytes());
     push_bytes(&mut ex_del_denied, &fip4_selector("isFrozen()"));
     ex_del_denied.extend_from_slice(&0u64.to_le_bytes());
@@ -562,7 +599,7 @@ async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
             .is_err()
     );
 
-    let mut ex_ok = Vec::from(fip4_selector("executeCall(tag32,bytes,uint128,u64)"));
+    let mut ex_ok = Vec::from(fip4_selector("executeCall(address,bytes,uint128,u64)"));
     ex_ok.extend_from_slice(uups_addr.as_bytes());
     push_bytes(&mut ex_ok, &fip4_selector("isFrozen()"));
     ex_ok.extend_from_slice(&0u128.to_le_bytes());
@@ -577,7 +614,7 @@ async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
             .is_err()
     );
     // Expired at block 31 MUST fail
-    let mut ex_late = Vec::from(fip4_selector("executeCall(tag32,bytes,uint128,u64)"));
+    let mut ex_late = Vec::from(fip4_selector("executeCall(address,bytes,uint128,u64)"));
     ex_late.extend_from_slice(uups_addr.as_bytes());
     push_bytes(&mut ex_late, &fip4_selector("isFrozen()"));
     ex_late.extend_from_slice(&0u128.to_le_bytes());
@@ -590,16 +627,16 @@ async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
 
     // [AUDIT-H04] Grant a long-lived session key (expires at block 500035), then execute guardian recovery:
     // the pre-recovery session key MUST be invalidated immediately when sessionEpoch increments!
-    let mut grant_long = Vec::from(fip4_selector("grantSessionKey(tag32,bytes32,u64)"));
-    grant_long.extend_from_slice(&session);
+    let mut grant_long = Vec::from(fip4_selector("grantSessionKey(tag40,address,u64)"));
+    grant_long.extend_from_slice(&session_aa);
     grant_long.extend_from_slice(uups_addr.as_bytes());
     grant_long.extend_from_slice(&500_000u64.to_le_bytes());
     exec_call(&provider, &vm_v13, aa_addr, p_aa.code_hash, &p_aa.component_bytes, admin, 35, grant_long)
         .await
         .expect("grant long-lived session key");
 
-    let mut rec = Vec::from(fip4_selector("proposeRecovery(tag32,u64)"));
-    rec.extend_from_slice(&new_owner);
+    let mut rec = Vec::from(fip4_selector("proposeRecovery(tag40,u64)"));
+    rec.extend_from_slice(&new_owner_aa);
     rec.extend_from_slice(&288_000u64.to_le_bytes());
     exec_call(&provider, &vm_v13, aa_addr, p_aa.code_hash, &p_aa.component_bytes, guardian, 40, rec)
         .await
@@ -616,9 +653,9 @@ async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
     let own = exec_call(&provider, &vm_v13, aa_addr, p_aa.code_hash, &p_aa.component_bytes, new_owner, 288_041, Vec::from(fip4_selector("owner()")))
         .await
         .expect("owner");
-    assert_eq!(own, new_owner);
+    assert_eq!(own, new_owner_aa);
 
-    let mut ex_stale = Vec::from(fip4_selector("executeCall(tag32,bytes,uint128,u64)"));
+    let mut ex_stale = Vec::from(fip4_selector("executeCall(address,bytes,uint128,u64)"));
     ex_stale.extend_from_slice(uups_addr.as_bytes());
     push_bytes(&mut ex_stale, &fip4_selector("isFrozen()"));
     ex_stale.extend_from_slice(&0u128.to_le_bytes());

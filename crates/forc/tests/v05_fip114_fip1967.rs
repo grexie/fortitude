@@ -27,7 +27,7 @@ pragma forlica ^0.1.0;
 
 contract CounterV1 {
     uint256 public count;
-    tag32 public lastCaller;
+    tag40 public lastCaller;
 
     function add(uint256 n) external returns (uint256) {
         count += n;
@@ -51,7 +51,7 @@ pragma forlica ^0.1.0;
 
 contract CounterV2 {
     uint256 public count;
-    tag32 public lastCaller;
+    tag40 public lastCaller;
 
     // V2 doubles the increment while preserving V1's exact storage layout!
     function add(uint256 n) external returns (uint256) {
@@ -84,14 +84,14 @@ contract FIP1967Proxy {
     }
 
     function upgradeTo(bytes32 newImpl) external returns (bool) {
-        require(msg.callerTag == sload(FIP1967_ADMIN_SLOT), "FIP1967: caller is not admin");
+        require(bytes32(msg.callerTag) == sload(FIP1967_ADMIN_SLOT), "FIP1967: caller is not admin");
         require(sload(FIP1967_FROZEN_SLOT) == bytes32(0), "FIP1967: proxy is frozen");
         sstore(FIP1967_IMPL_SLOT, newImpl);
         return true;
     }
 
     function freezeImplementation() external returns (bool) {
-        require(msg.callerTag == sload(FIP1967_ADMIN_SLOT), "FIP1967: caller is not admin");
+        require(bytes32(msg.callerTag) == sload(FIP1967_ADMIN_SLOT), "FIP1967: caller is not admin");
         sstore(FIP1967_FROZEN_SLOT, bytes32(1));
         return true;
     }
@@ -318,7 +318,7 @@ async fn fip1967_forlica_proxy_upgrades_freezes_and_enforces_safety_guards() {
     let VmStatus::Success(out) = r.status else {
         panic!("lastCaller failed: {:?}", r.status);
     };
-    assert_eq!(out, alice_tag);
+    assert_eq!(out, fort_crypto::derive_tag40(alice_tag, 4314, proxy_addr));
 
     // Verify `version()` through proxy returns 1
     let r = call_proxy(&provider, &vm, bob_tag, Vec::from(fip4_selector("version()"))).await;

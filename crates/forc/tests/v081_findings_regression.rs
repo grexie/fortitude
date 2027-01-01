@@ -79,7 +79,7 @@ contract A {
     provider.commit_batch(batch).unwrap();
 
     // Call A.callB(B, 42) -> must return 84 and attribute BSet to B, ACalled to A!
-    let mut pl = fip4_selector("callB(tag32,u64)").to_vec();
+    let mut pl = fip4_selector("callB(address,u64)").to_vec();
     pl.extend_from_slice(addr_b.as_bytes());
     pl.extend_from_slice(&42u64.to_le_bytes());
 
@@ -126,7 +126,7 @@ contract A {
     );
 
     // F6: static-call write trap reports "static-call trapped:" (not "call-contract trapped:")!
-    let mut pl_ro = fip4_selector("staticMutateB(tag32,u64)").to_vec();
+    let mut pl_ro = fip4_selector("staticMutateB(address,u64)").to_vec();
     pl_ro.extend_from_slice(addr_b.as_bytes());
     pl_ro.extend_from_slice(&9u64.to_le_bytes());
     let res_ro = vm

@@ -14,7 +14,14 @@ import { x25519 } from "@noble/curves/ed25519";
 import { sha256 } from "@noble/hashes/sha256";
 import { ml_kem1024 } from "@noble/post-quantum/ml-kem";
 import { formatErrorDetails } from "../analytics/consoleSanitizer";
-import { bytesToHex, hexToBytes, toBase64Url } from "../codec/fip4";
+import {
+  bytesToHex,
+  decodeTag40Base36,
+  encodeTag40Base36,
+  formatTag40,
+  hexToBytes,
+  toBase64Url,
+} from "../codec/fip4";
 
 export const HONEYPOT_ORIGIN = "https://honeypot.grexie.com";
 
@@ -24,7 +31,15 @@ const td = new TextDecoder();
 const WC_MAX_SKEW_MS = 5 * 60 * 1000;
 const SESSION_STORAGE_KEY = "fortitude_grants:honeypot_session:v1";
 
-export const GRANTS_WC_METHODS = ["fort_signTransaction", "fort_signMessage"];
+export const GRANTS_WC_METHODS = ["fort_signTransaction", "fort_signMessage", "fort_getTag40"];
+
+export interface HoneypotTag40Result {
+  tag40: string;
+  tag40Hex: string;
+  rawTagHex: string;
+  contract: string;
+  chainId: number;
+}
 
 export interface HoneypotPayoutSlotSpec {
   byte_offset: number;
@@ -46,7 +61,8 @@ export interface HoneypotSession {
   fortAddress: string; // fort1...
   publicKeyHex?: string; // 1952-byte ML-DSA-65 public key hex (for off-chain discussion sign-in)
   shieldedDisplayId?: string;
-  contractTags?: Record<string, string>; // fort1... contract -> 0x<64-hex tag32>
+  contractTags?: Record<string, string>; // fort1... contract -> canonical 65-char ft1... Base36 tag40
+  contractRawTags?: Record<string, string>; // fort1... contract -> 0x<64-hex raw_tag>
   chainId: number;
   connectedAt: number;
 }
@@ -417,7 +433,7 @@ export class HoneypotGrantsWallet {
     const validTargets = (contractTagTargets ?? [])
       .map((t) => t.trim())
       .filter((t) => /^fort1[a-z0-9]{58}$/.test(t))
-      .slice(0, 4);
+      .slice(0, 12);
 
     // Open the Honeypot tab SYNCHRONOUSLY inside the user-gesture call stack before awaiting
     // `publish(...)` so Safari/Chrome popup blockers never block `Reconnect Honeypot`.
@@ -541,9 +557,55 @@ export class HoneypotGrantsWallet {
                 ? fortMeta.publicKeyHex.toLowerCase().replace(/^0x/, "")
                 : undefined;
             const contractTags: Record<string, string> = {};
+            const contractRawTags: Record<string, string> = {};
+            if (fortMeta?.contractTagDetails && typeof fortMeta.contractTagDetails === "object") {
+              for (const [k, rawDetail] of Object.entries(
+                fortMeta.contractTagDetails as Record<string, unknown>
+              )) {
+                if (!/^fort1[a-z0-9]{58}$/.test(k) || !rawDetail || typeof rawDetail !== "object") {
+                  continue;
+                }
+                const d = rawDetail as Record<string, unknown>;
+                const t40 = typeof d.tag40 === "string" ? d.tag40.trim() : "";
+                if (/^ft1[0-9a-z]{62}$/i.test(t40)) {
+                  try {
+                    const bytes = decodeTag40Base36(t40, chainId, k);
+                    contractTags[k] = encodeTag40Base36(bytes);
+                    contractRawTags[k] = bytesToHex(bytes.subarray(0, 32), true);
+                  } catch {
+                    // Reject tag40 with mismatched contract/chain checksum
+                  }
+                }
+              }
+            }
             if (fortMeta?.contractTags && typeof fortMeta.contractTags === "object") {
               for (const [k, v] of Object.entries(
                 fortMeta.contractTags as Record<string, unknown>
+              )) {
+                if (!/^fort1[a-z0-9]{58}$/.test(k) || typeof v !== "string") continue;
+                const val = v.trim();
+                if (/^ft1[0-9a-z]{62}$/i.test(val)) {
+                  try {
+                    const bytes = decodeTag40Base36(val, chainId, k);
+                    contractTags[k] = encodeTag40Base36(bytes);
+                    contractRawTags[k] = bytesToHex(bytes.subarray(0, 32), true);
+                  } catch {
+                    // Reject tag40 with mismatched contract/chain checksum
+                  }
+                } else if (/^(?:0x)?[a-f0-9]{64}$/i.test(val)) {
+                  const clean = val.toLowerCase().replace(/^0x/, "");
+                  if (!contractTags[k]) {
+                    contractTags[k] = formatTag40(clean, chainId, k);
+                  }
+                  if (!contractRawTags[k]) {
+                    contractRawTags[k] = `0x${clean}`;
+                  }
+                }
+              }
+            }
+            if (fortMeta?.contractRawTags && typeof fortMeta.contractRawTags === "object") {
+              for (const [k, v] of Object.entries(
+                fortMeta.contractRawTags as Record<string, unknown>
               )) {
                 if (
                   /^fort1[a-z0-9]{58}$/.test(k) &&
@@ -551,7 +613,10 @@ export class HoneypotGrantsWallet {
                   /^(?:0x)?[a-f0-9]{64}$/i.test(v)
                 ) {
                   const clean = v.toLowerCase().replace(/^0x/, "");
-                  contractTags[k] = `0x${clean}`;
+                  contractRawTags[k] = `0x${clean}`;
+                  if (!contractTags[k]) {
+                    contractTags[k] = formatTag40(clean, chainId, k);
+                  }
                 }
               }
             }
@@ -569,6 +634,7 @@ export class HoneypotGrantsWallet {
               ...(publicKeyHex ? { publicKeyHex } : {}),
               ...(shieldedDisplayId ? { shieldedDisplayId } : {}),
               ...(Object.keys(contractTags).length > 0 ? { contractTags } : {}),
+              ...(Object.keys(contractRawTags).length > 0 ? { contractRawTags } : {}),
               chainId,
               connectedAt: Date.now(),
             };
@@ -859,6 +925,150 @@ export class HoneypotGrantsWallet {
       await sleepOrCancel(500);
     }
     throw new Error("Timed out waiting for message signature in Honeypot.");
+  }
+
+  /**
+   * Requests a contract-and-chain-bound `tag40` (`ft1...` Base36) from Honeypot Wallet via
+   * `fort_getTag40` and verifies its 8-byte SHA3-256 checksum locally against `(chainId, contractAddress)`.
+   */
+  async getTag40(
+    chainId: number,
+    contractAddress: string,
+    label?: string
+  ): Promise<HoneypotTag40Result> {
+    if (!this.session) {
+      throw new Error("Connect your Honeypot wallet first.");
+    }
+    const cleanContract = contractAddress.trim();
+    if (!/^fort1[a-z0-9]{58}$/.test(cleanContract)) {
+      throw new Error("Invalid Fortitude fort1... contract address for fort_getTag40.");
+    }
+    const caipChain = `fortitude:${chainId}`;
+    const sendOnSession = async (sess: HoneypotSession): Promise<string> => {
+      const reqId = csprngId("tag");
+      const reqParam: Record<string, unknown> = {
+        contract: cleanContract,
+        chainId,
+      };
+      if (label && label.trim()) {
+        reqParam.label = label.trim().slice(0, 64);
+      }
+      await this.publish(
+        sess.sessionTopic,
+        sess.sessionKeyHex,
+        {
+          type: "wc_session_request",
+          id: reqId,
+          chainId: caipChain,
+          method: "fort_getTag40",
+          params: [reqParam],
+          ts: Date.now(),
+        },
+        sess.sessionAuthHex
+      );
+      try {
+        this.walletWindow?.focus();
+      } catch {}
+      return reqId;
+    };
+
+    const startDisconnectGen = this.disconnectGen;
+    let activeSwitchGen = this.sessionSwitchGen;
+    let activeSession = this.session;
+    let reqId = await sendOnSession(activeSession);
+
+    let deadline = Date.now() + 120_000;
+    while (Date.now() < deadline) {
+      if (this.disconnectGen !== startDisconnectGen || !this.session) {
+        throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
+      }
+      if (this.sessionSwitchGen !== activeSwitchGen) {
+        activeSwitchGen = this.sessionSwitchGen;
+        activeSession = this.session;
+        reqId = await sendOnSession(activeSession);
+        deadline = Date.now() + 120_000;
+      }
+      const msgs = await this.poll(
+        activeSession.sessionTopic,
+        activeSession.sessionKeyHex,
+        activeSession.sessionAuthHex
+      );
+      if (this.disconnectGen !== startDisconnectGen || !this.session) {
+        throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
+      }
+      if (this.sessionSwitchGen !== activeSwitchGen) continue;
+      for (const m of msgs) {
+        if (m.sender === this.selfId) continue;
+        try {
+          const dec = await e2eDecrypt<Record<string, unknown>>(
+            activeSession.sessionKeyHex,
+            m.ciphertext,
+            `${activeSession.sessionTopic}:${m.sender}`
+          );
+          if (!isFreshTs(dec.ts)) continue;
+          if (dec.type === "wc_session_delete") {
+            if (m.sk)
+              void this.ack(
+                activeSession.sessionTopic,
+                activeSession.sessionKeyHex,
+                [m.sk],
+                activeSession.sessionAuthHex
+              );
+            if (this.session?.sessionTopic === activeSession.sessionTopic) {
+              this.saveSession(null);
+            }
+            throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
+          }
+          if (dec.type === "wc_session_response" && dec.id === reqId) {
+            if (m.sk)
+              void this.ack(
+                activeSession.sessionTopic,
+                activeSession.sessionKeyHex,
+                [m.sk],
+                activeSession.sessionAuthHex
+              );
+            const errObj = dec.error as { message?: string } | undefined;
+            if (errObj) throw new Error(errObj.message || "fort_getTag40 rejected in Honeypot");
+            const res = dec.result as Record<string, unknown> | string | undefined;
+            const rawStr =
+              typeof res === "string"
+                ? res.trim()
+                : typeof res?.tag40 === "string"
+                  ? res.tag40.trim()
+                  : "";
+            if (!rawStr) {
+              throw new Error("Honeypot returned an empty fort_getTag40 result.");
+            }
+            // Strictly verify the returned tag40 checksum against `(chainId, cleanContract)`!
+            const bytes40 = decodeTag40Base36(rawStr, chainId, cleanContract);
+            const canonical = encodeTag40Base36(bytes40);
+            const tag40Hex = bytesToHex(bytes40, true);
+            const rawTagHex = bytesToHex(bytes40.subarray(0, 32), true);
+            if (this.session && this.session.sessionTopic === activeSession.sessionTopic) {
+              this.saveSession({
+                ...this.session,
+                contractTags: { ...(this.session.contractTags ?? {}), [cleanContract]: canonical },
+                contractRawTags: {
+                  ...(this.session.contractRawTags ?? {}),
+                  [cleanContract]: rawTagHex,
+                },
+              });
+            }
+            return {
+              tag40: canonical,
+              tag40Hex,
+              rawTagHex,
+              contract: cleanContract,
+              chainId,
+            };
+          }
+        } catch (err) {
+          if (err instanceof Error && !err.message.includes("envelope")) throw err;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    throw new Error("Timed out waiting for fort_getTag40 response in Honeypot.");
   }
 
   /**

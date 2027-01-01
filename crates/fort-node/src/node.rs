@@ -5163,127 +5163,68 @@ impl FortNode {
         target_contract: Option<Address>,
         expires_at_ms: u64,
     ) -> Result<(Address, [Address; 5], StateRoots)> {
-        let chain_id = self.config.chain_id;
-        anyhow::ensure!(
-            fort_state::treasury::is_monetary_policy_chain(chain_id),
-            "install_monetary_policy_genesis_with_bootstrap_sponsor only applies to Mainnet (4134) and Maranaia (4314)"
-        );
-        anyhow::ensure!(
-            self.latest_height() == 0,
-            "genesis installation is only permitted at height 0"
-        );
-        anyhow::ensure!(
-            initial_authority_tag != [0u8; 32],
-            "initial_authority_tag must be non-zero"
-        );
-        let dao_addr = fort_state::treasury::dao_treasury_address_for_chain(chain_id);
-        let vesting_addrs = [
-            fort_state::treasury::vesting_contract_address_for_chain(chain_id, 0),
-            fort_state::treasury::vesting_contract_address_for_chain(chain_id, 1),
-            fort_state::treasury::vesting_contract_address_for_chain(chain_id, 2),
-            fort_state::treasury::vesting_contract_address_for_chain(chain_id, 3),
-            fort_state::treasury::vesting_contract_address_for_chain(chain_id, 4),
-        ];
-        if self.provider.get_account(&dao_addr)?.is_some() {
-            let roots = self.provider.state_roots()?;
-            return Ok((dao_addr, vesting_addrs, roots));
-        }
-        let active_proto = self.active_protocol_params(0).protocol_version;
-        let active_vm = self.vm.for_protocol(active_proto);
-        let prep_vest = active_vm.prepare_contract(vesting_wasm)?;
-        let prep_dao = active_vm.prepare_contract(grants_dao_wasm)?;
-        let grexie_recipient = fort_state::treasury::MainnetTreasury::GrexieTreasury.recipient()?;
-
-        let mut batch = fort_state::treasury::vesting_genesis_dao_v2_with_bootstrap_sponsor(
-            chain_id,
-            genesis_ms,
-            &prep_vest.component_bytes,
-            prep_vest.code_hash,
-            &grexie_recipient,
-            dao_addr,
-            bootstrap_sponsor_id,
-            bootstrap_amount,
-            max_fee_per_tx,
-            max_spend_per_epoch,
-            target_contract,
-            expires_at_ms,
-        )?;
-        batch
-            .code
-            .insert(prep_dao.code_hash, prep_dao.component_bytes.clone());
-        batch.accounts.insert(
-            dao_addr,
-            Account {
-                balance: 0,
-                code_hash: Some(prep_dao.code_hash),
-                ..Default::default()
-            },
-        );
-        // `MONETARY-006` + `Grok MONETARY-004` + Addendum:
-        // 1. Preserve the initialized `ChainMeta.supply_snapshot` and `supply_ext` populated by
-        //    `vesting_genesis_dao_v2_with_bootstrap_sponsor` (do NOT overwrite or double-count!).
-        // 2. Use chain-specific `timelockMs` (7 days on Mainnet 4134, 3 days on Maranaia 4314)
-        //    matching `contracts/FortitudeGrantsDAO.for:790`.
-        // 3. Stage DAO `init` on a `ChainedStateOverlay` over `batch`, merge, and commit ONCE atomically!
-        let pre_init_roots = self.provider.preview_batch_roots_staged(&mut batch)?;
-        let pre_init_overlay: Arc<dyn StateProvider> = Arc::new(fort_state::ChainedStateOverlay::new(
-            self.provider.clone(),
-            vec![(Arc::new(batch.clone()), pre_init_roots)],
-        )?);
-
-        let timelock_ms = if chain_id == fort_state::treasury::MAINNET_CHAIN_ID {
-            7 * 86_400_000u64
-        } else {
-            3 * 86_400_000u64
-        };
-        let init_payload = self.build_dao_genesis_init_payload(chain_id, timelock_ms);
-
-        let init_ctx = fort_vm::ChainCallContext {
-            block_height: 0,
-            block_timestamp: genesis_ms,
-            tx_hash: fort_crypto::sha3_256(
-                format!("fort:{chain_id}:fip116:dao:init:v1:").as_bytes(),
-            ),
-            caller_tag: initial_authority_tag,
-            contract_address: dao_addr,
-            attached_value_commitment: [0u8; 32],
-            disclosed_value: None,
-            has_mode_b_deposit: false,
-        };
-        let snap = fort_state::StateSnapshot::from_provider(pre_init_overlay);
-        let init_res = active_vm
-            .execute_contract(
-                prep_dao.code_hash,
-                &prep_dao.component_bytes,
-                init_ctx,
-                init_payload,
-                2_000_000,
-                snap,
-                fort_state::AccessScope::Unrestricted,
-                0,
+        let (dao_addr, vesting_addrs, _alloc_roots, final_roots) = self
+            .install_monetary_policy_genesis_with_bootstrap_sponsor_checked(
+                genesis_ms,
+                vesting_wasm,
+                grants_dao_wasm,
+                initial_authority_tag,
+                bootstrap_sponsor_id,
+                bootstrap_amount,
+                max_fee_per_tx,
+                max_spend_per_epoch,
+                target_contract,
+                expires_at_ms,
+                None,
             )
             .await?;
-        match init_res.status {
-            fort_vm::VmStatus::Success(_) => {
-                if let Some(init_batch) = init_res.write_batch {
-                    batch.merge(init_batch);
-                }
-            }
-            other => {
-                anyhow::bail!("genesis FortitudeGrantsDAO init failed: {other:?}");
-            }
-        }
-        let roots = self.provider.commit_batch(batch)?;
-        self.history.write().unwrap().cached_checkpoint = None;
-        Ok((dao_addr, vesting_addrs, roots))
+        Ok((dao_addr, vesting_addrs, final_roots))
+    }
+
+    /// Variant of [`Self::install_monetary_policy_genesis_with_bootstrap_sponsor`] that verifies
+    /// `expected_allocations_root` (when non-zero) against the pre-`genesisHash`-binding canonical
+    /// allocations state root and returns `(dao_addr, vesting_addrs, allocations_roots, final_roots)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn install_monetary_policy_genesis_with_bootstrap_sponsor_checked(
+        &self,
+        genesis_ms: u64,
+        vesting_wasm: &[u8],
+        grants_dao_wasm: &[u8],
+        initial_authority_tag: [u8; 32],
+        bootstrap_sponsor_id: [u8; 32],
+        bootstrap_amount: u128,
+        max_fee_per_tx: u128,
+        max_spend_per_epoch: u128,
+        target_contract: Option<Address>,
+        expires_at_ms: u64,
+        expected_allocations_root: Option<[u8; 32]>,
+    ) -> Result<(Address, [Address; 5], StateRoots, StateRoots)> {
+        self.install_monetary_policy_genesis_inner(
+            genesis_ms,
+            vesting_wasm,
+            grants_dao_wasm,
+            initial_authority_tag,
+            Some((
+                bootstrap_sponsor_id,
+                bootstrap_amount,
+                max_fee_per_tx,
+                max_spend_per_epoch,
+                target_contract,
+                expires_at_ms,
+            )),
+            expected_allocations_root,
+        )
+        .await
     }
 
     /// Deterministically installs the `FIP-101` / `FIP-116` monetary policy genesis contracts
     /// (Mainnet `4134` and Maranaia Testnet `4314`) at height `0`:
-    /// - 5 immutable vesting contracts (`[10M/10y Grexie, 15M/20y Ecosystem, 5M/20y Community,
-    ///   5M/20y Security, 5M/20y Sponsored Transactions]`, totaling `40,000,000 FORT`), and
-    /// - The deterministic `FortitudeGrantsDAO` contract at `dao_treasury_address_for_chain(chain_id)`,
-    ///   pre-initialized at height `0` with `initial_authority_tag` as the bootstrap grant authority.
+    /// - 5 immutable vesting contracts (`[10M/10y Grexie, 15M/20y Ecosystem, 6M/20y Community,
+    ///   7M/20y Security, 2M/20y Sponsored Transactions]`, totaling `40,000,000 FORT`), and
+    /// - In Protocol V17+: the immutable self-governed `FIP-1967` `DaoUpgradeProxy` at
+    ///   `dao_treasury_address_for_chain(chain_id)` delegating to the locked `FortitudeGrantsDAO`
+    ///   implementation at `dao_implementation_address_for_chain(chain_id)`.
+    /// - In Legacy Protocol V16: raw `FortitudeGrantsDAO` directly at `dao_treasury_address_for_chain(chain_id)`.
     pub async fn install_monetary_policy_genesis(
         &self,
         genesis_ms: u64,
@@ -5291,11 +5232,66 @@ impl FortNode {
         grants_dao_wasm: &[u8],
         initial_authority_tag: [u8; 32],
     ) -> Result<(Address, [Address; 5], StateRoots)> {
+        let (dao_addr, vesting_addrs, _alloc_roots, final_roots) = self
+            .install_monetary_policy_genesis_checked(
+                genesis_ms,
+                vesting_wasm,
+                grants_dao_wasm,
+                initial_authority_tag,
+                None,
+            )
+            .await?;
+        Ok((dao_addr, vesting_addrs, final_roots))
+    }
+
+    /// Variant of [`Self::install_monetary_policy_genesis`] that verifies `expected_allocations_root`
+    /// (when non-zero) against the pre-`genesisHash`-binding canonical allocations state root and
+    /// returns `(dao_addr, vesting_addrs, allocations_roots, final_roots)`.
+    pub async fn install_monetary_policy_genesis_checked(
+        &self,
+        genesis_ms: u64,
+        vesting_wasm: &[u8],
+        grants_dao_wasm: &[u8],
+        initial_authority_tag: [u8; 32],
+        expected_allocations_root: Option<[u8; 32]>,
+    ) -> Result<(Address, [Address; 5], StateRoots, StateRoots)> {
+        self.install_monetary_policy_genesis_inner(
+            genesis_ms,
+            vesting_wasm,
+            grants_dao_wasm,
+            initial_authority_tag,
+            None,
+            expected_allocations_root,
+        )
+        .await
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn install_monetary_policy_genesis_inner(
+        &self,
+        genesis_ms: u64,
+        vesting_wasm: &[u8],
+        grants_dao_wasm: &[u8],
+        initial_authority_tag: [u8; 32],
+        bootstrap_sponsor: Option<([u8; 32], u128, u128, u128, Option<Address>, u64)>,
+        expected_allocations_root: Option<[u8; 32]>,
+    ) -> Result<(Address, [Address; 5], StateRoots, StateRoots)> {
+        const EMBEDDED_DAO_UPGRADE_PROXY_WASM: &[u8] =
+            include_bytes!("../../../contracts/DaoUpgradeProxy.wasm");
+        const EMBEDDED_GREXIE_VESTING_POOL_WASM: &[u8] =
+            include_bytes!("../../../contracts/GrexieVestingPool.wasm");
+
         let chain_id = self.config.chain_id;
         anyhow::ensure!(
             fort_state::treasury::is_monetary_policy_chain(chain_id),
             "install_monetary_policy_genesis only applies to Mainnet (4134) and Maranaia (4314)"
         );
+        if bootstrap_sponsor.is_some() {
+            anyhow::ensure!(
+                self.latest_height() == 0,
+                "genesis installation is only permitted at height 0"
+            );
+        }
         anyhow::ensure!(
             initial_authority_tag != [0u8; 32],
             "initial_authority_tag must be non-zero"
@@ -5310,23 +5306,415 @@ impl FortNode {
         ];
         if self.provider.get_account(&dao_addr)?.is_some() {
             let roots = self.provider.state_roots()?;
-            return Ok((dao_addr, vesting_addrs, roots));
+            return Ok((dao_addr, vesting_addrs, roots, roots));
         }
 
-        let active_proto = self.active_protocol_params(0).protocol_version;
-        let active_vm = self.vm.for_protocol(active_proto);
+        let active_params = self.active_protocol_params(0);
+        let active_vm = self.vm.for_protocol(active_params.protocol_version);
         let prep_vest = active_vm.prepare_contract(vesting_wasm)?;
         let prep_dao = active_vm.prepare_contract(grants_dao_wasm)?;
+        let prep_pool = active_vm.prepare_contract(EMBEDDED_GREXIE_VESTING_POOL_WASM)?;
         let grexie_recipient = fort_state::treasury::MainnetTreasury::GrexieTreasury.recipient()?;
 
-        let mut batch = fort_state::treasury::vesting_genesis_dao_v2(
-            chain_id,
-            genesis_ms,
-            &prep_vest.component_bytes,
-            prep_vest.code_hash,
-            &grexie_recipient,
-            dao_addr,
-        )?;
+        let mut batch = if let Some((
+            bootstrap_sponsor_id,
+            bootstrap_amount,
+            max_fee_per_tx,
+            max_spend_per_epoch,
+            target_contract,
+            expires_at_ms,
+        )) = bootstrap_sponsor
+        {
+            fort_state::treasury::vesting_genesis_dao_v2_with_bootstrap_sponsor(
+                chain_id,
+                genesis_ms,
+                &prep_vest.component_bytes,
+                prep_vest.code_hash,
+                &grexie_recipient,
+                dao_addr,
+                bootstrap_sponsor_id,
+                bootstrap_amount,
+                max_fee_per_tx,
+                max_spend_per_epoch,
+                target_contract,
+                expires_at_ms,
+            )?
+        } else {
+            fort_state::treasury::vesting_genesis_dao_v2(
+                chain_id,
+                genesis_ms,
+                &prep_vest.component_bytes,
+                prep_vest.code_hash,
+                &grexie_recipient,
+                dao_addr,
+            )?
+        };
+
+        let voting_period_ms = 7 * 86_400_000u64;
+        let timelock_ms = if chain_id == fort_state::treasury::MAINNET_CHAIN_ID {
+            7 * 86_400_000u64
+        } else {
+            3 * 86_400_000u64
+        };
+
+        // Attach immutable `GrexieVestingPool.wasm` bytecode to both physically ring-fenced
+        // Block-0 Grexie pools (`500K` Advisory Pool + `1M` Investor Pool) already prefunded in
+        // `batch.accounts` and `batch.custody_states` by `vesting_genesis_dao_v2*`.
+        let advisory_pool_addr = fort_state::treasury::advisory_pool_address_for_chain(chain_id);
+        let investor_pool_addr = fort_state::treasury::investor_pool_address_for_chain(chain_id);
+        let use_pinned_grexie_tags =
+            fort_state::treasury::default_grants_dao_authority_tag_for_chain(chain_id)
+                .is_some_and(|t| t == initial_authority_tag);
+        let advisory_admin_tag = if use_pinned_grexie_tags {
+            fort_state::treasury::default_advisory_pool_admin_tag_for_chain(chain_id)
+                .unwrap_or(initial_authority_tag)
+        } else {
+            initial_authority_tag
+        };
+        let investor_admin_tag = if use_pinned_grexie_tags {
+            fort_state::treasury::default_investor_pool_admin_tag_for_chain(chain_id)
+                .unwrap_or(initial_authority_tag)
+        } else {
+            initial_authority_tag
+        };
+        let pool_cliff_ms = fort_state::treasury::grexie_pool_cliff_ms_for_chain(chain_id);
+        batch
+            .code
+            .insert(prep_pool.code_hash, prep_pool.component_bytes.clone());
+        for pool_addr in [advisory_pool_addr, investor_pool_addr] {
+            if let Some(acct) = batch.accounts.get_mut(&pool_addr) {
+                acct.code_hash = Some(prep_pool.code_hash);
+            }
+        }
+        let grexie_pools_spec = [
+            (
+                "advisory",
+                advisory_pool_addr,
+                advisory_admin_tag,
+                fort_state::vesting::ADVISORY_POOL_CAP,
+                pool_cliff_ms,
+                fort_state::vesting::TERM_MS_4Y,
+                true,
+            ),
+            (
+                "investor",
+                investor_pool_addr,
+                investor_admin_tag,
+                fort_state::vesting::INVESTOR_POOL_CAP,
+                pool_cliff_ms,
+                fort_state::vesting::TERM_MS_180D,
+                false,
+            ),
+        ];
+
+        if active_params.enable_v17_hardening() {
+            // Protocol V17+ (`v0.9.4` / `FIP-116` §6 / `FIP-1967`):
+            // Install locked `FortitudeGrantsDAO` implementation at `dao_impl_addr` and
+            // self-governed immutable `DaoUpgradeProxy` at `dao_addr` atomically at Block 0.
+            let dao_impl_addr =
+                fort_state::treasury::dao_implementation_address_for_chain(chain_id);
+            let prep_proxy = active_vm.prepare_contract(EMBEDDED_DAO_UPGRADE_PROXY_WASM)?;
+            batch
+                .code
+                .insert(prep_dao.code_hash, prep_dao.component_bytes.clone());
+            batch.accounts.insert(
+                dao_impl_addr,
+                Account {
+                    balance: 0,
+                    code_hash: Some(prep_dao.code_hash),
+                    ..Default::default()
+                },
+            );
+            batch
+                .code
+                .insert(prep_proxy.code_hash, prep_proxy.component_bytes.clone());
+            batch.accounts.insert(
+                dao_addr,
+                Account {
+                    balance: 0,
+                    code_hash: Some(prep_proxy.code_hash),
+                    ..Default::default()
+                },
+            );
+
+            // Stage 1: Lock bare `FortitudeGrantsDAO` implementation (`PROXY-M01` / `FORLICA-009`).
+            let pre_lock_roots = self.provider.preview_batch_roots_staged(&mut batch)?;
+            let pre_lock_overlay: Arc<dyn StateProvider> =
+                Arc::new(fort_state::ChainedStateOverlay::new(
+                    self.provider.clone(),
+                    vec![(Arc::new(batch.clone()), pre_lock_roots)],
+                )?);
+            let mut lock_payload = Vec::with_capacity(4 + 28);
+            lock_payload.extend_from_slice(&fort_crypto::INIT_SELECTOR);
+            lock_payload.extend_from_slice(&[0u8; 28]);
+            let lock_ctx = fort_vm::ChainCallContext {
+                block_height: 0,
+                block_timestamp: genesis_ms,
+                tx_hash: fort_crypto::sha3_256(
+                    format!("fort:{chain_id}:fip116:dao-impl:lock:v1:").as_bytes(),
+                ),
+                caller_tag: initial_authority_tag,
+                contract_address: dao_impl_addr,
+                attached_value_commitment: [0u8; 32],
+                disclosed_value: None,
+                has_mode_b_deposit: false,
+            };
+            let lock_res = active_vm
+                .execute_contract(
+                    prep_dao.code_hash,
+                    &prep_dao.component_bytes,
+                    lock_ctx,
+                    lock_payload,
+                    2_000_000,
+                    fort_state::StateSnapshot::from_provider(pre_lock_overlay),
+                    fort_state::AccessScope::Unrestricted,
+                    0,
+                )
+                .await?;
+            match lock_res.status {
+                fort_vm::VmStatus::Success(_) => {
+                    if let Some(lock_batch) = lock_res.write_batch {
+                        batch.merge(lock_batch);
+                    }
+                }
+                other => {
+                    anyhow::bail!(
+                        "genesis FortitudeGrantsDAO bare-implementation lock failed: {other:?}"
+                    );
+                }
+            }
+
+            // Stage 2: Execute `DaoUpgradeProxy` constructor at `dao_addr` (verifies `proxiableUUID()`,
+            // writes `FIP1967_IMPL_SLOT = dao_impl_addr` & `FIP1967_ADMIN_SLOT = dao_addr`, and
+            // atomically initializes proxy DAO storage via `delegatecall`).
+            let pre_proxy_roots = self.provider.preview_batch_roots_staged(&mut batch)?;
+            let pre_proxy_overlay: Arc<dyn StateProvider> =
+                Arc::new(fort_state::ChainedStateOverlay::new(
+                    self.provider.clone(),
+                    vec![(Arc::new(batch.clone()), pre_proxy_roots)],
+                )?);
+            let mut inner_init = Vec::with_capacity(4 + 8 + 8 + 8 + 2 + 2);
+            inner_init.extend_from_slice(&fort_crypto::fip4_selector(
+                "initProxyCore(u64,u64,u64,u16,u16)",
+            ));
+            inner_init.extend_from_slice(&chain_id.to_le_bytes());
+            inner_init.extend_from_slice(&voting_period_ms.to_le_bytes());
+            inner_init.extend_from_slice(&timelock_ms.to_le_bytes());
+            inner_init.extend_from_slice(&1500u16.to_le_bytes());
+            inner_init.extend_from_slice(&5500u16.to_le_bytes());
+
+            let mut proxy_ctor = Vec::with_capacity(4 + 32 + 2 + inner_init.len());
+            proxy_ctor.extend_from_slice(&fort_crypto::INIT_SELECTOR);
+            proxy_ctor.extend_from_slice(dao_impl_addr.as_bytes());
+            proxy_ctor.extend_from_slice(&(inner_init.len() as u16).to_le_bytes());
+            proxy_ctor.extend_from_slice(&inner_init);
+
+            let proxy_ctx = fort_vm::ChainCallContext {
+                block_height: 0,
+                block_timestamp: genesis_ms,
+                tx_hash: fort_crypto::sha3_256(
+                    format!("fort:{chain_id}:fip116:dao:init:v1:").as_bytes(),
+                ),
+                caller_tag: initial_authority_tag,
+                contract_address: dao_addr,
+                attached_value_commitment: [0u8; 32],
+                disclosed_value: None,
+                has_mode_b_deposit: false,
+            };
+            let proxy_res = active_vm
+                .execute_contract(
+                    prep_proxy.code_hash,
+                    &prep_proxy.component_bytes,
+                    proxy_ctx,
+                    proxy_ctor,
+                    4_000_000,
+                    fort_state::StateSnapshot::from_provider(pre_proxy_overlay),
+                    fort_state::AccessScope::Unrestricted,
+                    0,
+                )
+                .await?;
+            match proxy_res.status {
+                fort_vm::VmStatus::Success(_) => {
+                    if let Some(proxy_batch) = proxy_res.write_batch {
+                        batch.merge(proxy_batch);
+                    }
+                }
+                other => {
+                    anyhow::bail!("genesis DaoUpgradeProxy init failed: {other:?}");
+                }
+            }
+
+            // Stage 2b: Initialize both immutable Grexie beneficiary pools (`500K` Advisory + `1M` Investor)
+            // BEFORE snapshotting `allocations_root` so their caps, cliffs, terms, revocability, and
+            // admin tags are cryptographically committed inside `GenesisDocument::allocations_root`.
+            for (kind, pool_addr, pool_admin, pool_cap, cliff_ms, term_ms, revocable) in
+                grexie_pools_spec
+            {
+                let pre_pool_roots = self.provider.preview_batch_roots_staged(&mut batch)?;
+                let pre_pool_overlay: Arc<dyn StateProvider> =
+                    Arc::new(fort_state::ChainedStateOverlay::new(
+                        self.provider.clone(),
+                        vec![(Arc::new(batch.clone()), pre_pool_roots)],
+                    )?);
+                let mut pool_ctor = Vec::with_capacity(4 + 8 + 40 + 16 + 8 + 8 + 1);
+                pool_ctor.extend_from_slice(&fort_crypto::INIT_SELECTOR);
+                pool_ctor.extend_from_slice(&chain_id.to_le_bytes());
+                let pool_admin_tag40 = fort_crypto::derive_tag40(pool_admin, chain_id, pool_addr);
+                pool_ctor.extend_from_slice(&pool_admin_tag40);
+                pool_ctor.extend_from_slice(&pool_cap.to_le_bytes());
+                pool_ctor.extend_from_slice(&cliff_ms.to_le_bytes());
+                pool_ctor.extend_from_slice(&term_ms.to_le_bytes());
+                pool_ctor.push(u8::from(revocable));
+                let pool_ctx = fort_vm::ChainCallContext {
+                    block_height: 0,
+                    block_timestamp: genesis_ms,
+                    tx_hash: fort_crypto::sha3_256(
+                        format!("fort:{chain_id}:fip101:{kind}:init:v1:").as_bytes(),
+                    ),
+                    caller_tag: pool_admin,
+                    contract_address: pool_addr,
+                    attached_value_commitment: [0u8; 32],
+                    disclosed_value: None,
+                    has_mode_b_deposit: false,
+                };
+                let pool_res = active_vm
+                    .execute_contract(
+                        prep_pool.code_hash,
+                        &prep_pool.component_bytes,
+                        pool_ctx,
+                        pool_ctor,
+                        2_000_000,
+                        fort_state::StateSnapshot::from_provider(pre_pool_overlay),
+                        fort_state::AccessScope::Unrestricted,
+                        0,
+                    )
+                    .await?;
+                match pool_res.status {
+                    fort_vm::VmStatus::Success(_) => {
+                        if let Some(pool_batch) = pool_res.write_batch {
+                            batch.merge(pool_batch);
+                        }
+                    }
+                    other => {
+                        anyhow::bail!("genesis GrexieVestingPool ({kind}) init failed: {other:?}");
+                    }
+                }
+            }
+
+            // Canonical pre-`genesisHash`-binding `allocations_root` (`CONSENSUS-006`):
+            // commits to all 5 vesting contracts, 2 Grexie pools (40M FORT total), Role 0 genesis note,
+            // locked FortitudeGrantsDAO impl, DaoUpgradeProxy, FIP-1967 slots, grantAuthority & params,
+            // cleanly breaking any circular dependency with `GenesisDocument::canonical_hash()`.
+            let allocations_roots = self.provider.preview_batch_roots_staged(&mut batch)?;
+            if let Some(exp_root) = expected_allocations_root.filter(|r| *r != [0u8; 32]) {
+                anyhow::ensure!(
+                    allocations_roots.state_root == exp_root,
+                    "CONSENSUS-006: genesis state_root {} != --genesis-file allocations_root {}",
+                    hex::encode(allocations_roots.state_root),
+                    hex::encode(exp_root)
+                );
+            }
+
+            // Stage 3: Bind canonical `self.genesis_hash()` irreversibly across `DaoUpgradeProxy`
+            // and both `GrexieVestingPool` contracts atomically in Block 0.
+            let pre_bind_overlay: Arc<dyn StateProvider> =
+                Arc::new(fort_state::ChainedStateOverlay::new(
+                    self.provider.clone(),
+                    vec![(Arc::new(batch.clone()), allocations_roots)],
+                )?);
+            let bind_payload = self.build_dao_genesis_init_payload(chain_id, timelock_ms);
+            let bind_ctx = fort_vm::ChainCallContext {
+                block_height: 0,
+                block_timestamp: genesis_ms,
+                tx_hash: fort_crypto::sha3_256(
+                    format!("fort:{chain_id}:fip116:dao:bind-genesis:v1:").as_bytes(),
+                ),
+                caller_tag: initial_authority_tag,
+                contract_address: dao_addr,
+                attached_value_commitment: [0u8; 32],
+                disclosed_value: None,
+                has_mode_b_deposit: false,
+            };
+            let bind_res = active_vm
+                .execute_contract(
+                    prep_proxy.code_hash,
+                    &prep_proxy.component_bytes,
+                    bind_ctx,
+                    bind_payload,
+                    2_000_000,
+                    fort_state::StateSnapshot::from_provider(pre_bind_overlay),
+                    fort_state::AccessScope::Unrestricted,
+                    0,
+                )
+                .await?;
+            match bind_res.status {
+                fort_vm::VmStatus::Success(_) => {
+                    if let Some(bind_batch) = bind_res.write_batch {
+                        batch.merge(bind_batch);
+                    }
+                }
+                other => {
+                    anyhow::bail!(
+                        "genesis DaoUpgradeProxy initWithGenesis binding failed: {other:?}"
+                    );
+                }
+            }
+
+            let mut pool_bind_payload = Vec::with_capacity(4 + 32);
+            pool_bind_payload
+                .extend_from_slice(&fort_crypto::fip4_selector("initWithGenesis(bytes32)"));
+            pool_bind_payload.extend_from_slice(&self.genesis_hash());
+            for (kind, pool_addr, pool_admin, _, _, _, _) in grexie_pools_spec {
+                let cur_roots = self.provider.preview_batch_roots_staged(&mut batch)?;
+                let pool_bind_overlay: Arc<dyn StateProvider> =
+                    Arc::new(fort_state::ChainedStateOverlay::new(
+                        self.provider.clone(),
+                        vec![(Arc::new(batch.clone()), cur_roots)],
+                    )?);
+                let pbind_ctx = fort_vm::ChainCallContext {
+                    block_height: 0,
+                    block_timestamp: genesis_ms,
+                    tx_hash: fort_crypto::sha3_256(
+                        format!("fort:{chain_id}:fip101:{kind}:bind-genesis:v1:").as_bytes(),
+                    ),
+                    caller_tag: pool_admin,
+                    contract_address: pool_addr,
+                    attached_value_commitment: [0u8; 32],
+                    disclosed_value: None,
+                    has_mode_b_deposit: false,
+                };
+                let pbind_res = active_vm
+                    .execute_contract(
+                        prep_pool.code_hash,
+                        &prep_pool.component_bytes,
+                        pbind_ctx,
+                        pool_bind_payload.clone(),
+                        2_000_000,
+                        fort_state::StateSnapshot::from_provider(pool_bind_overlay),
+                        fort_state::AccessScope::Unrestricted,
+                        0,
+                    )
+                    .await?;
+                match pbind_res.status {
+                    fort_vm::VmStatus::Success(_) => {
+                        if let Some(pbind_batch) = pbind_res.write_batch {
+                            batch.merge(pbind_batch);
+                        }
+                    }
+                    other => {
+                        anyhow::bail!(
+                            "genesis GrexieVestingPool ({kind}) initWithGenesis failed: {other:?}"
+                        );
+                    }
+                }
+            }
+
+            let final_roots = self.provider.commit_batch(batch)?;
+            self.history.write().unwrap().cached_checkpoint = None;
+            return Ok((dao_addr, vesting_addrs, allocations_roots, final_roots));
+        }
+
+        // Legacy Protocol V16 path (historical replay compatibility only): direct raw DAO install.
         batch
             .code
             .insert(prep_dao.code_hash, prep_dao.component_bytes.clone());
@@ -5339,18 +5727,12 @@ impl FortNode {
             },
         );
         let pre_init_roots = self.provider.preview_batch_roots_staged(&mut batch)?;
-        let pre_init_overlay: Arc<dyn StateProvider> = Arc::new(fort_state::ChainedStateOverlay::new(
-            self.provider.clone(),
-            vec![(Arc::new(batch.clone()), pre_init_roots)],
-        )?);
-
-        let timelock_ms = if chain_id == fort_state::treasury::MAINNET_CHAIN_ID {
-            7 * 86_400_000u64
-        } else {
-            3 * 86_400_000u64
-        };
+        let pre_init_overlay: Arc<dyn StateProvider> =
+            Arc::new(fort_state::ChainedStateOverlay::new(
+                self.provider.clone(),
+                vec![(Arc::new(batch.clone()), pre_init_roots)],
+            )?);
         let init_payload = self.build_dao_genesis_init_payload(chain_id, timelock_ms);
-
         let init_ctx = fort_vm::ChainCallContext {
             block_height: 0,
             block_timestamp: genesis_ms,
@@ -5386,10 +5768,67 @@ impl FortNode {
                 anyhow::bail!("genesis FortitudeGrantsDAO init failed: {other:?}");
             }
         }
-
-        let roots = self.provider.commit_batch(batch)?;
+        for (kind, pool_addr, pool_admin, pool_cap, cliff_ms, term_ms, revocable) in
+            grexie_pools_spec
+        {
+            let cur_roots = self.provider.preview_batch_roots_staged(&mut batch)?;
+            let pool_overlay: Arc<dyn StateProvider> =
+                Arc::new(fort_state::ChainedStateOverlay::new(
+                    self.provider.clone(),
+                    vec![(Arc::new(batch.clone()), cur_roots)],
+                )?);
+            let mut pool_ctor = Vec::with_capacity(4 + 8 + 40 + 16 + 8 + 8 + 1);
+            pool_ctor.extend_from_slice(&fort_crypto::INIT_SELECTOR);
+            pool_ctor.extend_from_slice(&chain_id.to_le_bytes());
+            let pool_admin_tag40 = fort_crypto::derive_tag40(pool_admin, chain_id, pool_addr);
+            pool_ctor.extend_from_slice(&pool_admin_tag40);
+            pool_ctor.extend_from_slice(&pool_cap.to_le_bytes());
+            pool_ctor.extend_from_slice(&cliff_ms.to_le_bytes());
+            pool_ctor.extend_from_slice(&term_ms.to_le_bytes());
+            pool_ctor.push(u8::from(revocable));
+            let pool_res = active_vm
+                .execute_contract(
+                    prep_pool.code_hash,
+                    &prep_pool.component_bytes,
+                    fort_vm::ChainCallContext {
+                        block_height: 0,
+                        block_timestamp: genesis_ms,
+                        tx_hash: fort_crypto::sha3_256(
+                            format!("fort:{chain_id}:fip101:{kind}:init:v1:").as_bytes(),
+                        ),
+                        caller_tag: pool_admin,
+                        contract_address: pool_addr,
+                        attached_value_commitment: [0u8; 32],
+                        disclosed_value: None,
+                        has_mode_b_deposit: false,
+                    },
+                    pool_ctor,
+                    2_000_000,
+                    fort_state::StateSnapshot::from_provider(pool_overlay),
+                    fort_state::AccessScope::Unrestricted,
+                    0,
+                )
+                .await?;
+            match pool_res.status {
+                fort_vm::VmStatus::Success(_) => {
+                    if let Some(pb) = pool_res.write_batch {
+                        batch.merge(pb);
+                    }
+                }
+                other => anyhow::bail!("genesis GrexieVestingPool ({kind}) init failed: {other:?}"),
+            }
+        }
+        let final_roots = self.provider.commit_batch(batch)?;
+        if let Some(exp_root) = expected_allocations_root.filter(|r| *r != [0u8; 32]) {
+            anyhow::ensure!(
+                final_roots.state_root == exp_root,
+                "CONSENSUS-006: genesis state_root {} != --genesis-file allocations_root {}",
+                hex::encode(final_roots.state_root),
+                hex::encode(exp_root)
+            );
+        }
         self.history.write().unwrap().cached_checkpoint = None;
-        Ok((dao_addr, vesting_addrs, roots))
+        Ok((dao_addr, vesting_addrs, final_roots, final_roots))
     }
 
     fn build_dao_genesis_init_payload(&self, chain_id: u64, timelock_ms: u64) -> Vec<u8> {

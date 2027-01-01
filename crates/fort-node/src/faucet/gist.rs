@@ -326,7 +326,7 @@ fn recipient_binding_digest(r: &Recipient) -> [u8; 32] {
             h.update(pay.display_id.as_bytes());
             h.update(pay.spend_pk);
         }
-        Recipient::Token(tag) => {
+        Recipient::Token(tag, _) => {
             h.update(b"token:");
             h.update(tag);
         }
@@ -608,7 +608,7 @@ impl Guard {
                 m.update(&a.spend_pk);
                 m.update(&a.viewing_ek);
             }
-            Recipient::Token(t) => {
+            Recipient::Token(t, _) => {
                 m.update(b"FRC20");
                 m.update(t);
             }
@@ -1426,7 +1426,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     fn sample() -> Recipient {
-        Recipient::Token([7; 32])
+        Recipient::Token([7; 32], None)
     }
     fn mem() -> Guard {
         Guard::open(Path::new(":memory:"), 4080).unwrap()
@@ -1463,7 +1463,7 @@ mod tests {
             let (raw, exp) = g.check(r, tok, now().unwrap()).unwrap();
             assert_eq!(public_code(g.chain, &raw), c["code"]);
             assert!(g.check(other, tok, exp - 1).is_err());
-            assert!(g.check(&Recipient::Token([8; 32]), tok, exp - 1).is_err());
+            assert!(g.check(&Recipient::Token([8; 32], None), tok, exp - 1).is_err());
             assert!(g.check(r, tok, exp).is_err());
             assert!(g.check(r, tok, exp - TTL - 1).is_err());
             assert!(g.check(r, &public_code(g.chain, &raw), exp - 1).is_err());
@@ -1591,7 +1591,7 @@ mod tests {
         ));
         let copied = g.permit(&sample(), 78, &spent, exp);
         assert!(g.check_or_spend(&copied, true).await.is_err());
-        let next = g.permit(&Recipient::Token([9; 32]), 77, &[3; 56], exp);
+        let next = g.permit(&Recipient::Token([9; 32], None), 77, &[3; 56], exp);
         assert!(matches!(
             g.check_or_spend(&next, false)
                 .await

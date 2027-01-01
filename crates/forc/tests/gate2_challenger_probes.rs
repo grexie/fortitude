@@ -825,8 +825,9 @@ async fn gate2_dao_v090_artifact_parity_init_with_genesis_claim_and_touch_decay(
     assert_eq!(u128::from_le_bytes(ok_out.try_into().unwrap()), 1_000 * fort);
 
     // 5. DAO-005: _touch (refreshMyActivity) on decayed voter MUST write down decayed power, NOT restore 100%!
-    let mut set_rep = fip4_selector("setReputation(tag32,u16,u64,u16)").to_vec();
-    set_rep.extend_from_slice(&voter);
+    let voter_tag40 = fort_crypto::derive_tag40(voter, 4314, dao_addr);
+    let mut set_rep = fip4_selector("setReputation(tag40,u16,u64,u16)").to_vec();
+    set_rep.extend_from_slice(&voter_tag40);
     set_rep.extend_from_slice(&4000u16.to_le_bytes()); // vb = 4000
     set_rep.extend_from_slice(&1u64.to_le_bytes());    // su = 1
     set_rep.extend_from_slice(&0u16.to_le_bytes());
@@ -836,8 +837,8 @@ async fn gate2_dao_v090_artifact_parity_init_with_genesis_claim_and_touch_decay(
     let t_half = t0 + 8000 + qtr_ms + (qtr_ms / 2);
     call_ok(&provider, &vm, dao_addr, ch, &comp, voter, 9, t_half, fip4_selector("refreshMyActivity()").to_vec()).await;
 
-    let mut eff_pl = fip4_selector("effectiveVotingPower(tag32)").to_vec();
-    eff_pl.extend_from_slice(&voter);
+    let mut eff_pl = fip4_selector("effectiveVotingPower(tag40)").to_vec();
+    eff_pl.extend_from_slice(&voter_tag40);
     let eff_out = call_ok(&provider, &vm, dao_addr, ch, &comp, voter, 9, t_half, eff_pl.clone()).await;
     let eff_val = u128::from_le_bytes(eff_out.try_into().unwrap());
     assert!(

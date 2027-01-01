@@ -1023,7 +1023,8 @@ fn monetary_006_012_vesting_genesis_40m_parity_and_mainnet_guards() {
         ("vesting_genesis", &legacy),
         ("vesting_genesis_dao_v2", &v2),
     ] {
-        assert_eq!(batch.accounts.len(), 5, "{name}: must fund 5 FIP-101/116 contracts");
+        assert_eq!(batch.accounts.len(), 7, "{name}: must fund 5 FIP-101/116 vesting contracts + 2 Grexie pools");
+        assert_eq!(batch.custody_updates.len(), 2, "{name}: must prefund Advisory (500K) and Investor (1M) custody");
         assert_eq!(
             batch.new_notes.len(),
             1,
@@ -1831,8 +1832,9 @@ fn monetary_006_pass1_mainnet_bootstrap_sponsor_supply_snapshot_and_block1_invar
     )
     .unwrap();
 
-    // Block-0 genesis supply_snapshot MUST reflect BOTH Role 0's automatic 1M release AND bootstrap_amount!
-    let role0_init = fort_state::vesting::ROLE0_INITIAL_RELEASE_FORT;
+    // Block-0 genesis supply_snapshot MUST reflect Role 0's automatic 850K release + 1.5M Grexie pools custody + bootstrap_amount!
+    let grexie_init = fort_state::vesting::GREXIE_GENESIS_EMITTED_FORT;
+    let pools_custody = fort_state::vesting::GREXIE_POOLS_TOTAL_CAP;
     let meta = batch.meta.as_ref().expect("bootstrap batch must populate ChainMeta");
     let supply0 = meta
         .supply_snapshot
@@ -1842,10 +1844,11 @@ fn monetary_006_pass1_mainnet_bootstrap_sponsor_supply_snapshot_and_block1_invar
         .supply_ext
         .as_ref()
         .expect("bootstrap batch must initialize SupplyStateExt");
-    assert_eq!(supply0.grexie_treasury_emitted, role0_init);
+    assert_eq!(supply0.grexie_treasury_emitted, grexie_init);
+    assert_eq!(supply0.total_contract_custody, pools_custody);
     assert_eq!(supply0.sponsored_transactions_emitted, bootstrap_amount);
-    assert_eq!(supply0.total_emitted, role0_init + bootstrap_amount);
-    assert_eq!(supply0.issued_net_of_burns, role0_init + bootstrap_amount);
+    assert_eq!(supply0.total_emitted, grexie_init + bootstrap_amount);
+    assert_eq!(supply0.issued_net_of_burns, grexie_init + bootstrap_amount);
     assert_eq!(ext0.unspent_sponsor_budgets, bootstrap_amount);
     assert_eq!(ext0.testnet_genesis_liquid, 0);
     supply0

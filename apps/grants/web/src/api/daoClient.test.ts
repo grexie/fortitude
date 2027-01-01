@@ -14,10 +14,10 @@ describe("FIP-101 live WebSocket vesting updates", () => {
   it("matches exact integer multi-horizon schedule for Grexie (10y) and DAO Pools 1..4 (20y)", () => {
     const g = 1_798_484_400_000;
     expect(computeFip101Vested(0, g, g - 1)).toBe(0n);
-    expect(computeFip101Vested(0, g, g)).toBe(1_000_000n * FORT);
-    expect(computeFip101Vested(0, g, g + TERM_10Y_MS / 2)).toBe(5_500_000n * FORT);
-    expect(computeFip101Vested(0, g, g + TERM_10Y_MS)).toBe(10_000_000n * FORT);
-    expect(computeFip101Vested(0, g, g + TERM_20Y_MS)).toBe(10_000_000n * FORT);
+    expect(computeFip101Vested(0, g, g)).toBe(850_000n * FORT);
+    expect(computeFip101Vested(0, g, g + TERM_10Y_MS / 2)).toBe(4_675_000n * FORT);
+    expect(computeFip101Vested(0, g, g + TERM_10Y_MS)).toBe(8_500_000n * FORT);
+    expect(computeFip101Vested(0, g, g + TERM_20Y_MS)).toBe(8_500_000n * FORT);
 
     expect(computeFip101Vested(1, g, g)).toBe(1_500_000n * FORT);
     expect(computeFip101Vested(2, g, g)).toBe(600_000n * FORT);
@@ -41,7 +41,7 @@ describe("FIP-101 live WebSocket vesting updates", () => {
     const p1Allocated = 150_000n * FORT;
     const p1Claimed = 50_000n * FORT;
     const p1UnclaimedT1 = computeFip101Vested(1, g, t1) - p1Released;
-    const gReleased = 1_000_000n * FORT;
+    const gReleased = 850_000n * FORT;
     const gUnclaimedT1 = computeFip101Vested(0, g, t1) - gReleased;
 
     const snap: DaoStateSnapshot = {

@@ -673,6 +673,76 @@ impl HostExtension for FortHostExtension {
             )?;
 
             inst.func_wrap(
+                "caller-tag40",
+                |mut store, (): ()| -> wasmtime::Result<(Vec<u8>,)> {
+                    consume_host_fuel(&mut store, 100)?;
+                    let st = store
+                        .data()
+                        .get_extension::<ContractCallState>()
+                        .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                    let tag40 = fort_crypto::derive_tag40(
+                        st.ctx.caller_tag,
+                        st.chain_id,
+                        st.ctx.contract_address,
+                    );
+                    Ok((tag40.to_vec(),))
+                },
+            )?;
+
+            inst.func_wrap(
+                "verify-tag40",
+                |mut store,
+                 (tag, target_contract): (Vec<u8>, Vec<u8>)|
+                 -> wasmtime::Result<(bool,)> {
+                    let upfront = host_copy_fuel(tag.len().saturating_add(target_contract.len()));
+                    consume_host_fuel(&mut store, upfront.saturating_add(100))?;
+                    let Ok(tag40): Result<[u8; 40], _> = tag.try_into() else {
+                        return Ok((false,));
+                    };
+                    let st = store
+                        .data()
+                        .get_extension::<ContractCallState>()
+                        .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                    let target = if target_contract.is_empty() {
+                        st.ctx.contract_address
+                    } else if let Ok(arr) = <[u8; 32]>::try_from(target_contract) {
+                        Address(arr)
+                    } else {
+                        return Ok((false,));
+                    };
+                    Ok((fort_crypto::verify_tag40(&tag40, st.chain_id, target),))
+                },
+            )?;
+
+            inst.func_wrap(
+                "derive-tag40",
+                |mut store,
+                 (raw_tag, target_contract): (Vec<u8>, Vec<u8>)|
+                 -> wasmtime::Result<(Vec<u8>,)> {
+                    let upfront =
+                        host_copy_fuel(raw_tag.len().saturating_add(target_contract.len()));
+                    consume_host_fuel(&mut store, upfront.saturating_add(100))?;
+                    let raw32: [u8; 32] = raw_tag.try_into().map_err(|_| {
+                        wasmtime::Error::msg("derive-tag40: raw-tag must be exactly 32 bytes")
+                    })?;
+                    let st = store
+                        .data()
+                        .get_extension::<ContractCallState>()
+                        .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                    let target = if target_contract.is_empty() {
+                        st.ctx.contract_address
+                    } else if let Ok(arr) = <[u8; 32]>::try_from(target_contract) {
+                        Address(arr)
+                    } else {
+                        return Err(wasmtime::Error::msg(
+                            "derive-tag40: target-contract must be empty or 32 bytes",
+                        ));
+                    };
+                    Ok((fort_crypto::derive_tag40(raw32, st.chain_id, target).to_vec(),))
+                },
+            )?;
+
+            inst.func_wrap(
                 "contract-address",
                 |mut store, (): ()| -> wasmtime::Result<(Vec<u8>,)> {
                     consume_host_fuel(&mut store, 50)?;

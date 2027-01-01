@@ -438,8 +438,14 @@ struct Codegen<'a> {
     circuits: HashMap<String, CompiledForlicaCircuit>,
     /// Interned revert message `(ptr, len)` for dynamic ABI length > u16::MAX (`[FORC-02]`).
     err_len16: (u32, u32),
-    // On-demand host import flags (FIP-114 Level 1/2, FIP-1967, and zero-caller-tag privacy!)
+    /// Interned revert message `(ptr, len)` for invalid `tag40` contract+chain checksum.
+    err_tag40: (u32, u32),
+    // On-demand host import flags (FIP-114 Level 1/2, FIP-1967, tag40, and zero-caller-tag privacy!)
     uses_caller_tag: bool,
+    uses_caller_tag40: bool,
+    uses_verify_tag40: bool,
+    uses_derive_tag40: bool,
+    uses_b40: bool,
     uses_chain_id: bool,
     uses_poseidon2_hash: bool,
     uses_poseidon2_compress: bool,
@@ -544,8 +550,13 @@ impl<'a> Codegen<'a> {
             current_proof_param: None,
             emitted_circuit_verify: false,
             err_len16: (0, 0),
+            err_tag40: (0, 0),
             circuits,
             uses_caller_tag: false,
+            uses_caller_tag40: false,
+            uses_verify_tag40: false,
+            uses_derive_tag40: false,
+            uses_b40: false,
             uses_chain_id: false,
             uses_poseidon2_hash: false,
             uses_poseidon2_compress: false,
@@ -690,8 +701,12 @@ impl<'a> Codegen<'a> {
         Ok(f.offset)
     }
 
-    fn read_word(&self, out: &mut String, ty: &Type, offset: usize) -> Result<()> {
-        if ty.is_dynamic() {
+    fn read_word(&mut self, out: &mut String, ty: &Type, offset: usize) -> Result<()> {
+        if *ty == Type::Tag40 {
+            self.uses_derive_tag40 = true;
+            self.uses_b40 = true;
+            writeln!(out, "    (call $get_word)\n    (call $host_derive_tag40_self)")?;
+        } else if ty.is_dynamic() {
             writeln!(out, "    (call $get_bytes)")?;
         } else if ty.is_bytes32_like() {
             writeln!(out, "    (call $get_word)")?;
@@ -717,10 +732,10 @@ impl<'a> Codegen<'a> {
     }
 
     fn write_word(&self, out: &mut String, ty: &Type, offset: usize) -> Result<()> {
-        if ty.is_dynamic() {
-            writeln!(out, "    (call $put_bytes)")?;
-        } else if ty.is_bytes32_like() {
+        if *ty == Type::Tag40 || ty.is_bytes32_like() {
             writeln!(out, "    (call $put_word)")?;
+        } else if ty.is_dynamic() {
+            writeln!(out, "    (call $put_bytes)")?;
         } else if offset == 0 && matches!(ty, Type::Uint(64)) {
             writeln!(out, "    (call $put_u64)")?;
         } else if offset == 0 && matches!(ty, Type::Uint(8) | Type::Bool) {
@@ -757,7 +772,7 @@ impl<'a> Codegen<'a> {
             writeln!(out, "    (call $child_u8)")?;
             return Ok(());
         }
-        if !ty.is_bytes32_like() {
+        if *ty != Type::Tag40 && !ty.is_bytes32_like() {
             let n = width(ty)?;
             // `FORLICA-012`: `FixedBytes(1..=8)` (like `bytes4`) are left-aligned at offset 0.
             let pos = if matches!(ty, Type::Bytes4 | Type::FixedBytes(1..=8)) {
@@ -897,6 +912,7 @@ impl<'a> Codegen<'a> {
         let err_udf = self.intern_str("integer underflow");
         let err_div0 = self.intern_str("division by zero");
         self.err_len16 = self.intern_str("dynamic ABI length exceeds u16::MAX");
+        self.err_tag40 = self.intern_str("tag40: invalid contract checksum");
         // In Slots mode, `[255; 32]` is the reserved constructor-init sentinel slot.
         // Proxies delegating to an implementation without calling `init` do not touch it.
         let key_init_flag = if self.slots {
@@ -993,6 +1009,15 @@ impl<'a> Codegen<'a> {
         }
         if self.uses_caller_tag {
             out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"caller-tag\" (func $ctx_caller_tag (param i32)))\n");
+        }
+        if self.uses_caller_tag40 {
+            out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"caller-tag40\" (func $ctx_caller_tag40 (param i32)))\n");
+        }
+        if self.uses_verify_tag40 {
+            out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"verify-tag40\" (func $ctx_verify_tag40 (param i32 i32 i32 i32) (result i32)))\n");
+        }
+        if self.uses_derive_tag40 {
+            out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"derive-tag40\" (func $ctx_derive_tag40 (param i32 i32 i32 i32 i32)))\n");
         }
         out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"contract-address\" (func $ctx_contract_address (param i32)))\n");
         out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"gas-remaining\" (func $ctx_gas_remaining (result i64)))\n");
@@ -1955,6 +1980,76 @@ impl<'a> Codegen<'a> {
 "#,
             );
         }
+        if self.uses_b40 || self.uses_caller_tag40 || self.uses_verify_tag40 || self.uses_derive_tag40 {
+            out.push_str(
+                r#"  ;; 40-byte zeroed tag40 / bytes40 heap allocator & equality helper
+  (func $b40_zero (result i32)
+    (local $p i32)
+    (local.set $p (call $alloc (i32.const 40)))
+    (i64.store (local.get $p) (i64.const 0))
+    (i64.store offset=8 (local.get $p) (i64.const 0))
+    (i64.store offset=16 (local.get $p) (i64.const 0))
+    (i64.store offset=24 (local.get $p) (i64.const 0))
+    (i64.store offset=32 (local.get $p) (i64.const 0))
+    (local.get $p)
+  )
+  (func $b40_eq (param $a i32) (param $b i32) (result i64)
+    (i64.extend_i32_u
+      (i32.and
+        (i32.and
+          (i32.and (i64.eq (i64.load (local.get $a)) (i64.load (local.get $b)))
+                   (i64.eq (i64.load offset=8 (local.get $a)) (i64.load offset=8 (local.get $b))))
+          (i32.and (i64.eq (i64.load offset=16 (local.get $a)) (i64.load offset=16 (local.get $b)))
+                   (i64.eq (i64.load offset=24 (local.get $a)) (i64.load offset=24 (local.get $b)))))
+        (i64.eq (i64.load offset=32 (local.get $a)) (i64.load offset=32 (local.get $b)))))
+  )
+"#,
+            );
+        }
+        if self.uses_caller_tag40 {
+            out.push_str(
+                r#"  ;; Solid VM contract+chain-bound 40-byte caller tag40 helper (omitted if msg.sender unread)
+  (func $get_caller_tag40 (result i32)
+    (local $out i32) (local $p i32) (local $l i32)
+    (call $ctx_caller_tag40 (i32.const 32800))
+    (local.set $p (i32.load (i32.const 32800)))
+    (local.set $l (i32.load (i32.const 32804)))
+    (local.set $out (call $b40_zero))
+    (if (i32.gt_u (local.get $l) (i32.const 40)) (then (local.set $l (i32.const 40))))
+    (call $memcpy (local.get $out) (local.get $p) (local.get $l))
+    (local.get $out)
+  )
+"#,
+            );
+        }
+        if self.uses_verify_tag40 {
+            out.push_str(
+                r#"  ;; Solid VM native tag40 contract+chain checksum verifier
+  (func $host_verify_tag40 (param $tag_ptr i32) (param $tgt_ptr i32) (param $tgt_len i32) (result i32)
+    (call $ctx_verify_tag40 (local.get $tag_ptr) (i32.const 40) (local.get $tgt_ptr) (local.get $tgt_len))
+  )
+"#,
+            );
+        }
+        if self.uses_derive_tag40 {
+            out.push_str(
+                r#"  ;; Solid VM native tag40 derivation for explicit or self target contract
+  (func $host_derive_tag40 (param $raw_ptr i32) (param $tgt_ptr i32) (param $tgt_len i32) (result i32)
+    (local $out i32) (local $p i32) (local $l i32)
+    (call $ctx_derive_tag40 (local.get $raw_ptr) (i32.const 32) (local.get $tgt_ptr) (local.get $tgt_len) (i32.const 32800))
+    (local.set $p (i32.load (i32.const 32800)))
+    (local.set $l (i32.load (i32.const 32804)))
+    (local.set $out (call $b40_zero))
+    (if (i32.gt_u (local.get $l) (i32.const 40)) (then (local.set $l (i32.const 40))))
+    (call $memcpy (local.get $out) (local.get $p) (local.get $l))
+    (local.get $out)
+  )
+  (func $host_derive_tag40_self (param $raw_ptr i32) (result i32)
+    (call $host_derive_tag40 (local.get $raw_ptr) (i32.const 0) (i32.const 0))
+  )
+"#,
+            );
+        }
         if !self.slots {
             out.push_str(
                 r#"  ;; Legacy raw 32-byte slot write helper for FIP-1967 sstore
@@ -2844,8 +2939,16 @@ impl<'a> Codegen<'a> {
                     "    (local.set $tmp_i32 (local.get $l_{name}))\n    (if (i32.eqz (local.get $tmp_i32)) (then (local.set $tmp_i32 (call $b32_zero))))\n    (local.set {buf_local} (call $key_concat (i32.add (local.get {buf_local}) (i32.const 4)) (i32.load (local.get {buf_local})) (local.get $tmp_i32) (i32.const {n})))"
                 );
             }
+            Type::Tag40 | Type::Bytes40 => {
+                self.uses_b40 = true;
+                let _ = writeln!(
+                    out,
+                    "    (local.set $tmp_i32 (local.get $l_{name}))\n    (if (i32.eqz (local.get $tmp_i32)) (then (local.set $tmp_i32 (call $b40_zero))))\n    (local.set {buf_local} (call $key_concat (i32.add (local.get {buf_local}) (i32.const 4)) (i32.load (local.get {buf_local})) (local.get $tmp_i32) (i32.const 40)))"
+                );
+            }
             Type::Uint(256)
             | Type::Int(256)
+            | Type::Address
             | Type::Tag32
             | Type::Bytes32
             | Type::Timer
@@ -2999,6 +3102,9 @@ impl<'a> Codegen<'a> {
             out.push_str("    (i64.const 0)");
         } else if ty.is_dynamic() {
             out.push_str("    (call $str_from_raw (i32.const 0) (i32.const 0))");
+        } else if ty.is_bytes40_like() {
+            self.uses_b40 = true;
+            out.push_str("    (call $b40_zero)");
         } else if let Type::Tuple(tys) = ty {
             let _ = write!(out, "    (call $alloc (i32.const {}))", (tys.len().max(1)) * 8);
         } else {
@@ -3103,7 +3209,13 @@ impl<'a> Codegen<'a> {
                     let aty = self.emit_expr(out, arg, locals, Some(&param.ty))?;
                     self.emit_coerce(out, &aty, &param.ty)?;
                     match &param.ty {
-                        Type::Tag32 | Type::Bytes32 | Type::Timer | Type::ContractRef(_) => {
+                        Type::Tag40 | Type::Bytes40 => {
+                            let _ = writeln!(
+                                out,
+                                "    (local.set $tmp_i32)\n    (local.set {ev_buf} (call $key_concat (i32.add (local.get {ev_buf}) (i32.const 4)) (i32.load (local.get {ev_buf})) (local.get $tmp_i32) (i32.const 40)))"
+                            );
+                        }
+                        Type::Address | Type::Tag32 | Type::Bytes32 | Type::Timer | Type::ContractRef(_) => {
                             let _ = writeln!(
                                 out,
                                 "    (local.set $tmp_i32)\n    (local.set {ev_buf} (call $key_concat (i32.add (local.get {ev_buf}) (i32.const 4)) (i32.load (local.get {ev_buf})) (local.get $tmp_i32) (i32.const 32)))"
@@ -3549,7 +3661,15 @@ impl<'a> Codegen<'a> {
                     Type::Bool => Expr::BoolLit(false),
                     Type::String => Expr::StrLit(String::new()),
                     Type::Bytes => Expr::HexLit(Vec::new()),
-                    Type::Tag32 | Type::Bytes32 | Type::Timer | Type::ContractRef(_) => Expr::Call {
+                    Type::Tag40 => Expr::Call {
+                        callee: "tag40".into(),
+                        args: vec![Expr::IntLit("0".into())],
+                    },
+                    Type::Bytes40 => Expr::Call {
+                        callee: "bytes40".into(),
+                        args: vec![Expr::IntLit("0".into())],
+                    },
+                    Type::Address | Type::Tag32 | Type::Bytes32 | Type::Timer | Type::ContractRef(_) => Expr::Call {
                         callee: "bytes32".into(),
                         args: vec![Expr::IntLit("0".into())],
                     },
@@ -3839,7 +3959,14 @@ impl<'a> Codegen<'a> {
                             Type::Uint(72..=256) | Type::Int(72..=256) => {
                                 let _ = writeln!(out, "    (local.set {rarg} (call $fmt_u256))");
                             }
-                            Type::Bytes32 | Type::Tag32 | Type::Timer | Type::ContractRef(_) => {
+                            Type::Tag40 | Type::Bytes40 => {
+                                let ploc = self.alloc_extra_local("rcb40", "i32");
+                                let _ = writeln!(
+                                    out,
+                                    "    (local.set {ploc})\n    (local.set {rarg} (call $fmt_hex (local.get {ploc}) (i32.const 40)))"
+                                );
+                            }
+                            Type::Bytes32 | Type::Address | Type::Tag32 | Type::Timer | Type::ContractRef(_) => {
                                 let ploc = self.alloc_extra_local("rcb32", "i32");
                                 let _ = writeln!(
                                     out,
@@ -4285,8 +4412,8 @@ impl<'a> Codegen<'a> {
                         bail!("local array assignment only supports single-index `arr[i] = val`");
                     }
                     let elem_bytes = fixed_elem_byte_width(&inner)?;
-                    if elem_bytes != 32 {
-                        bail!("local array element assignment currently supports 32-byte elements (uint256/tag32/bytes32)");
+                    if elem_bytes != 32 && elem_bytes != 40 {
+                        bail!("local array element assignment currently supports 32/40-byte elements (uint256/address/tag40/bytes32/bytes40)");
                     }
                     let idx_ty = self.emit_expr(out, &indices[0], locals, Some(&Type::Uint(64)))?;
                     self.emit_coerce(out, &idx_ty, &Type::Uint(64))?;
@@ -4301,7 +4428,7 @@ impl<'a> Codegen<'a> {
                     let (oob_p, oob_l) = self.intern_str("array index out of bounds");
                     let _ = writeln!(
                         out,
-                        "    (if (i32.eqz (local.get $l_{map_name}))\n      (then (call $set_revert (i32.const {oob_p}) (i32.const {oob_l})))\n      (else\n        (if (i64.ge_u (local.get {idx_loc}) (i64.extend_i32_u (i32.div_u (i32.load (local.get $l_{map_name})) (i32.const 32))))\n          (then (call $set_revert (i32.const {oob_p}) (i32.const {oob_l})))\n          (else\n            (call $memcpy (i32.add (i32.add (local.get $l_{map_name}) (i32.const 4)) (i32.mul (i32.wrap_i64 (local.get {idx_loc})) (i32.const 32))) (local.get {val_loc}) (i32.const 32))\n          )\n        )\n      )\n    )"
+                        "    (if (i32.eqz (local.get $l_{map_name}))\n      (then (call $set_revert (i32.const {oob_p}) (i32.const {oob_l})))\n      (else\n        (if (i64.ge_u (local.get {idx_loc}) (i64.extend_i32_u (i32.div_u (i32.load (local.get $l_{map_name})) (i32.const {elem_bytes}))))\n          (then (call $set_revert (i32.const {oob_p}) (i32.const {oob_l})))\n          (else\n            (call $memcpy (i32.add (i32.add (local.get $l_{map_name}) (i32.const 4)) (i32.mul (i32.wrap_i64 (local.get {idx_loc})) (i32.const {elem_bytes}))) (local.get {val_loc}) (i32.const {elem_bytes}))\n          )\n        )\n      )\n    )"
                     );
                     self.emit_revert_guard(out, ret_ty);
                     return Ok(());
@@ -4498,6 +4625,13 @@ impl<'a> Codegen<'a> {
                 out,
                 "    (call $kv_load_str (i32.const {kp}) (i32.const {kl}))"
             );
+        } else if *ty == Type::Tag40 {
+            self.uses_derive_tag40 = true;
+            self.uses_b40 = true;
+            let _ = writeln!(
+                out,
+                "    (call $kv_load_b32 (i32.const {kp}) (i32.const {kl}))\n    (call $host_derive_tag40_self)"
+            );
         } else {
             let _ = writeln!(
                 out,
@@ -4580,7 +4714,10 @@ impl<'a> Codegen<'a> {
             self.push_slot(out, map_name)?;
             for (expr, kty) in indices.iter().zip(key_tys) {
                 let ty = self.emit_expr(out, expr, locals, Some(kty))?;
-                if &ty != kty && !(ty.is_bytes32_like() && kty.is_bytes32_like()) {
+                if &ty != kty
+                    && !(ty.is_bytes32_like() && kty.is_bytes32_like())
+                    && !matches!((&ty, kty), (Type::Tag40, Type::Tag32))
+                {
                     bail!("expected mapping key {:?}, found {:?}", kty, ty);
                 }
                 self.emit_coerce(out, &ty, kty)?;
@@ -4650,6 +4787,10 @@ impl<'a> Codegen<'a> {
             out.push_str("    (call $kv_load_i64 (i32.add (local.get $tmp_i32) (i32.const 4)) (i32.load (local.get $tmp_i32)))\n");
         } else if val_ty.is_dynamic() {
             out.push_str("    (call $kv_load_str (i32.add (local.get $tmp_i32) (i32.const 4)) (i32.load (local.get $tmp_i32)))\n");
+        } else if *val_ty == Type::Tag40 {
+            self.uses_derive_tag40 = true;
+            self.uses_b40 = true;
+            out.push_str("    (call $kv_load_b32 (i32.add (local.get $tmp_i32) (i32.const 4)) (i32.load (local.get $tmp_i32)))\n    (call $host_derive_tag40_self)\n");
         } else {
             out.push_str("    (call $kv_load_b32 (i32.add (local.get $tmp_i32) (i32.const 4)) (i32.load (local.get $tmp_i32)))\n");
         }
@@ -4729,6 +4870,23 @@ impl<'a> Codegen<'a> {
         if from == to {
             return Ok(());
         }
+        // First-class contract-and-chain-bound `tag40` & raw `bytes40` coercion rules:
+        // - `tag40` -> `bytes40`: allowed (zero-copy 40B)
+        // - `tag40` -> `tag32`: allowed ONLY for legacy deprecated `tag32` compatibility (first 32B = raw_tag)
+        // - `tag40` <-> `address`: FORBIDDEN implicitly (prevents confusing contract addresses with scoped tags)
+        // - `bytes40` -> `tag40`: FORBIDDEN implicitly (must call `tag40(x)` / `tag40.fromBytes(x)` for Solid VM checksum verification)
+        if from.is_bytes40_like() || to.is_bytes40_like() {
+            match (from, to) {
+                (Type::Tag40, Type::Bytes40) | (Type::Tag40, Type::Tag32) => return Ok(()),
+                (Type::Bytes40, Type::Tag40) => bail!(
+                    "cannot implicitly coerce unverified `bytes40` to `tag40`; use `tag40(x)` or `tag40.fromBytes(x)` to verify contract checksum"
+                ),
+                (Type::Tag40, Type::Address) | (Type::Address, Type::Tag40) => bail!(
+                    "cannot implicitly coerce between `tag40` and `address`; use `tag40.forSelf(addr)` or explicit `address(tag)`"
+                ),
+                _ => bail!("cannot coerce {:?} to {:?}", from, to),
+            }
+        }
         // FIP-117: `timer -> bool` live consensus truthiness check via `is-deferred-pending`.
         // Returns `true` iff pending and owned by `this`; `false` once fired (incl. OOG/revert/guard-false),
         // cancelled, empty (`bytes32(0)`), or foreign.
@@ -4761,7 +4919,7 @@ impl<'a> Codegen<'a> {
                     }
                     return Ok(());
                 }
-                Type::Tag32 => return Ok(()),
+                Type::Address | Type::Tag32 => return Ok(()),
                 _ => bail!(
                     "cannot implicitly coerce contract reference `{fa}` to {:?}; cast via `address(...)` first",
                     to
@@ -4769,7 +4927,7 @@ impl<'a> Codegen<'a> {
             }
         }
         if matches!(to, Type::ContractRef(_)) {
-            if *from != Type::Tag32 {
+            if !matches!(from, Type::Address | Type::Tag32) {
                 bail!(
                     "cannot implicitly coerce {:?} to {:?}; use an explicit contract cast",
                     from,
@@ -4844,7 +5002,7 @@ impl<'a> Codegen<'a> {
         }
         // `[F2]` Scalar fixed-bytes (`bytes1..=bytes8` / `bytes4`) -> `tag32` / `ContractRef`:
         // left-aligned big-endian bytes at offsets `0..fn_` (right-zero-padded), matching explicit `tag32(b4)`.
-        if matches!(to, Type::Tag32 | Type::Timer | Type::ContractRef(_)) {
+        if matches!(to, Type::Address | Type::Tag32 | Type::Timer | Type::ContractRef(_)) {
             if let Some(fn_) = fixed_bytes_len(from) {
                 if fn_ <= 8 {
                     let v = self.alloc_extra_local("fbv", "i64");
@@ -4865,8 +5023,8 @@ impl<'a> Codegen<'a> {
                 }
             }
         }
-        // `[F2]` `bytes32` / `tag32` -> `bytes1..bytes8` / `bytes4` when `from` is `Tag32` / `ContractRef`:
-        if matches!(from, Type::Tag32 | Type::Timer | Type::ContractRef(_)) {
+        // `[F2]` `bytes32` / `address` / `tag32` -> `bytes1..bytes8` / `bytes4`:
+        if matches!(from, Type::Address | Type::Tag32 | Type::Timer | Type::ContractRef(_)) {
             if let Some(tn) = fixed_bytes_len(to) {
                 if tn <= 8 {
                     let p = self.alloc_extra_local("fbp", "i32");
@@ -5008,9 +5166,9 @@ impl<'a> Codegen<'a> {
                 }
                 if matches!(
                     from,
-                    Type::Tag32 | Type::Bytes32 | Type::Timer | Type::FixedBytes(_)
+                    Type::Address | Type::Tag32 | Type::Bytes32 | Type::Timer | Type::FixedBytes(_)
                 ) && matches!(to, Type::ContractRef(_))
-                    && *from != Type::Tag32
+                    && !matches!(from, Type::Address | Type::Tag32)
                 {
                     bail!(
                         "cannot implicitly coerce {:?} to {:?}; use explicit contract cast",
@@ -5249,9 +5407,10 @@ impl<'a> Codegen<'a> {
                     match (obj.as_str(), field.as_str()) {
                         ("msg", "sender") | ("msg", "callerTag") => {
                             self.check_can_read_state("msg.sender/callerTag")?;
-                            self.uses_caller_tag = true;
-                            out.push_str("    (call $get_caller_tag)\n");
-                            return Ok(Type::Tag32);
+                            self.uses_caller_tag40 = true;
+                            self.uses_b40 = true;
+                            out.push_str("    (call $get_caller_tag40)\n");
+                            return Ok(Type::Tag40);
                         }
                         ("msg", "attachedCommitment") => {
                             self.check_can_read_state("msg.attachedCommitment")?;
@@ -5291,7 +5450,7 @@ impl<'a> Codegen<'a> {
                         ("this", "address") | ("msg", "contractAddress") => {
                             self.check_can_read_state("this.address")?;
                             out.push_str("    (call $get_contract_address)\n");
-                            return Ok(Type::Tag32);
+                            return Ok(Type::Address);
                         }
                         ("this", sv_name) => {
                             if let Some(sv) = self.state_vars.get(sv_name).cloned() {
@@ -5437,8 +5596,8 @@ impl<'a> Codegen<'a> {
                         bail!("local array indexing expects 1 index");
                     }
                     let elem_bytes = fixed_elem_byte_width(&inner)?;
-                    if elem_bytes != 32 {
-                        bail!("local array indexing currently supports 32-byte elements (uint256/tag32/bytes32)");
+                    if elem_bytes != 32 && elem_bytes != 40 {
+                        bail!("local array indexing currently supports 32/40-byte elements (uint256/address/tag40/bytes32/bytes40)");
                     }
                     let idx_ty = self.emit_expr(out, &indices[0], locals, Some(&Type::Uint(64)))?;
                     self.emit_coerce(out, &idx_ty, &Type::Uint(64))?;
@@ -5447,7 +5606,7 @@ impl<'a> Codegen<'a> {
                     let (oob_p, oob_l) = self.intern_str("array index out of bounds");
                     let _ = writeln!(
                         out,
-                        "    (local.set {idx_loc})\n    (local.set {out_loc} (call $alloc (i32.const 32)))\n    (if (i32.eqz (local.get $l_{map_name}))\n      (then (call $set_revert (i32.const {oob_p}) (i32.const {oob_l})))\n      (else\n        (if (i64.ge_u (local.get {idx_loc}) (i64.extend_i32_u (i32.div_u (i32.load (local.get $l_{map_name})) (i32.const 32))))\n          (then (call $set_revert (i32.const {oob_p}) (i32.const {oob_l})))\n          (else\n            (call $memcpy (local.get {out_loc}) (i32.add (i32.add (local.get $l_{map_name}) (i32.const 4)) (i32.mul (i32.wrap_i64 (local.get {idx_loc})) (i32.const 32))) (i32.const 32))\n          )\n        )\n      )\n    )\n    (local.get {out_loc})"
+                        "    (local.set {idx_loc})\n    (local.set {out_loc} (call $alloc (i32.const {elem_bytes})))\n    (if (i32.eqz (local.get $l_{map_name}))\n      (then (call $set_revert (i32.const {oob_p}) (i32.const {oob_l})))\n      (else\n        (if (i64.ge_u (local.get {idx_loc}) (i64.extend_i32_u (i32.div_u (i32.load (local.get $l_{map_name})) (i32.const {elem_bytes}))))\n          (then (call $set_revert (i32.const {oob_p}) (i32.const {oob_l})))\n          (else\n            (call $memcpy (local.get {out_loc}) (i32.add (i32.add (local.get $l_{map_name}) (i32.const 4)) (i32.mul (i32.wrap_i64 (local.get {idx_loc})) (i32.const {elem_bytes}))) (i32.const {elem_bytes}))\n          )\n        )\n      )\n    )\n    (local.get {out_loc})"
                     );
                     return Ok(*inner);
                     }
@@ -5471,6 +5630,155 @@ impl<'a> Codegen<'a> {
             Expr::Call { callee, args } => {
                 // Built-ins: tag32(x) / address(x) / bytes32(x) / uint256(x) / bytes4(x) / sha3(x) / gasleft()
                 match callee.as_str() {
+                    // Solid VM / Forlica native contract+chain-bound `tag40` & `bytes40` constructors & helpers
+                    "tag40" | "tag40.fromBytes" => {
+                        if args.len() != 1 {
+                            bail!("{callee}() expects exactly 1 argument, got {}", args.len());
+                        }
+                        self.uses_b40 = true;
+                        if callee == "tag40" && matches!(&args[0], Expr::IntLit(s) if s == "0" || s == "0x0" || s == "0x00") {
+                            out.push_str("    (call $b40_zero)\n");
+                            return Ok(Type::Tag40);
+                        }
+                        let ety = self.emit_expr(out, &args[0], locals, None)?;
+                        let (tp, tl) = self.err_tag40;
+                        match ety {
+                            Type::Tag40 => return Ok(Type::Tag40),
+                            Type::Bytes40 => {
+                                self.uses_verify_tag40 = true;
+                                let p = self.alloc_extra_local("t40p", "i32");
+                                let _ = writeln!(
+                                    out,
+                                    "    (local.set {p})\n    (if (i32.eqz (call $host_verify_tag40 (local.get {p}) (i32.const 0) (i32.const 0)))\n      (then (call $set_revert (i32.const {tp}) (i32.const {tl}))))\n    (local.get {p})"
+                                );
+                                return Ok(Type::Tag40);
+                            }
+                            Type::Bytes => {
+                                self.uses_verify_tag40 = true;
+                                let b = self.alloc_extra_local("t40b", "i32");
+                                let o = self.alloc_extra_local("t40o", "i32");
+                                let _ = writeln!(
+                                    out,
+                                    "    (local.set {b})\n    (local.set {o} (call $b40_zero))\n    (if (i32.ne (i32.load (local.get {b})) (i32.const 40))\n      (then (call $set_revert (i32.const {tp}) (i32.const {tl})))\n      (else\n        (call $memcpy (local.get {o}) (i32.add (local.get {b}) (i32.const 4)) (i32.const 40))\n        (if (i32.eqz (call $host_verify_tag40 (local.get {o}) (i32.const 0) (i32.const 0)))\n          (then (call $set_revert (i32.const {tp}) (i32.const {tl}))))))\n    (local.get {o})"
+                                );
+                                return Ok(Type::Tag40);
+                            }
+                            other => bail!("cannot convert {:?} via `{callee}()` (pass `tag40(0)`, `bytes40`, or 40-byte `bytes`; to derive from a 32B address/raw tag use `tag40.forSelf(...)`)", other),
+                        }
+                    }
+                    "bytes40" => {
+                        if args.len() != 1 {
+                            bail!("bytes40() expects exactly 1 argument, got {}", args.len());
+                        }
+                        self.uses_b40 = true;
+                        if matches!(&args[0], Expr::IntLit(s) if s == "0" || s == "0x0" || s == "0x00") {
+                            out.push_str("    (call $b40_zero)\n");
+                            return Ok(Type::Bytes40);
+                        }
+                        let ety = self.emit_expr(out, &args[0], locals, None)?;
+                        match ety {
+                            Type::Tag40 | Type::Bytes40 => return Ok(Type::Bytes40),
+                            Type::Bytes => {
+                                let (ep, el) = self.intern_str("bytes40: length must be 40");
+                                let b = self.alloc_extra_local("b40b", "i32");
+                                let o = self.alloc_extra_local("b40o", "i32");
+                                let _ = writeln!(
+                                    out,
+                                    "    (local.set {b})\n    (local.set {o} (call $b40_zero))\n    (if (i32.ne (i32.load (local.get {b})) (i32.const 40))\n      (then (call $set_revert (i32.const {ep}) (i32.const {el})))\n      (else (call $memcpy (local.get {o}) (i32.add (local.get {b}) (i32.const 4)) (i32.const 40))))\n    (local.get {o})"
+                                );
+                                return Ok(Type::Bytes40);
+                            }
+                            other => bail!("cannot cast {:?} to `bytes40`", other),
+                        }
+                    }
+                    "tag40.forSelf" => {
+                        if args.len() != 1 {
+                            bail!("tag40.forSelf(raw32OrAddress) expects 1 argument");
+                        }
+                        self.check_can_read_state("tag40.forSelf")?;
+                        self.uses_derive_tag40 = true;
+                        self.uses_b40 = true;
+                        let ety = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
+                        if !ety.is_bytes32_like() {
+                            bail!("tag40.forSelf() requires a 32-byte address or bytes32, found {:?}", ety);
+                        }
+                        out.push_str("    (call $host_derive_tag40_self)\n");
+                        return Ok(Type::Tag40);
+                    }
+                    "tag40.forContract" => {
+                        if args.len() != 2 {
+                            bail!("tag40.forContract(raw32OrAddress, targetContract) expects 2 arguments");
+                        }
+                        self.check_can_read_state("tag40.forContract")?;
+                        self.uses_derive_tag40 = true;
+                        self.uses_b40 = true;
+                        let rty = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
+                        if !rty.is_bytes32_like() {
+                            bail!("tag40.forContract() first argument must be 32-byte address/bytes32, found {:?}", rty);
+                        }
+                        let tty = self.emit_expr(out, &args[1], locals, Some(&Type::Address))?;
+                        if !tty.is_bytes32_like() {
+                            bail!("tag40.forContract() target contract must be address/bytes32, found {:?}", tty);
+                        }
+                        out.push_str("    (i32.const 32)\n    (call $host_derive_tag40)\n");
+                        return Ok(Type::Bytes40);
+                    }
+                    "tag40.verify" => {
+                        if args.len() != 1 {
+                            bail!("tag40.verify(tag) expects 1 argument");
+                        }
+                        self.check_can_read_state("tag40.verify")?;
+                        self.uses_verify_tag40 = true;
+                        let ety = self.emit_expr(out, &args[0], locals, None)?;
+                        match ety {
+                            Type::Tag40 | Type::Bytes40 => {
+                                out.push_str("    (i32.const 0)\n    (i32.const 0)\n    (call $host_verify_tag40)\n    (i64.extend_i32_u)\n");
+                                return Ok(Type::Bool);
+                            }
+                            Type::Bytes => {
+                                let b = self.alloc_extra_local("tvb", "i32");
+                                let _ = writeln!(
+                                    out,
+                                    "    (local.set {b})\n    (if (result i64) (i32.ne (i32.load (local.get {b})) (i32.const 40))\n      (then (i64.const 0))\n      (else (i64.extend_i32_u (call $host_verify_tag40 (i32.add (local.get {b}) (i32.const 4)) (i32.const 0) (i32.const 0)))))"
+                                );
+                                return Ok(Type::Bool);
+                            }
+                            other => bail!("tag40.verify() expects tag40, bytes40, or bytes, found {:?}", other),
+                        }
+                    }
+                    "tag40.verifyFor" => {
+                        if args.len() != 2 {
+                            bail!("tag40.verifyFor(tag, targetContract) expects 2 arguments");
+                        }
+                        self.check_can_read_state("tag40.verifyFor")?;
+                        self.uses_verify_tag40 = true;
+                        let ety = self.emit_expr(out, &args[0], locals, None)?;
+                        let tag_loc = self.alloc_extra_local("tvf_t", "i32");
+                        let _ = writeln!(out, "    (local.set {tag_loc})");
+                        let tty = self.emit_expr(out, &args[1], locals, Some(&Type::Address))?;
+                        if !tty.is_bytes32_like() {
+                            bail!("tag40.verifyFor() target contract must be address/bytes32, found {:?}", tty);
+                        }
+                        let tgt_loc = self.alloc_extra_local("tvf_c", "i32");
+                        let _ = writeln!(out, "    (local.set {tgt_loc})");
+                        match ety {
+                            Type::Tag40 | Type::Bytes40 => {
+                                let _ = writeln!(
+                                    out,
+                                    "    (i64.extend_i32_u (call $host_verify_tag40 (local.get {tag_loc}) (local.get {tgt_loc}) (i32.const 32)))"
+                                );
+                                return Ok(Type::Bool);
+                            }
+                            Type::Bytes => {
+                                let _ = writeln!(
+                                    out,
+                                    "    (if (result i64) (i32.ne (i32.load (local.get {tag_loc})) (i32.const 40))\n      (then (i64.const 0))\n      (else (i64.extend_i32_u (call $host_verify_tag40 (i32.add (local.get {tag_loc}) (i32.const 4)) (local.get {tgt_loc}) (i32.const 32)))))"
+                                );
+                                return Ok(Type::Bool);
+                            }
+                            other => bail!("tag40.verifyFor() expects tag40, bytes40, or bytes, found {:?}", other),
+                        }
+                    }
                     // [FORC-C03] & `FORLICA-001`: Big-endian 32-byte casts + strict arity check
                     "tag32" | "address" | "bytes32" | "timer" => {
                         if args.len() != 1 {
@@ -5479,6 +5787,7 @@ impl<'a> Codegen<'a> {
                         let ret_ty = match callee.as_str() {
                             "bytes32" => Type::Bytes32,
                             "timer" => Type::Timer,
+                            "address" => Type::Address,
                             _ => Type::Tag32,
                         };
                         if callee == "address"
@@ -5486,7 +5795,7 @@ impl<'a> Codegen<'a> {
                         {
                             self.check_can_read_state("address(this)")?;
                             out.push_str("    (call $get_contract_address)\n");
-                            return Ok(Type::Tag32);
+                            return Ok(Type::Address);
                         }
                         if let Expr::IntLit(s) = &args[0] {
                             let limbs = parse_u256_limbs(s)?;
@@ -5501,7 +5810,16 @@ impl<'a> Codegen<'a> {
                             return Ok(ret_ty);
                         }
                         match ety {
-                            Type::Tag32 | Type::Bytes32 | Type::Timer | Type::ContractRef(_) => {
+                            Type::Tag40 | Type::Bytes40 => {
+                                // Extract raw 32-byte prefix from 40-byte tag
+                                let src = self.alloc_extra_local("t40r", "i32");
+                                let dst = self.alloc_extra_local("b32d", "i32");
+                                let _ = writeln!(
+                                    out,
+                                    "    (local.set {src})\n    (local.set {dst} (call $b32_zero))\n    (call $memcpy (local.get {dst}) (local.get {src}) (i32.const 32))\n    (local.get {dst})"
+                                );
+                            }
+                            Type::Address | Type::Tag32 | Type::Bytes32 | Type::Timer | Type::ContractRef(_) => {
                                 // Already big-endian 32-byte heap pointer -> pass through
                             }
                             Type::Uint(72..=256) => {
@@ -5582,6 +5900,8 @@ impl<'a> Codegen<'a> {
                             out.push_str("    (local.set $tmp_i32)\n    (call $hash_sha3 (i32.add (local.get $tmp_i32) (i32.const 4)) (i32.load (local.get $tmp_i32)))\n");
                         } else if ety.is_scalar_int() {
                             out.push_str("    (local.set $tmp_i64)\n    (local.set $tmp_i32 (call $alloc (i32.const 8)))\n    (i64.store (local.get $tmp_i32) (local.get $tmp_i64))\n    (call $hash_sha3 (local.get $tmp_i32) (i32.const 8))\n");
+                        } else if ety.is_bytes40_like() {
+                            out.push_str("    (local.set $tmp_i32)\n    (call $hash_sha3 (local.get $tmp_i32) (i32.const 40))\n");
                         } else {
                             out.push_str("    (local.set $tmp_i32)\n    (call $hash_sha3 (local.get $tmp_i32) (i32.const 32))\n");
                         }
@@ -5599,6 +5919,8 @@ impl<'a> Codegen<'a> {
                             out.push_str("    (local.set $tmp_i32)\n    (call $hash_keccak256 (i32.add (local.get $tmp_i32) (i32.const 4)) (i32.load (local.get $tmp_i32)))\n");
                         } else if ety.is_scalar_int() {
                             out.push_str("    (local.set $tmp_i64)\n    (local.set $tmp_i32 (call $alloc (i32.const 8)))\n    (i64.store (local.get $tmp_i32) (local.get $tmp_i64))\n    (call $hash_keccak256 (local.get $tmp_i32) (i32.const 8))\n");
+                        } else if ety.is_bytes40_like() {
+                            out.push_str("    (local.set $tmp_i32)\n    (call $hash_keccak256 (local.get $tmp_i32) (i32.const 40))\n");
                         } else {
                             out.push_str("    (local.set $tmp_i32)\n    (call $hash_keccak256 (local.get $tmp_i32) (i32.const 32))\n");
                         }
@@ -5616,6 +5938,8 @@ impl<'a> Codegen<'a> {
                             out.push_str("    (local.set $tmp_i32)\n    (call $hash_poseidon2 (i32.add (local.get $tmp_i32) (i32.const 4)) (i32.load (local.get $tmp_i32)))\n");
                         } else if ety.is_scalar_int() {
                             out.push_str("    (local.set $tmp_i64)\n    (local.set $tmp_i32 (call $alloc (i32.const 8)))\n    (i64.store (local.get $tmp_i32) (local.get $tmp_i64))\n    (call $hash_poseidon2 (local.get $tmp_i32) (i32.const 8))\n");
+                        } else if ety.is_bytes40_like() {
+                            out.push_str("    (local.set $tmp_i32)\n    (call $hash_poseidon2 (local.get $tmp_i32) (i32.const 40))\n");
                         } else {
                             out.push_str("    (local.set $tmp_i32)\n    (call $hash_poseidon2 (local.get $tmp_i32) (i32.const 32))\n");
                         }
@@ -5919,8 +6243,8 @@ impl<'a> Codegen<'a> {
                             bail!("callContract expects 3 arguments: (target, payload, value)");
                         }
                         self.uses_call_contract = true;
-                        let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Tag32))?;
-                        self.emit_coerce(out, &t0, &Type::Tag32)?;
+                        let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Address))?;
+                        self.emit_coerce(out, &t0, &Type::Address)?;
                         let t1 = self.emit_expr(out, &args[1], locals, Some(&Type::Bytes))?;
                         self.emit_coerce(out, &t1, &Type::Bytes)?;
                         let t2 = self.emit_expr(out, &args[2], locals, Some(&Type::Uint(128)))?;
@@ -5934,8 +6258,8 @@ impl<'a> Codegen<'a> {
                             bail!("staticCall expects 2 arguments: (target, payload)");
                         }
                         self.uses_static_call = true;
-                        let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Tag32))?;
-                        self.emit_coerce(out, &t0, &Type::Tag32)?;
+                        let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Address))?;
+                        self.emit_coerce(out, &t0, &Type::Address)?;
                         let t1 = self.emit_expr(out, &args[1], locals, Some(&Type::Bytes))?;
                         self.emit_coerce(out, &t1, &Type::Bytes)?;
                         out.push_str("    (i32.const 0)\n    (call $host_static_call)\n");
@@ -5948,14 +6272,14 @@ impl<'a> Codegen<'a> {
                             bail!("cloneContract expects 3 arguments: (sourceAddr, salt, initPayload)");
                         }
                         self.uses_clone_contract = true;
-                        let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Tag32))?;
-                        self.emit_coerce(out, &t0, &Type::Tag32)?;
+                        let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Address))?;
+                        self.emit_coerce(out, &t0, &Type::Address)?;
                         let t1 = self.emit_expr(out, &args[1], locals, Some(&Type::Bytes32))?;
                         self.emit_coerce(out, &t1, &Type::Bytes32)?;
                         let t2 = self.emit_expr(out, &args[2], locals, Some(&Type::Bytes))?;
                         self.emit_coerce(out, &t2, &Type::Bytes)?;
                         out.push_str("    (call $host_clone_contract)\n");
-                        return Ok(Type::Tag32);
+                        return Ok(Type::Address);
                     }
                     "initCloned" => {
                         self.check_can_write_state("initCloned")?;
@@ -5963,8 +6287,8 @@ impl<'a> Codegen<'a> {
                             bail!("initCloned expects 2 arguments: (clonedAddr, initPayload)");
                         }
                         self.uses_init_cloned = true;
-                        let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Tag32))?;
-                        self.emit_coerce(out, &t0, &Type::Tag32)?;
+                        let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Address))?;
+                        self.emit_coerce(out, &t0, &Type::Address)?;
                         let t1 = self.emit_expr(out, &args[1], locals, Some(&Type::Bytes))?;
                         self.emit_coerce(out, &t1, &Type::Bytes)?;
                         out.push_str("    (call $host_init_cloned)\n");
@@ -5981,6 +6305,8 @@ impl<'a> Codegen<'a> {
                             out.push_str("    (local.set $tmp_i32)\n    (call $hash_sha3 (i32.add (local.get $tmp_i32) (i32.const 4)) (i32.load (local.get $tmp_i32)))\n");
                         } else if ety.is_scalar_int() {
                             out.push_str("    (local.set $tmp_i64)\n    (local.set $tmp_i32 (call $alloc (i32.const 8)))\n    (i64.store (local.get $tmp_i32) (local.get $tmp_i64))\n    (call $hash_sha3 (local.get $tmp_i32) (i32.const 8))\n");
+                        } else if ety.is_bytes40_like() {
+                            out.push_str("    (local.set $tmp_i32)\n    (call $hash_sha3 (local.get $tmp_i32) (i32.const 40))\n");
                         } else {
                             out.push_str("    (local.set $tmp_i32)\n    (call $hash_sha3 (local.get $tmp_i32) (i32.const 32))\n");
                         }
@@ -5997,6 +6323,8 @@ impl<'a> Codegen<'a> {
                             out.push_str("    (local.set $tmp_i32)\n    (call $hash_blake3 (i32.add (local.get $tmp_i32) (i32.const 4)) (i32.load (local.get $tmp_i32)))\n");
                         } else if ety.is_scalar_int() {
                             out.push_str("    (local.set $tmp_i64)\n    (local.set $tmp_i32 (call $alloc (i32.const 8)))\n    (i64.store (local.get $tmp_i32) (local.get $tmp_i64))\n    (call $hash_blake3 (local.get $tmp_i32) (i32.const 8))\n");
+                        } else if ety.is_bytes40_like() {
+                            out.push_str("    (local.set $tmp_i32)\n    (call $hash_blake3 (local.get $tmp_i32) (i32.const 40))\n");
                         } else {
                             out.push_str("    (local.set $tmp_i32)\n    (call $hash_blake3 (local.get $tmp_i32) (i32.const 32))\n");
                         }
@@ -6089,8 +6417,8 @@ impl<'a> Codegen<'a> {
                         self.uses_custody_notes = true;
                         let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
                         self.emit_coerce(out, &t0, &Type::Bytes32)?;
-                        let t1 = self.emit_expr(out, &args[1], locals, Some(&Type::Tag32))?;
-                        self.emit_coerce(out, &t1, &Type::Tag32)?;
+                        let t1 = self.emit_expr(out, &args[1], locals, Some(&Type::Address))?;
+                        self.emit_coerce(out, &t1, &Type::Address)?;
                         let t2 = self.emit_expr(out, &args[2], locals, Some(&Type::Bytes))?;
                         self.emit_coerce(out, &t2, &Type::Bytes)?;
                         out.push_str("    (call $host_custody_forward_note)\n");
@@ -6104,8 +6432,8 @@ impl<'a> Codegen<'a> {
                     && (self.unit.interfaces.iter().any(|i| i.name == *callee)
                         || self.unit.contracts.iter().any(|c| c.name == *callee))
                 {
-                    let ety = self.emit_expr(out, &args[0], locals, Some(&Type::Tag32))?;
-                    self.emit_coerce(out, &ety, &Type::Tag32)?;
+                    let ety = self.emit_expr(out, &args[0], locals, Some(&Type::Address))?;
+                    self.emit_coerce(out, &ety, &Type::Address)?;
                     return Ok(Type::ContractRef(callee.clone()));
                 }
 
@@ -6157,7 +6485,7 @@ impl<'a> Codegen<'a> {
                             .cloned();
                         if matches!(
                             maybe_addr,
-                            Some(Type::Tag32 | Type::Bytes32 | Type::ContractRef(_))
+                            Some(Type::Address | Type::Tag32 | Type::Bytes32 | Type::ContractRef(_))
                         ) {
                             let recv = Expr::Ident(obj_name.to_string());
                             return self.emit_low_level_address_call(
@@ -6283,7 +6611,7 @@ impl<'a> Codegen<'a> {
                 if matches!(method.as_str(), "call" | "staticcall" | "delegatecall")
                     && matches!(
                         recv_ty,
-                        Type::Tag32 | Type::Bytes32 | Type::ContractRef(_)
+                        Type::Address | Type::Tag32 | Type::Bytes32 | Type::ContractRef(_)
                     )
                 {
                     return self.emit_low_level_address_call(
@@ -6786,10 +7114,8 @@ impl<'a> Codegen<'a> {
             Expr::Member { object, field } => {
                 if let Expr::Ident(o) = object.as_ref() {
                     match (o.as_str(), field.as_str()) {
-                        ("msg", "sender")
-                        | ("msg", "callerTag")
-                        | ("this", "address")
-                        | ("msg", "contractAddress") => return Some(Type::Tag32),
+                        ("msg", "sender") | ("msg", "callerTag") => return Some(Type::Tag40),
+                        ("this", "address") | ("msg", "contractAddress") => return Some(Type::Address),
                         ("msg", "attachedCommitment") => return Some(Type::Bytes32),
                         ("msg", "disclosedValue") => return Some(Type::Uint(128)),
                         ("msg", "value") => return Some(Type::Uint(256)),
@@ -6849,7 +7175,11 @@ impl<'a> Codegen<'a> {
                 None
             }
             Expr::Call { callee, args } => match callee.as_str() {
-                "tag32" | "address" => Some(Type::Tag32),
+                "tag40" | "tag40.forSelf" | "tag40.fromBytes" => Some(Type::Tag40),
+                "bytes40" | "tag40.forContract" => Some(Type::Bytes40),
+                "tag40.verify" | "tag40.verifyFor" => Some(Type::Bool),
+                "address" => Some(Type::Address),
+                "tag32" => Some(Type::Tag32),
                 "bytes32" => Some(Type::Bytes32),
                 "timer" => Some(Type::Timer),
                 "uint256" | "uint" => Some(Type::Uint(256)),
@@ -6882,7 +7212,7 @@ impl<'a> Codegen<'a> {
                             Type::Tuple(ts)
                         }
                     }),
-                "cloneContract" => Some(Type::Tag32),
+                "cloneContract" => Some(Type::Address),
                 "sha3"
                 | "sha3_256"
                 | "keccak256"
@@ -6938,7 +7268,7 @@ impl<'a> Codegen<'a> {
                             }
                         }
                         if matches!(method, "call" | "staticcall" | "delegatecall") {
-                            if let Some(Type::Tag32 | Type::Bytes32 | Type::ContractRef(_)) =
+                            if let Some(Type::Address | Type::Tag32 | Type::Bytes32 | Type::ContractRef(_)) =
                                 locals.get(obj).or_else(|| self.state_vars.get(obj).map(|s| &s.ty))
                             {
                                 return Some(Type::Tuple(vec![Type::Bool, Type::Bytes]));
@@ -6949,7 +7279,10 @@ impl<'a> Codegen<'a> {
                             .or_else(|| self.state_vars.get(obj).map(|s| &s.ty))
                         {
                             if let Some(sig) = self.resolve_external_method_sig(cname, method) {
-                                return Some(sig.returns.unwrap_or(Type::Void));
+                                return Some(match sig.returns.unwrap_or(Type::Void) {
+                                    Type::Tag40 => Type::Bytes40,
+                                    other => other,
+                                });
                             }
                         }
                         if let Some(sv) = self.state_vars.get(obj) {
@@ -6988,14 +7321,17 @@ impl<'a> Codegen<'a> {
                 if matches!(method.as_str(), "call" | "staticcall" | "delegatecall") {
                     if matches!(
                         self.infer_expr_type(receiver, locals),
-                        Some(Type::Tag32 | Type::Bytes32 | Type::ContractRef(_))
+                        Some(Type::Address | Type::Tag32 | Type::Bytes32 | Type::ContractRef(_))
                     ) {
                         return Some(Type::Tuple(vec![Type::Bool, Type::Bytes]));
                     }
                 }
                 if let Some(Type::ContractRef(cname)) = self.infer_expr_type(receiver, locals) {
                     if let Some(sig) = self.resolve_external_method_sig(&cname, method) {
-                        return Some(sig.returns.unwrap_or(Type::Void));
+                        return Some(match sig.returns.unwrap_or(Type::Void) {
+                            Type::Tag40 => Type::Bytes40,
+                            other => other,
+                        });
                     }
                 }
                 None
@@ -7152,9 +7488,9 @@ impl<'a> Codegen<'a> {
                 ty
             );
         }
-        // `FORLICA-006`: Forbid bitwise ops on opaque handle types `Timer` and `ContractRef`.
+        // `FORLICA-006`: Forbid bitwise ops on opaque handle types `Timer`, `ContractRef`, `Tag40`, `Bytes40`.
         if matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor)
-            && matches!(ty, Type::Timer | Type::ContractRef(_))
+            && matches!(ty, Type::Timer | Type::ContractRef(_) | Type::Tag40 | Type::Bytes40)
         {
             bail!("bitwise operator {:?} is not supported on {:?}", op, ty);
         }
@@ -7296,6 +7632,16 @@ impl<'a> Codegen<'a> {
                 BinaryOp::BitOr => out.push_str("    (i64.or)\n"),
                 BinaryOp::BitXor => out.push_str("    (i64.xor)\n"),
                 BinaryOp::Shl | BinaryOp::Shr => unreachable!(),
+            }
+            Ok(())
+        } else if ty.is_bytes40_like() {
+            self.uses_b40 = true;
+            match op {
+                BinaryOp::Eq => out.push_str("    (call $b40_eq)\n"),
+                BinaryOp::Ne => {
+                    out.push_str("    (call $b40_eq)\n    (i64.extend_i32_u (i64.eqz))\n")
+                }
+                _ => bail!("unsupported binary op {:?} on {:?}", op, ty),
             }
             Ok(())
         } else if ty.is_dynamic() {
@@ -8004,8 +8350,28 @@ impl<'a> Codegen<'a> {
                     "        (local.set $tmp_i32 (call $b32_zero))\n        (call $memcpy (local.get $tmp_i32) (local.get $cur) (i32.const {n}))\n        (local.set $tmp_i32 (call $i_wide_sext (local.get $tmp_i32) (i32.const {n})))\n        (i32.store (i32.const {slot}) (local.get $tmp_i32))\n        (local.set $cur (i32.add (local.get $cur) (i32.const {n})))"
                 );
             }
+            Type::Tag40 => {
+                // Solid VM native `tag40` contract+chain checksum guard at ABI entry!
+                self.uses_verify_tag40 = true;
+                self.uses_b40 = true;
+                let (tp, tl) = self.err_tag40;
+                check(w, 40);
+                let _ = writeln!(
+                    w,
+                    "        (if (i32.eqz (call $host_verify_tag40 (local.get $cur) (i32.const 0) (i32.const 0))) (then (call $set_revert (i32.const {tp}) (i32.const {tl})) (br $done)))\n        (local.set $tmp_i32 (call $b40_zero))\n        (call $memcpy (local.get $tmp_i32) (local.get $cur) (i32.const 40))\n        (i32.store (i32.const {slot}) (local.get $tmp_i32))\n        (local.set $cur (i32.add (local.get $cur) (i32.const 40)))"
+                );
+            }
+            Type::Bytes40 => {
+                self.uses_b40 = true;
+                check(w, 40);
+                let _ = writeln!(
+                    w,
+                    "        (local.set $tmp_i32 (call $b40_zero))\n        (call $memcpy (local.get $tmp_i32) (local.get $cur) (i32.const 40))\n        (i32.store (i32.const {slot}) (local.get $tmp_i32))\n        (local.set $cur (i32.add (local.get $cur) (i32.const 40)))"
+                );
+            }
             Type::Uint(256)
             | Type::Int(256)
+            | Type::Address
             | Type::Tag32
             | Type::Bytes32
             | Type::Timer
@@ -8056,6 +8422,17 @@ impl<'a> Codegen<'a> {
                     "        (local.set $slen (i32.mul (i32.load16_u (local.get $cur)) (i32.const {elem_bytes})))\n        (local.set $cur (i32.add (local.get $cur) (i32.const 2)))\n        (if (i32.gt_u (i32.add (local.get $cur) (local.get $slen)) (local.get $end)) (then (call $set_revert (i32.const {}) (i32.const {})) (br $done)))",
                     err_trunc.0, err_trunc.1
                 );
+                if matches!(inner.as_ref(), Type::Tag40) {
+                    // Verify every 40-byte `tag40` element in `tag40[]` against `(chain_id, this.address)`!
+                    self.uses_verify_tag40 = true;
+                    let (tp, tl) = self.err_tag40;
+                    let blk = self.next_label("t40a_done");
+                    let lp = self.next_label("t40a_lp");
+                    let _ = writeln!(
+                        w,
+                        "        (local.set $tmp_i32 (i32.const 0))\n        (block {blk}\n          (loop {lp}\n            (br_if {blk} (i32.ge_u (local.get $tmp_i32) (local.get $slen)))\n            (if (i32.eqz (call $host_verify_tag40 (i32.add (local.get $cur) (local.get $tmp_i32)) (i32.const 0) (i32.const 0)))\n              (then (call $set_revert (i32.const {tp}) (i32.const {tl})) (br $done)))\n            (local.set $tmp_i32 (i32.add (local.get $tmp_i32) (i32.const 40)))\n            (br {lp})\n          )\n        )"
+                    );
+                }
                 if matches!(inner.as_ref(), Type::Bool) {
                     // [FORC-05] Validate every element byte <= 1 when decoding `bool[]`.
                     let blk = self.next_label("ba_done");
@@ -8137,8 +8514,14 @@ impl<'a> Codegen<'a> {
                     "        (global.set $out_ptr)\n        (global.set $out_len (i32.const {n}))"
                 );
             }
+            Type::Tag40 | Type::Bytes40 => {
+                w.push_str(
+                    "        (global.set $out_ptr)\n        (global.set $out_len (i32.const 40))\n",
+                );
+            }
             Type::Uint(256)
             | Type::Int(256)
+            | Type::Address
             | Type::Tag32
             | Type::Bytes32
             | Type::Timer
@@ -8376,8 +8759,16 @@ impl<'a> Codegen<'a> {
                     "    (local.set {v})\n    (local.set {buf_loc} (call $key_concat (i32.add (local.get {buf_loc}) (i32.const 4)) (i32.load (local.get {buf_loc})) (local.get {v}) (i32.const {n})))"
                 );
             }
+            Type::Tag40 | Type::Bytes40 => {
+                let v = self.alloc_extra_local("pk40", "i32");
+                let _ = writeln!(
+                    out,
+                    "    (local.set {v})\n    (local.set {buf_loc} (call $key_concat (i32.add (local.get {buf_loc}) (i32.const 4)) (i32.load (local.get {buf_loc})) (local.get {v}) (i32.const 40)))"
+                );
+            }
             Type::Uint(256)
             | Type::Int(256)
+            | Type::Address
             | Type::Tag32
             | Type::Bytes32
             | Type::Timer
@@ -8501,8 +8892,12 @@ impl<'a> Codegen<'a> {
                     "        (local.set $tmp_i32)\n        (local.set $kbuf (call $key_concat (i32.add (local.get $kbuf) (i32.const 4)) (i32.load (local.get $kbuf)) (local.get $tmp_i32) (i32.const {n})))"
                 );
             }
+            Type::Tag40 | Type::Bytes40 => {
+                w.push_str("        (local.set $tmp_i32)\n        (local.set $kbuf (call $key_concat (i32.add (local.get $kbuf) (i32.const 4)) (i32.load (local.get $kbuf)) (local.get $tmp_i32) (i32.const 40)))\n");
+            }
             Type::Uint(256)
             | Type::Int(256)
+            | Type::Address
             | Type::Tag32
             | Type::Bytes32
             | Type::Timer
@@ -8670,8 +9065,25 @@ impl<'a> Codegen<'a> {
                 );
                 check_and_push(out, n, &body);
             }
+            Type::Tag40 => {
+                self.uses_verify_tag40 = true;
+                self.uses_b40 = true;
+                let (tp, tl) = self.err_tag40;
+                let body = format!(
+                    "        (local.set $tmp_i32 (call $b40_zero))\n        (call $memcpy (local.get $tmp_i32) (local.get {cur_loc}) (i32.const 40))\n        (local.set {cur_loc} (i32.add (local.get {cur_loc}) (i32.const 40)))\n        (if (i32.eqz (call $host_verify_tag40 (local.get $tmp_i32) (i32.const 0) (i32.const 0))) (then (call $set_revert (i32.const {tp}) (i32.const {tl}))))\n        (local.get $tmp_i32)"
+                );
+                check_and_push(out, 40, &body);
+            }
+            Type::Bytes40 => {
+                self.uses_b40 = true;
+                let body = format!(
+                    "        (local.set $tmp_i32 (call $b40_zero))\n        (call $memcpy (local.get $tmp_i32) (local.get {cur_loc}) (i32.const 40))\n        (local.set {cur_loc} (i32.add (local.get {cur_loc}) (i32.const 40)))\n        (local.get $tmp_i32)"
+                );
+                check_and_push(out, 40, &body);
+            }
             Type::Uint(256)
             | Type::Int(256)
+            | Type::Address
             | Type::Tag32
             | Type::Bytes32
             | Type::Timer
@@ -8960,9 +9372,9 @@ impl<'a> Codegen<'a> {
             );
         }
 
-        // 1. Evaluate receiver contract address
-        let rty = self.emit_expr(out, receiver, locals, Some(&Type::Tag32))?;
-        self.emit_coerce(out, &rty, &Type::Tag32)?;
+        // 1. Evaluate receiver contract address (MUST be 32B `address`/`ContractRef`, never `tag40`)
+        let rty = self.emit_expr(out, receiver, locals, Some(&Type::Address))?;
+        self.emit_coerce(out, &rty, &Type::Address)?;
         let addr_loc = self.alloc_extra_local("ext_addr", "i32");
         let _ = writeln!(out, "    (local.set {addr_loc})");
         if self.uses_yul {
@@ -8980,6 +9392,39 @@ impl<'a> Codegen<'a> {
             "    (local.set {pl_loc} (call $str_from_raw (i32.const {sp}) (i32.const {sl})))"
         );
         for (i, (a, p)) in args.iter().zip(pub_params.iter()).enumerate() {
+            if p.ty == Type::Tag40 {
+                // Cross-contract `tag40` safety:
+                // - `bytes40` (external tag designated for callee): pass verbatim 40B; callee verifies via Solid VM!
+                // - `address` / `ContractRef` (e.g. `this.address`): auto-derive callee-bound `tag40` via Solid VM `derive-tag40(addr, callee)`!
+                // - local `tag40` (bound to `this.address`): REJECT at compile time so a caller can NEVER pass a wrong-contract tag!
+                let aty = self.emit_expr(out, a, locals, Some(&Type::Bytes40))?;
+                if self.uses_yul {
+                    let crt = self.current_ret_ty.clone();
+                    self.emit_revert_guard(out, crt.as_ref());
+                }
+                match aty {
+                    Type::Bytes40 => {
+                        self.emit_fip4_append_val(out, &pl_loc, &Type::Bytes40)?;
+                    }
+                    Type::Address | Type::ContractRef(_) | Type::Tag32 => {
+                        self.uses_derive_tag40 = true;
+                        self.uses_b40 = true;
+                        let _ = writeln!(
+                            out,
+                            "    (local.get {addr_loc})\n    (i32.const 32)\n    (call $host_derive_tag40)"
+                        );
+                        self.emit_fip4_append_val(out, &pl_loc, &Type::Bytes40)?;
+                    }
+                    Type::Tag40 => bail!(
+                        "cannot pass local `tag40` (bound to `this.address`) as argument to `{target_type}.{method}()`; pass a `bytes40` external tag or `tag40.forContract(addr, target)`"
+                    ),
+                    other => bail!(
+                        "expected `bytes40` or `address` for external `tag40` parameter of `{target_type}.{method}()`, found {:?}",
+                        other
+                    ),
+                }
+                continue;
+            }
             let aty = self.emit_expr(out, a, locals, Some(&p.ty))?;
             self.emit_coerce(out, &aty, &p.ty)?;
             if self.uses_yul {
@@ -9047,10 +9492,22 @@ impl<'a> Codegen<'a> {
             return Ok(sig.returns.unwrap_or(Type::Void));
         }
 
-        // 4. Decode returned FIP-4 bytes into `sig.returns`
-        let Some(ret_ty) = sig.returns else {
+        // 4. Decode returned FIP-4 bytes into `sig.returns` (callee `tag40` becomes `bytes40` verified against callee `addr_loc`)
+        let Some(raw_ret_ty) = sig.returns else {
             return Ok(Type::Void);
         };
+        let map_ext_ret = |t: &Type| -> Type {
+            match t {
+                Type::Tag40 => Type::Bytes40,
+                Type::Tuple(ts) => Type::Tuple(
+                    ts.iter()
+                        .map(|x| if *x == Type::Tag40 { Type::Bytes40 } else { x.clone() })
+                        .collect(),
+                ),
+                other => other.clone(),
+            }
+        };
+        let ret_ty = map_ext_ret(&raw_ret_ty);
         let cur_loc = self.alloc_extra_local("ext_cur", "i32");
         let end_loc = self.alloc_extra_local("ext_end", "i32");
         let (trail_p, trail_l) = self.intern_str("trailing external return bytes");
@@ -9194,8 +9651,8 @@ impl<'a> Codegen<'a> {
                 self.uses_call_contract = true;
             }
         }
-        let rty = self.emit_expr(out, receiver, locals, Some(&Type::Tag32))?;
-        self.emit_coerce(out, &rty, &Type::Tag32)?;
+        let rty = self.emit_expr(out, receiver, locals, Some(&Type::Address))?;
+        self.emit_coerce(out, &rty, &Type::Address)?;
         let tgt_loc = self.alloc_extra_local("lltgt", "i32");
         let _ = writeln!(out, "    (local.set {tgt_loc})");
 
@@ -9907,7 +10364,7 @@ impl<'a> Codegen<'a> {
                         "    (local.set $l_{name} (call $i_wide_sext (local.get {val_loc}) (i32.const {n})))"
                     );
                 }
-                Type::Tag32 | Type::Bytes32 | Type::Timer | Type::ContractRef(_) => {
+                Type::Address | Type::Tag32 | Type::Bytes32 | Type::Timer | Type::ContractRef(_) => {
                     let _ = writeln!(
                         out,
                         "    (local.set $l_{name} (call $b32_rev (local.get {val_loc})))"
@@ -10047,7 +10504,9 @@ impl<'a> Codegen<'a> {
                         Type::Uint(72..=256) | Type::Int(72..=256) => {
                             let _ = writeln!(out, "    (local.get $l_{name})");
                         }
-                        Type::Tag32
+                        Type::Address
+                        | Type::Tag40
+                        | Type::Tag32
                         | Type::Bytes32
                         | Type::Timer
                         | Type::ContractRef(_)
@@ -11272,8 +11731,11 @@ fn parse_abi_decode_type_expr(expr: &Expr) -> Result<Vec<Type>> {
             "bool" => Ok(Type::Bool),
             "bytes4" => Ok(Type::Bytes4),
             "bytes32" => Ok(Type::Bytes32),
+            "bytes40" => Ok(Type::Bytes40),
+            "tag40" => Ok(Type::Tag40),
+            "address" => Ok(Type::Address),
             "timer" => Ok(Type::Timer),
-            "tag32" | "address" => Ok(Type::Tag32),
+            "tag32" => Ok(Type::Tag32),
             "string" => Ok(Type::String),
             "bytes" => Ok(Type::Bytes),
             other => {
@@ -11301,7 +11763,8 @@ fn fixed_elem_byte_width(ty: &Type) -> Result<usize> {
             Ok((*b / 8) as usize)
         }
         Type::Bytes4 => Ok(4),
-        Type::Tag32 | Type::Bytes32 | Type::Timer | Type::ContractRef(_) => Ok(32),
+        Type::Tag40 | Type::Bytes40 => Ok(40),
+        Type::Address | Type::Tag32 | Type::Bytes32 | Type::Timer | Type::ContractRef(_) => Ok(32),
         Type::FixedBytes(n) => Ok(*n as usize),
         other => bail!("unsupported dynamic array element type {:?}", other),
     }
@@ -11526,10 +11989,24 @@ fn promote_binary_types(a: &Type, b: &Type) -> Result<Type> {
             );
         }
     }
+    if a.is_bytes40_like() || b.is_bytes40_like() {
+        return match (a, b) {
+            (Type::Tag40, Type::Tag40) => Ok(Type::Tag40),
+            (Type::Bytes40, Type::Bytes40)
+            | (Type::Tag40, Type::Bytes40)
+            | (Type::Bytes40, Type::Tag40) => Ok(Type::Bytes40),
+            (Type::Tag40, Type::Tag32) | (Type::Tag32, Type::Tag40) => Ok(Type::Tag32),
+            _ => bail!(
+                "incompatible operand types {:?} and {:?} in binary expression (convert via `tag40.forSelf(...)`, `bytes40(...)`, or `bytes32(...)`)",
+                a,
+                b
+            ),
+        };
+    }
     let fb_width = |t: &Type| -> Option<u8> {
         match t {
             Type::Bytes4 => Some(4),
-            Type::Bytes32 | Type::Tag32 | Type::Timer | Type::ContractRef(_) => Some(32),
+            Type::Bytes32 | Type::Address | Type::Tag32 | Type::Timer | Type::ContractRef(_) => Some(32),
             Type::FixedBytes(n) => Some(*n),
             _ => None,
         }
@@ -11998,6 +12475,9 @@ fn collect_deferred_captures(
             | Type::Int(_)
             | Type::Bytes4
             | Type::Bytes32
+            | Type::Bytes40
+            | Type::Tag40
+            | Type::Address
             | Type::Timer
             | Type::FixedBytes(_)
             | Type::Tag32

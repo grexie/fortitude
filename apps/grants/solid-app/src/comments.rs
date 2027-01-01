@@ -19,6 +19,8 @@ use crate::http_client;
 use crate::mcp::{call_view, dao_contract_for_chain, fip4_selector};
 use crate::mldsa65_fast::{verify_mldsa65, PK_LEN, SIG_LEN};
 use crate::rpc_upstreams_for_chain;
+use crate::sponsor;
+use crate::tag40;
 use bech32::Hrp;
 use serde_json::{json, Value};
 use sha3::{Digest, Sha3_256};
@@ -31,7 +33,7 @@ const GENESIS_CACHE_TTL_MS: u64 = 60_000;
 /// `[DAO-006]` Short TTL for `ONCHAIN_MOD#` and `AUTHORITY_ID#` caches (always paired with live
 /// on-chain checks and active invalidation on revocation or bootstrap sunset).
 const ROLE_CACHE_TTL_MS: u64 = 60_000;
-const CANONICAL_MARANAIA_GENESIS_SHORT: &str = "79c5bed52116e841";
+const CANONICAL_MARANAIA_GENESIS_SHORT: &str = "9052935d74fd6160";
 const SCOPE_COMMENTS_WRITE: &str = "comments:write";
 const SCOPE_REACTIONS_WRITE: &str = "reactions:write";
 const SCOPE_MODERATION_WRITE: &str = "moderation:write";
@@ -450,7 +452,7 @@ fn bootstrap_state_is_live(
     if sunset_ms == 0 || current_ms >= sunset_ms {
         return None;
     }
-    if ga_bytes.len() < 32 || ga_bytes[..32].iter().all(|&b| b == 0) {
+    if ga_bytes.len() < 40 || ga_bytes[..32].iter().all(|&b| b == 0) {
         return None;
     }
     let mut ga = [0u8; 32];
@@ -463,10 +465,15 @@ fn fetch_live_bootstrap_authority_bytes(chain_id: u64) -> Option<[u8; 32]> {
     if dao.is_empty() {
         return None;
     }
+    let dao_bytes = sponsor::decode_fort_address(&dao).ok()?;
     let bm = call_view(chain_id, &dao, &fip4_selector("bootstrapMode()")).ok()?;
     let sunset = call_view(chain_id, &dao, &fip4_selector("bootstrapSunsetMs()")).ok()?;
     let ga = call_view(chain_id, &dao, &fip4_selector("grantAuthority()")).ok()?;
-    bootstrap_state_is_live(&bm, &sunset, &ga, now_ms())
+    let ga40: [u8; 40] = ga.get(..40)?.try_into().ok()?;
+    if !tag40::verify_tag40_nonzero(&ga40, chain_id, &dao_bytes) {
+        return None;
+    }
+    bootstrap_state_is_live(&bm, &sunset, &ga40, now_ms())
 }
 
 fn invalidate_onchain_mod_cache(chain_id: u64, author_id: &str) {
@@ -504,33 +511,35 @@ pub(crate) fn lookup_dao_tag_by_display_addr(chain_id: u64, addr_bytes: &[u8; 32
     if dao.is_empty() {
         return None;
     }
+    let dao_bytes = sponsor::decode_fort_address(&dao).ok()?;
     let mut tag_call = Vec::with_capacity(36);
     tag_call.extend_from_slice(&fip4_selector("tagByDisplayAddr(bytes32)"));
     tag_call.extend_from_slice(addr_bytes);
     let caller_tag = call_view(chain_id, &dao, &tag_call).ok()?;
-    if caller_tag.len() < 32 || caller_tag[..32].iter().all(|&b| b == 0) {
+    let tag40_arr: [u8; 40] = caller_tag.get(..40)?.try_into().ok()?;
+    if !tag40::verify_tag40_nonzero(&tag40_arr, chain_id, &dao_bytes) {
         return None;
     }
-    Some(hex::encode(&caller_tag[..32]))
+    Some(hex::encode(&tag40_arr[..32]))
 }
 
 fn is_onchain_moderator_tag(chain_id: u64, tag_hex: &str) -> bool {
-    if tag_hex.len() != 64 || !tag_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return false;
-    }
-    let Ok(tag_bytes) = hex::decode(tag_hex) else {
-        return false;
-    };
-    if tag_bytes.len() != 32 {
-        return false;
-    }
     let dao = dao_contract_for_chain(chain_id);
     if dao.is_empty() {
         return false;
     }
-    let mut mod_call = Vec::with_capacity(36);
-    mod_call.extend_from_slice(&fip4_selector("isModerator(tag32)"));
-    mod_call.extend_from_slice(&tag_bytes);
+    let Ok(dao_bytes) = sponsor::decode_fort_address(&dao) else {
+        return false;
+    };
+    let Ok(tag40_bytes) = tag40::parse_tag40_for_contract(tag_hex, chain_id, &dao_bytes) else {
+        return false;
+    };
+    if !tag40::verify_tag40_nonzero(&tag40_bytes, chain_id, &dao_bytes) {
+        return false;
+    }
+    let mut mod_call = Vec::with_capacity(44);
+    mod_call.extend_from_slice(&fip4_selector("isModerator(tag40)"));
+    mod_call.extend_from_slice(&tag40_bytes);
     call_view(chain_id, &dao, &mod_call)
         .ok()
         .and_then(|out| out.first().copied())
@@ -547,11 +556,13 @@ fn lookup_bootstrap_authority_tag(chain_id: u64, addr_bytes: &[u8; 32]) -> Optio
     if dao.is_empty() {
         return None;
     }
+    let dao_bytes = sponsor::decode_fort_address(&dao).ok()?;
     let mut tag_call = Vec::with_capacity(36);
     tag_call.extend_from_slice(&fip4_selector("tagByDisplayAddr(bytes32)"));
     tag_call.extend_from_slice(addr_bytes);
     let caller_tag = call_view(chain_id, &dao, &tag_call).ok()?;
-    if caller_tag.len() < 32 || caller_tag[..32] != ga {
+    let tag40_arr: [u8; 40] = caller_tag.get(..40)?.try_into().ok()?;
+    if !tag40::verify_tag40_nonzero(&tag40_arr, chain_id, &dao_bytes) || tag40_arr[..32] != ga {
         return None;
     }
     Some(hex::encode(ga))
@@ -4430,12 +4441,19 @@ mod tests {
 
     #[test]
     fn dao004_sunset_expiry_and_delete_hierarchy_enforced() {
-        let ga = [0x11u8; 32];
+        let ga_raw = [0x11u8; 32];
+        let dao_4314 = sponsor::decode_fort_address(sponsor::DEFAULT_DAO_CONTRACT_4314).unwrap();
+        let ga = tag40::derive_tag40(ga_raw, 4314, &dao_4314);
         let bm_on = [1u8];
         let sunset_ms = 2_000_000u64;
         assert_eq!(
             bootstrap_state_is_live(&bm_on, &sunset_ms.to_le_bytes(), &ga, 1_999_999),
-            Some(ga)
+            Some(ga_raw)
+        );
+        // Truncated 32-byte legacy response MUST fail closed under v0.9.4 tag40 ABI.
+        assert_eq!(
+            bootstrap_state_is_live(&bm_on, &sunset_ms.to_le_bytes(), &ga_raw, 1_999_999),
+            None
         );
         // Once now_ms >= bootstrapSunsetMs, live bootstrap authority expires immediately
         // even before enablePermissionlessDaoMode() flips bootstrapMode() to false.

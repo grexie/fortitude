@@ -1151,8 +1151,8 @@ async fn forlica_013_and_frc_008_proxy_security_and_upgrade_checks() {
     let init_addr = Address([0x60; 32]);
     let (i_ch, i_comp, _) = deploy(&provider, &vm, init_addr, INITIALIZABLE_FOR, "Initializable").await;
     call_ok(&provider, &vm, init_addr, i_ch, &i_comp, admin, 1, fort_crypto::INIT_SELECTOR.to_vec()).await;
-    let mut try_init = fip4_selector("initialize(tag32)").to_vec();
-    try_init.extend_from_slice(&attacker);
+    let mut try_init = fip4_selector("initialize(tag40)").to_vec();
+    try_init.extend_from_slice(&fort_crypto::derive_tag40(attacker, 4314, init_addr));
     let r_bare = vm_exec(&provider, &vm, init_addr, i_ch, &i_comp, attacker, 2, None, try_init).await;
     assert!(!matches!(r_bare.status, VmStatus::Success(_)), "bare Initializable must reject initialize() right after constructor");
 
@@ -1168,15 +1168,15 @@ async fn forlica_013_and_frc_008_proxy_security_and_upgrade_checks() {
     }"#;
     let proxy_caller_src = r#"
     interface ITransparentProxy {
-        function upgradeToAndCall(bytes32 newImplementation, bytes memory data) external returns (bytes memory);
-        function proposeAdmin(tag32 newAdmin) external;
+        function upgradeToAndCall(address newImplementation, bytes memory data) external returns (bytes memory);
+        function proposeAdmin(tag40 newAdmin) external;
         function acceptAdmin() external;
     }
     contract AdminContract {
-        function doUpgrade(tag32 proxy, bytes32 newImpl, bytes memory data) external returns (bytes memory) {
+        function doUpgrade(address proxy, address newImpl, bytes memory data) external returns (bytes memory) {
             return ITransparentProxy(proxy).upgradeToAndCall(newImpl, data);
         }
-        function accept(tag32 proxy) external {
+        function accept(address proxy) external {
             ITransparentProxy(proxy).acceptAdmin();
         }
     }"#;
@@ -1189,12 +1189,12 @@ async fn forlica_013_and_frc_008_proxy_security_and_upgrade_checks() {
 
     let mut init_tp = fort_crypto::INIT_SELECTOR.to_vec();
     init_tp.extend_from_slice(impl_v1_addr.as_bytes());
-    init_tp.extend_from_slice(caller_app_addr.as_bytes());
+    init_tp.extend_from_slice(&fort_crypto::derive_tag40(caller_app_addr.0, 4314, tproxy_addr));
     push_bytes(&mut init_tp, &[]);
     call_ok(&provider, &vm, tproxy_addr, tp_ch, &tp_comp, admin, 1, init_tp).await;
 
     // 1. Typed ITransparentProxy(proxy).upgradeToAndCall(impl_v2, empty) returns u16-prefixed bytes memory cleanly
-    let mut up_empty = fip4_selector("doUpgrade(tag32,bytes32,bytes)").to_vec();
+    let mut up_empty = fip4_selector("doUpgrade(address,address,bytes)").to_vec();
     up_empty.extend_from_slice(tproxy_addr.as_bytes());
     up_empty.extend_from_slice(impl_v2_addr.as_bytes());
     push_bytes(&mut up_empty, &[]);
@@ -1204,7 +1204,7 @@ async fn forlica_013_and_frc_008_proxy_security_and_upgrade_checks() {
     // 2. Typed ITransparentProxy(proxy).upgradeToAndCall(impl_v2, ping(7)) returns u16-prefixed encoded 21 cleanly
     let mut ping_pl = fip4_selector("ping(uint256)").to_vec();
     ping_pl.extend_from_slice(&u256_le(7));
-    let mut up_call = fip4_selector("doUpgrade(tag32,bytes32,bytes)").to_vec();
+    let mut up_call = fip4_selector("doUpgrade(address,address,bytes)").to_vec();
     up_call.extend_from_slice(tproxy_addr.as_bytes());
     up_call.extend_from_slice(impl_v2_addr.as_bytes());
     push_bytes(&mut up_call, &ping_pl);
@@ -1217,22 +1217,23 @@ async fn forlica_013_and_frc_008_proxy_security_and_upgrade_checks() {
     let (tp2_ch, tp2_comp, _) = deploy(&provider, &vm, tp2_addr, TRANSPARENT_FOR, "TransparentProxy").await;
     let mut init_tp2 = fort_crypto::INIT_SELECTOR.to_vec();
     init_tp2.extend_from_slice(impl_v1_addr.as_bytes());
-    init_tp2.extend_from_slice(&admin);
+    init_tp2.extend_from_slice(&fort_crypto::derive_tag40(admin, 4314, tp2_addr));
     push_bytes(&mut init_tp2, &[]);
     call_ok(&provider, &vm, tp2_addr, tp2_ch, &tp2_comp, admin, 1, init_tp2).await;
 
-    let mut prop_pl = fip4_selector("proposeAdmin(tag32)").to_vec();
-    prop_pl.extend_from_slice(&next_admin);
+    let next_admin_tp2 = fort_crypto::derive_tag40(next_admin, 4314, tp2_addr);
+    let mut prop_pl = fip4_selector("proposeAdmin(tag40)").to_vec();
+    prop_pl.extend_from_slice(&next_admin_tp2);
     call_ok(&provider, &vm, tp2_addr, tp2_ch, &tp2_comp, admin, 2, prop_pl).await;
     let p_cur = call_ok(&provider, &vm, tp2_addr, tp2_ch, &tp2_comp, admin, 2, fip4_selector("pendingAdmin()").to_vec()).await;
-    assert_eq!(p_cur, next_admin);
+    assert_eq!(p_cur, next_admin_tp2);
     // Attacker cannot acceptAdmin
     let r_bad_acc = vm_exec(&provider, &vm, tp2_addr, tp2_ch, &tp2_comp, attacker, 3, None, fip4_selector("acceptAdmin()").to_vec()).await;
     assert!(!matches!(r_bad_acc.status, VmStatus::Success(_)));
     // Pending admin accepts (dispatched even though they are non-admin!)
     call_ok(&provider, &vm, tp2_addr, tp2_ch, &tp2_comp, next_admin, 4, fip4_selector("acceptAdmin()").to_vec()).await;
     let cur_adm = call_ok(&provider, &vm, tp2_addr, tp2_ch, &tp2_comp, next_admin, 4, fip4_selector("admin()").to_vec()).await;
-    assert_eq!(cur_adm, next_admin);
+    assert_eq!(cur_adm, next_admin_tp2);
 
     // D. FRC-008: UUPSProxy rejects non-UUPS target, enforces minUpgradeDelay >= 1, removed upgradeTo
     let uups_v1_addr = Address([0x71; 32]);
@@ -1240,46 +1241,49 @@ async fn forlica_013_and_frc_008_proxy_security_and_upgrade_checks() {
     let (uv1_ch, uv1_comp, _) = deploy(&provider, &vm, uups_v1_addr, UUPS_FOR, "UUPSUpgradeable").await;
     call_ok(&provider, &vm, uups_v1_addr, uv1_ch, &uv1_comp, admin, 1, fort_crypto::INIT_SELECTOR.to_vec()).await;
 
+    let admin_uups = fort_crypto::derive_tag40(admin, 4314, uups_proxy_addr);
+    let next_admin_uups = fort_crypto::derive_tag40(next_admin, 4314, uups_proxy_addr);
+
     // Non-UUPS impl rejected by UUPSProxy constructor!
     let (upx_ch, upx_comp, _) = deploy(&provider, &vm, uups_proxy_addr, UUPS_FOR, "UUPSProxy").await;
     let mut bad_init = fort_crypto::INIT_SELECTOR.to_vec();
     bad_init.extend_from_slice(impl_v1_addr.as_bytes());
-    bad_init.extend_from_slice(&admin);
+    bad_init.extend_from_slice(&admin_uups);
     push_bytes(&mut bad_init, &[]);
     let r_nonuups = vm_exec(&provider, &vm, uups_proxy_addr, upx_ch, &upx_comp, admin, 1, None, bad_init).await;
     assert!(!matches!(r_nonuups.status, VmStatus::Success(_)), "UUPSProxy ctor must reject non-UUPS impl");
 
     // Atomic deploy+init of UUPSProxy succeeds for deployer, rejects non-deployer hijack
-    let mut good_init_call = fip4_selector("initialize(tag32,uint256)").to_vec();
-    good_init_call.extend_from_slice(&admin);
+    let mut good_init_call = fip4_selector("initialize(tag40,uint256)").to_vec();
+    good_init_call.extend_from_slice(&admin_uups);
     good_init_call.extend_from_slice(&u256_le(77));
     let mut good_ctor = fort_crypto::INIT_SELECTOR.to_vec();
     good_ctor.extend_from_slice(uups_v1_addr.as_bytes());
-    good_ctor.extend_from_slice(&admin);
+    good_ctor.extend_from_slice(&admin_uups);
     push_bytes(&mut good_ctor, &good_init_call);
     call_ok(&provider, &vm, uups_proxy_addr, upx_ch, &upx_comp, admin, 2, good_ctor).await;
 
     // Proposing non-UUPS impl reverts
-    let mut prop_nonuups = fip4_selector("proposeUpgrade(bytes32,u64)").to_vec();
+    let mut prop_nonuups = fip4_selector("proposeUpgrade(address,u64)").to_vec();
     prop_nonuups.extend_from_slice(impl_v1_addr.as_bytes());
     prop_nonuups.extend_from_slice(&5u64.to_le_bytes());
     let r_pn = vm_exec(&provider, &vm, uups_proxy_addr, upx_ch, &upx_comp, admin, 3, None, prop_nonuups).await;
     assert!(!matches!(r_pn.status, VmStatus::Success(_)), "proposeUpgrade must reject non-UUPS impl");
 
     // proposeUpgrade delay < minUpgradeDelay rejects
-    let mut prop_zero = fip4_selector("proposeUpgrade(bytes32,u64)").to_vec();
+    let mut prop_zero = fip4_selector("proposeUpgrade(address,u64)").to_vec();
     prop_zero.extend_from_slice(uups_v1_addr.as_bytes());
     prop_zero.extend_from_slice(&0u64.to_le_bytes());
     let r_pz = vm_exec(&provider, &vm, uups_proxy_addr, upx_ch, &upx_comp, admin, 3, None, prop_zero).await;
     assert!(!matches!(r_pz.status, VmStatus::Success(_)), "delay 0 < minUpgradeDelay must revert");
 
     // Two-step admin rotation on UUPSUpgradeable
-    let mut prop_uadm = fip4_selector("proposeAdmin(tag32)").to_vec();
-    prop_uadm.extend_from_slice(&next_admin);
+    let mut prop_uadm = fip4_selector("proposeAdmin(tag40)").to_vec();
+    prop_uadm.extend_from_slice(&next_admin_uups);
     call_ok(&provider, &vm, uups_proxy_addr, upx_ch, &upx_comp, admin, 4, prop_uadm).await;
     call_ok(&provider, &vm, uups_proxy_addr, upx_ch, &upx_comp, next_admin, 5, fip4_selector("acceptAdmin()").to_vec()).await;
     let uadm = call_ok(&provider, &vm, uups_proxy_addr, upx_ch, &upx_comp, next_admin, 5, fip4_selector("admin()").to_vec()).await;
-    assert_eq!(uadm, next_admin);
+    assert_eq!(uadm, next_admin_uups);
 }
 
 // ============================================================================
@@ -1297,8 +1301,8 @@ async fn forlica_014_entrypoint_withdraw_to_canonical_1813_envelope() {
     let (ep_ch, ep_comp, _) = deploy(&provider, &vm, ep_addr, ENTRYPOINT_FOR, "EntryPoint").await;
 
     // 1. Deposit sponsorship balance for sponsor
-    let mut dep_pl = fip4_selector("depositTo(tag32)").to_vec();
-    dep_pl.extend_from_slice(&sponsor);
+    let mut dep_pl = fip4_selector("depositTo(tag40)").to_vec();
+    dep_pl.extend_from_slice(&fort_crypto::derive_tag40(sponsor, 4314, ep_addr));
     let r_dep = vm_exec(&provider, &vm, ep_addr, ep_ch, &ep_comp, sponsor, 2, Some(amount), dep_pl).await;
     assert!(matches!(r_dep.status, VmStatus::Success(_)));
 

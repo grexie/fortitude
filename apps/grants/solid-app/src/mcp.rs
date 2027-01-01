@@ -9,7 +9,7 @@
 //!   `grants.fortitude.grexie.com` links AND exact FIP-4 calldata for Honeypot deep-link
 //!   Passkey signing (ZERO private keys ever leave Honeypot).
 
-use crate::{comments, env_contract, http_client, mcp_analytics, rpc_upstreams_for_chain, sponsor};
+use crate::{comments, env_contract, http_client, mcp_analytics, rpc_upstreams_for_chain, sponsor, tag40};
 use bech32::{Bech32m, Hrp};
 use serde_json::{json, Value};
 use sha3::{Digest, Sha3_256};
@@ -106,7 +106,7 @@ description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, view comm
 |---|---|
 | `grants_create_proposal_link` | Draft a complete grant proposal -> computes `SHA3-256` `spec_hash`, FIP-4 `calldata_hex`, and returns a prefilled `https://grants.fortitude.grexie.com/apply?...` link |
 | `grants_create_vote_link` | Prepare an on-chain reputation vote (`yes` / `no` / `abstain`) -> encodes FIP-4 `castVote(u64,u8)` calldata and returns a clickable `https://grants.fortitude.grexie.com/proposals?id=...&vote=...` link |
-| `grants_create_proposal_blacklist_link` | Encode on-chain `setProposalBlacklist(tag32,bool)` or `setDisplayAddrProposalBlacklist(bytes32,bool)` calldata (Mainnet / v1.2+ DAO) to blacklist or unblacklist an address from issuing proposals via Honeypot Passkey |
+| `grants_create_proposal_blacklist_link` | Encode on-chain `setProposalBlacklist(tag40,bool)` or `setDisplayAddrProposalBlacklist(bytes32,bool)` calldata (`FortitudeGrantsDAO` v0.9.4+) to blacklist or unblacklist an address or `ft1...` `tag40` from issuing proposals via Honeypot Passkey |
 
 ---
 
@@ -275,6 +275,17 @@ impl<'a> Fip4Reader<'a> {
             self.pos += 32;
         }
         b
+    }
+    fn read_tag40(&mut self) -> [u8; 40] {
+        let mut b = [0u8; 40];
+        if self.pos + 40 <= self.buf.len() {
+            b.copy_from_slice(&self.buf[self.pos..self.pos + 40]);
+            self.pos += 40;
+        }
+        b
+    }
+    fn read_tag40_base36(&mut self) -> String {
+        tag40::encode_tag40_base36(&self.read_tag40())
     }
     fn read_string(&mut self) -> String {
         let len = self.read_u16() as usize;
@@ -473,8 +484,8 @@ fn fetch_proposal(chain_id: u64, dao_contract: &str, pid: u64) -> Result<Value, 
     if pool_id == 0 || status == 0 {
         return Err(format!("proposal #{pid} does not exist"));
     }
-    let applicant = format!("0x{}", hex::encode(pr.read_bytes32()));
-    let recipient = format!("0x{}", hex::encode(pr.read_bytes32()));
+    let applicant = pr.read_tag40_base36();
+    let recipient = pr.read_tag40_base36();
     let title = pr.read_string();
     let spec_uri = pr.read_string();
     let spec_hash = format!("0x{}", hex::encode(pr.read_bytes32()));
@@ -620,12 +631,12 @@ fn raw_tools_list() -> Value {
         },
         {
             "name": "grants_get_reputation",
-            "description": "Look up a registered participant's reputation standing, voting power, and handle by 32-byte caller_tag hex or Bech32m fort1... address.",
+            "description": "Look up a registered participant's reputation standing, voting power, and handle by contract-bound tag40 (ft1... Base36), 64-hex raw tag, or Bech32m fort1... address.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
-                    "address_or_tag": { "type": "string", "description": "Bech32m fort1... address or 64-hex caller_tag" }
+                    "address_or_tag": { "type": "string", "description": "Bech32m fort1... address, 65-char ft1... DAO tag40, or 64-hex raw caller tag" }
                 },
                 "required": ["address_or_tag"]
             }
@@ -912,12 +923,12 @@ fn raw_tools_list() -> Value {
         },
         {
             "name": "grants_create_proposal_blacklist_link",
-            "description": "Prepare an on-chain transaction (Mainnet / FortitudeGrantsDAO v1.2+) to blacklist or unblacklist a fort1... display address or DAO tag32 from submitting new proposals (setProposalBlacklist / setDisplayAddrProposalBlacklist), deferred to Honeypot Passkey signing.",
+            "description": "Prepare an on-chain transaction (FortitudeGrantsDAO v0.9.4+) to blacklist or unblacklist a fort1... display address or DAO tag40 (ft1...) from submitting new proposals (setProposalBlacklist(tag40,bool) / setDisplayAddrProposalBlacklist(bytes32,bool)), deferred to Honeypot Passkey signing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
-                    "address_or_tag": { "type": "string", "description": "Bech32m fort1... address OR 64-hex DAO caller_tag (tag32)" },
+                    "address_or_tag": { "type": "string", "description": "Bech32m fort1... address OR 65-char ft1... DAO tag40 (or 64-hex raw tag)" },
                     "action": { "type": "string", "enum": ["blacklist", "unblacklist"], "description": "'blacklist' to block from submitting proposals, or 'unblacklist' to restore" }
                 },
                 "required": ["address_or_tag", "action"]
@@ -1384,9 +1395,13 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &s
 
         "grants_get_reputation" => {
             let Some(raw) = args.get("address_or_tag").and_then(|v| v.as_str()).map(str::trim) else {
-                return mcp_tool_err("missing `address_or_tag` (`fort1...` or 64-hex caller_tag)");
+                return mcp_tool_err("missing `address_or_tag` (`fort1...`, `ft1...` tag40, or 64-hex raw tag)");
             };
-            let tag_bytes: [u8; 32] = if raw.to_ascii_lowercase().starts_with("fort1") {
+            let dao_bytes = match decode_fort_address_bytes(&dao) {
+                Ok(b) => b,
+                Err(e) => return mcp_tool_err(format!("invalid configured DAO address: {e}")),
+            };
+            let tag40_bytes: [u8; 40] = if raw.to_ascii_lowercase().starts_with("fort1") {
                 let addr_bytes = match decode_fort_address_bytes(raw) {
                     Ok(b) => b,
                     Err(e) => return mcp_tool_err(e),
@@ -1395,13 +1410,12 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &s
                 call.extend_from_slice(&fip4_selector("tagByDisplayAddr(bytes32)"));
                 call.extend_from_slice(&addr_bytes);
                 let out = match call_view(chain_id, &dao, &call) {
-                    Ok(b) if b.len() >= 32 => b,
+                    Ok(b) if b.len() >= 40 => b,
                     Ok(_) => return mcp_tool_err("address is not registered in FortitudeGrantsDAO"),
                     Err(e) => return mcp_tool_err(e),
                 };
-                let mut t = [0u8; 32];
-                t.copy_from_slice(&out[..32]);
-                if t == [0u8; 32] {
+                let t: [u8; 40] = out[..40].try_into().unwrap();
+                if !tag40::verify_tag40_nonzero(&t, chain_id, &dao_bytes) {
                     return mcp_tool_ok(json!({
                         "registered": false,
                         "address": raw,
@@ -1410,15 +1424,15 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &s
                 }
                 t
             } else {
-                match decode_fort_address_bytes(raw) {
+                match tag40::parse_tag40_for_contract(raw, chain_id, &dao_bytes) {
                     Ok(b) => b,
                     Err(e) => return mcp_tool_err(e),
                 }
             };
 
-            let mut call = Vec::with_capacity(36);
-            call.extend_from_slice(&fip4_selector("getParticipant(tag32)"));
-            call.extend_from_slice(&tag_bytes);
+            let mut call = Vec::with_capacity(44);
+            call.extend_from_slice(&fip4_selector("getParticipant(tag40)"));
+            call.extend_from_slice(&tag40_bytes);
             match call_view(chain_id, &dao, &call) {
                 Ok(out) => {
                     let mut r = Fip4Reader::new(&out);
@@ -1433,21 +1447,22 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &s
                     let reviewer_bps = r.read_u16();
                     let voting_power = r.read_u128();
                     let fraud_slashed = r.read_bool();
-                    let mut bl_call = Vec::with_capacity(36);
-                    bl_call.extend_from_slice(&fip4_selector("isProposalBlacklisted(tag32)"));
-                    bl_call.extend_from_slice(&tag_bytes);
+                    let mut bl_call = Vec::with_capacity(44);
+                    bl_call.extend_from_slice(&fip4_selector("isProposalBlacklisted(tag40)"));
+                    bl_call.extend_from_slice(&tag40_bytes);
                     let proposal_blacklisted = call_view(chain_id, &dao, &bl_call)
                         .map(|b| Fip4Reader::new(&b).read_bool())
                         .unwrap_or(false);
-                    let mut mod_call = Vec::with_capacity(36);
-                    mod_call.extend_from_slice(&fip4_selector("isModerator(tag32)"));
-                    mod_call.extend_from_slice(&tag_bytes);
+                    let mut mod_call = Vec::with_capacity(44);
+                    mod_call.extend_from_slice(&fip4_selector("isModerator(tag40)"));
+                    mod_call.extend_from_slice(&tag40_bytes);
                     let onchain_moderator = call_view(chain_id, &dao, &mod_call)
                         .map(|b| Fip4Reader::new(&b).read_bool())
                         .unwrap_or(false);
                     mcp_tool_ok(json!({
                         "chain_id": chain_id,
-                        "caller_tag": format!("0x{}", hex::encode(tag_bytes)),
+                        "caller_tag": tag40::encode_tag40_base36(&tag40_bytes),
+                        "caller_tag_raw_hex": format!("0x{}", hex::encode(&tag40_bytes[..32])),
                         "registered": registered,
                         "handle": handle,
                         "profile_uri": profile_uri,
@@ -2134,7 +2149,7 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &s
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
-                return mcp_tool_err("missing `address_or_tag` (`fort1...` or 64-hex DAO tag32)");
+                return mcp_tool_err("missing `address_or_tag` (`fort1...` or `ft1...` DAO tag40)");
             };
             let action = args
                 .get("action")
@@ -2147,15 +2162,32 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &s
                 "unblacklist" => false,
                 _ => return mcp_tool_err("`action` must be 'blacklist' or 'unblacklist'"),
             };
-            let target_bytes = match decode_fort_address_bytes(raw_target) {
+            let dao_bytes = match decode_fort_address_bytes(&dao) {
                 Ok(b) => b,
-                Err(e) => return mcp_tool_err(e),
+                Err(e) => return mcp_tool_err(format!("invalid configured DAO address: {e}")),
             };
             let is_display_addr = raw_target.to_ascii_lowercase().starts_with("fort1");
+            let (fn_sig, target_arg_bytes, target_raw32, canonical_target): (&str, Vec<u8>, [u8; 32], String) =
+                if is_display_addr {
+                    let b = match decode_fort_address_bytes(raw_target) {
+                        Ok(b) => b,
+                        Err(e) => return mcp_tool_err(e),
+                    };
+                    ("setDisplayAddrProposalBlacklist(bytes32,bool)", b.to_vec(), b, raw_target.to_string())
+                } else {
+                    let t40 = match tag40::parse_tag40_for_contract(raw_target, chain_id, &dao_bytes) {
+                        Ok(b) if tag40::verify_tag40_nonzero(&b, chain_id, &dao_bytes) => b,
+                        Ok(_) => return mcp_tool_err("target tag40 must be non-zero"),
+                        Err(e) => return mcp_tool_err(e),
+                    };
+                    let mut raw32 = [0u8; 32];
+                    raw32.copy_from_slice(&t40[..32]);
+                    ("setProposalBlacklist(tag40,bool)", t40.to_vec(), raw32, tag40::encode_tag40_base36(&t40))
+                };
             // Live on-chain safety check: prevent generating a blacklist call targeting root Grant Authority
             if let Ok(ga) = call_view(chain_id, &dao, &fip4_selector("grantAuthority()")) {
-                if ga.len() >= 32 && !ga[..32].iter().all(|&b| b == 0) {
-                    if !is_display_addr && target_bytes[..] == ga[..32] {
+                if ga.len() >= 40 && !ga[..32].iter().all(|&b| b == 0) {
+                    if !is_display_addr && target_raw32[..] == ga[..32] {
                         return mcp_tool_err(
                             "Cannot blacklist or target the root Bootstrap Grant Authority.",
                         );
@@ -2163,9 +2195,9 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &s
                     if is_display_addr {
                         let mut tag_call = Vec::with_capacity(36);
                         tag_call.extend_from_slice(&fip4_selector("tagByDisplayAddr(bytes32)"));
-                        tag_call.extend_from_slice(&target_bytes);
+                        tag_call.extend_from_slice(&target_raw32);
                         if let Ok(linked) = call_view(chain_id, &dao, &tag_call) {
-                            if linked.len() >= 32 && linked[..32] == ga[..32] {
+                            if linked.len() >= 40 && linked[..32] == ga[..32] {
                                 return mcp_tool_err(
                                     "Cannot blacklist or target the root Bootstrap Grant Authority.",
                                 );
@@ -2174,21 +2206,16 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &s
                     }
                 }
             }
-            let fn_sig = if is_display_addr {
-                "setDisplayAddrProposalBlacklist(bytes32,bool)"
-            } else {
-                "setProposalBlacklist(tag32,bool)"
-            };
-            let mut calldata = Vec::with_capacity(37);
+            let mut calldata = Vec::with_capacity(4 + target_arg_bytes.len() + 1);
             calldata.extend_from_slice(&fip4_selector(fn_sig));
-            calldata.extend_from_slice(&target_bytes);
+            calldata.extend_from_slice(&target_arg_bytes);
             calldata.push(if blacklisted { 1 } else { 0 });
 
             mcp_tool_ok(json!({
                 "chain_id": chain_id,
                 "dao_contract": dao,
-                "target": raw_target,
-                "target_kind": if is_display_addr { "fort1_display_address" } else { "dao_tag32" },
+                "target": canonical_target,
+                "target_kind": if is_display_addr { "fort1_display_address" } else { "dao_tag40" },
                 "action": action,
                 "blacklisted": blacklisted,
                 "function": fn_sig,
@@ -2196,7 +2223,7 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &s
                 "next_steps": [
                     "Call Honeypot MCP `honeypot_create_contract_call_link` with `dao_contract`, `calldata_hex`, and `chain_id` so the Grant Authority or an on-chain Moderator can review and sign via Honeypot Passkey.",
                     "Hierarchy enforced on-chain: moderators cannot blacklist other moderators or the root Grant Authority; root can blacklist any moderator (auto-revoking their role) except themselves.",
-                    "Requires FortitudeGrantsDAO v1.2+ (Mainnet contract with on-chain proposal blacklist support)."
+                    "Requires FortitudeGrantsDAO v0.9.4+ (tag40 ABI with on-chain proposal blacklist support)."
                 ]
             }))
         }

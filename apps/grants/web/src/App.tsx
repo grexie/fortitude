@@ -10,7 +10,6 @@ import {
   fetchSponsorAuthToken,
   getSavedDaoContract,
   lookupCallerTagByDisplayAddr,
-  normalizeTag32Hex,
   setSavedDaoContract,
   waitForTxReceipt,
 } from "./api/daoClient";
@@ -26,7 +25,11 @@ import {
   ensureDiscussionSession,
   isWaitingForDiscussionSignIn,
 } from "./api/commentsApi";
-import { computeL1SponsorTelemetry, isSponsorAllowlistedCalldata } from "./codec/fip4";
+import {
+  computeL1SponsorTelemetry,
+  isSponsorAllowlistedCalldata,
+  normalizeTag40Str,
+} from "./codec/fip4";
 import { Layout } from "./components/Layout";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ProposalsPage } from "./pages/ProposalsPage";
@@ -146,7 +149,11 @@ export const App: React.FC = () => {
             }
           }
         }
-        const directTag = normalizeTag32Hex(walletSession?.contractTags?.[daoContract]);
+        const directTag = normalizeTag40Str(
+          walletSession?.contractTags?.[daoContract],
+          chainId,
+          daoContract
+        );
         if (directTag) {
           setMyCallerTag(directTag);
         } else if (walletSession?.fortAddress && daoContract && snap.isLive) {
@@ -158,7 +165,7 @@ export const App: React.FC = () => {
             console.error("[grants:app] lookupCallerTagByDisplayAddr failed", { chainId, ...formatErrorDetails(e) });
             return null;
           });
-          setMyCallerTag(normalizeTag32Hex(tag));
+          setMyCallerTag(normalizeTag40Str(tag, chainId, daoContract));
         } else if (snap.isLive) {
           setMyCallerTag(null);
         }
@@ -311,7 +318,7 @@ export const App: React.FC = () => {
         void clearDiscussionToken(walletSession?.fortAddress);
       }
       setWalletSession(sess);
-      const directTag = normalizeTag32Hex(sess.contractTags?.[daoContract]);
+      const directTag = normalizeTag40Str(sess.contractTags?.[daoContract], chainId, daoContract);
       if (directTag) setMyCallerTag(directTag);
       setPendingLink(null);
     } catch (e: unknown) {
@@ -360,7 +367,9 @@ export const App: React.FC = () => {
     // the requesting `caller_tag`. Mint a short-lived scoped `gs_...` sponsor token from our
     // HttpOnly Grants session cookie (signing in once if needed) before enabling gas sponsorship.
     let sponsorAuthToken: string | undefined;
-    const effectiveTag = myCallerTag ?? normalizeTag32Hex(walletSession.contractTags?.[daoContract]);
+    const effectiveTag =
+      myCallerTag ??
+      normalizeTag40Str(walletSession.contractTags?.[daoContract], chainId, daoContract);
     if (eligibleForSponsor && effectiveTag) {
       let tok = await fetchSponsorAuthToken(chainId, effectiveTag);
       if (!tok && walletSession.publicKeyHex) {

@@ -21,6 +21,8 @@ fn is_primitive_udvt_underlying(ty: &Type) -> bool {
             | Type::Bytes4
             | Type::Bytes32
             | Type::FixedBytes(_)
+            | Type::Address
+            | Type::Tag40
             | Type::Tag32
             | Type::Timer
     )
@@ -1302,7 +1304,10 @@ impl Parser {
             "int256" | "int" | "i256" => Some(Type::Int(256)),
             "bytes4" => Some(Type::Bytes4),
             "bytes32" => Some(Type::Bytes32),
-            "tag32" | "address" => Some(Type::Tag32),
+            "bytes40" => Some(Type::Bytes40),
+            "tag40" => Some(Type::Tag40),
+            "address" => Some(Type::Address),
+            "tag32" => Some(Type::Tag32),
             "timer" => Some(Type::Timer),
             "noteset" => Some(Type::NoteSet),
             "string" => Some(Type::String),
@@ -1448,7 +1453,7 @@ impl Parser {
             TokenKind::Ident(ref s) => {
                 if s == "address" && *self.peek_kind() == TokenKind::Payable {
                     self.bump();
-                    Type::Tag32
+                    Type::Address
                 } else if let Some(bt) = Self::parse_builtin_type_name(s) {
                     bt
                 } else {

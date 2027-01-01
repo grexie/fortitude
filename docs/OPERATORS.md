@@ -1,11 +1,11 @@
-# Fortitude `v0.9.3` Validator, Observer & RPC Operator Runbook
+# Fortitude `v0.9.4` Validator, Observer & RPC Operator Runbook
 
 ## 1. Overview & Minimum Requirements
-Fortitude `v0.9.3` runs multi-operator post-quantum BFT consensus (**Protocol V17**, upgrading in-place via `FIP-1` supermajority signaling atop Maranaia Testnet `Chain 4314` `v0.8.10` genesis `0xd3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad`, `deploy/genesis/maranaia-v0.8.10.json`, initial Protocol `V16`) over an authenticated **`ML-KEM-1024` + `ML-DSA-65`** TCP mesh (`fort-crypto/src/pq.rs`) with `FIP-113` chunked Merkle snapshots (`FORTSS02`/`FORTSS01`), peer-served `FORTAR02`/`FORTAR01` history, `FIP-115` shielded contract custody (`1,813` B `ML-KEM-1024` `forts3:` envelopes), `FIP-117` V17 Option 1 deferred execution, `FIP-104` `v4` certified `/supply`, `FIP-100` fixed resource fees, `FORTDEP1` creator-only `init` + `FORTCLN1` contract cloning, non-voting `--role observer` standby mode, pure-Rust HTTPS `--bootstrap-peers`, and sentry-hardened public P2P DNS seeds. **No AWS account or S3 bucket is required.**
+Fortitude `v0.9.4` runs multi-operator post-quantum BFT consensus (**Protocol V17** natively from Block 0 on Maranaia Testnet `Chain 4314` genesis `0xfa972c8cefa7e4751d725489d098ad89f064f607ae3ed1062c0d0859ce5fe65b`, `deploy/genesis/maranaia-v0.9.4.json`, with self-governed `FIP-1967` `DaoUpgradeProxy` at `fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h`) over an authenticated **`ML-KEM-1024` + `ML-DSA-65`** TCP mesh (`fort-crypto/src/pq.rs`) with `FIP-113` chunked Merkle snapshots (`FORTSS02`/`FORTSS01`), peer-served `FORTAR02`/`FORTAR01` history, `FIP-115` shielded contract custody (`1,813` B `ML-KEM-1024` `forts3:` envelopes), `FIP-117` V17 Option 1 deferred execution, `FIP-104` `v4` certified `/supply`, `FIP-100` fixed resource fees, `FORTDEP1` creator-only `init` + `FORTCLN1` contract cloning, non-voting `--role observer` standby mode, pure-Rust HTTPS `--bootstrap-peers`, and sentry-hardened public P2P DNS seeds. **No AWS account or S3 bucket is required.**
 
-> **Historical Maranaia `V16` vs. `V17` (`v0.9.0`) Parity Notes:**
-> - **Genesis Document (`--genesis-file`):** Always pass `--genesis-file /etc/fortitude/genesis/maranaia-v0.8.10.json` (or `FORT_GENESIS_FILE=/etc/fortitude/genesis/maranaia-v0.8.10.json`) for Chain `4314`. Do NOT edit `initial_protocol_version: 16` inside `maranaia-v0.8.10.json` — preserving `V16` at block `0` keeps `genesis_hash = 0xd3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad` identical while `FORT_SIGNAL_UPGRADE=17` activates `V17` cleanly in-place! (For fresh standalone devnets/testnets, pass `--protocol-v17`.)
-> - **Grants DAO Contract (`FortitudeGrantsDAO` vs. `FortitudeGrantsDAO.v090`):** Historical Maranaia `4314` genesis installs `contracts/FortitudeGrantsDAO.wasm`; fresh `V17` (`--protocol-v17`) testnets and Mainnet `4134` install hardened `contracts/FortitudeGrantsDAO.v090.wasm`.
+> **Maranaia `v0.9.4` (`Protocol V17`) Genesis Notes:**
+> - **Genesis Document (`--genesis-file`):** Always pass `--genesis-file /etc/fortitude/genesis/maranaia-v0.9.4.json` (or `FORT_GENESIS_FILE=/etc/fortitude/genesis/maranaia-v0.9.4.json`) for Chain `4314` (`genesis_hash = 0xfa972c8cefa7e4751d725489d098ad89f064f607ae3ed1062c0d0859ce5fe65b`, `initial_protocol_version = 17`).
+> - **Grants DAO Contract (`DaoUpgradeProxy` + `FortitudeGrantsDAO`):** Block 0 installs immutable self-governed `contracts/DaoUpgradeProxy.wasm` at `fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h` delegating to the locked `contracts/FortitudeGrantsDAO.v090.wasm` implementation at `fort1rfxt8h372nyfnrt8r80hx9r2t24qhvtjxmst2f5zzm8l0muzx8wq860xnh` (Tier 4 governance upgradeable with `1h` testnet / `30d` Mainnet timelock and irreversible freeze).
 > - **Verifier IDs (`V16` vs. `V17`):** Historical `V16` Maranaia blocks (`q = 52` leaves) replay bit-for-bit against `koala_leaf_verifier_id_v16 = 4e1c8d81a1e2bca57c292b146f56ec4e57e3454b49bf7832f3e13890057aa728` (and V16 `Batch1024 = 69855021...`, `Compact2 = c8d55e97...`); active `V17` blocks (`q = 54` leaves + LogUp PoW `FTDESC01` descriptors) enforce `koala_leaf_verifier_id = 2486bdae7c2066abe348abf729639fc2461f85000c3346f56e716f5d9befdf10` (`Batch1024 = f3ecdffd...`, `Compact2 = 3c3deed7...`).
 
 Official multi-arch Docker image (`linux/amd64` + `linux/arm64`):
@@ -30,7 +30,7 @@ docker pull ghcr.io/grexie/fortitude:v0.9.0
 cd deploy/docker
 cp rpc.env.example rpc.env
 # rpc.env is pre-configured with Chain 4314's pinned 4-validator roster,
-# FORT_GENESIS_FILE=/etc/fortitude/genesis/maranaia-v0.8.10.json, and public P2P DNS seeds!
+# FORT_GENESIS_FILE=/etc/fortitude/genesis/maranaia-v0.9.4.json, and public P2P DNS seeds!
 # Set a strong FORT_SYNC_AUTH_TOKEN in rpc.env before starting.
 docker compose -f docker-compose.rpc.yml --profile standard up -d   # Pruned fast-sync RPC
 # OR:
@@ -42,7 +42,7 @@ docker compose -f docker-compose.rpc.yml --profile archive up -d    # Full Block
 Prospective external validators who are not yet in `FORT_TRUSTED_VALIDATORS` can run a non-voting observer / sentry node to pre-sync Block-1 history, verify `ML-KEM-1024` peering, and prove uptime before roster admission (public RPC `:8545` stays closed and no BFT votes are signed):
 ```bash
 fort node --role observer --consensus bft --chain-id 4314 \
-  --genesis-file /etc/fortitude/genesis/maranaia-v0.8.10.json \
+  --genesis-file /etc/fortitude/genesis/maranaia-v0.9.4.json \
   --db /var/lib/fortitude/observer.sqlite \
   --p2p-bind 0.0.0.0:9665 \
   --p2p-seeds seed1.testnet-maranaia.fortitude.grexie.com:9665,seed.testnet-maranaia.fortitude.grexie.com:9665 \
@@ -74,7 +74,7 @@ For fresh BFT testnets with a funded shielded treasury, configure validators wit
 sudo useradd --system --home /var/lib/fortitude --shell /usr/sbin/nologin fort
 sudo install -d -o fort -g fort -m 0750 /var/lib/fortitude /etc/fortitude /etc/fortitude/genesis
 sudo install -m 0755 ./fort /usr/local/bin/fort
-sudo cp deploy/genesis/maranaia-v0.8.10.json /etc/fortitude/genesis/maranaia-v0.8.10.json
+sudo cp deploy/genesis/maranaia-v0.9.4.json /etc/fortitude/genesis/maranaia-v0.9.4.json
 sudo cp deploy/systemd/fort-validator.env.example /etc/fortitude/validator.env
 sudo chmod 0600 /etc/fortitude/validator.env && sudo chown fort:fort /etc/fortitude/validator.env
 # Edit /etc/fortitude/validator.env with your FORT_VALIDATOR_SEED_HEX, FORT_SYNC_AUTH_TOKEN, FORT_TRUSTED_VALIDATORS, FORT_P2P_PEERS
@@ -88,9 +88,9 @@ sudo systemctl daemon-reload && sudo systemctl enable --now fort-validator
 - Always stop validators with `SIGTERM` (`systemctl stop fort-validator` or `docker stop -t 30`), allowing `fort` to cleanly stop consensus signing first and release `<db>.signer.lease.json` last.
 
 ## 6. Onboarding External Validators (`4 → 7–10+` Multi-Operator Ceremony & V17 Upgrade Signaling)
-On Maranaia `Chain 4314`, validators run `--genesis-file /etc/fortitude/genesis/maranaia-v0.8.10.json` with `FORT_SIGNAL_UPGRADE=17` (and optionally `FORT_PROPOSER_SHIELDED_SEED_HEX=<64-hex-seed>` to receive shielded proposer priority tips rather than burning them) to signal and activate `Protocol V17` (`v0.9.0`) in-place via `FIP-1` 2/3 supermajority signaling:
+On Maranaia `Chain 4314`, validators run `--genesis-file /etc/fortitude/genesis/maranaia-v0.9.4.json` with `FORT_SIGNAL_UPGRADE=17` (and optionally `FORT_PROPOSER_SHIELDED_SEED_HEX=<64-hex-seed>` to receive shielded proposer priority tips rather than burning them) to signal and activate `Protocol V17` (`v0.9.0`) in-place via `FIP-1` 2/3 supermajority signaling:
 
-- **Joining live Chain `4314` today as a verifying RPC / archive follower (`--role rpc`):** Pin `FORT_GENESIS_FILE=/etc/fortitude/genesis/maranaia-v0.8.10.json` (`0xd3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad`) and `FORT_TRUSTED_VALIDATORS` to the active 4-validator multi-AZ roster:
+- **Joining live Chain `4314` today as a verifying RPC / archive follower (`--role rpc`):** Pin `FORT_GENESIS_FILE=/etc/fortitude/genesis/maranaia-v0.9.4.json` (`0xfa972c8cefa7e4751d725489d098ad89f064f607ae3ed1062c0d0859ce5fe65b`) and `FORT_TRUSTED_VALIDATORS` to the active 4-validator multi-AZ roster:
   ```text
   fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3,fort12h3t87w2c8rp8e65rcfjdp7c4r422d684wulc9d7ss6r4lwlhy2s7slhwa,fort1h3wsw3jddwd2wu9n8mld4ynr4em46nuux5cj7avarxz3l0tgy7tqx4amkk,fort13s4qh7843n59ajpxtl86uujcplmw7u2qzfrky7rtqr6dmf7fvzws06kmzd
   ```

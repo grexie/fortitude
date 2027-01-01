@@ -1,5 +1,5 @@
 {
-  "compiler": "forc 0.9.3",
+  "compiler": "forc 0.9.4",
   "contract": "FortitudeGrantsDAO",
   "interface_ids": [
     [
@@ -75,7 +75,7 @@
       "outputs": [
         {
           "name": "",
-          "type": "tag32"
+          "type": "tag40"
         }
       ],
       "mutability": "view"
@@ -211,7 +211,7 @@
       "outputs": [
         {
           "name": "",
-          "type": "tag32"
+          "type": "tag40"
         }
       ],
       "mutability": "view"
@@ -229,6 +229,36 @@
         }
       ],
       "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "initProxyCore",
+      "signature": "initProxyCore(u64,u64,u64,u16,u16)",
+      "selector": "0xcf0ef9b1",
+      "inputs": [
+        {
+          "name": "_chainId",
+          "type": "u64"
+        },
+        {
+          "name": "_votingPeriodMs",
+          "type": "u64"
+        },
+        {
+          "name": "_timelockMs",
+          "type": "u64"
+        },
+        {
+          "name": "_quorumBps",
+          "type": "u16"
+        },
+        {
+          "name": "_approvalBps",
+          "type": "u16"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
     },
     {
       "kind": "function",
@@ -353,12 +383,12 @@
     {
       "kind": "function",
       "name": "transferGrantAuthority",
-      "signature": "transferGrantAuthority(tag32)",
-      "selector": "0x0940a085",
+      "signature": "transferGrantAuthority(tag40)",
+      "selector": "0xb8e1ea4e",
       "inputs": [
         {
           "name": "n",
-          "type": "tag32"
+          "type": "tag40"
         }
       ],
       "outputs": [],
@@ -481,12 +511,12 @@
     {
       "kind": "function",
       "name": "setReputation",
-      "signature": "setReputation(tag32,u16,u64,u16)",
-      "selector": "0x5f9edaee",
+      "signature": "setReputation(tag40,u16,u64,u16)",
+      "selector": "0xc5191f97",
       "inputs": [
         {
           "name": "a",
-          "type": "tag32"
+          "type": "tag40"
         },
         {
           "name": "vb",
@@ -507,12 +537,12 @@
     {
       "kind": "function",
       "name": "slashValidatorStanding",
-      "signature": "slashValidatorStanding(tag32)",
-      "selector": "0xaa94b0cd",
+      "signature": "slashValidatorStanding(tag40)",
+      "selector": "0x39beeb69",
       "inputs": [
         {
           "name": "a",
-          "type": "tag32"
+          "type": "tag40"
         }
       ],
       "outputs": [],
@@ -521,12 +551,12 @@
     {
       "kind": "function",
       "name": "syncDecayedReputation",
-      "signature": "syncDecayedReputation(tag32)",
-      "selector": "0x4c534e92",
+      "signature": "syncDecayedReputation(tag40)",
+      "selector": "0x987e3d74",
       "inputs": [
         {
           "name": "a",
-          "type": "tag32"
+          "type": "tag40"
         }
       ],
       "outputs": [
@@ -549,8 +579,8 @@
     {
       "kind": "function",
       "name": "proposeGovAction",
-      "signature": "proposeGovAction(u8,tag32,u16,u64,u16)",
-      "selector": "0xac96b3b1",
+      "signature": "proposeGovAction(u8,tag40,u16,u64,u16)",
+      "selector": "0xdb64b790",
       "inputs": [
         {
           "name": "k",
@@ -558,7 +588,7 @@
         },
         {
           "name": "t",
-          "type": "tag32"
+          "type": "tag40"
         },
         {
           "name": "vb",
@@ -598,12 +628,12 @@
     {
       "kind": "function",
       "name": "isModerator",
-      "signature": "isModerator(tag32)",
-      "selector": "0x581e8391",
+      "signature": "isModerator(tag40)",
+      "selector": "0xf8583e26",
       "inputs": [
         {
           "name": "a",
-          "type": "tag32"
+          "type": "tag40"
         }
       ],
       "outputs": [
@@ -617,12 +647,12 @@
     {
       "kind": "function",
       "name": "setModerator",
-      "signature": "setModerator(tag32,bool)",
-      "selector": "0x2f7c383f",
+      "signature": "setModerator(tag40,bool)",
+      "selector": "0x730e879e",
       "inputs": [
         {
           "name": "a",
-          "type": "tag32"
+          "type": "tag40"
         },
         {
           "name": "en",
@@ -635,12 +665,12 @@
     {
       "kind": "function",
       "name": "setProposalBlacklist",
-      "signature": "setProposalBlacklist(tag32,bool)",
-      "selector": "0x175213a8",
+      "signature": "setProposalBlacklist(tag40,bool)",
+      "selector": "0xd5da03cb",
       "inputs": [
         {
           "name": "a",
-          "type": "tag32"
+          "type": "tag40"
         },
         {
           "name": "bl",
@@ -671,12 +701,12 @@
     {
       "kind": "function",
       "name": "isProposalBlacklisted",
-      "signature": "isProposalBlacklisted(tag32)",
-      "selector": "0x604c7288",
+      "signature": "isProposalBlacklisted(tag40)",
+      "selector": "0xbeffbfdd",
       "inputs": [
         {
           "name": "a",
-          "type": "tag32"
+          "type": "tag40"
         }
       ],
       "outputs": [
@@ -690,12 +720,12 @@
     {
       "kind": "function",
       "name": "effectiveVotingPower",
-      "signature": "effectiveVotingPower(tag32)",
-      "selector": "0x22c8724f",
+      "signature": "effectiveVotingPower(tag40)",
+      "selector": "0xee3cc61a",
       "inputs": [
         {
           "name": "a",
-          "type": "tag32"
+          "type": "tag40"
         }
       ],
       "outputs": [
@@ -1035,7 +1065,7 @@
       "outputs": [
         {
           "name": "",
-          "type": "tag32"
+          "type": "tag40"
         }
       ],
       "mutability": "view"
@@ -1043,12 +1073,12 @@
     {
       "kind": "function",
       "name": "getParticipant",
-      "signature": "getParticipant(tag32)",
-      "selector": "0xfef0ea7c",
+      "signature": "getParticipant(tag40)",
+      "selector": "0xc2957ece",
       "inputs": [
         {
           "name": "a",
-          "type": "tag32"
+          "type": "tag40"
         }
       ],
       "outputs": [
@@ -1073,7 +1103,7 @@
       "outputs": [
         {
           "name": "",
-          "type": "(u8,u8,tag32,tag32,string,string,bytes32,uint128,uint128)"
+          "type": "(u8,u8,tag40,tag40,string,string,bytes32,uint128,uint128)"
         }
       ],
       "mutability": "view"
@@ -1169,6 +1199,62 @@
         {
           "name": "",
           "type": "(bytes32,uint128,uint128)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "proxiableUUID",
+      "signature": "proxiableUUID()",
+      "selector": "0x9b4a4562",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "implementation",
+      "signature": "implementation()",
+      "selector": "0xf5d97006",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "pendingImplementation",
+      "signature": "pendingImplementation()",
+      "selector": "0x8019885a",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "isFrozen",
+      "signature": "isFrozen()",
+      "selector": "0x8d89fa6a",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
         }
       ],
       "mutability": "view"

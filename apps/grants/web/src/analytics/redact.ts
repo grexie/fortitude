@@ -130,6 +130,7 @@ export function isSensitivePathSegment(seg: string): boolean {
   if (!seg) return false;
   if (/^0x[0-9a-fA-F]{16,}$/i.test(seg)) return true;
   if (/^fort1[a-z0-9]{20,}$/i.test(seg)) return true;
+  if (/^ft1[a-z0-9]{62}$/i.test(seg)) return true;
   if (/^forts[123]:[A-Za-z0-9_-]+$/i.test(seg)) return true;
   if (/^[0-9a-fA-F]{64,}$/.test(seg)) return true;
   if (
@@ -228,9 +229,10 @@ function scrubKvPairs(input: string): string {
 
 export function scrubPrimitiveSecrets(input: string): string {
   let s = input;
-  // Fortitude stealth addresses, L1 Bech32m addresses, 0x hashes/keys, WalletConnect URIs, PostHog tokens
+  // Fortitude stealth addresses, L1 Bech32m addresses, tag40 Base36, 0x hashes/keys, WalletConnect URIs, PostHog tokens
   s = s.replace(/forts[123]:[A-Za-z0-9_-]{20,}/g, REDACTED);
   s = s.replace(/fort1[a-z0-9]{20,}/g, REDACTED);
+  s = s.replace(/\bft1[a-z0-9]{62}\b/gi, REDACTED);
   s = s.replace(/0x[0-9a-fA-F]{16,}/g, REDACTED);
   s = s.replace(/wc:[^\s"',;]+/g, REDACTED);
   s = s.replace(/ph[a-z]_[A-Za-z0-9_-]{20,}/g, REDACTED);

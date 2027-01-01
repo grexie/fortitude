@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 pragma forlica ^0.8.0;
 
-/// @title FIP-4337 Post-Quantum Account Abstraction Reference Account
-/// @notice Smart account governed by a WebAuthn PRF v1 derived owner `callerTag` (or ML-DSA-65
+/// @title FIP-4337 Post-Quantum Account Abstraction Reference Account (tag40-native)
+/// @notice Smart account governed by a WebAuthn PRF v1 derived owner `tag40` (or ML-DSA-65
 ///         `ownerPkHash` for permissionless `EntryPoint.handleSignedOp` bundling) with:
+///         - Native Solid VM `tag40` (`ft1...` Base36) checksum verification for owner, guardian,
+///           and session keys, cleanly separated from 32-byte `address` (`fort1...`) contract targets.
 ///         - Chain- and genesis-bound signed UserOp digests covering `callValue`, `target`,
 ///           `callDigest`, `nonce`, and `deadline` (`Grok FRC-001` / `Adv FRC-004`),
 ///         - Target-, selector-, and value-capped session keys (`Grok FRC-002`),
@@ -11,51 +13,51 @@ pragma forlica ^0.8.0;
 ///           `_pendingOpDigest`, AND `ownerPkHash` (`Grok FRC-002`),
 ///         - Native `FIP-103` paymaster and `FIP-115` custody compatibility.
 interface IFIP4337Account {
-    event SessionKeyGranted(tag32 indexed sessionKey, bytes32 indexed target, bytes4 allowedSelector, uint128 maxValue, uint64 expiryBlock);
-    event SessionKeyRevoked(tag32 indexed sessionKey);
-    event Executed(bytes32 indexed target, uint64 nonce, bytes32 callDigest);
-    event RecoveryProposed(tag32 indexed newOwner, uint64 activateBlock);
-    event OwnerRecovered(tag32 indexed previousOwner, tag32 indexed newOwner);
+    event SessionKeyGranted(tag40 indexed sessionKey, address indexed target, bytes4 allowedSelector, uint128 maxValue, uint64 expiryBlock);
+    event SessionKeyRevoked(tag40 indexed sessionKey);
+    event Executed(address indexed target, uint64 nonce, bytes32 callDigest);
+    event RecoveryProposed(tag40 indexed newOwner, uint64 activateBlock);
+    event OwnerRecovered(tag40 indexed previousOwner, tag40 indexed newOwner);
 
-    function owner() external view returns (tag32);
-    function guardian() external view returns (tag32);
+    function owner() external view returns (tag40);
+    function guardian() external view returns (tag40);
     function chainId() external view returns (uint64);
     function genesisHash() external view returns (bytes32);
     function nonce() external view returns (uint64);
-    function sessionExpiry(tag32 sessionKey) external view returns (uint64);
-    function grantSessionKey(tag32 sessionKey, bytes32 allowedTarget, uint64 durationBlocks) external returns (bool);
-    function grantScopedSessionKey(tag32 sessionKey, bytes32 allowedTarget, bytes4 allowedSelector, uint128 maxValue, uint64 durationBlocks) external returns (bool);
-    function revokeSessionKey(tag32 sessionKey) external returns (bool);
-    function executeDelegate(bytes32 target, bytes memory payload, uint64 expectedNonce) external returns (bytes memory);
-    function executeCall(tag32 target, bytes memory payload, uint128 value, uint64 expectedNonce) external returns (bytes memory);
-    function validateUserOp(tag32 signer, tag32 target, uint128 callValue, bytes32 callDigest, bytes4 callSelector, uint64 expectedNonce) external returns (bool);
-    function validateSignedUserOp(bytes memory ownerPk, bytes memory sig, tag32 target, uint128 callValue, bytes32 callDigest, uint64 expectedNonce, uint64 deadline) external returns (bool);
-    function proposeRecovery(tag32 newOwner, uint64 delayBlocks) external returns (uint64);
+    function sessionExpiry(tag40 sessionKey) external view returns (uint64);
+    function grantSessionKey(tag40 sessionKey, address allowedTarget, uint64 durationBlocks) external returns (bool);
+    function grantScopedSessionKey(tag40 sessionKey, address allowedTarget, bytes4 allowedSelector, uint128 maxValue, uint64 durationBlocks) external returns (bool);
+    function revokeSessionKey(tag40 sessionKey) external returns (bool);
+    function executeDelegate(address target, bytes memory payload, uint64 expectedNonce) external returns (bytes memory);
+    function executeCall(address target, bytes memory payload, uint128 value, uint64 expectedNonce) external returns (bytes memory);
+    function validateUserOp(tag40 signer, address target, uint128 callValue, bytes32 callDigest, bytes4 callSelector, uint64 expectedNonce) external returns (bool);
+    function validateSignedUserOp(bytes memory ownerPk, bytes memory sig, address target, uint128 callValue, bytes32 callDigest, uint64 expectedNonce, uint64 deadline) external returns (bool);
+    function proposeRecovery(tag40 newOwner, uint64 delayBlocks) external returns (uint64);
     function finalizeRecovery() external returns (bool);
     function cancelRecovery() external returns (bool);
 }
 
 contract AAAccount is IFIP4337Account {
-    tag32 public owner;
-    tag32 public guardian;
+    tag40 public owner;
+    tag40 public guardian;
     uint64 public chainId;
     bytes32 public genesisHash;
     uint64 public nonce;
-    tag32 public pendingOwner;
+    tag40 public pendingOwner;
     uint64 public recoveryActivateBlock;
     uint64 public sessionEpoch;
-    tag32 public entryPoint;
+    address public entryPoint;
     bytes32 public ownerPkHash;
     bytes32 private _pendingOpDigest;
 
-    mapping(tag32 => uint64) public sessionExpiry;
-    mapping(tag32 => bytes32) public sessionTarget;
-    mapping(tag32 => uint64) public sessionKeyEpoch;
-    mapping(tag32 => bytes4) public sessionSelector;
-    mapping(tag32 => uint128) public sessionMaxValue;
+    mapping(tag40 => uint64) public sessionExpiry;
+    mapping(tag40 => address) public sessionTarget;
+    mapping(tag40 => uint64) public sessionKeyEpoch;
+    mapping(tag40 => bytes4) public sessionSelector;
+    mapping(tag40 => uint128) public sessionMaxValue;
 
-    constructor(tag32 initialOwner, tag32 initialGuardian, uint64 _chainId, bytes32 _genesisHash) {
-        require(initialOwner != tag32(0), "AA: zero owner");
+    constructor(tag40 initialOwner, tag40 initialGuardian, uint64 _chainId, bytes32 _genesisHash) {
+        require(initialOwner != tag40(0), "AA: zero owner");
         require(_chainId > 0, "AA: zero chainId");
         require(_genesisHash != bytes32(0), "AA: zero genesisHash");
         owner = initialOwner;
@@ -67,7 +69,7 @@ contract AAAccount is IFIP4337Account {
     }
 
     function _requireOwner() internal view {
-        require(msg.sender != tag32(0) && msg.sender == owner, "AA: only owner");
+        require(msg.sender != tag40(0) && msg.sender == owner, "AA: only owner");
     }
 
     function _extractSelector(bytes memory data) internal pure returns (bytes4) {
@@ -82,14 +84,14 @@ contract AAAccount is IFIP4337Account {
     }
 
     /// @notice Grants a zero-value (`maxValue = 0`) target-scoped session key.
-    function grantSessionKey(tag32 sessionKey, bytes32 allowedTarget, uint64 durationBlocks) external returns (bool) {
+    function grantSessionKey(tag40 sessionKey, address allowedTarget, uint64 durationBlocks) external returns (bool) {
         return _grantSessionKey(sessionKey, allowedTarget, bytes4(0), 0, durationBlocks);
     }
 
     /// @notice Grants a target-, selector-, and native-FORT value-capped session key (`Grok FRC-002`).
     function grantScopedSessionKey(
-        tag32 sessionKey,
-        bytes32 allowedTarget,
+        tag40 sessionKey,
+        address allowedTarget,
         bytes4 allowedSelector,
         uint128 maxValue,
         uint64 durationBlocks
@@ -98,17 +100,17 @@ contract AAAccount is IFIP4337Account {
     }
 
     function _grantSessionKey(
-        tag32 sessionKey,
-        bytes32 allowedTarget,
+        tag40 sessionKey,
+        address allowedTarget,
         bytes4 allowedSelector,
         uint128 maxValue,
         uint64 durationBlocks
     ) internal returns (bool) {
         _requireOwner();
-        require(sessionKey != tag32(0), "AA: zero session key");
-        require(allowedTarget != bytes32(0), "AA: zero target");
+        require(sessionKey != tag40(0), "AA: zero session key");
+        require(allowedTarget != address(0), "AA: zero target");
         // `[CONTRACT-H03]` Prevent session keys from self-targeting the account (which could call admin methods).
-        require(allowedTarget != bytes32(this.address), "AA: cannot target self");
+        require(allowedTarget != this.address, "AA: cannot target self");
         require(durationBlocks > 0, "AA: zero duration");
         uint64 expiry = block.number + durationBlocks;
         sessionExpiry[sessionKey] = expiry;
@@ -120,10 +122,10 @@ contract AAAccount is IFIP4337Account {
         return true;
     }
 
-    function revokeSessionKey(tag32 sessionKey) external returns (bool) {
+    function revokeSessionKey(tag40 sessionKey) external returns (bool) {
         _requireOwner();
         sessionExpiry[sessionKey] = 0;
-        sessionTarget[sessionKey] = bytes32(0);
+        sessionTarget[sessionKey] = address(0);
         sessionKeyEpoch[sessionKey] = 0;
         sessionSelector[sessionKey] = bytes4(0);
         sessionMaxValue[sessionKey] = 0;
@@ -133,23 +135,23 @@ contract AAAccount is IFIP4337Account {
 
     /// `[AA-C01]` Restrict raw `delegatecall` strictly to `owner` (never session keys!) so a
     /// restricted session key cannot overwrite `owner`/`guardian`/`sessionEpoch` storage slots.
-    function executeDelegate(bytes32 target, bytes memory payload, uint64 expectedNonce) external returns (bytes memory) {
+    function executeDelegate(address target, bytes memory payload, uint64 expectedNonce) external returns (bytes memory) {
         _requireOwner();
-        require(target != bytes32(0), "AA: zero target");
+        require(target != address(0), "AA: zero target");
         require(expectedNonce == nonce, "AA: invalid nonce");
         nonce = nonce + 1;
-        bytes memory res = delegatecall(target, payload);
+        bytes memory res = delegatecall(bytes32(target), payload);
         emit Executed(target, expectedNonce, sha3(payload));
         return res;
     }
 
-    function setGuardian(tag32 nextGuardian) external returns (bool) {
+    function setGuardian(tag40 nextGuardian) external returns (bool) {
         _requireOwner();
         guardian = nextGuardian;
         return true;
     }
 
-    function setEntryPoint(tag32 ep) external returns (bool) {
+    function setEntryPoint(address ep) external returns (bool) {
         _requireOwner();
         entryPoint = ep;
         return true;
@@ -179,8 +181,8 @@ contract AAAccount is IFIP4337Account {
     }
 
     /// `[CONTRACT-C01]` Checks non-zero owner or active target-/selector-/value-scoped session key ONLY.
-    function _isAuthorizedSigner(tag32 signer, tag32 target, uint128 value, bytes4 selector) internal view returns (bool) {
-        if (signer == tag32(0)) {
+    function _isAuthorizedSigner(tag40 signer, address target, uint128 value, bytes4 selector) internal view returns (bool) {
+        if (signer == tag40(0)) {
             return false;
         }
         if (signer == owner) {
@@ -188,7 +190,7 @@ contract AAAccount is IFIP4337Account {
         }
         if (sessionKeyEpoch[signer] == sessionEpoch
             && sessionExpiry[signer] >= block.number
-            && sessionTarget[signer] == bytes32(target))
+            && sessionTarget[signer] == target)
         {
             if (value > sessionMaxValue[signer]) {
                 return false;
@@ -205,11 +207,11 @@ contract AAAccount is IFIP4337Account {
     /// Protocol V13 (`FIP-114` Level 3): Scoped cross-contract `call-contract` execution for
     /// `owner`, configured `FIP-4337` `entryPoint` (with pre-validated op digest & nonce), or an
     /// active target-/selector-/value-scoped session key.
-    function executeCall(tag32 target, bytes memory payload, uint128 value, uint64 expectedNonce) external returns (bytes memory) {
-        require(msg.sender != tag32(0), "AA: zero caller");
-        require(target != tag32(0), "AA: zero target");
+    function executeCall(address target, bytes memory payload, uint128 value, uint64 expectedNonce) external returns (bytes memory) {
+        require(msg.sender != tag40(0), "AA: zero caller");
+        require(target != address(0), "AA: zero target");
         bytes32 callDigest = sha3(payload);
-        if (entryPoint != tag32(0) && msg.sender == entryPoint) {
+        if (entryPoint != address(0) && msg.sender == tag40.forSelf(entryPoint)) {
             // `[CONTRACT-H01]` Nonce & full op digest were already validated in `validate*` before `try/catch`.
             require(expectedNonce + 1 == nonce, "AA: nonce not validated");
             bytes32 expectedDigest = sha3(abi.encode(target, value, callDigest, expectedNonce));
@@ -222,7 +224,7 @@ contract AAAccount is IFIP4337Account {
             nonce = nonce + 1;
         }
         bytes memory res = callContract(target, payload, value);
-        emit Executed(bytes32(target), expectedNonce, callDigest);
+        emit Executed(target, expectedNonce, callDigest);
         return res;
     }
 
@@ -231,15 +233,15 @@ contract AAAccount is IFIP4337Account {
     /// BEFORE `EntryPoint` enters `try/catch`. EOA wallets with contract-scoped caller tags MUST use
     /// `validateSignedUserOp` via `EntryPoint.handleSignedOp` or call `executeCall` directly.
     function validateUserOp(
-        tag32 signer,
-        tag32 target,
+        tag40 signer,
+        address target,
         uint128 callValue,
         bytes32 callDigest,
         bytes4 callSelector,
         uint64 expectedNonce
     ) external returns (bool) {
-        require(msg.sender != tag32(0) && entryPoint != tag32(0) && msg.sender == entryPoint, "AA: only entryPoint");
-        if (target == tag32(0) || expectedNonce != nonce) {
+        require(msg.sender != tag40(0) && entryPoint != address(0) && msg.sender == tag40.forSelf(entryPoint), "AA: only entryPoint");
+        if (target == address(0) || expectedNonce != nonce) {
             return false;
         }
         if (!_isAuthorizedSigner(signer, target, callValue, callSelector)) {
@@ -258,15 +260,15 @@ contract AAAccount is IFIP4337Account {
     function validateSignedUserOp(
         bytes memory ownerPk,
         bytes memory sig,
-        tag32 target,
+        address target,
         uint128 callValue,
         bytes32 callDigest,
         uint64 expectedNonce,
         uint64 deadline
     ) external returns (bool) {
-        require(msg.sender != tag32(0) && entryPoint != tag32(0) && msg.sender == entryPoint, "AA: only entryPoint");
+        require(msg.sender != tag40(0) && entryPoint != address(0) && msg.sender == tag40.forSelf(entryPoint), "AA: only entryPoint");
         require(deadline > 0 && block.number <= deadline, "AA: invalid or expired deadline");
-        if (ownerPkHash == bytes32(0) || target == tag32(0) || expectedNonce != nonce) {
+        if (ownerPkHash == bytes32(0) || target == address(0) || expectedNonce != nonce) {
             return false;
         }
         if (ownerPk.length != 1952 || sig.length != 3309) {
@@ -296,9 +298,9 @@ contract AAAccount is IFIP4337Account {
     }
 
     /// `[AA-H01]` Enforce minimum 24h recovery timelock (288,000 blocks at 300ms/block).
-    function proposeRecovery(tag32 newOwner, uint64 delayBlocks) external returns (uint64) {
-        require(msg.sender != tag32(0) && guardian != tag32(0) && msg.sender == guardian, "AA: only guardian");
-        require(newOwner != tag32(0), "AA: zero new owner");
+    function proposeRecovery(tag40 newOwner, uint64 delayBlocks) external returns (uint64) {
+        require(msg.sender != tag40(0) && guardian != tag40(0) && msg.sender == guardian, "AA: only guardian");
+        require(newOwner != tag40(0), "AA: zero new owner");
         require(delayBlocks >= 288000, "AA: delay below 24h minimum");
         uint64 activateAt = block.number + delayBlocks;
         pendingOwner = newOwner;
@@ -308,24 +310,24 @@ contract AAAccount is IFIP4337Account {
     }
 
     function cancelRecovery() external returns (bool) {
-        require(msg.sender != tag32(0), "AA: zero caller");
-        require(msg.sender == owner || (guardian != tag32(0) && msg.sender == guardian), "AA: unauthorized");
-        pendingOwner = tag32(0);
+        require(msg.sender != tag40(0), "AA: zero caller");
+        require(msg.sender == owner || (guardian != tag40(0) && msg.sender == guardian), "AA: unauthorized");
+        pendingOwner = tag40(0);
         recoveryActivateBlock = 0;
         return true;
     }
 
     function finalizeRecovery() external returns (bool) {
-        require(pendingOwner != tag32(0), "AA: no pending recovery");
+        require(pendingOwner != tag40(0), "AA: no pending recovery");
         require(block.number >= recoveryActivateBlock, "AA: recovery timelock active");
-        tag32 prev = owner;
-        tag32 next = pendingOwner;
+        tag40 prev = owner;
+        tag40 next = pendingOwner;
         owner = next;
-        pendingOwner = tag32(0);
+        pendingOwner = tag40(0);
         recoveryActivateBlock = 0;
         sessionEpoch = sessionEpoch + 1;
         // `[Grok FRC-002 / CONTRACT-H03]` Clear stale EntryPoint, pending op digest, AND compromised ownerPkHash!
-        entryPoint = tag32(0);
+        entryPoint = address(0);
         ownerPkHash = bytes32(0);
         _pendingOpDigest = bytes32(0);
         emit OwnerRecovered(prev, next);

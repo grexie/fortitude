@@ -1,5 +1,5 @@
 [Unit]
-Description=Fortitude v0.9.3 Public JSON-RPC & Peer History Node
+Description=Fortitude v0.9.4 Public JSON-RPC & Peer History Node
 After=network-online.target
 Wants=network-online.target
 
@@ -11,7 +11,7 @@ EnvironmentFile=/etc/fortitude/rpc.env
 ExecStart=/usr/local/bin/fort node \
   --role rpc \
   --consensus bft \
-  --genesis-file /etc/fortitude/genesis/maranaia-v0.8.10.json \
+  --genesis-file /etc/fortitude/genesis/maranaia-v0.9.4.json \
   --min-quorum 3 \
   --require-quorum-readiness \
   --db /var/lib/fortitude/rpc.sqlite \

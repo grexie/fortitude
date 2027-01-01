@@ -311,7 +311,7 @@ pub(super) fn width(ty: &Type) -> Result<usize> {
         Type::FixedBytes(n) if (1..=8).contains(n) => *n as usize,
         Type::FixedBytes(n) if (9..=32).contains(n) => 32,
         Type::Bool => 1,
-        Type::Bytes32 | Type::Tag32 | Type::Timer | Type::ContractRef(_) => 32,
+        Type::Bytes32 | Type::Address | Type::Tag40 | Type::Tag32 | Type::Timer | Type::ContractRef(_) => 32,
         _ => bail!("unsupported slot field or mapping key: {:?}", ty),
     })
 }

@@ -4,7 +4,7 @@
   "pools": {
     "grexie_treasury": {
       "role_index": 0,
-      "allocation_fort": 10000000,
+      "allocation_fort": 8500000,
       "vesting_years": 10,
       "term_ms": "315360000000",
       "beneficiary_kind": "shielded_wallet",
@@ -13,6 +13,24 @@
       "display_id": "fort10ukha7h8v58fdj3fp4dyjglaqd9v5zq6ncxswyj8rraf8cvks6xs8lpw5d",
       "address_sha3_256": "535ab3f37381e9e7b6e9a9ebf19af5610c66eaae35eea4cc10617d578db6a99a",
       "spend_pk": "4d2252453ed5442f12868062cf6a756f83848c11346af216fb3222301e9ccf06"
+    },
+    "grexie_advisory_pool": {
+      "allocation_fort": 500000,
+      "cliff_days_mainnet": 30,
+      "cliff_ms_mainnet": "2592000000",
+      "term_days": 1460,
+      "term_ms": "126144000000",
+      "revocable_unvested": true,
+      "beneficiary_kind": "grexie_advisory_pool"
+    },
+    "grexie_investor_pool": {
+      "allocation_fort": 1000000,
+      "cliff_days_mainnet": 30,
+      "cliff_ms_mainnet": "2592000000",
+      "term_days": 180,
+      "term_ms": "15552000000",
+      "revocable_unvested": false,
+      "beneficiary_kind": "grexie_investor_pool"
     },
     "ecosystem_grants": {
       "role_index": 1,

@@ -404,7 +404,7 @@ contract YulAuditSuite {
     let (mch, mcomp) = deploy(&vm, &provider, m_addr, &mc.component_wasm);
 
     // FORLICA-002: re-entrant callback MUST see tload(1) == 1 and fail -> childOk == false!
-    let mut pl = fip4_selector("guardedCall(tag32)").to_vec();
+    let mut pl = fip4_selector("guardedCall(address)").to_vec();
     pl.extend_from_slice(h_addr.as_bytes());
     assert_eq!(
         exec(&vm, &provider, m_addr, mch, &mcomp, pl).await.status,
@@ -412,7 +412,7 @@ contract YulAuditSuite {
     );
 
     // FORLICA-003: hugeVal (2^128) MUST return 0 and NEVER invoke Helper.ping()!
-    let mut pl = fip4_selector("yulCallHugeValue(tag32)").to_vec();
+    let mut pl = fip4_selector("yulCallHugeValue(address)").to_vec();
     pl.extend_from_slice(h_addr.as_bytes());
     assert_eq!(
         exec(&vm, &provider, m_addr, mch, &mcomp, pl).await.status,
@@ -460,7 +460,7 @@ contract YulAuditSuite {
     assert_eq!(r.events, vec![vec![0xfe, 0x00, 0, 0, 0, 0]]);
 
     // FORLICA-014 + FORLICA-004: `{gas: 50000}` catches child OOF in `catch (bytes memory d)`!
-    let mut pl = fip4_selector("catchChildOof(tag32)").to_vec();
+    let mut pl = fip4_selector("catchChildOof(address)").to_vec();
     pl.extend_from_slice(h_addr.as_bytes());
     let VmStatus::Success(co) = exec(&vm, &provider, m_addr, mch, &mcomp, pl).await.status else {
         panic!("catchChildOof failed");
@@ -1429,7 +1429,7 @@ async fn grok_remediation_forlica001_002_005_closing_all_partial_bypasses() {
 pragma forlica ^0.8.0;
 
 contract OwnedModShadow {
-    address public owner;
+    tag40 public owner;
     uint64 public calls;
 
     constructor() {
@@ -1442,7 +1442,7 @@ contract OwnedModShadow {
         calls += 1;
     }
 
-    function setOwner(address owner) external onlyOwner {
+    function setOwner(tag40 owner) external onlyOwner {
         this.owner = owner;
     }
 
@@ -1501,10 +1501,12 @@ contract OwnedModShadow {
     // Init as alice -> owner == alice
     assert!(exec_as(alice, fort_crypto::INIT_SELECTOR.to_vec()).await.status.is_success());
 
-    // Attack: unauthorized `bob` calls `setOwner(bob)` passing his OWN address as parameter `owner`!
+    // Attack: unauthorized `bob` calls `setOwner(bob)` passing his OWN tag40 as parameter `owner`!
     // MUST REVERT ("not owner") because modifier `onlyOwner` reads state var `this.owner`, NOT param `owner`!
-    let mut attack_pl = fip4_selector("setOwner(tag32)").to_vec();
-    attack_pl.extend_from_slice(&bob);
+    let alice_tag40 = fort_crypto::derive_tag40(alice, 4314, addr);
+    let bob_tag40 = fort_crypto::derive_tag40(bob, 4314, addr);
+    let mut attack_pl = fip4_selector("setOwner(tag40)").to_vec();
+    attack_pl.extend_from_slice(&bob_tag40);
     let r_attack = exec_as(bob, attack_pl.clone()).await;
     assert!(
         matches!(r_attack.status, VmStatus::Reverted(ref s) if s.contains("not owner")),
@@ -1514,7 +1516,7 @@ contract OwnedModShadow {
     // Confirm owner is still alice and calls is still 0
     assert_eq!(
         exec_as(bob, fip4_selector("owner()").to_vec()).await.status,
-        VmStatus::Success(alice.to_vec())
+        VmStatus::Success(alice_tag40.to_vec())
     );
     assert_eq!(
         exec_as(bob, fip4_selector("calls()").to_vec()).await.status,
@@ -1525,7 +1527,7 @@ contract OwnedModShadow {
     assert!(exec_as(alice, attack_pl).await.status.is_success());
     assert_eq!(
         exec_as(bob, fip4_selector("owner()").to_vec()).await.status,
-        VmStatus::Success(bob.to_vec())
+        VmStatus::Success(bob_tag40.to_vec())
     );
     assert_eq!(
         exec_as(bob, fip4_selector("calls()").to_vec()).await.status,

@@ -83,7 +83,7 @@ impl Fixture {
             let batch = result.write_batch.unwrap();
             if sig.starts_with("transfer") || sig.starts_with("approve") {
                 assert_eq!(result.events.len(), 1);
-                assert_eq!(result.events[0].len(), 107);
+                assert_eq!(result.events[0].len(), 123);
                 assert!(batch.storage.len() <= 3);
                 assert!(result.fuel_consumed < 100_000);
             }
@@ -109,11 +109,15 @@ impl Fixture {
 #[tokio::test]
 async fn token_abi_storage_and_atomicity() {
     let f = Fixture::new_v13(include_str!("../../../examples/forlica/FRC20.for"));
+    let t = |b: u8| fort_crypto::derive_tag40([b; 32], 4314, ADDR);
+    let t1 = t(1);
+    let t2 = t(2);
+    let t3 = t(3);
     let name = string(b"Example");
     let symbol = string(b"EX");
     let url = string(&[9; 65]);
-    let sig = "init(string,string,u8,string,uint256,tag32)";
-    let params: &[&[u8]] = &[&name, &symbol, &[18], &url, &wire(1000), &[1; 32]];
+    let sig = "init(string,string,u8,string,uint256,tag40)";
+    let params: &[&[u8]] = &[&name, &symbol, &[18], &url, &wire(1000), &t1];
     f.ok(1, sig, params).await;
     assert!(matches!(
         f.run(2, sig, params, 1_000_000).await,
@@ -130,21 +134,21 @@ async fn token_abi_storage_and_atomicity() {
     assert_eq!(f.get(a).unwrap(), word(1000));
     assert_eq!(f.get(b), None);
     assert_eq!(
-        f.ok(1, "transfer(tag32,uint256)", &[&[2; 32], &wire(200)])
+        f.ok(1, "transfer(tag40,uint256)", &[&t2, &wire(200)])
             .await,
         [1]
     );
-    f.ok(1, "approve(tag32,uint256)", &[&[3; 32], &wire(800)])
+    f.ok(1, "approve(tag40,uint256)", &[&t3, &wire(800)])
         .await;
     assert_eq!(f.get(allowance).unwrap(), word(800));
     assert_eq!(
-        f.ok(1, "allowance(tag32,tag32)", &[&[1; 32], &[3; 32]])
+        f.ok(1, "allowance(tag40,tag40)", &[&t1, &t3])
             .await,
         wire(800)
     );
     let before = f.db.state_roots().unwrap();
-    let transfer = "transferFrom(tag32,tag32,uint256)";
-    let spend: &[&[u8]] = &[&[1; 32], &[2; 32], &wire(800)];
+    let transfer = "transferFrom(tag40,tag40,uint256)";
+    let spend: &[&[u8]] = &[&t1, &t2, &wire(800)];
     assert!(matches!(
         f.run(4, transfer, spend, 500000).await,
         VmStatus::Reverted(_)
@@ -155,8 +159,8 @@ async fn token_abi_storage_and_atomicity() {
     assert_eq!(f.get(a), None);
     assert_eq!(f.get(allowance), None);
     assert_eq!(f.get(b).unwrap(), word(1000));
-    assert_eq!(f.ok(1, "balanceOf(tag32)", &[&[1; 32]]).await, wire(0));
-    assert_eq!(f.ok(1, "balanceOf(tag32)", &[&[2; 32]]).await, wire(1000));
+    assert_eq!(f.ok(1, "balanceOf(tag40)", &[&t1]).await, wire(0));
+    assert_eq!(f.ok(1, "balanceOf(tag40)", &[&t2]).await, wire(1000));
     assert!(f.db.get_storage(&ADDR, b"m:supply").unwrap().is_none());
 }
 #[tokio::test]

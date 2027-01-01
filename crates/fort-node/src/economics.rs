@@ -936,11 +936,29 @@ pub fn preview_with_active(serving_chain: u64, active: bool) -> Value {
                 }
             },
             "grexie_development_treasury": {
-                "total_fort": 10_000_000u64,
+                "total_fort": 8_500_000u64,
                 "vesting_years": 10u32,
-                "genesis_unlock_fort": 1_000_000u64,
-                "annual_vesting_fort": 900_000u64,
-                "monthly_vesting_fort": 75_000u64,
+                "genesis_unlock_fort": 850_000u64,
+                "annual_vesting_fort": 765_000u64,
+                "monthly_vesting_fort": 63_750u64,
+            },
+            "grexie_advisory_pool": {
+                "total_fort": 500_000u64,
+                "share_of_grexie_pct": 5u32,
+                "vesting_years": 4u32,
+                "cliff_days_mainnet": 30u32,
+                "cliff_days_maranaia": 0u32,
+                "initial_unlock_fort": 0u64,
+                "revocable_unvested": true,
+            },
+            "grexie_investor_pool": {
+                "total_fort": 1_000_000u64,
+                "share_of_grexie_pct": 10u32,
+                "vesting_days": 180u32,
+                "cliff_days_mainnet": 30u32,
+                "cliff_days_maranaia": 0u32,
+                "initial_unlock_fort": 0u64,
+                "revocable_unvested": false,
             }
         }
     })
