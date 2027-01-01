@@ -18,7 +18,7 @@ async fn five_immutable_fort_vesting_contracts() {
         "/../../contracts/FortitudeGrantsDAO.wasm"
     ))
     .expect("read contracts/FortitudeGrantsDAO.wasm");
-    let vm = FortVm::with_defaults().unwrap().for_protocol(13);
+    let vm = FortVm::with_defaults().unwrap().for_protocol(17);
     let prepared = vm.prepare_contract_onchain(&bytes).unwrap();
     let prep_dao = vm.prepare_contract_onchain(&dao_bytes).unwrap();
     let code = &prepared.component_bytes;
