@@ -44,6 +44,11 @@ contract UUPSProxy {
             abi.encodeWithSelector(IFIP1967UUPS.proxiableUUID.selector)
         );
         require(uuidRes.length == 32 && abi.decode(uuidRes, (bytes32)) == FIP1967_IMPL_SLOT, "UUPSProxy: not proxiable");
+        bytes memory supRes = staticCall(
+            tag32(initialImpl),
+            abi.encodeWithSelector(bytes4(0x80ada41b), type(IFIP1967UUPS).interfaceId)
+        );
+        require(supRes.length == 1 && abi.decode(supRes, (bool)), "UUPSProxy: missing IFIP1967UUPS");
         sstore(FIP1967_IMPL_SLOT, initialImpl);
         sstore(FIP1967_ADMIN_SLOT, bytes32(initialAdmin));
         if (initData.length > 0) {
@@ -70,9 +75,25 @@ contract UUPSUpgradeable is IFIP1967UUPS {
     /// `[PROXY-M01]` Lock bare implementation contract on deployment so it cannot be taken over directly.
     constructor() {
         initializedVersion = 18446744073709551615;
+        sstore(_selfSlot(), bytes32(this.address));
     }
 
     /// @dev Dedicated SHA3-256 storage slots (`FIP-1967`) consuming ZERO sequential slots.
+    function _selfSlot() internal pure returns (bytes32) {
+        return sha3("fort:proxy:uups-self:v1:");
+    }
+
+    /// `[FORLICA-009]` Reject calls executed through a `delegatecall` proxy context.
+    modifier notDelegated() {
+        require(sload(FIP1967_IMPL_SLOT) == bytes32(0), "UUPS: must not be called through delegatecall");
+        bytes32 selfAddr = sload(_selfSlot());
+        require(
+            selfAddr == bytes32(0) || selfAddr == bytes32(this.address),
+            "UUPS: must not be called through delegatecall"
+        );
+        _;
+    }
+
     function _timelockHeightSlot() internal pure returns (bytes32) {
         return sha3("fort:proxy:timelock-height:v1:");
     }
@@ -178,7 +199,7 @@ contract UUPSUpgradeable is IFIP1967UUPS {
         return uint64(uint256(sload(_timelockHeightSlot())));
     }
 
-    function proxiableUUID() external pure returns (bytes32) {
+    function proxiableUUID() external view notDelegated returns (bytes32) {
         return FIP1967_IMPL_SLOT;
     }
 

@@ -2,7 +2,7 @@
  * Honeypot End-to-End Encrypted WalletConnect v2 Client (`https://honeypot.grexie.com`)
  *
  * Implements Honeypot's exact cross-origin Hybrid PQ E2E protocol (`PQ-008` / `WALLET-016`):
- * - Ephemeral X25519 ECDH + ML-KEM-1024 KEM + transcript-bound HKDF-SHA256 (`honeypot:wc:e2e:pq-v3`) + AES-256-GCM
+ * - Ephemeral X25519 ECDH + ML-KEM-1024 KEM + transcript-bound domain-separated HKDF-SHA256 (`honeypot:wc:e2e:pq-v4:{enc,topic,auth}`) + AES-256-GCM
  * - Relay endpoints: `https://honeypot.grexie.com/api/wc/{publish,poll,ack}` + `wss://honeypot.grexie.com/ws/wc`
  * - Opens Honeypot in its own dedicated tab (`https://honeypot.grexie.com/#wc=<uri>`) so private
  *   keys, spend keys, and viewing keys NEVER leave Honeypot.
@@ -36,8 +36,10 @@ export interface HoneypotPayoutSlotSpec {
 export interface HoneypotSession {
   sessionTopic: string;
   sessionKeyHex: string;
+  sessionAuthHex?: string;
   safetyCode: string;
   e2eSuite?: "x25519-mlkem1024";
+  e2eKeySep?: "hkdf-v4";
   chains: string[];
   methods: string[];
   accounts: string[]; // e.g. ["fortitude:4314:fort1..."]
@@ -114,7 +116,7 @@ function buildHybridTranscriptSalt(args: {
   mlKemCiphertextHex: string;
 }): Uint8Array {
   const canonical = [
-    "honeypot:wc:e2e:pq-v3-salt:v1",
+    "honeypot:wc:e2e:pq-v4-salt:v1",
     args.pairingTopic.trim().toLowerCase(),
     args.proposalId.trim(),
     args.proposerX25519PubHex.trim().replace(/^0x/i, "").toLowerCase(),
@@ -134,7 +136,7 @@ async function deriveHybridSessionKey(args: {
   mlKemCiphertextHex: string;
   pairingTopic: string;
   proposalId: string;
-}): Promise<{ sessionKeyHex: string; sessionTopic: string; safetyCode: string }> {
+}): Promise<{ sessionKeyHex: string; sessionTopic: string; sessionAuthHex: string; safetyCode: string }> {
   if (!/^[0-9a-fA-F]{64}$/.test(args.peerX25519PubHex.trim())) {
     throw new Error("Invalid peer X25519 public key (expected 64 hex characters)");
   }
@@ -149,7 +151,9 @@ async function deriveHybridSessionKey(args: {
   let xShared: Uint8Array | null = null;
   let kemShared: Uint8Array | null = null;
   let ikm: Uint8Array | null = null;
-  let sessionKey: Uint8Array | null = null;
+  let encKey: Uint8Array | null = null;
+  let topicBytes: Uint8Array | null = null;
+  let authBytes: Uint8Array | null = null;
   try {
     xShared = x25519.getSharedSecret(priv, peerPub);
     let nz = 0;
@@ -170,29 +174,56 @@ async function deriveHybridSessionKey(args: {
     const hkdfKey = await crypto.subtle.importKey("raw", ikm as BufferSource, "HKDF", false, [
       "deriveBits",
     ]);
-    const bits = await crypto.subtle.deriveBits(
-      {
-        name: "HKDF",
-        hash: "SHA-256",
-        salt: salt as BufferSource,
-        info: te.encode("honeypot:wc:e2e:pq-v3"),
-      },
-      hkdfKey,
-      256
-    );
-    sessionKey = new Uint8Array(bits);
-    const sessionKeyHex = bytesToHex(sessionKey);
-    const sessionTopic = bytesToHex(sha256(sessionKey));
+    const [encBits, topicBits, authBits] = await Promise.all([
+      crypto.subtle.deriveBits(
+        {
+          name: "HKDF",
+          hash: "SHA-256",
+          salt: salt as BufferSource,
+          info: te.encode("honeypot:wc:e2e:pq-v4:enc"),
+        },
+        hkdfKey,
+        256
+      ),
+      crypto.subtle.deriveBits(
+        {
+          name: "HKDF",
+          hash: "SHA-256",
+          salt: salt as BufferSource,
+          info: te.encode("honeypot:wc:e2e:pq-v4:topic"),
+        },
+        hkdfKey,
+        256
+      ),
+      crypto.subtle.deriveBits(
+        {
+          name: "HKDF",
+          hash: "SHA-256",
+          salt: salt as BufferSource,
+          info: te.encode("honeypot:wc:e2e:pq-v4:auth"),
+        },
+        hkdfKey,
+        256
+      ),
+    ]);
+    encKey = new Uint8Array(encBits);
+    topicBytes = new Uint8Array(topicBits);
+    authBytes = new Uint8Array(authBits);
+    const sessionKeyHex = bytesToHex(encKey);
+    const sessionTopic = bytesToHex(topicBytes);
+    const sessionAuthHex = bytesToHex(authBytes);
     const safetyDigest = bytesToHex(sha256(te.encode(`safety:${sessionTopic}`)));
     const safetyCode = `${safetyDigest.slice(0, 4)}-${safetyDigest.slice(4, 8)}`.toUpperCase();
-    return { sessionKeyHex, sessionTopic, safetyCode };
+    return { sessionKeyHex, sessionTopic, sessionAuthHex, safetyCode };
   } finally {
     priv.fill(0);
     dk.fill(0);
     if (xShared) xShared.fill(0);
     if (kemShared) kemShared.fill(0);
     if (ikm) ikm.fill(0);
-    if (sessionKey) sessionKey.fill(0);
+    if (encKey) encKey.fill(0);
+    if (topicBytes) topicBytes.fill(0);
+    if (authBytes) authBytes.fill(0);
   }
 }
 
@@ -285,12 +316,17 @@ export class HoneypotGrantsWallet {
     } catch {}
   }
 
-  private async publish(topic: string, keyHex: string, payload: Record<string, unknown>): Promise<void> {
+  private async publish(
+    topic: string,
+    keyHex: string,
+    payload: Record<string, unknown>,
+    authHex?: string
+  ): Promise<void> {
     const id = csprngId("msg");
     const ts = Date.now();
     const aad = `${topic}:${this.selfId}`;
     const ciphertext = await e2eEncrypt(keyHex, { ...payload, envId: id }, aad);
-    const auth = await deriveRelayAuth(keyHex);
+    const auth = authHex ?? (await deriveRelayAuth(keyHex));
     const res = await fetch(`${this.relayOrigin}/api/wc/publish`, {
       method: "POST",
       credentials: "omit",
@@ -305,8 +341,8 @@ export class HoneypotGrantsWallet {
     }
   }
 
-  private async poll(topic: string, keyHex: string): Promise<RelayEnvelope[]> {
-    const auth = await deriveRelayAuth(keyHex);
+  private async poll(topic: string, keyHex: string, authHex?: string): Promise<RelayEnvelope[]> {
+    const auth = authHex ?? (await deriveRelayAuth(keyHex));
     const res = await fetch(`${this.relayOrigin}/api/wc/poll`, {
       method: "POST",
       credentials: "omit",
@@ -322,10 +358,10 @@ export class HoneypotGrantsWallet {
     return Array.isArray(data?.messages) ? data.messages : [];
   }
 
-  private async ack(topic: string, keyHex: string, sks: string[]): Promise<void> {
+  private async ack(topic: string, keyHex: string, sks: string[], authHex?: string): Promise<void> {
     if (!sks.length) return;
     try {
-      const auth = await deriveRelayAuth(keyHex);
+      const auth = authHex ?? (await deriveRelayAuth(keyHex));
       await fetch(`${this.relayOrigin}/api/wc/ack`, {
         method: "POST",
         credentials: "omit",
@@ -401,6 +437,7 @@ export class HoneypotGrantsWallet {
         id: proposalId,
         proposerPublicKey: pubHex,
         proposerMlKemEk: kemEkHex,
+        e2eKeySep: "hkdf-v4",
         proposer: {
           name: "Fortitude Grants DAO",
           description: "grants.fortitude.grexie.com: On-chain reputation voting, grant applications & shielded payouts",
@@ -463,8 +500,13 @@ export class HoneypotGrantsWallet {
             if (typeof dec.responderPublicKey !== "string" || !dec.responderPublicKey.trim()) {
               throw new Error("wc_session_settle missing responderPublicKey.");
             }
+            if (dec.e2eKeySep !== "hkdf-v4") {
+              throw new Error(
+                "Security block (PQ-008): wc_session_settle missing mandatory hkdf-v4 key separation."
+              );
+            }
             if (m.sk) void this.ack(pairingTopic, symKey, [m.sk]);
-            const { sessionKeyHex, sessionTopic, safetyCode } = await deriveHybridSessionKey({
+            const { sessionKeyHex, sessionTopic, sessionAuthHex, safetyCode } = await deriveHybridSessionKey({
               myX25519PrivHex: privHex,
               myX25519PubHex: pubHex,
               peerX25519PubHex: dec.responderPublicKey,
@@ -516,8 +558,10 @@ export class HoneypotGrantsWallet {
             const next: HoneypotSession = {
               sessionTopic,
               sessionKeyHex,
+              sessionAuthHex,
               safetyCode,
               e2eSuite: "x25519-mlkem1024",
+              e2eKeySep: "hkdf-v4",
               chains: Array.isArray(dec.chains) ? (dec.chains as string[]) : [caipChain],
               methods: Array.isArray(dec.methods) ? (dec.methods as string[]) : [...GRANTS_WC_METHODS],
               accounts,
@@ -532,11 +576,16 @@ export class HoneypotGrantsWallet {
             this.saveSession(next);
             this.sessionSwitchGen += 1;
             if (prevSession && prevSession.sessionTopic !== next.sessionTopic) {
-              void this.publish(prevSession.sessionTopic, prevSession.sessionKeyHex, {
-                type: "wc_session_delete",
-                reason: "Replaced by refreshed Fortitude Grants DAO session",
-                ts: Date.now(),
-              }).catch((e: unknown) => {
+              void this.publish(
+                prevSession.sessionTopic,
+                prevSession.sessionKeyHex,
+                {
+                  type: "wc_session_delete",
+                  reason: "Replaced by refreshed Fortitude Grants DAO session",
+                  ts: Date.now(),
+                },
+                prevSession.sessionAuthHex
+              ).catch((e: unknown) => {
                 console.error("[grants:wallet] closeReplacedSession failed", formatErrorDetails(e));
               });
             }
@@ -571,6 +620,7 @@ export class HoneypotGrantsWallet {
     gasLimit?: number;
     sponsored?: boolean;
     sponsorUrl?: string;
+    sponsorAuthToken?: string;
     payoutSlots?: HoneypotPayoutSlotSpec[];
   }): Promise<string> {
     if (!this.session) {
@@ -591,18 +641,28 @@ export class HoneypotGrantsWallet {
       if (args.sponsored && args.sponsorUrl) {
         txObj.sponsored = true;
         txObj.sponsor_url = args.sponsorUrl;
+        if (args.sponsorAuthToken && args.sponsorAuthToken.trim()) {
+          const cleanTok = args.sponsorAuthToken.trim();
+          txObj.sponsor_auth_token = cleanTok;
+          txObj.sponsor_auth_header = `Bearer ${cleanTok}`;
+        }
       }
       if (args.payoutSlots && args.payoutSlots.length > 0) {
         txObj.payout_slots = args.payoutSlots;
       }
-      await this.publish(sess.sessionTopic, sess.sessionKeyHex, {
-        type: "wc_session_request",
-        id: reqId,
-        chainId: caipChain,
-        method: "fort_signTransaction",
-        params: [txObj],
-        ts: Date.now(),
-      });
+      await this.publish(
+        sess.sessionTopic,
+        sess.sessionKeyHex,
+        {
+          type: "wc_session_request",
+          id: reqId,
+          chainId: caipChain,
+          method: "fort_signTransaction",
+          params: [txObj],
+          ts: Date.now(),
+        },
+        sess.sessionAuthHex
+      );
       try {
         this.walletWindow?.focus();
       } catch {}
@@ -625,7 +685,11 @@ export class HoneypotGrantsWallet {
         reqId = await sendOnSession(activeSession);
         deadline = Date.now() + 180_000;
       }
-      const msgs = await this.poll(activeSession.sessionTopic, activeSession.sessionKeyHex);
+      const msgs = await this.poll(
+        activeSession.sessionTopic,
+        activeSession.sessionKeyHex,
+        activeSession.sessionAuthHex
+      );
       if (this.disconnectGen !== startDisconnectGen || !this.session) {
         throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
       }
@@ -640,14 +704,26 @@ export class HoneypotGrantsWallet {
           );
           if (!isFreshTs(dec.ts)) continue;
           if (dec.type === "wc_session_delete") {
-            if (m.sk) void this.ack(activeSession.sessionTopic, activeSession.sessionKeyHex, [m.sk]);
+            if (m.sk)
+              void this.ack(
+                activeSession.sessionTopic,
+                activeSession.sessionKeyHex,
+                [m.sk],
+                activeSession.sessionAuthHex
+              );
             if (this.session?.sessionTopic === activeSession.sessionTopic) {
               this.saveSession(null);
             }
             throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
           }
           if (dec.type === "wc_session_response" && dec.id === reqId) {
-            if (m.sk) void this.ack(activeSession.sessionTopic, activeSession.sessionKeyHex, [m.sk]);
+            if (m.sk)
+              void this.ack(
+                activeSession.sessionTopic,
+                activeSession.sessionKeyHex,
+                [m.sk],
+                activeSession.sessionAuthHex
+              );
             const errObj = dec.error as { message?: string } | undefined;
             if (errObj) throw new Error(errObj.message || "Transaction rejected in Honeypot");
             return String(dec.result ?? "");
@@ -676,14 +752,19 @@ export class HoneypotGrantsWallet {
     const caipChain = `fortitude:${chainId}`;
     const sendOnSession = async (sess: HoneypotSession): Promise<string> => {
       const reqId = csprngId("msg");
-      await this.publish(sess.sessionTopic, sess.sessionKeyHex, {
-        type: "wc_session_request",
-        id: reqId,
-        chainId: caipChain,
-        method: "fort_signMessage",
-        params: [message, sess.fortAddress],
-        ts: Date.now(),
-      });
+      await this.publish(
+        sess.sessionTopic,
+        sess.sessionKeyHex,
+        {
+          type: "wc_session_request",
+          id: reqId,
+          chainId: caipChain,
+          method: "fort_signMessage",
+          params: [message, sess.fortAddress],
+          ts: Date.now(),
+        },
+        sess.sessionAuthHex
+      );
       try {
         this.walletWindow?.focus();
       } catch {}
@@ -723,7 +804,11 @@ export class HoneypotGrantsWallet {
         reqId = await sendOnSession(activeSession);
         deadline = Date.now() + 180_000;
       }
-      const msgs = await this.poll(activeSession.sessionTopic, activeSession.sessionKeyHex);
+      const msgs = await this.poll(
+        activeSession.sessionTopic,
+        activeSession.sessionKeyHex,
+        activeSession.sessionAuthHex
+      );
       if (this.signCancelGen !== startCancelGen) {
         const err = new Error("Sign-in cancelled.");
         err.name = "SignInCancelledError";
@@ -743,14 +828,26 @@ export class HoneypotGrantsWallet {
           );
           if (!isFreshTs(dec.ts)) continue;
           if (dec.type === "wc_session_delete") {
-            if (m.sk) void this.ack(activeSession.sessionTopic, activeSession.sessionKeyHex, [m.sk]);
+            if (m.sk)
+              void this.ack(
+                activeSession.sessionTopic,
+                activeSession.sessionKeyHex,
+                [m.sk],
+                activeSession.sessionAuthHex
+              );
             if (this.session?.sessionTopic === activeSession.sessionTopic) {
               this.saveSession(null);
             }
             throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
           }
           if (dec.type === "wc_session_response" && dec.id === reqId) {
-            if (m.sk) void this.ack(activeSession.sessionTopic, activeSession.sessionKeyHex, [m.sk]);
+            if (m.sk)
+              void this.ack(
+                activeSession.sessionTopic,
+                activeSession.sessionKeyHex,
+                [m.sk],
+                activeSession.sessionAuthHex
+              );
             const errObj = dec.error as { message?: string } | undefined;
             if (errObj) throw new Error(errObj.message || "Signature rejected in Honeypot");
             return String(dec.result ?? "");
@@ -777,11 +874,16 @@ export class HoneypotGrantsWallet {
   disconnect(): void {
     this.disconnectGen += 1;
     if (this.session) {
-      void this.publish(this.session.sessionTopic, this.session.sessionKeyHex, {
-        type: "wc_session_delete",
-        reason: "User disconnected from Fortitude Grants DAO",
-        ts: Date.now(),
-      }).catch((e: unknown) => {
+      void this.publish(
+        this.session.sessionTopic,
+        this.session.sessionKeyHex,
+        {
+          type: "wc_session_delete",
+          reason: "User disconnected from Fortitude Grants DAO",
+          ts: Date.now(),
+        },
+        this.session.sessionAuthHex
+      ).catch((e: unknown) => {
         console.error("[grants:wallet] disconnectNotify failed", formatErrorDetails(e));
       });
     }

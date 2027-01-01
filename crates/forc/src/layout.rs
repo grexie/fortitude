@@ -89,9 +89,25 @@ pub fn check_upgrade_layout(old: &[Field], new: &[Field]) -> Vec<LayoutConflict>
     conflicts
 }
 
+/// Builds the canonical `forlica-slots-v1` `layout.json` manifest including storage slots AND
+/// ordered `FIP-117` `deferred_opcodes` with `(name, type)` capture tuples (`FORLICA-008`).
+pub fn layout_manifest_json(
+    contract_name: &str,
+    storage: &[Field],
+    deferred_opcodes: &[crate::abi::DeferredOpcodeAbi],
+) -> serde_json::Value {
+    serde_json::json!({
+        "format": "forlica-slots-v1",
+        "protocol": 7,
+        "contract": contract_name,
+        "storage": storage,
+        "deferred_opcodes": deferred_opcodes,
+    })
+}
+
 /// Checks full `FIP-1967` upgrade compatibility between two compiled versions (`old` -> `new`),
-/// verifying storage layout, `FIP-117` `deferred_opcodes` continuity, and `FIP-114` circuit
-/// `verifier_id` stability (`FORLICA-013`).
+/// verifying storage layout, `FIP-117` `deferred_opcodes` continuity (including ordered `(name, type)`
+/// capture tuples), and `FIP-114` circuit `verifier_id` stability (`FORLICA-013`, `FORLICA-008`).
 pub fn check_upgrade_abi_and_layout(
     old_layout: &[Field],
     old_abi: &ContractAbi,
@@ -122,6 +138,22 @@ pub fn check_upgrade_abi_and_layout(
                             old_d.body_opcode,
                             old_d.capture_types.join(","),
                             new_d.capture_types.join(",")
+                        ),
+                    });
+                } else if new_d.captures != old_d.captures {
+                    let fmt_caps = |cs: &[(String, String)]| {
+                        cs.iter()
+                            .map(|(n, t)| format!("{n}:{t}"))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    conflicts.push(LayoutConflict {
+                        field: format!("defer:{}#{}", old_d.enclosing_function, old_d.fn_local_index),
+                        reason: format!(
+                            "FIP-117 defer `{}` ordered captures changed from ({}) to ({})",
+                            old_d.body_opcode,
+                            fmt_caps(&old_d.captures),
+                            fmt_caps(&new_d.captures)
                         ),
                     });
                 } else if new_d.guard_opcode != old_d.guard_opcode {

@@ -140,7 +140,6 @@ def run_chaos_load(
         "chaos-load",
         "--rpcs", ",".join(rpcs),
         "--chain-id", str(chain_id),
-        "--bulk-seed-hex", bulk_seed_hex,
         "--start-index", str(start_idx),
         "--count", str(count),
         "--target-tps", str(target_tps),
@@ -151,7 +150,8 @@ def run_chaos_load(
     ]
     if PROVER_WORKERS > 0:
         cmd += ["--prover-workers", str(PROVER_WORKERS)]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    sub_env = {**os.environ, "FORT_BULK_SEED_HEX": bulk_seed_hex}
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=sub_env)
     if res.returncode != 0:
         log_ev(store, "chaos_load_error", {"target_tps": target_tps, "err": res.stderr.strip()[:300]})
         return {}
@@ -187,7 +187,6 @@ def run_chaos_tx_mode(
         FORT_BIN, "chaos-tx",
         "--rpc", rpc,
         "--chain-id", str(chain_id),
-        "--bulk-seed-hex", bulk_seed_hex,
         "--account-index", str(idx),
         "--count", "1",
         "--mode", mode,
@@ -198,7 +197,8 @@ def run_chaos_tx_mode(
         cmd += ["--target", target]
     if payload_hex:
         cmd += ["--payload-hex", payload_hex]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+    sub_env = {**os.environ, "FORT_BULK_SEED_HEX": bulk_seed_hex}
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=45, env=sub_env)
     if res.returncode != 0:
         return {"ok": False, "error": res.stderr.strip()[:300], "mode": mode, "rpc": rpc}
     try:
@@ -273,7 +273,7 @@ def partition_region_idempotent(store: CheckpointStore, topology: dict, region: 
         return
     if not store.begin_action(action_id, "partition_region", {"region": region, "sg_id": sg_id, "duration_secs": duration_secs}):
         return
-    # Snapshot original SG rules BEFORE mutation for exact crash-safe restoration!
+    # Snapshot original SG rules BEFORE mutation for exact crash-safe restoration (BENCH-001: never widen to world CIDR!).
     orig_sg = {}
     try:
         raw = aws_cmd(["ec2", "describe-security-groups", "--group-ids", sg_id, "--output", "json"], region=region)
@@ -281,19 +281,34 @@ def partition_region_idempotent(store: CheckpointStore, topology: dict, region: 
             orig_sg = json.loads(raw).get("SecurityGroups", [{}])[0]
     except Exception:
         pass
-    for direction in ("revoke-security-group-ingress", "revoke-security-group-egress"):
-        try:
-            aws_cmd(["ec2", direction, "--group-id", sg_id, "--protocol", "tcp", "--port", "9665", "--cidr", "0.0.0.0/0"], region=region)
-        except Exception:
-            pass
+    p2p_ingress = [
+        p for p in orig_sg.get("IpPermissions", [])
+        if p.get("IpProtocol") == "tcp" and p.get("FromPort") == 9665 and p.get("ToPort") == 9665
+    ]
+    p2p_egress = [
+        p for p in orig_sg.get("IpPermissionsEgress", [])
+        if p.get("IpProtocol") == "tcp" and p.get("FromPort") == 9665 and p.get("ToPort") == 9665
+    ]
+    for direction, perms in (
+        ("revoke-security-group-ingress", p2p_ingress),
+        ("revoke-security-group-egress", p2p_egress),
+    ):
+        if perms:
+            try:
+                aws_cmd(
+                    ["ec2", direction, "--group-id", sg_id, "--ip-permissions", json.dumps(perms)],
+                    region=region,
+                )
+            except Exception:
+                pass
     now = time.time()
     store.state["active_partitions"][region] = {
         "region": region,
         "sg_id": sg_id,
         "isolated_epoch": now,
         "heal_epoch": now + duration_secs,
-        "original_ingress": orig_sg.get("IpPermissions", []),
-        "original_egress": orig_sg.get("IpPermissionsEgress", []),
+        "original_ingress": p2p_ingress,
+        "original_egress": p2p_egress,
         "action_id": action_id,
     }
     store.finish_action(action_id, {"isolated": True, "heal_utc": utc_iso(now + duration_secs)})
@@ -305,11 +320,20 @@ def heal_region_partition(store: CheckpointStore, region: str, reason: str = "sc
     if not rec:
         return
     sg_id = rec["sg_id"]
-    for direction in ("authorize-security-group-ingress", "authorize-security-group-egress"):
-        try:
-            aws_cmd(["ec2", direction, "--group-id", sg_id, "--protocol", "tcp", "--port", "9665", "--cidr", "0.0.0.0/0"], region=region)
-        except Exception:
-            pass
+    # BENCH-001: Restore ONLY the exact pre-partition snapshotted SG rules (never authorize world CIDR!).
+    for direction, key in (
+        ("authorize-security-group-ingress", "original_ingress"),
+        ("authorize-security-group-egress", "original_egress"),
+    ):
+        perms = rec.get(key) or []
+        if perms:
+            try:
+                aws_cmd(
+                    ["ec2", direction, "--group-id", sg_id, "--ip-permissions", json.dumps(perms)],
+                    region=region,
+                )
+            except Exception:
+                pass
     store.state["active_partitions"].pop(region, None)
     store.save()
     log_ev(store, "chaos_partition_heal", {"region": region, "sg_id": sg_id, "reason": reason})

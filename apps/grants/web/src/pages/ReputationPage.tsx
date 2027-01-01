@@ -60,6 +60,13 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
   const [handle, setHandle] = useState(myParticipant?.handle || "");
   const [profileUri, setProfileUri] = useState(myParticipant?.profileUri || "");
   const [forts3Input, setForts3Input] = useState("");
+  const [callerTagInput, setCallerTagInput] = useState("");
+  const [zkProofHex, setZkProofHex] = useState("");
+
+  const effectiveCallerTag = useMemo(
+    () => (callerTagInput.trim() || myCallerTag || myParticipant?.callerTag || "").trim(),
+    [callerTagInput, myCallerTag, myParticipant?.callerTag]
+  );
 
   // Grexie Initial Grant Authority Console state
   const [repTarget, setRepTarget] = useState("");
@@ -110,13 +117,27 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
       setTxError("Connect your Honeypot wallet first.");
       return;
     }
+    if (!effectiveCallerTag) {
+      setTxError(
+        "DAO caller_tag (32-byte hex) is required for hardened v0.9.3+ registerParticipant."
+      );
+      return;
+    }
+    if (!zkProofHex.trim()) {
+      setTxError(
+        "L2 STARK Proof-of-Possession (zkProofHex) is required for hardened v0.9.3+ registerParticipant."
+      );
+      return;
+    }
     try {
-      // `[DAO-009]` Registration passes bytes32(0) for display address; display-address linking
-      // requires explicit ML-DSA-65 Proof-of-Possession via `linkDisplayAddress`.
+      // `[DAO-001]` `[DAO-009]` Always encodes hardened v0.9.3+ registerParticipant with bytes32(0)
+      // display address and mandatory L2 STARK PoP (never falls back to legacy v0.8.10 selectors).
       const data = encodeRegisterParticipantCalldata({
         handle,
         profileUri,
         forts3Address: forts3Input,
+        callerTagHex: effectiveCallerTag,
+        zkProofHex,
       });
       await runTx("Register Participant Profile", data);
     } catch (e: unknown) {
@@ -285,6 +306,35 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
               )}
             </div>
 
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="fs-label mb-1 block">
+                  DAO Caller Tag (<code className="font-mono">tag32</code>)
+                </label>
+                <input
+                  value={callerTagInput || myCallerTag || myParticipant?.callerTag || ""}
+                  onChange={(e) => setCallerTagInput(e.target.value)}
+                  placeholder="0x... (64-hex DAO caller_tag bound to spend_pk)"
+                  data-pii="true"
+                  className="ph-no-capture fs-input font-mono text-[11.5px]"
+                  required
+                />
+              </div>
+              <div>
+                <label className="fs-label mb-1 block">
+                  L2 STARK PoP Proof (<code className="font-mono">zkProofHex</code>)
+                </label>
+                <input
+                  value={zkProofHex}
+                  onChange={(e) => setZkProofHex(e.target.value)}
+                  placeholder="0x... (FIP-114 L2 STARK proof binding spend_pk & caller_tag)"
+                  data-pii="true"
+                  className="ph-no-capture fs-input font-mono text-[11.5px]"
+                  required
+                />
+              </div>
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E5E5E0] pt-3 dark:border-[#20242C]">
               <span
                 data-pii="true"
@@ -296,7 +346,13 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
               </span>
               <button
                 type="submit"
-                disabled={!walletSession || !forts3Check?.ok || Boolean(busy)}
+                disabled={
+                  !walletSession ||
+                  !forts3Check?.ok ||
+                  !effectiveCallerTag ||
+                  !zkProofHex.trim() ||
+                  Boolean(busy)
+                }
                 className="fs-btn-primary"
               >
                 <KeyRound className="h-3.5 w-3.5" />

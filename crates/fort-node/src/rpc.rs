@@ -267,6 +267,77 @@ fn parse_api_key_entries(raw_keys: &[String], hashed_keys: &[String]) -> Vec<Api
     out
 }
 
+/// Decodes RFC 4648 base64url or standard base64 (with or without `=` padding) for `SDK-001`
+/// `Sec-WebSocket-Protocol: fortitude-api-key.<b64url>` browser authentication tokens.
+fn decode_ws_subprotocol_b64(encoded: &str) -> Option<String> {
+    let bytes = encoded.as_bytes();
+    if bytes.is_empty() || bytes.len() > 512 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4 + 1);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for &b in bytes {
+        if b == b'=' {
+            break;
+        }
+        let val: u8 = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    let s = String::from_utf8(out).ok()?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Checks if a WebSocket upgrade request offered the `fortitude-ws-v1` subprotocol (`SDK-001`).
+fn ws_requested_fortitude_subprotocol(headers: &http::HeaderMap) -> bool {
+    for val in headers.get_all("sec-websocket-protocol") {
+        if let Ok(s) = val.to_str() {
+            for proto in s.split(',') {
+                if proto.trim() == "fortitude-ws-v1" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Collapses IPv6 client addresses to their `/64` prefix so rotating host bits within an IPv6
+/// allocation cannot multiply faucet rate-limit buckets or exhaust global lookup quotas (`NETWORK-001`).
+pub(crate) fn normalize_faucet_client_ip(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                mapped.to_string()
+            } else {
+                let s = v6.segments();
+                format!(
+                    "{}/64",
+                    std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0)
+                )
+            }
+        }
+    }
+}
+
 fn extract_candidate_api_key(
     headers: &http::HeaderMap,
     query: &str,
@@ -290,8 +361,21 @@ fn extract_candidate_api_key(
             }
         }
     }
-    // Accept `?api_key=` ONLY on WebSocket upgrade requests (never regular HTTP REST/JSON-RPC — `[RPC-10]`).
+    // `SDK-001`: Accept `Sec-WebSocket-Protocol: fortitude-api-key.<b64url>` and legacy
+    // `?api_key=` ONLY on WebSocket upgrade requests (never regular HTTP REST/JSON-RPC — `[RPC-10]`).
     if allow_query_param {
+        for val in headers.get_all("sec-websocket-protocol") {
+            if let Ok(s) = val.to_str() {
+                for proto in s.split(',') {
+                    let tok = proto.trim();
+                    if let Some(encoded) = tok.strip_prefix("fortitude-api-key.") {
+                        if let Some(decoded) = decode_ws_subprotocol_b64(encoded) {
+                            return Some(decoded);
+                        }
+                    }
+                }
+            }
+        }
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
                 if k == "api_key" && !v.trim().is_empty() {
@@ -1271,7 +1355,13 @@ fn build_status_value(node: &FortNode) -> Result<Value, String> {
     serde_json::to_value(StatusResponse {
         version: env!("CARGO_PKG_VERSION"),
         min_sdk_version: "0.9.1",
-        shielded_digest_version: if next_params.allow_fip115_mode_b { 3 } else { 2 },
+        shielded_digest_version: if next_params.enable_v17_hardening() {
+            4
+        } else if next_params.allow_fip115_mode_b {
+            3
+        } else {
+            2
+        },
         chain_id: node.chain_id(),
         genesis_hash: hex::encode(node.genesis_hash()),
         protocol_version: next_params.protocol_version,
@@ -3008,6 +3098,9 @@ fn raw_json_response(status: StatusCode, bytes: Vec<u8>) -> Response<Full<Bytes>
         .status(status)
         .header("content-type", "application/json")
         .header("x-content-type-options", "nosniff")
+        .header("content-security-policy", "default-src 'none'")
+        .header("x-frame-options", "DENY")
+        .header("referrer-policy", "no-referrer")
         .header("cache-control", "no-store")
         .header(
             "strict-transport-security",
@@ -3085,7 +3178,7 @@ fn rate_limited(seconds: u64, body: Value) -> Response<Full<Bytes>> {
         .insert(http::header::RETRY_AFTER, seconds.max(1).into());
     reply.headers_mut().insert(
         http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        http::HeaderValue::from_static("Retry-After"),
+        http::HeaderValue::from_static("Retry-After, X-RateLimit-Tier, X-RateLimit-Limit"),
     );
     reply
 }
@@ -3129,7 +3222,7 @@ fn faucet_status_and_retry_headers() {
     assert_eq!(limited.headers()["retry-after"], "29");
     assert_eq!(
         limited.headers()["access-control-expose-headers"],
-        "Retry-After"
+        "Retry-After, X-RateLimit-Tier, X-RateLimit-Limit"
     );
     assert_eq!(
         faucet_error(
@@ -3436,7 +3529,8 @@ async fn handle_http_route(
                 );
             }
         };
-        return match faucet.rpc_claim(&ip.to_string(), freq).await {
+        let faucet_client_key = normalize_faucet_client_ip(ip);
+        return match faucet.rpc_claim(&faucet_client_key, freq).await {
             Ok(resp) => json_response(StatusCode::OK, resp),
             Err(e) => faucet_error(e),
         };
@@ -4300,27 +4394,35 @@ async fn handle_http_route(
                 return Err((413, "response too large".to_string()));
             }
             for h in from..=to {
-                if let Some(blk) = get_visible_block(&node_c, req_quorum, h) {
-                    if count > 0 && blocks_buf.write_raw(b",").is_err() {
-                        return Err((413, "response too large".to_string()));
+                if nullifiers_only {
+                    // `NETWORK-002`: Serve committed nullifiers from lightweight per-height index
+                    // (filtering out rejected `gas_paid == 0` txs and avoiding full-block STARK
+                    // witness deserialization on cached heights!).
+                    if req_quorum && h > fh {
+                        continue;
                     }
-                    if nullifiers_only {
-                        let mut nfs: Vec<String> = Vec::new();
-                        for tx in &blk.txs {
-                            if let crate::types::TxKind::Shielded(ref sb) = tx.kind {
-                                for nf in &sb.nullifiers {
-                                    nfs.push(format!("0x{}", hex::encode(nf)));
-                                }
-                            }
+                    if let Some(committed_nfs) = node_c.get_committed_nullifiers_for_height(h) {
+                        if count > 0 && blocks_buf.write_raw(b",").is_err() {
+                            return Err((413, "response too large".to_string()));
                         }
+                        let nfs: Vec<String> = committed_nfs
+                            .iter()
+                            .map(|nf| format!("0x{}", hex::encode(nf)))
+                            .collect();
                         let entry = json!({
-                            "height": blk.header.height,
+                            "height": h,
                             "nullifiers": nfs,
                         });
                         if serde_json::to_writer(&mut blocks_buf, &entry).is_err() {
                             return Err((413, "response too large".to_string()));
                         }
-                    } else if write_block_json_capped(&mut blocks_buf, &blk, include_witnesses, Some(fh)).is_err() {
+                        count += 1;
+                    }
+                } else if let Some(blk) = get_visible_block(&node_c, req_quorum, h) {
+                    if count > 0 && blocks_buf.write_raw(b",").is_err() {
+                        return Err((413, "response too large".to_string()));
+                    }
+                    if write_block_json_capped(&mut blocks_buf, &blk, include_witnesses, Some(fh)).is_err() {
                         return Err((413, "response too large".to_string()));
                     }
                     count += 1;
@@ -5475,7 +5577,7 @@ async fn handle_http_route(
                     json!({ "error": format!("sealed batch tx[{i}] invalid sponsor/target/deploy_salt combination") }),
                 );
             }
-            if let Err(e) = fort_crypto::validate_sealed_batch_tx_fields(
+            if let Err(e) = fort_crypto::validate_sealed_batch_tx_fields_for_protocol(
                 &s.nullifiers,
                 &s.output_commitments,
                 &s.encrypted_notes,
@@ -5484,6 +5586,7 @@ async fn handle_http_route(
                 s.disclosed_value,
                 s.has_mode_b_deposit,
                 node.vm().pq_fuel(),
+                active_params.protocol_version,
             ) {
                 return json_response(
                     StatusCode::BAD_REQUEST,
@@ -7518,6 +7621,7 @@ fn handle_ws_upgrade(
             json!({ "error": "missing Sec-WebSocket-Key header" }),
         );
     };
+    let echo_fortitude_subprotocol = ws_requested_fortitude_subprotocol(req.headers());
 
     let max_ws_for_bucket = if tier.is_partner() {
         policy.api_key_max_ws_per_key
@@ -8139,14 +8243,17 @@ fn handle_ws_upgrade(
         }
     });
 
-    Response::builder()
+    let mut resp_builder = Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
         .header(http::header::UPGRADE, "websocket")
         .header(http::header::CONNECTION, "Upgrade")
         .header("sec-websocket-accept", accept_key)
-        .header("x-ratelimit-tier", tier_label)
-        .body(Full::new(Bytes::new()))
-        .unwrap()
+        .header("x-ratelimit-tier", tier_label);
+    // `SDK-001` (RFC 6455 §4.1): Echo ONLY `fortitude-ws-v1` (NEVER echoing any API-key token!).
+    if echo_fortitude_subprotocol {
+        resp_builder = resp_builder.header("sec-websocket-protocol", "fortitude-ws-v1");
+    }
+    resp_builder.body(Full::new(Bytes::new())).unwrap()
 }
 
 #[test]

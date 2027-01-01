@@ -587,14 +587,67 @@ pub fn select_weighted_committee_with_policy(
                 });
             }
         }
-        // `CONSENSUS-003`: Prevent abrupt full-committee wipeout if a large fraction of incumbents
-        // suddenly drops to 0 active sectors in a single epoch (retain frozen previous committee
-        // whenever surviving eligible incumbents fall below `prev_committee.len() - max_churn`).
-        let retained_incumbents = next_seats
+        // `CONSENSUS-002` & `CONSENSUS-003`: Instead of permanently freezing the entire committee
+        // whenever `> max_churn` incumbents retire to `0` active sectors, gradually drain retired
+        // non-equivocated `0`-sector incumbents at up to `max_churn` seats per epoch!
+        // Retain at least `non_equiv_prev.len() - max_churn` incumbents (sorted by active weight
+        // first, then prior seat weight DESC, validator ASC) so churn NEVER exceeds `max_churn`
+        // in any single epoch AND retired `0`-sector incumbents drain cleanly in
+        // `ceil(retired / max_churn)` epochs!
+        let equiv_set: BTreeSet<Address> = candidates
+            .iter()
+            .filter(|c| c.equivocated)
+            .map(|c| c.validator)
+            .collect();
+        let non_equiv_prev: Vec<&WeightedSeat> = prev_committee
+            .iter()
+            .filter(|s| !equiv_set.contains(&s.validator))
+            .collect();
+        let min_retained = non_equiv_prev.len().saturating_sub(max_churn);
+        let mut retained_incumbents = next_seats
             .iter()
             .filter(|s| prev_set.contains(&s.validator))
             .count();
-        if retained_incumbents < prev_committee.len().saturating_sub(max_churn) {
+        if retained_incumbents < min_retained {
+            let mut retired_incumbents: Vec<&WeightedSeat> = non_equiv_prev
+                .iter()
+                .copied()
+                .filter(|s| !added_addrs.contains(&s.validator))
+                .collect();
+            // Deterministically retain highest prior-weight retired incumbents first (evicting the
+            // lowest-weight `max_churn` retired seats this epoch and draining the rest on subsequent epochs).
+            retired_incumbents.sort_by(|a, b| {
+                b.weight
+                    .cmp(&a.weight)
+                    .then_with(|| a.validator.cmp(&b.validator))
+            });
+            let needed = min_retained.saturating_sub(retained_incumbents);
+            for ret in retired_incumbents.into_iter().take(needed) {
+                if next_seats.len() >= MAX_COMMITTEE_SEATS {
+                    // Trim the last newly admitted entrant to keep `next_seats.len() <= MAX_COMMITTEE_SEATS`
+                    // while strictly upholding the incumbent retention floor.
+                    if let Some(pos) = next_seats
+                        .iter()
+                        .rposition(|s| !prev_set.contains(&s.validator))
+                    {
+                        let removed = next_seats.remove(pos);
+                        added_addrs.remove(&removed.validator);
+                        churn_replaced = churn_replaced.saturating_sub(1);
+                    } else {
+                        break;
+                    }
+                }
+                if added_addrs.insert(ret.validator) {
+                    next_seats.push(WeightedSeat {
+                        validator: ret.validator,
+                        operator_id: ret.operator_id,
+                        weight: 1, // Minimal draining weight until retired seat exits on subsequent epoch
+                    });
+                    retained_incumbents += 1;
+                }
+            }
+        }
+        if retained_incumbents < min_retained {
             return make_frozen_fallback();
         }
         next_seats
@@ -694,11 +747,13 @@ mod tests {
             &bootstrap,
             CommitteeHandoverPolicy::permissive(),
         );
-        // Freeze triggered, MUST preserve weighted seats & committee_root and NOT mark as bootstrap!
-        assert!(ep2.frozen_fallback);
+        // `CONSENSUS-002`: Instead of permanently freezing, Epoch 2 gradually drains up to
+        // `max_churn = 10` retired 0-sector incumbents (retaining 90 incumbents >= prev - max_churn
+        // and admitting 10 active challengers), keeping `frozen_fallback == false`!
+        assert!(!ep2.frozen_fallback);
         assert!(!ep2.is_bootstrap_committee);
-        assert_eq!(ep2.seats, ep1.seats);
-        assert_eq!(ep2.committee_root, ep1.committee_root);
+        assert_eq!(ep2.seats.len(), 100);
+        assert_eq!(ep2.churn_replaced, 10);
         let ep2_persisted = ep2.to_persisted_snapshot();
         assert!(!ep2_persisted.is_bootstrap_committee);
 
@@ -722,9 +777,102 @@ mod tests {
         assert!(!ep3.is_bootstrap_committee);
         assert!(
             ep3.churn_replaced <= 10,
-            "CONSENSUS-003: churn_replaced {} exceeded 10% cap after frozen epoch",
+            "CONSENSUS-003: churn_replaced {} exceeded 10% cap after gradual drain epoch",
             ep3.churn_replaced
         );
         assert_eq!(ep3.churn_replaced, 10);
+    }
+
+    #[test]
+    fn consensus_002_gradual_drain_retired_zero_sector_incumbents_across_epochs() {
+        let bootstrap: Vec<Address> = (0..4).map(|i| mk_addr(1, i)).collect();
+        // 20 incumbents across 20 distinct operators (max_churn = 20 / 10 = 2).
+        let incumbents: Vec<StorageCandidate> = (0..20)
+            .map(|i| {
+                let v = mk_addr(10, i);
+                StorageCandidate {
+                    validator: v,
+                    operator_id: sha3_256(v.as_bytes()),
+                    verified_active_sectors: 20,
+                    equivocated: false,
+                }
+            })
+            .collect();
+        let challengers: Vec<StorageCandidate> = (0..10)
+            .map(|i| {
+                let v = mk_addr(11, i);
+                StorageCandidate {
+                    validator: v,
+                    operator_id: sha3_256(v.as_bytes()),
+                    verified_active_sectors: 40,
+                    equivocated: false,
+                }
+            })
+            .collect();
+
+        let ep1 = select_weighted_committee_with_policy(
+            1,
+            &incumbents,
+            &[],
+            &bootstrap,
+            CommitteeHandoverPolicy::permissive(),
+        );
+        assert_eq!(ep1.seats.len(), 20);
+        assert!(!ep1.frozen_fallback);
+
+        // Permanently retire 5 incumbents (max_churn + 3 = 5) to 0 sectors!
+        let retired_set: BTreeSet<Address> = incumbents.iter().take(5).map(|c| c.validator).collect();
+        let mut cands: Vec<StorageCandidate> = incumbents
+            .iter()
+            .map(|c| StorageCandidate {
+                validator: c.validator,
+                operator_id: c.operator_id,
+                verified_active_sectors: if retired_set.contains(&c.validator) {
+                    0
+                } else {
+                    c.verified_active_sectors
+                },
+                equivocated: false,
+            })
+            .collect();
+        cands.extend(challengers.clone());
+
+        // Epoch 2: drains 2 retired seats (3 remain temporarily at weight 1), admits 2 challengers.
+        let ep2 = select_weighted_committee_with_policy(
+            2,
+            &cands,
+            &ep1.seats,
+            &bootstrap,
+            CommitteeHandoverPolicy::permissive(),
+        );
+        assert!(!ep2.frozen_fallback, "CONSENSUS-002: must not freeze when > max_churn retire");
+        assert_eq!(ep2.churn_replaced, 2);
+        let rem_ep2 = ep2.seats.iter().filter(|s| retired_set.contains(&s.validator)).count();
+        assert_eq!(rem_ep2, 3, "Epoch 2 should drain max_churn=2 retired incumbents");
+
+        // Epoch 3: drains 2 more retired seats (1 remains), admits 2 challengers.
+        let ep3 = select_weighted_committee_with_policy(
+            3,
+            &cands,
+            &ep2.seats,
+            &bootstrap,
+            CommitteeHandoverPolicy::permissive(),
+        );
+        assert!(!ep3.frozen_fallback);
+        assert_eq!(ep3.churn_replaced, 2);
+        let rem_ep3 = ep3.seats.iter().filter(|s| retired_set.contains(&s.validator)).count();
+        assert_eq!(rem_ep3, 1, "Epoch 3 should drain 2 more retired incumbents");
+
+        // Epoch 4: drains the last retired seat (0 retired remain!).
+        let ep4 = select_weighted_committee_with_policy(
+            4,
+            &cands,
+            &ep3.seats,
+            &bootstrap,
+            CommitteeHandoverPolicy::permissive(),
+        );
+        assert!(!ep4.frozen_fallback);
+        let rem_ep4 = ep4.seats.iter().filter(|s| retired_set.contains(&s.validator)).count();
+        assert_eq!(rem_ep4, 0, "Epoch 4 must finish draining all retired 0-sector incumbents");
     }
 }

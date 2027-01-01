@@ -7,6 +7,7 @@ import {
   fetchBlockHeaderTimestamp,
   fetchDaoSnapshot,
   fetchServerConfig,
+  fetchSponsorAuthToken,
   getSavedDaoContract,
   lookupCallerTagByDisplayAddr,
   normalizeTag32Hex,
@@ -20,7 +21,11 @@ import {
   type L1SponsorStatus,
   type NetworkId,
 } from "./api/types";
-import { clearDiscussionToken, isWaitingForDiscussionSignIn } from "./api/commentsApi";
+import {
+  clearDiscussionToken,
+  ensureDiscussionSession,
+  isWaitingForDiscussionSignIn,
+} from "./api/commentsApi";
 import { computeL1SponsorTelemetry, isSponsorAllowlistedCalldata } from "./codec/fip4";
 import { Layout } from "./components/Layout";
 import { OverviewPage } from "./pages/OverviewPage";
@@ -342,7 +347,7 @@ export const App: React.FC = () => {
     if (!snapshot?.genesisHash) {
       throw new Error("Waiting for live Fortitude genesis_hash from RPC.");
     }
-    const canSponsor = Boolean(
+    const eligibleForSponsor = Boolean(
       attachedValueWei === 0n &&
         isSponsorAllowlistedCalldata(dataHex) &&
         sponsorStatus?.active &&
@@ -351,6 +356,24 @@ export const App: React.FC = () => {
         sponsorStatus.dao_contract &&
         sponsorStatus.dao_contract.toLowerCase() === daoContract.toLowerCase()
     );
+    // `[DAO-003]` Paymaster `/api/sponsor/sign` requires an authenticated Grants session bound to
+    // the requesting `caller_tag`. Mint a short-lived scoped `gs_...` sponsor token from our
+    // HttpOnly Grants session cookie (signing in once if needed) before enabling gas sponsorship.
+    let sponsorAuthToken: string | undefined;
+    const effectiveTag = myCallerTag ?? normalizeTag32Hex(walletSession.contractTags?.[daoContract]);
+    if (eligibleForSponsor && effectiveTag) {
+      let tok = await fetchSponsorAuthToken(chainId, effectiveTag);
+      if (!tok && walletSession.publicKeyHex) {
+        try {
+          await ensureDiscussionSession(walletSession, chainId);
+          tok = await fetchSponsorAuthToken(chainId, effectiveTag);
+        } catch {
+          tok = null;
+        }
+      }
+      if (tok) sponsorAuthToken = tok;
+    }
+    const canSponsor = Boolean(eligibleForSponsor && sponsorAuthToken);
     const sponsorMaxGas =
       typeof sponsorStatus?.max_gas_limit === "number" && sponsorStatus.max_gas_limit >= 150_000
         ? sponsorStatus.max_gas_limit
@@ -364,6 +387,7 @@ export const App: React.FC = () => {
       gasLimit: canSponsor ? Math.min(2_000_000, sponsorMaxGas) : 2_000_000,
       sponsored: canSponsor,
       sponsorUrl: canSponsor ? sponsorStatus?.sign_url : undefined,
+      sponsorAuthToken: canSponsor ? sponsorAuthToken : undefined,
       payoutSlots,
     });
     const receipt = await waitForTxReceipt(chainId, txHash);

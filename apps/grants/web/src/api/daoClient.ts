@@ -9,9 +9,12 @@
 import { formatErrorDetails } from "../analytics/consoleSanitizer";
 import {
   Fip4Reader,
+  ML_DSA_65_PUBKEY_LEN,
+  ML_DSA_65_SIG_LEN,
   bytesToHex,
   concatBytes,
   decodeFortAddress,
+  deriveFip103SponsorId,
   encodeBool,
   encodeBytes,
   encodeBytes32,
@@ -206,7 +209,6 @@ export async function fetchServerConfig(): Promise<{
     if (data.dao_contract_4314) daoContracts[4314] = data.dao_contract_4314;
     if (data.dao_contract_4134) daoContracts[4134] = data.dao_contract_4134;
     return { daoContracts };
-    return { daoContracts };
   } catch (e: unknown) {
     console.error("[grants:rpc] fetchServerConfig failed", formatErrorDetails(e));
     return { daoContracts: {} };
@@ -305,51 +307,92 @@ export async function lookupCallerTagByDisplayAddr(
   return /^0x0+$/.test(hex) ? null : hex;
 }
 
+/**
+ * `[DAO-003]` Exchanges the authenticated same-origin `grants_session` cookie bound to
+ * `callerTagHex` for a short-lived single-purpose `gs_...` sponsor auth token for Honeypot.
+ */
+export async function fetchSponsorAuthToken(
+  chainId: NetworkId,
+  callerTagHex: string
+): Promise<string | null> {
+  const normTag = normalizeTag32Hex(callerTagHex);
+  if (!normTag) return null;
+  try {
+    const res = await fetch("/api/sponsor/auth-token", {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chain_id: chainId, caller_tag: normTag }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => ({}))) as { sponsor_auth_token?: unknown };
+    return typeof data.sponsor_auth_token === "string" &&
+      data.sponsor_auth_token.startsWith("gs_")
+      ? data.sponsor_auth_token
+      : null;
+  } catch (e: unknown) {
+    console.error("[grants:rpc] fetchSponsorAuthToken failed", { chainId, ...formatErrorDetails(e) });
+    return null;
+  }
+}
+
 // ============================================================================
-// Exact FIP-4 Write Calldata Builders (Matches FortitudeGrantsDAO.for)
+// Exact FIP-4 Write Calldata Builders (Matches FortitudeGrantsDAO.for v0.9.3+)
 // ============================================================================
 
+function requireNonZeroTag32(tagHex: string | undefined, label: string): Uint8Array {
+  const norm = normalizeTag32Hex(tagHex);
+  if (!norm) {
+    throw new Error(`${label} is required and must be a non-zero 32-byte hex tag32`);
+  }
+  return encodeBytes32(norm);
+}
+
+function requireNonEmptyProofBytes(proofHex: string | undefined, label: string): Uint8Array {
+  const trimmed = (proofHex ?? "").trim();
+  if (!trimmed) {
+    throw new Error(`${label} is required for hardened v0.9.3+ FortitudeGrantsDAO calls`);
+  }
+  const bytes = hexToBytes(trimmed);
+  if (bytes.length === 0) {
+    throw new Error(`${label} cannot be empty`);
+  }
+  return bytes;
+}
+
 /**
- * `[DAO-009]` Always encodes `bytes32(0)` for `fortDisplayAddr` during registration.
- * Linking a `fort1...` display address requires a separate ML-DSA-65 Proof-of-Possession
- * call to `linkDisplayAddress(bytes32,bytes,bytes)`.
+ * `[DAO-001]` `[DAO-009]` Always encodes hardened v0.9.3+
+ * `registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)` with `bytes32(0)`
+ * for `fortDisplayAddr` and a mandatory L2 STARK PoP (`callerTagHex`, `zkProofHex`).
+ * Fails closed if proofs are omitted (zero legacy v0.8.10 selector fallback).
  */
 export function encodeRegisterParticipantCalldata(args: {
   handle: string;
   profileUri: string;
   fort1DisplayAddress?: string;
   forts3Address: string;
-  callerTagHex?: string;
-  zkProofHex?: string;
+  callerTagHex: string;
+  zkProofHex: string;
 }): string {
   const parsed = parseAndValidateForts3(args.forts3Address);
   const zeroDisplay = new Uint8Array(32);
-  if (args.zkProofHex && args.zkProofHex.trim()) {
-    const callerTag = args.callerTagHex ? encodeBytes32(args.callerTagHex) : new Uint8Array(32);
-    const zkProof = hexToBytes(args.zkProofHex);
-    const payload = concatBytes(
-      fip4Selector("registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)"),
-      encodeString(args.handle.trim()),
-      encodeString(args.profileUri.trim()),
-      zeroDisplay,
-      parsed.spendPk,
-      encodeBytes(parsed.viewingEk),
-      parsed.checksum,
-      callerTag,
-      encodeU32Le(zkProof.length),
-      zkProof
-    );
-    return bytesToHex(payload, true);
-  }
-  // Live Maranaia 4314 genesis DAO ABI (v0.8.10): 6-arg `registerParticipant(..., bytes4)` (`0x851df4ef`).
+  const callerTag = requireNonZeroTag32(args.callerTagHex, "callerTagHex");
+  const zkProof = requireNonEmptyProofBytes(
+    args.zkProofHex,
+    "L2 STARK Proof-of-Possession (zkProofHex)"
+  );
   const payload = concatBytes(
-    fip4Selector("registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)"),
+    fip4Selector("registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)"),
     encodeString(args.handle.trim()),
     encodeString(args.profileUri.trim()),
     zeroDisplay,
     parsed.spendPk,
     encodeBytes(parsed.viewingEk),
-    parsed.checksum
+    parsed.checksum,
+    callerTag,
+    encodeU32Le(zkProof.length),
+    zkProof
   );
   return bytesToHex(payload, true);
 }
@@ -399,64 +442,86 @@ export function encodeVoteRevokeGrantCalldata(proposalId: number, fraudSlash: bo
   );
 }
 
+/**
+ * `[DAO-001]` Always encodes hardened v0.9.3+ `bridgePool4ToL1(bytes32,bytes32,bytes,bytes)`
+ * requiring full 1,952-byte ML-DSA-65 `sponsorPubkeyHex` (matching canonical
+ * `"fort:fip103:sponsor-id:v1:"` derivation of `sponsorIdHex`) and 3,309-byte `sponsorPopSigHex`.
+ * Fails closed if proofs are omitted or mismatched (zero legacy v0.8.10 2-arg fallback).
+ */
 export function encodeBridgePool4ToL1Calldata(
   targetContract: string,
   sponsorIdHex: string,
-  sponsorPubkeyHex = "",
-  sponsorPopSigHex = ""
+  sponsorPubkeyHex: string,
+  sponsorPopSigHex: string
 ): string {
   const targetBytes = targetContract.trim().toLowerCase().startsWith("fort1")
     ? decodeFortAddress(targetContract)
     : encodeBytes32(targetContract);
-  if (sponsorPubkeyHex.trim() || sponsorPopSigHex.trim()) {
-    const spkBytes = sponsorPubkeyHex ? hexToBytes(sponsorPubkeyHex) : new Uint8Array(0);
-    const ssigBytes = sponsorPopSigHex ? hexToBytes(sponsorPopSigHex) : new Uint8Array(0);
-    return bytesToHex(
-      concatBytes(
-        fip4Selector("bridgePool4ToL1(bytes32,bytes32,bytes,bytes)"),
-        targetBytes,
-        encodeBytes32(sponsorIdHex),
-        encodeBytes(spkBytes),
-        encodeBytes(ssigBytes)
-      ),
-      true
+  const sponsorIdBytes = encodeBytes32(sponsorIdHex);
+  if (!sponsorPubkeyHex || !sponsorPubkeyHex.trim()) {
+    throw new Error(
+      "ML-DSA-65 sponsorPubkeyHex (1,952 bytes) is required for hardened v0.9.3+ bridgePool4ToL1"
+    );
+  }
+  if (!sponsorPopSigHex || !sponsorPopSigHex.trim()) {
+    throw new Error(
+      "ML-DSA-65 sponsorPopSigHex (3,309 bytes) is required for hardened v0.9.3+ bridgePool4ToL1"
+    );
+  }
+  const spkBytes = hexToBytes(sponsorPubkeyHex);
+  if (spkBytes.length !== ML_DSA_65_PUBKEY_LEN) {
+    throw new Error(
+      `sponsorPubkeyHex must be exactly ${ML_DSA_65_PUBKEY_LEN} bytes (ML-DSA-65), got ${spkBytes.length}`
+    );
+  }
+  const ssigBytes = hexToBytes(sponsorPopSigHex);
+  if (ssigBytes.length !== ML_DSA_65_SIG_LEN) {
+    throw new Error(
+      `sponsorPopSigHex must be exactly ${ML_DSA_65_SIG_LEN} bytes (ML-DSA-65), got ${ssigBytes.length}`
+    );
+  }
+  const derivedSponsorId = deriveFip103SponsorId(spkBytes);
+  if (bytesToHex(derivedSponsorId) !== bytesToHex(sponsorIdBytes)) {
+    throw new Error(
+      "sponsorPubkeyHex does not derive sponsorIdHex under canonical FIP-103 domain `fort:fip103:sponsor-id:v1:`"
     );
   }
   return bytesToHex(
     concatBytes(
-      fip4Selector("bridgePool4ToL1(bytes32,bytes32)"),
+      fip4Selector("bridgePool4ToL1(bytes32,bytes32,bytes,bytes)"),
       targetBytes,
-      encodeBytes32(sponsorIdHex)
+      sponsorIdBytes,
+      encodeBytes(spkBytes),
+      encodeBytes(ssigBytes)
     ),
     true
   );
 }
 
+/**
+ * `[DAO-001]` Always encodes hardened v0.9.3+
+ * `updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)` with mandatory L2 STARK PoP.
+ * Fails closed if `callerTagHex` or `zkProofHex` is missing.
+ */
 export function encodeUpdateReceivingAddressCalldata(
   forts3Address: string,
-  callerTagHex = "",
-  zkProofHex = ""
+  callerTagHex: string,
+  zkProofHex: string
 ): string {
   const parsed = parseAndValidateForts3(forts3Address);
-  if (zkProofHex.trim()) {
-    const callerTag = callerTagHex ? encodeBytes32(callerTagHex) : new Uint8Array(32);
-    const zkProof = hexToBytes(zkProofHex);
-    const payload = concatBytes(
-      fip4Selector("updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)"),
-      parsed.spendPk,
-      encodeBytes(parsed.viewingEk),
-      parsed.checksum,
-      callerTag,
-      encodeU32Le(zkProof.length),
-      zkProof
-    );
-    return bytesToHex(payload, true);
-  }
+  const callerTag = requireNonZeroTag32(callerTagHex, "callerTagHex");
+  const zkProof = requireNonEmptyProofBytes(
+    zkProofHex,
+    "L2 STARK Proof-of-Possession (zkProofHex)"
+  );
   const payload = concatBytes(
-    fip4Selector("updateReceivingAddress(bytes32,bytes,bytes4)"),
+    fip4Selector("updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)"),
     parsed.spendPk,
     encodeBytes(parsed.viewingEk),
-    parsed.checksum
+    parsed.checksum,
+    callerTag,
+    encodeU32Le(zkProof.length),
+    zkProof
   );
   return bytesToHex(payload, true);
 }

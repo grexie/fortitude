@@ -921,10 +921,14 @@ impl EpochEngine {
             }
         }
 
+        // `CONSENSUS-003`: Forfeit pending epoch reward liabilities for equivocators,
+        // beacon non-revealers (`non_revealer_pids`, closing zero-penalty last-revealer grinding),
+        // and providers whose storage sectors were terminated.
         for liab in &mut st.pending_liabilities {
             if !liab.cancelled
                 && !liab.matured
                 && (offender_pids.contains(&liab.provider_id)
+                    || non_revealer_pids.contains(&liab.provider_id)
                     || (liab.pillar == RewardPillar::StorageCapacity
                         && terminated_providers.contains(&liab.provider_id)))
             {

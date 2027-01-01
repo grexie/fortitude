@@ -45,7 +45,7 @@ description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, view comm
   1. A **prefilled Grants Portal link** (`https://grants.fortitude.grexie.com/apply?...` or `https://grants.fortitude.grexie.com/proposals?id=...&vote=...`) paired with Honeypot Passkey signing, OR
   2. A **Honeypot Action Deep Link** (`https://honeypot.grexie.com/action?id=act_...`) created via Honeypot MCP `honeypot_create_contract_call_link`.
 - **Proposal discussion & community sentiment** (comments, replies, comment likes, proposal 👍/👎 likes & dislikes) are **open to every Honeypot user** (0 gas, 0 reputation required):
-  - Authenticate the user via `grants_start_wallet_auth` → user opens `https://grants.fortitude.grexie.com/auth/mcp?id=gma_...`, reviews the exact requested scopes (default least-privilege `comments:write`, `reactions:write`; `moderation:write` is NEVER granted unless explicitly opted in), and signs a flow-bound off-chain ML-DSA-65 message in Honeypot → call `grants_poll_wallet_auth` to receive a 30-day scoped pseudonymous `session_token` (`gc_...`).
+  - Authenticate the user via `grants_start_wallet_auth` → returns `auth_id` (`gma_...`), private `poll_secret` (`gps_...` — NEVER place in any URL!), and `authorize_url` (`https://grants.fortitude.grexie.com/auth/mcp?id=gma_...`). User opens `authorize_url`, reviews the exact requested scopes (default least-privilege `comments:write`, `reactions:write`; `moderation:write` is NEVER granted unless explicitly opted in), and signs a flow-bound off-chain ML-DSA-65 message in Honeypot → call `grants_poll_wallet_auth(auth_id, poll_secret)` to receive a 30-day scoped pseudonymous `session_token` (`gc_...`).
   - **Zero address exposure:** the user's `fort1...` address and public key are **never** stored or published; every comment and reaction is keyed solely by an unlinkable server-peppered `usr_...` ID.
   - **5-minute per-proposal cooldown:** commenting, liking/unliking comments, and changing proposal likes/dislikes each enforce a 5-minute cooldown per user per proposal.
   - **Public Reporting & Temporary Auto-Hide:** Anyone can report a comment or proposal (`phishing`, `spam`, `offensive`, `scam`, `other`). When reporting a comment, all comments by the reported author are **temporarily hidden from the reporter's view** until a moderator actions or dismisses the report.
@@ -79,8 +79,8 @@ description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, view comm
 ### Wallet Auth & Discussion Writes (Pass `session_token` or `Authorization: Bearer gc_...`)
 | Tool | Purpose |
 |---|---|
-| `grants_start_wallet_auth` | Start a 10-min Honeypot wallet sign-in flow -> returns `auth_id` and clickable `https://grants.fortitude.grexie.com/auth/mcp?id=gma_...` link (0 gas, 0 reputation, zero `fort1...` stored) |
-| `grants_poll_wallet_auth` | Poll `auth_id` -> once signed in Honeypot, returns one-time 30-day `session_token` (`gc_...`), `author_id` (`usr_...`), and `default_handle` |
+| `grants_start_wallet_auth` | Start a 10-min Honeypot wallet sign-in flow -> returns `auth_id` (`gma_...`), private `poll_secret` (`gps_...`), and clickable `https://grants.fortitude.grexie.com/auth/mcp?id=gma_...` link (0 gas, 0 reputation, zero `fort1...` stored) |
+| `grants_poll_wallet_auth` | Poll with BOTH `auth_id` (`gma_...`) and private `poll_secret` (`gps_...`) -> once signed in Honeypot, returns one-time 30-day `session_token` (`gc_...`), `author_id` (`usr_...`), and `default_handle` |
 | `grants_whoami` | Check whether a `session_token` (or Bearer header) is active -> returns `author_id` and `default_handle` |
 | `grants_revoke_session` | Revoke/log out an active `session_token` immediately |
 | `grants_post_comment` | Leave a comment or reply (`parent_id`) on a proposal with optional `stance` (`comment` / `approve` / `reject`) and optional `author_handle` |
@@ -117,9 +117,9 @@ description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, view comm
 2. Call `grants_get_proposal_comments(proposal_id)` (optionally passing `stance: "approve" | "reject"` and `sort: "top" | "newest" | "oldest"`) to read full comments, replies, and like counts.
 
 ### B. Authenticating with Honeypot Wallet to Comment, Delete, or Like/Unlike
-1. Call `grants_start_wallet_auth(agent_name: "Your Agent Name")` and hand the clickable **`authorize_url`** to the user.
+1. Call `grants_start_wallet_auth(agent_name: "Your Agent Name")`, keep `poll_secret` (`gps_...`) private, and hand ONLY the clickable **`authorize_url`** to the user.
 2. Tell the user to connect Honeypot on that page and sign the free off-chain ML-DSA-65 message (0 gas; no private keys or `fort1...` addresses are exposed or stored).
-3. Call `grants_poll_wallet_auth(auth_id)` to receive the 30-day `session_token` (`gc_...`) and pass it to:
+3. Call `grants_poll_wallet_auth(auth_id, poll_secret)` to receive the 30-day `session_token` (`gc_...`) and pass it to:
    - `grants_post_comment(session_token, proposal_id, body, stance, author_handle, parent_id)`
    - `grants_delete_comment(session_token, proposal_id, comment_id)` *(own comments only)*
    - `grants_react_proposal(session_token, proposal_id, reaction: "like" | "dislike" | "unlike")`
@@ -698,13 +698,14 @@ fn raw_tools_list() -> Value {
         },
         {
             "name": "grants_poll_wallet_auth",
-            "description": "Poll an auth_id (gma_...) started by grants_start_wallet_auth. Once the user signs with Honeypot, atomically returns the 30-day pseudonymous session_token (gc_...), author_id (usr_...), and default_handle.",
+            "description": "Poll an auth_id (gma_...) started by grants_start_wallet_auth using the private client-held poll_secret (gps_...). Once the user signs with Honeypot, atomically returns the 30-day pseudonymous session_token (gc_...), author_id (usr_...), and default_handle.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "auth_id": { "type": "string", "description": "Authorization ID returned by grants_start_wallet_auth (gma_...)" }
+                    "auth_id": { "type": "string", "description": "Authorization ID returned by grants_start_wallet_auth (gma_...)" },
+                    "poll_secret": { "type": "string", "description": "Private high-entropy poll_secret (gps_...) returned by grants_start_wallet_auth (NEVER placed in browser URLs)" }
                 },
-                "required": ["auth_id"]
+                "required": ["auth_id", "poll_secret"]
             }
         },
         {
@@ -1045,9 +1046,19 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &s
             let Some(auth_id) = args.get("auth_id").and_then(|v| v.as_str()) else {
                 return mcp_tool_err("missing `auth_id` (`gma_...`)");
             };
-            return match comments::poll_mcp_wallet_auth(auth_id) {
+            let Some(poll_secret) = args
+                .get("poll_secret")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return mcp_tool_err(
+                    "unauthorized (401): missing `poll_secret` returned by `grants_start_wallet_auth`",
+                );
+            };
+            return match comments::poll_mcp_wallet_auth(auth_id, poll_secret) {
                 Ok(v) => mcp_tool_ok(v),
-                Err(e) => mcp_tool_err(e),
+                Err((code, e)) => mcp_tool_err(format!("error ({code}): {e}")),
             };
         }
         "grants_whoami" => {
@@ -2249,7 +2260,7 @@ fn handle_single_jsonrpc(
                     "resources": { "subscribe": false, "listChanged": false }
                 },
                 "serverInfo": { "name": "fortitude-grants", "version": "1.1.0" },
-                "instructions": "Fortitude Grants DAO MCP Server (FIP-116). Read resource `grants://skill/SKILL.md` (also at https://grants.fortitude.grexie.com/skill/SKILL.md). Use `grants_list_proposals` & `grants_get_proposal_comments` to scan proposals, comments, and likes/dislikes. To post/delete comments or like/dislike/unlike proposals on the user's behalf, call `grants_start_wallet_auth` -> share `authorize_url` -> call `grants_poll_wallet_auth` -> pass `session_token` to `grants_post_comment`, `grants_delete_comment`, `grants_toggle_comment_like`, or `grants_react_proposal`. Always defer on-chain transactions (proposals, votes) to Grants / Honeypot Passkey deep links."
+                "instructions": "Fortitude Grants DAO MCP Server (FIP-116). Read resource `grants://skill/SKILL.md` (also at https://grants.fortitude.grexie.com/skill/SKILL.md). Use `grants_list_proposals` & `grants_get_proposal_comments` to scan proposals, comments, and likes/dislikes. To post/delete comments or like/dislike/unlike proposals on the user's behalf, call `grants_start_wallet_auth` -> keep `poll_secret` private and share ONLY `authorize_url` -> call `grants_poll_wallet_auth(auth_id, poll_secret)` -> pass `session_token` to `grants_post_comment`, `grants_delete_comment`, `grants_toggle_comment_like`, or `grants_react_proposal`. Always defer on-chain transactions (proposals, votes) to Grants / Honeypot Passkey deep links."
             })
         }
         "ping" => json!({}),
@@ -2463,5 +2474,36 @@ mod tests {
         assert_eq!(st, 200);
         let resp: Value = serde_json::from_slice(&body_opt.unwrap()).unwrap();
         assert_eq!(resp["result"]["isError"], true);
+
+        // DAO-005: grants_poll_wallet_auth schema MUST require `poll_secret` and reject missing poll_secret.
+        let poll_tool = arr
+            .iter()
+            .find(|t| t["name"] == "grants_poll_wallet_auth")
+            .expect("grants_poll_wallet_auth tool");
+        let req_fields: Vec<&str> = poll_tool["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(req_fields.contains(&"auth_id"));
+        assert!(req_fields.contains(&"poll_secret"));
+
+        let missing_secret_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "grants_poll_wallet_auth",
+                "arguments": { "auth_id": "gma_0123456789abcdef01234567" }
+            }
+        }))
+        .unwrap();
+        let (st2, body2) = handle_jsonrpc_with_session(&missing_secret_req, None, Some("s1"), "1.2.3.4");
+        assert_eq!(st2, 200);
+        let resp2: Value = serde_json::from_slice(&body2.unwrap()).unwrap();
+        assert_eq!(resp2["result"]["isError"], true);
+        let err_txt = resp2["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(err_txt.contains("401") && err_txt.contains("poll_secret"));
     }
 }

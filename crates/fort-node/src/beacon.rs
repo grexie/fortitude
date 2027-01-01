@@ -425,12 +425,18 @@ impl BeaconEngine {
     }
 
     /// Stages deterministic epoch beacon finalization into a `StateWriteBatch` without committing
-    /// directly (`CONSENSUS-006`), recording any committers who withheld their reveal in
-    /// `rec.non_revealers` for slashing / reward cancellation.
-    pub fn stage_finalize_epoch(
+    /// directly (`CONSENSUS-006`, `CONSENSUS-003`), recording any committers who withheld their
+    /// reveal in `rec.non_revealers` for slashing / reward cancellation.
+    ///
+    /// When `committee_weights` is `Some(weights)` and non-empty (`CONSENSUS-003` / `FIP-109`),
+    /// finalization requires BOTH `rec.reveals.len() >= min_reveals` AND strictly `> 1/3` of
+    /// total active committee weight (`revealed_weight * 3 > total_weight`), preventing a minority
+    /// of low-weight seats from unilaterally finalizing a biased epoch beacon.
+    pub fn stage_finalize_epoch_weighted(
         &self,
         epoch: u64,
         min_reveals: usize,
+        committee_weights: Option<&[(Address, u64)]>,
     ) -> Result<(BeaconEpochRecord, StateWriteBatch)> {
         let mut rec = self.load_epoch(epoch)?;
         if matches!(rec.status, BeaconStatus::Finalized | BeaconStatus::Stalled) {
@@ -449,7 +455,19 @@ impl BeaconEngine {
             .filter(|addr| !rec.reveals.contains_key(*addr))
             .copied()
             .collect();
-        if rec.reveals.len() >= min_reveals {
+        let weight_quorum_met = match committee_weights.filter(|w| !w.is_empty()) {
+            Some(weights) => {
+                let total_weight: u128 = weights.iter().map(|(_, w)| u128::from((*w).max(1))).sum();
+                let revealed_weight: u128 = weights
+                    .iter()
+                    .filter(|(addr, _)| rec.reveals.contains_key(addr))
+                    .map(|(_, w)| u128::from((*w).max(1)))
+                    .sum();
+                total_weight > 0 && revealed_weight.saturating_mul(3) > total_weight
+            }
+            None => true,
+        };
+        if rec.reveals.len() >= min_reveals && weight_quorum_met {
             rec.beacon_value = derive_epoch_beacon(epoch, &rec.prev_beacon, &rec.reveals);
             rec.status = BeaconStatus::Finalized;
             summary.latest_stalled = false;
@@ -477,6 +495,17 @@ impl BeaconEngine {
             Some(summary.beacon_root().to_vec()),
         );
         Ok((rec, batch))
+    }
+
+    /// Stages deterministic epoch beacon finalization into a `StateWriteBatch` without committing
+    /// directly (`CONSENSUS-006`), recording any committers who withheld their reveal in
+    /// `rec.non_revealers` for slashing / reward cancellation.
+    pub fn stage_finalize_epoch(
+        &self,
+        epoch: u64,
+        min_reveals: usize,
+    ) -> Result<(BeaconEpochRecord, StateWriteBatch)> {
+        self.stage_finalize_epoch_weighted(epoch, min_reveals, None)
     }
 
     /// Finalizes `epoch`: derives fresh beacon if `reveals.len() >= min_reveals`, or marks

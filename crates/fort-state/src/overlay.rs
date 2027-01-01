@@ -1252,7 +1252,7 @@ impl TxOverlay {
             gas_limit: eff_gas,
             prepaid_fort,
             scheduled_height: self.deferred_block_height,
-            funded_from_custody: from_contract_custody,
+            funded_from_custody: from_contract_custody && self.v17_deferred_hardening,
             v17_entry: self.v17_deferred_hardening,
         };
         entry.validate().map_err(|e| E::Policy(e.to_string()))?;

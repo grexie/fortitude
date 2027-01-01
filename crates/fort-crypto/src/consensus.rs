@@ -16,7 +16,7 @@
 
 use crate::address::Address;
 use crate::pq::{sha3_256, verify_signature, SigAlg};
-use crate::privacy::{hash_encrypted_notes, EncryptedNote};
+use crate::privacy::{hash_encrypted_notes, hash_encrypted_notes_for_protocol, EncryptedNote};
 use crate::signer::{
     DOMAIN_BFT_PROPOSAL_V2, DOMAIN_BFT_VOTE_V3, DOMAIN_BLOCK_HEADER_V7,
 };
@@ -245,7 +245,11 @@ pub struct ShieldedTxDigestFields<'a> {
     pub fee_sponsor: Option<FeeSponsorDigestFields<'a>>,
 }
 
-fn push_shielded_common_fields(buf: &mut Vec<u8>, f: &ShieldedTxDigestFields<'_>) {
+fn push_shielded_common_fields_for_protocol(
+    buf: &mut Vec<u8>,
+    f: &ShieldedTxDigestFields<'_>,
+    protocol_version: Option<u32>,
+) {
     buf.extend_from_slice(&f.chain_id.to_le_bytes());
     buf.extend_from_slice(&f.gas_limit.to_le_bytes());
     buf.extend_from_slice(&f.gas_price.to_le_bytes());
@@ -260,7 +264,11 @@ fn push_shielded_common_fields(buf: &mut Vec<u8>, f: &ShieldedTxDigestFields<'_>
     for cm in f.output_commitments {
         buf.extend_from_slice(cm);
     }
-    buf.extend_from_slice(&hash_encrypted_notes(f.encrypted_notes));
+    let enc_hash = match protocol_version {
+        Some(pv) => hash_encrypted_notes_for_protocol(f.encrypted_notes, pv),
+        None => hash_encrypted_notes(f.encrypted_notes),
+    };
+    buf.extend_from_slice(&enc_hash);
     buf.extend_from_slice(f.attached_value_commitment);
     match f.disclosed_value {
         Some(v) => {
@@ -289,6 +297,10 @@ fn push_shielded_common_fields(buf: &mut Vec<u8>, f: &ShieldedTxDigestFields<'_>
     }
     buf.extend_from_slice(&(f.payload.len() as u32).to_le_bytes());
     buf.extend_from_slice(f.payload);
+}
+
+fn push_shielded_common_fields(buf: &mut Vec<u8>, f: &ShieldedTxDigestFields<'_>) {
+    push_shielded_common_fields_for_protocol(buf, f, None);
 }
 
 /// Computes the canonical `v5` shielded `TxBody::tx_hash()` unconditionally committing to
@@ -321,13 +333,31 @@ pub fn compute_shielded_tx_hash_v5(fields: &ShieldedTxDigestFields<'_>) -> [u8; 
 
 /// Computes the collision-free `v5` `unsigned_sponsored_body_digest()` (`PQ-004`), unconditionally
 /// writing `0u8` or `1u8` for `has_mode_b_deposit` so toggling the flag can NEVER shift subsequent
-/// bytes into a preimage collision!
+/// bytes into a preimage collision! Preserves pre-V17 `v1` note hashing; use
+/// [`compute_unsigned_sponsored_body_digest_for_protocol`] when `protocol_version` is known.
 pub fn compute_unsigned_sponsored_body_digest_v5(fields: &ShieldedTxDigestFields<'_>) -> [u8; 32] {
     let mut buf = Vec::with_capacity(
         DOMAIN_TX_BODY_SPONSORED_UNSIGNED_V5.len() + 400 + fields.payload.len(),
     );
     buf.extend_from_slice(DOMAIN_TX_BODY_SPONSORED_UNSIGNED_V5);
     push_shielded_common_fields(&mut buf, fields);
+    sha3_256(&buf)
+}
+
+/// Protocol-version-aware `unsigned_sponsored_body_digest()` (`PQ-004`, `FIP-118`):
+/// - For `protocol_version < 17`: preserves pre-V17 `v1` `hash_encrypted_notes` bit-for-bit.
+/// - For `protocol_version >= 17`: uses `hash_encrypted_notes_for_protocol(..., protocol_version)`
+///   (`fort:enc-notes:v2:` / `fort:enc-note:v3:`) unconditionally absorbing `kem_alg` into the
+///   sponsor-signed body digest!
+pub fn compute_unsigned_sponsored_body_digest_for_protocol(
+    fields: &ShieldedTxDigestFields<'_>,
+    protocol_version: u32,
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(
+        DOMAIN_TX_BODY_SPONSORED_UNSIGNED_V5.len() + 400 + fields.payload.len(),
+    );
+    buf.extend_from_slice(DOMAIN_TX_BODY_SPONSORED_UNSIGNED_V5);
+    push_shielded_common_fields_for_protocol(&mut buf, fields, Some(protocol_version));
     sha3_256(&buf)
 }
 

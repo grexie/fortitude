@@ -425,7 +425,8 @@ export const Layout: React.FC<LayoutProps> = ({
                 <li><a href="https://fortitude.grexie.com/skill/SKILL.md" className="hover:text-[#111113] dark:hover:text-white">Fortitude Ecosystem Skill</a></li>
                 <li><a href="https://github.com/grexie/fortitude" target="_blank" rel="noreferrer" className="hover:text-[#111113] dark:hover:text-white">Fortitude GitHub</a></li>
                 <li><a href="https://fortitude.grexie.com/specs/FIP-101.md" className="hover:text-[#111113] dark:hover:text-white">FIP-101 Specification</a></li>
-                <li><a href="https://solid.grexie.com" target="_blank" rel="noreferrer" className="hover:text-[#111113] dark:hover:text-white">Solid Hosted</a></li>
+                <li><a href="https://solid.grexie.com" target="_blank" rel="noopener noreferrer" className="hover:text-[#111113] dark:hover:text-white">Solid Hosted</a></li>
+                <li><a href="https://hello.grexie.com" target="_blank" rel="noopener noreferrer" className="hover:text-[#111113] dark:hover:text-white">Support</a></li>
               </ul>
             </div>
           </div>

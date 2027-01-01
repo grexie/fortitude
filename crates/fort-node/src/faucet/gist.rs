@@ -45,12 +45,19 @@ const WRONG_GIST: &str =
 const BAD_URL: &str = "Enter https://gist.github.com/USERNAME/GIST_ID";
 type Hmac256 = Hmac<Sha256>;
 
+/// Default minimum GitHub account age in days for `github-oauth-v1` faucet anti-Sybil (`NETWORK-001`).
+pub(super) const DEFAULT_MIN_GITHUB_ACCOUNT_AGE_DAYS: u64 = 30;
+
 #[derive(Clone)]
 pub(super) struct GithubOAuthConfig {
     pub(super) client_id: String,
     pub(super) client_secret: Zeroizing<String>,
     pub(super) redirect_uris: Vec<String>,
     pub(super) device_flow_enabled: bool,
+    /// Minimum GitHub account age (`created_at`) in days (`NETWORK-001`; default 30, 0 disables).
+    pub(super) min_account_age_days: u64,
+    /// Require server-signed `oauth_state` (and PKCE when bound) on all OAuth completions (`NETWORK-005`).
+    pub(super) require_oauth_state: bool,
 }
 
 impl GithubOAuthConfig {
@@ -88,11 +95,24 @@ impl GithubOAuthConfig {
                         !(t.eq_ignore_ascii_case("false") || t == "0" || t.eq_ignore_ascii_case("no"))
                     })
                     .unwrap_or(true);
+                let min_account_age_days = std::env::var("FORT_FAUCET_MIN_GITHUB_ACCOUNT_AGE_DAYS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(DEFAULT_MIN_GITHUB_ACCOUNT_AGE_DAYS);
+                let require_oauth_state = std::env::var("FORT_FAUCET_REQUIRE_OAUTH_STATE")
+                    .ok()
+                    .map(|v| {
+                        let t = v.trim();
+                        t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+                    })
+                    .unwrap_or(false);
                 Ok(Some(Self {
                     client_id,
                     client_secret,
                     redirect_uris,
                     device_flow_enabled,
+                    min_account_age_days,
+                    require_oauth_state,
                 }))
             }
         }
@@ -210,6 +230,108 @@ struct GithubUserResponse {
     id: u64,
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    created_at: Option<String>,
+}
+
+/// Collapses raw IPv6 client strings to their `/64` prefix as defense-in-depth inside the faucet
+/// store so rotating IPv6 host bits can never multiply lookup buckets (`NETWORK-001`).
+fn normalize_client_ip_str(client: &str) -> String {
+    let trimmed = client.trim();
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return crate::rpc::normalize_faucet_client_ip(ip);
+    }
+    trimmed.to_string()
+}
+
+/// Parses GitHub RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) into Unix epoch seconds.
+fn parse_rfc3339_utc_secs(ts: &str) -> Option<u64> {
+    let b = ts.trim().as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't')
+        || b[13] != b':' || b[16] != b':' || !matches!(b[b.len() - 1], b'Z' | b'z')
+    {
+        return None;
+    }
+    let parse_u = |s: &[u8]| std::str::from_utf8(s).ok()?.parse::<i64>().ok();
+    let year = parse_u(&b[0..4])?;
+    let month = parse_u(&b[5..7])?;
+    let day = parse_u(&b[8..10])?;
+    let hour = parse_u(&b[11..13])?;
+    let min = parse_u(&b[14..16])?;
+    let sec = parse_u(&b[17..19])?;
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    // Howard Hinnant's exact days-from-civil algorithm (days since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let total = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + min * 60 + sec)?;
+    u64::try_from(total).ok()
+}
+
+fn base64url_encode_nopad(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn valid_pkce_verifier(v: &str) -> bool {
+    (43..=128).contains(&v.len())
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+fn valid_pkce_challenge(c: &str) -> bool {
+    c.len() == 43
+        && c.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn pkce_s256_challenge(verifier: &str) -> String {
+    base64url_encode_nopad(&Sha256::digest(verifier.as_bytes()))
+}
+
+fn recipient_binding_digest(r: &Recipient) -> [u8; 32] {
+    let mut h = Sha256::new();
+    match r {
+        Recipient::Native(pay) => {
+            h.update(b"native:");
+            h.update(pay.display_id.as_bytes());
+            h.update(pay.spend_pk);
+        }
+        Recipient::Token(tag) => {
+            h.update(b"token:");
+            h.update(tag);
+        }
+    }
+    h.finalize().into()
 }
 
 fn valid_oauth_code(code: &str) -> bool {
@@ -219,13 +341,33 @@ fn valid_oauth_code(code: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn parse_github_user(body: &[u8]) -> Result<u64> {
+fn parse_github_user_with_age(body: &[u8], min_age_days: u64, now_secs: u64) -> Result<u64> {
     let user: GithubUserResponse =
         serde_json::from_slice(body).map_err(|_| Invalid(INVALID_OAUTH))?;
     if user.kind != "User" || user.id == 0 {
         return Err(Invalid("A standard GitHub user account is required to use the faucet.").into());
     }
+    if min_age_days > 0 {
+        let created_str = user
+            .created_at
+            .as_deref()
+            .ok_or(Invalid("GitHub account creation timestamp missing; cannot verify minimum account age."))?;
+        let created_secs = parse_rfc3339_utc_secs(created_str)
+            .ok_or(Invalid("Invalid GitHub account creation timestamp."))?;
+        let required_secs = min_age_days.saturating_mul(86_400);
+        if now_secs.saturating_sub(created_secs) < required_secs {
+            return Err(Invalid(
+                "GitHub account is too new for the testnet faucet (minimum account age not met).",
+            )
+            .into());
+        }
+    }
     Ok(user.id)
+}
+
+#[cfg(test)]
+fn parse_github_user(body: &[u8]) -> Result<u64> {
+    parse_github_user_with_age(body, 0, now().unwrap_or(0))
 }
 
 fn base64_encode_standard(input: &[u8]) -> String {
@@ -538,7 +680,7 @@ impl Guard {
         }
     }
 
-    async fn fetch_github_user(&self, access_token: &str) -> Result<u64> {
+    async fn fetch_github_user(&self, access_token: &str, min_age_days: u64) -> Result<u64> {
         let stream = TcpStream::connect((HOST, 443)).await?;
         let stream = self.tls.connect(HOST.try_into()?, stream).await?;
         let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
@@ -559,7 +701,7 @@ impl Guard {
                         .await
                         .map_err(|_| anyhow!("github user read failed"))?
                         .to_bytes();
-                    parse_github_user(&body)
+                    parse_github_user_with_age(&body, min_age_days, now()?)
                 }
                 401 | 403 => Err(Invalid(INVALID_OAUTH).into()),
                 429 => {
@@ -628,8 +770,9 @@ impl Guard {
         min_gap_secs: i64,
         per_ip_cap: i64,
     ) -> Result<()> {
+        let normalized_client = normalize_client_ip_str(client);
         let mut m = mac(&self.key, b"fortitude/faucet/lookup/v1");
-        m.update(client.as_bytes());
+        m.update(normalized_client.as_bytes());
         let client: [u8; 32] = m.finalize().into_bytes().into();
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || -> Result<()> {
@@ -709,6 +852,190 @@ impl Guard {
         }
     }
 
+    /// Issues a short-lived server-signed single-use OAuth `state` bound to
+    /// `(chain_id, recipient, redirect_uri, optional PKCE S256 code_challenge)` (`NETWORK-005`).
+    pub(super) fn issue_oauth_state(
+        &self,
+        r: &Recipient,
+        redirect_uri: &str,
+        code_challenge: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let oauth = self
+            .oauth
+            .as_ref()
+            .ok_or(Unavailable("GitHub OAuth login is not configured on this faucet"))?;
+        let redirect_uri = redirect_uri.trim();
+        if !oauth.allows_redirect_uri(redirect_uri) {
+            return Err(Invalid(BAD_REDIRECT_URI).into());
+        }
+        let challenge_str = match code_challenge.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(c) => {
+                if !valid_pkce_challenge(c) {
+                    return Err(Invalid("Invalid PKCE S256 code_challenge.").into());
+                }
+                c
+            }
+            None => "",
+        };
+        let nonce: [u8; 16] = random_bytes()?;
+        let exp = now()?.saturating_add(TTL);
+        let rcpt_digest = recipient_binding_digest(r);
+        let mut m = mac(&self.key, b"fortitude/faucet/oauth-state/v1");
+        m.update(&self.chain.to_be_bytes());
+        m.update(&exp.to_be_bytes());
+        m.update(&nonce);
+        m.update(&rcpt_digest);
+        m.update(&(redirect_uri.len() as u32).to_be_bytes());
+        m.update(redirect_uri.as_bytes());
+        m.update(&(challenge_str.len() as u32).to_be_bytes());
+        m.update(challenge_str.as_bytes());
+        let tag: [u8; 32] = m.finalize().into_bytes().into();
+        let state = format!(
+            "v1.{}.{}.{}.{}",
+            exp,
+            hex::encode(nonce),
+            challenge_str,
+            hex::encode(tag)
+        );
+        Ok(serde_json::json!({
+            "ok": true,
+            "state": state,
+            "expires_in": TTL,
+            "pkce_bound": !challenge_str.is_empty(),
+        }))
+    }
+
+    /// Verifies and consumes a server-signed OAuth `state` token (and optional PKCE `code_verifier`)
+    /// bound to `(recipient, redirect_uri)` (`NETWORK-005`), preventing cross-recipient OAuth code injection.
+    pub(super) async fn validate_and_consume_oauth_state(
+        &self,
+        r: &Recipient,
+        redirect_uri: &str,
+        state: &str,
+        code_verifier: Option<&str>,
+    ) -> Result<()> {
+        let parts: Vec<&str> = state.trim().split('.').collect();
+        if parts.len() != 5 || parts[0] != "v1" {
+            return Err(Invalid("Invalid OAuth state token.").into());
+        }
+        let exp: u64 = parts[1]
+            .parse()
+            .map_err(|_| Invalid("Invalid OAuth state expiry."))?;
+        let current = now()?;
+        if current > exp {
+            return Err(Invalid("OAuth state token expired. Restart GitHub sign-in.").into());
+        }
+        let nonce_bytes =
+            hex::decode(parts[2]).map_err(|_| Invalid("Invalid OAuth state nonce."))?;
+        if nonce_bytes.len() != 16 {
+            return Err(Invalid("Invalid OAuth state nonce length.").into());
+        }
+        let challenge_str = parts[3];
+        if !challenge_str.is_empty() && !valid_pkce_challenge(challenge_str) {
+            return Err(Invalid("Invalid OAuth state PKCE challenge.").into());
+        }
+        let tag_bytes = hex::decode(parts[4]).map_err(|_| Invalid("Invalid OAuth state MAC."))?;
+        if tag_bytes.len() != 32 {
+            return Err(Invalid("Invalid OAuth state MAC length.").into());
+        }
+        let rcpt_digest = recipient_binding_digest(r);
+        let mut m = mac(&self.key, b"fortitude/faucet/oauth-state/v1");
+        m.update(&self.chain.to_be_bytes());
+        m.update(&exp.to_be_bytes());
+        m.update(&nonce_bytes);
+        m.update(&rcpt_digest);
+        m.update(&(redirect_uri.len() as u32).to_be_bytes());
+        m.update(redirect_uri.as_bytes());
+        m.update(&(challenge_str.len() as u32).to_be_bytes());
+        m.update(challenge_str.as_bytes());
+        m.verify_slice(&tag_bytes)
+            .map_err(|_| Invalid("OAuth state mismatch for recipient or redirect URI."))?;
+
+        if !challenge_str.is_empty() {
+            let verifier = code_verifier
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or(Invalid("PKCE code_verifier is required for this OAuth state."))?;
+            if !valid_pkce_verifier(verifier) {
+                return Err(Invalid("Invalid PKCE code_verifier format.").into());
+            }
+            let derived = pkce_s256_challenge(verifier);
+            if !bool::from(subtle::ConstantTimeEq::ct_eq(
+                derived.as_bytes(),
+                challenge_str.as_bytes(),
+            )) {
+                return Err(Invalid("PKCE code_verifier does not match code_challenge.").into());
+            }
+        }
+        // Single-use replay guard persisted in SQLite `spent` table!
+        let state_digest = oauth_code_digest(b"fortitude/faucet/oauth-state-used/v1:", state.trim());
+        let db = Arc::clone(&self.db);
+        let until_i64 = i64::try_from(exp.saturating_add(60))?;
+        let now_i64 = i64::try_from(current)?;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut db = db.lock().map_err(|_| anyhow!("faucet store unavailable"))?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM spent WHERE until<=?", [now_i64])?;
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO spent(key, until) VALUES(?, ?)",
+                rusqlite::params![state_digest.as_slice(), until_i64],
+            )?;
+            if inserted == 0 {
+                return Err(Invalid("OAuth state token has already been used.").into());
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub(super) async fn verify_oauth_code_with_state(
+        &self,
+        client: &str,
+        r: &Recipient,
+        code: &str,
+        redirect_uri: &str,
+        oauth_state: Option<&str>,
+        code_verifier: Option<&str>,
+    ) -> Result<Permit> {
+        let oauth = self
+            .oauth
+            .as_ref()
+            .ok_or(Unavailable("GitHub OAuth login is not configured on this faucet"))?;
+        let code = code.trim();
+        let redirect_uri = redirect_uri.trim();
+        // `NETWORK-001`: Reject syntactically malformed OAuth codes & redirect URIs BEFORE
+        // touching `slots`, SQLite, or the global GitHub lookup quota!
+        if !valid_oauth_code(code) {
+            return Err(Invalid(INVALID_OAUTH).into());
+        }
+        if !oauth.allows_redirect_uri(redirect_uri) {
+            return Err(Invalid(BAD_REDIRECT_URI).into());
+        }
+        match oauth_state.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(st) => {
+                self.validate_and_consume_oauth_state(r, redirect_uri, st, code_verifier)
+                    .await?;
+            }
+            None => {
+                if code_verifier.is_some_and(|v| !v.trim().is_empty()) {
+                    return Err(
+                        Invalid("OAuth state token is required when code_verifier is provided.")
+                            .into(),
+                    );
+                }
+                if oauth.require_oauth_state {
+                    return Err(
+                        Invalid("Server-signed OAuth state token is required for this faucet.")
+                            .into(),
+                    );
+                }
+            }
+        }
+        self.verify_oauth_code(client, r, code, redirect_uri).await
+    }
+
     pub(super) async fn verify_oauth_code(
         &self,
         client: &str,
@@ -764,7 +1091,7 @@ impl Guard {
         );
         let uid = timeout(
             Duration::from_secs(7),
-            self.fetch_github_user(access_token.as_str()),
+            self.fetch_github_user(access_token.as_str(), oauth.min_account_age_days),
         )
         .await??;
         let _ = timeout(
@@ -879,7 +1206,7 @@ impl Guard {
         );
         let uid = timeout(
             Duration::from_secs(7),
-            self.fetch_github_user(access_token.as_str()),
+            self.fetch_github_user(access_token.as_str(), oauth.min_account_age_days),
         )
         .await??;
         let _ = timeout(
@@ -1419,6 +1746,8 @@ mod tests {
                     "https://fortitude.grexie.com/quickstart".into(),
                 ],
                 device_flow_enabled: true,
+                min_account_age_days: 0,
+                require_oauth_state: false,
             })
             .unwrap();
         let exp = now().unwrap() + TTL;
@@ -1492,5 +1821,125 @@ mod tests {
             .err()
             .expect("expected bad redirect_uri error");
         assert!(matches!(bad_redir.downcast_ref(), Some(Invalid(_))));
+    }
+
+    #[tokio::test]
+    async fn network_001_005_ipv6_64_collapse_github_age_pkce_state_and_malformed_code_gate() {
+        // 1. NETWORK-001: IPv6 addresses in the same /64 collapse to the exact same rate-limit key!
+        assert_eq!(
+            normalize_client_ip_str("2001:db8:abcd:0012::1"),
+            normalize_client_ip_str("2001:db8:abcd:0012:ffff:ffff:ffff:ffff")
+        );
+        assert_ne!(
+            normalize_client_ip_str("2001:db8:abcd:0012::1"),
+            normalize_client_ip_str("2001:db8:abcd:0013::1")
+        );
+        assert_eq!(normalize_client_ip_str("198.51.100.42"), "198.51.100.42");
+
+        // 2. NETWORK-005: Minimum GitHub account age (>= 30 days default) rejects brand-new Sybil accounts!
+        let now_secs = 1_760_000_000u64; // ~2025-10-09
+        let young_user = br#"{"id":4242,"type":"User","created_at":"2025-10-01T00:00:00Z"}"#;
+        let old_user = br#"{"id":4242,"type":"User","created_at":"2024-01-01T00:00:00Z"}"#;
+        let missing_age = br#"{"id":4242,"type":"User"}"#;
+        assert!(
+            parse_github_user_with_age(young_user, 30, now_secs).is_err(),
+            "NETWORK-005: 8-day-old GitHub account must fail 30-day age gate"
+        );
+        assert!(
+            parse_github_user_with_age(missing_age, 30, now_secs).is_err(),
+            "NETWORK-005: missing created_at must fail closed when min_age_days > 0"
+        );
+        assert_eq!(
+            parse_github_user_with_age(old_user, 30, now_secs).unwrap(),
+            4242
+        );
+
+        // 3. NETWORK-005: Server-signed OAuth `state` + PKCE S256 verification & single-use replay rejection!
+        let g = mem()
+            .with_oauth_config(GithubOAuthConfig {
+                client_id: "Ov23liTestClient".into(),
+                client_secret: Zeroizing::new("test_secret_value".into()),
+                redirect_uris: vec!["https://fortitude.grexie.com/quickstart".into()],
+                device_flow_enabled: true,
+                min_account_age_days: 30,
+                require_oauth_state: true,
+            })
+            .unwrap();
+        let rcpt_a = Recipient::Native(
+            fort_crypto::ShieldedWallet::from_master_seed(&[7; 32])
+                .unwrap()
+                .payment_address(),
+        );
+        let rcpt_b = Recipient::Native(
+            fort_crypto::ShieldedWallet::from_master_seed(&[8; 32])
+                .unwrap()
+                .payment_address(),
+        );
+        let verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+        let challenge = pkce_s256_challenge(verifier);
+        let issued = g
+            .issue_oauth_state(
+                &rcpt_a,
+                "https://fortitude.grexie.com/quickstart",
+                Some(&challenge),
+            )
+            .unwrap();
+        let state = issued["state"].as_str().unwrap().to_string();
+
+        // Wrong recipient MUST fail!
+        assert!(g
+            .validate_and_consume_oauth_state(
+                &rcpt_b,
+                "https://fortitude.grexie.com/quickstart",
+                &state,
+                Some(verifier),
+            )
+            .await
+            .is_err());
+        // Wrong PKCE verifier MUST fail!
+        assert!(g
+            .validate_and_consume_oauth_state(
+                &rcpt_a,
+                "https://fortitude.grexie.com/quickstart",
+                &state,
+                Some("wrong_verifier_abcdefghijklmnopqrstuvwxyz0123456789"),
+            )
+            .await
+            .is_err());
+        // Correct recipient + verifier succeeds ONCE, then single-use replay MUST fail!
+        g.validate_and_consume_oauth_state(
+            &rcpt_a,
+            "https://fortitude.grexie.com/quickstart",
+            &state,
+            Some(verifier),
+        )
+        .await
+        .unwrap();
+        assert!(
+            g.validate_and_consume_oauth_state(
+                &rcpt_a,
+                "https://fortitude.grexie.com/quickstart",
+                &state,
+                Some(verifier),
+            )
+            .await
+            .is_err(),
+            "NETWORK-005: replaying consumed OAuth state nonce must fail"
+        );
+
+        // 4. NETWORK-001: Syntactically malformed OAuth code fails BEFORE consuming global quota!
+        let bad_code = g
+            .verify_oauth_code_with_state(
+                "2001:db8:abcd:0012::1",
+                &rcpt_a,
+                "not valid!@#",
+                "https://fortitude.grexie.com/quickstart",
+                None,
+                None,
+            )
+            .await
+            .err()
+            .expect("malformed OAuth code must be rejected");
+        assert!(matches!(bad_code.downcast_ref(), Some(Invalid(_))));
     }
 }

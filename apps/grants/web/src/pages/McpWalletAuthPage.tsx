@@ -187,8 +187,10 @@ export const McpWalletAuthPage: React.FC<McpWalletAuthPageProps> = ({
                   <span>{meta.agent_name} Authorized!</span>
                 </div>
                 <p className="mt-1.5 text-[12.5px] opacity-90">
-                  Return to your agent — it can now poll <code className="font-mono">grants_poll_wallet_auth</code>{" "}
-                  to pick up its 30-day pseudonymous discussion session. You can close this tab.
+                  Return to your agent — it can now poll{" "}
+                  <code className="font-mono">grants_poll_wallet_auth</code> with its private{" "}
+                  <code className="font-mono">poll_secret</code> (never included in this URL) to
+                  pick up its 30-day pseudonymous discussion session. You can close this tab.
                 </p>
                 {approvedInfo?.author_id && (
                   <div data-pii="true" className="ph-no-capture mt-2 font-mono text-[11.5px]">

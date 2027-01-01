@@ -14,8 +14,9 @@ pragma forlica ^0.8.0;
 ///   `ownerPkHash = SHA3-256("fort:frc135:pk:v1:" || ownerPk)` after verifying an ML-DSA-65
 ///   proof-of-possession signature bound to `(chainId, genesisHash, this.address, pkHash, authNonce, deadline, sha3(fullForts3))`.
 /// - Zero-balance FIP-103 Mode A sponsored onboarding (`registerSponsored`, `msg.sender == bytes32(0)`):
-///   enforces BOTH per-epoch global cap (`maxSponsoredPerEpoch`) AND per-`pkHash` per-epoch cap
-///   (max 1 sponsored registration per `pkHash` per epoch) to mitigate single-key quota exhaustion.
+///   enforces multi-layer anti-Sybil rate limits (`FRC-003`): per-block global cap (`maxSponsoredPerBlock`),
+///   sub-epoch burst cap (`SPONSOR_SUB_EPOCHS`), per-epoch global cap (`maxSponsoredPerEpoch`),
+///   per-`pkHash` per-epoch cap (max 1), and per-`forts3Hash` per-epoch cap (max 1).
 /// - All ML-DSA-65 signatures strictly require positive deadlines (`deadline > 0 && block.number <= deadline`),
 ///   bind `genesisHash`, and use per-alias nonces (`aliasAuthNonce[shortAddress]`) on post-registration
 ///   operations (`rotateSigned`, `revokeSigned`, `claimCallerTagOwnership`, `rotateOwnerPk`) so distinct
@@ -35,6 +36,8 @@ contract FRC135AliasRegistry {
     uint64 public constant KOALABEAR_PRIME = 2130706433; // 2^31 - 2^24 + 1 (0x7f000001)
     uint256 public constant MLDSA65_PK_LEN = 1952;
     uint256 public constant MLDSA65_SIG_LEN = 3309;
+    uint64 public constant MAX_SPONSORED_PER_BLOCK = 2;
+    uint64 public constant SPONSOR_SUB_EPOCHS = 10;
 
     uint64 public chainId;
     bytes32 public genesisHash;
@@ -42,6 +45,9 @@ contract FRC135AliasRegistry {
     uint64 public maxSponsoredPerEpoch;
     mapping(uint64 => uint64) public sponsoredCountInEpoch;
     mapping(bytes32 => mapping(uint64 => uint64)) public sponsoredCountByPkInEpoch;
+    mapping(uint64 => uint64) public sponsoredCountInBlock;
+    mapping(uint64 => uint64) public sponsoredCountInSubEpoch;
+    mapping(bytes32 => mapping(uint64 => uint64)) public sponsoredCountByForts3InEpoch;
 
     mapping(bytes32 => bytes) private _receivingAddress;
     mapping(bytes32 => bytes32) private _owner;
@@ -170,17 +176,33 @@ contract FRC135AliasRegistry {
         require(sig.length == MLDSA65_SIG_LEN, "FRC135: invalid ML-DSA-65 sig");
 
         bytes memory fullForts3 = abi.encodePacked(forts3Public, forts3Checksum);
+        bytes32 forts3Hash = sha3(fullForts3);
         bytes32 pkHash = sha3(abi.encodePacked("fort:frc135:pk:v1:", ownerPk));
 
         if (enforceSponsorQuota) {
             require(sponsorEpochBlocks > 0 && maxSponsoredPerEpoch > 0, "FRC135: Mode A disabled");
+            uint64 blockCap = maxSponsoredPerBlock();
+            uint64 blockUsed = sponsoredCountInBlock[block.number];
+            require(blockUsed < blockCap, "FRC135: sponsor block quota exceeded");
             uint64 ep = block.number / sponsorEpochBlocks;
             uint64 used = sponsoredCountInEpoch[ep];
             require(used < maxSponsoredPerEpoch, "FRC135: sponsor epoch quota exceeded");
+            if (sponsorEpochBlocks >= SPONSOR_SUB_EPOCHS) {
+                uint64 subLen = sponsorEpochBlocks / SPONSOR_SUB_EPOCHS;
+                uint64 subEp = block.number / subLen;
+                uint64 subCap = ((maxSponsoredPerEpoch - 1) / SPONSOR_SUB_EPOCHS) + 1;
+                uint64 subUsed = sponsoredCountInSubEpoch[subEp];
+                require(subUsed < subCap, "FRC135: sponsor window quota exceeded");
+                sponsoredCountInSubEpoch[subEp] = subUsed + 1;
+            }
             uint64 pkUsed = sponsoredCountByPkInEpoch[pkHash][ep];
             require(pkUsed == 0, "FRC135: pk already sponsored in epoch");
+            uint64 forts3Used = sponsoredCountByForts3InEpoch[forts3Hash][ep];
+            require(forts3Used == 0, "FRC135: forts3 already sponsored in epoch");
+            sponsoredCountInBlock[block.number] = blockUsed + 1;
             sponsoredCountInEpoch[ep] = used + 1;
             sponsoredCountByPkInEpoch[pkHash][ep] = pkUsed + 1;
+            sponsoredCountByForts3InEpoch[forts3Hash][ep] = forts3Used + 1;
         }
 
         uint64 authNonce = _pkAuthNonce[pkHash];
@@ -193,7 +215,7 @@ contract FRC135AliasRegistry {
                 pkHash,
                 authNonce,
                 deadline,
-                sha3(fullForts3)
+                forts3Hash
             )
         );
         require(
@@ -446,6 +468,20 @@ contract FRC135AliasRegistry {
         _owner[shortAddress] = caller;
         _ownerKind[shortAddress] = OWNER_CALLER_TAG;
         emit AliasOwnershipClaimed(shortAddress, caller);
+    }
+
+    function maxSponsoredPerBlock() public view returns (uint64) {
+        if (sponsorEpochBlocks == 0 || maxSponsoredPerEpoch == 0) {
+            return 0;
+        }
+        uint64 cap = maxSponsoredPerEpoch / sponsorEpochBlocks;
+        if (cap == 0) {
+            cap = 1;
+        }
+        if (cap > MAX_SPONSORED_PER_BLOCK) {
+            cap = MAX_SPONSORED_PER_BLOCK;
+        }
+        return cap;
     }
 
     function pkAuthNonce(bytes32 pkHash) external view returns (uint64) {

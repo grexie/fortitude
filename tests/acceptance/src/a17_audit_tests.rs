@@ -536,8 +536,8 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     let fir1_src = std::fs::read(&fir1_src_path).expect("examples/fir1-token/src/lib.rs missing");
     assert_eq!(
         hex::encode(sha3_256(&fir1_src))[..16],
-        *"13c9ae0d8b0d593a",
-        "must test exact published v0.9.0 Rust fir1-token source identity"
+        *"dd53315cef2ea0d4",
+        "must test exact published v0.9.3 Rust fir1-token source identity"
     );
 
     let fir1_wasm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

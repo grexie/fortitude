@@ -858,12 +858,12 @@ def provision_global_network(
     print(f"[provision] Verified V17 /committee on-chain: seats=10/100 weight=10 quorum=7 max_bps={comm['max_validator_weight_bps']}", flush=True)
 
     # Run required pre-campaign end-to-end shielded transfer smoke test!
+    # AWS-004: Pass bulk seed via FORT_BULK_SEED_HEX env var instead of CLI argv.
     smoke_out = subprocess.check_output(
         [
             fort_bin, "chaos-load",
             "--rpcs", ",".join(v["rpc_url"] for v in validators[:4]),
             "--chain-id", str(chain_id),
-            "--bulk-seed-hex", bulk_seed_hex,
             "--start-index", "0",
             "--count", "5",
             "--target-tps", "5",
@@ -871,6 +871,7 @@ def provision_global_network(
             "--finality-timeout-secs", "30",
         ],
         text=True,
+        env={**os.environ, "FORT_BULK_SEED_HEX": bulk_seed_hex},
     )
     smoke = json.loads(smoke_out)
     print(f"[provision] Pre-campaign shielded transfer smoke test: {json.dumps(smoke)}", flush=True)

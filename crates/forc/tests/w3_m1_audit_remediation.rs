@@ -694,7 +694,7 @@ async fn forlica_010_router_encodes_70k_zkproof_with_u32_le() {
             bytes32 outCm,
             bytes32 root,
             bytes memory zkProof
-        ) external returns (bytes32);
+        ) external shielded returns (bytes32);
     }
 
     contract MockFRC34 is IFRC34Mock {
@@ -747,7 +747,7 @@ async fn forlica_010_router_encodes_70k_zkproof_with_u32_le() {
             bytes32 outCm,
             bytes32 root,
             bytes memory zkProof
-        ) external returns (bytes32);
+        ) external shielded returns (bytes32);
     }
 
     contract MockFRC34 is IFRC34Mock {

@@ -169,7 +169,24 @@ impl SyncIpRateLimiter {
         }
     }
 
+    /// Collapses IPv6 addresses to their `/64` prefix so rotating host bits within a single
+    /// IPv6 allocation cannot bypass sync server per-IP rate limiting (`NETWORK-004`).
+    fn rate_limit_key(ip: std::net::IpAddr) -> std::net::IpAddr {
+        match ip {
+            std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
+            std::net::IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    std::net::IpAddr::V4(mapped)
+                } else {
+                    let s = v6.segments();
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+                }
+            }
+        }
+    }
+
     fn allow(&self, ip: std::net::IpAddr) -> bool {
+        let ip = Self::rate_limit_key(ip);
         let now_sec = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -454,6 +471,17 @@ async fn start_sync_server_internal(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(Arc::new);
+    // `NETWORK-004`: Fail closed when binding `:9090` sync server on a non-loopback interface
+    // without `FORT_SYNC_AUTH_TOKEN` (unless explicit dev override `FORT_SYNC_ALLOW_UNAUTHENTICATED=1`).
+    let allow_unauth_dev = std::env::var("FORT_SYNC_ALLOW_UNAUTHENTICATED")
+        .ok()
+        .as_deref()
+        == Some("1");
+    if !bind_addr.ip().is_loopback() && sync_auth_token.is_none() && !allow_unauth_dev {
+        bail!(
+            "NETWORK-004: non-loopback --sync-bind ({bind_addr}) requires FORT_SYNC_AUTH_TOKEN (set FORT_SYNC_ALLOW_UNAUTHENTICATED=1 only for isolated dev/tests)"
+        );
+    }
     let ip_rate_limiter = Arc::new(SyncIpRateLimiter::new(
         SYNC_IP_RATE_WINDOW_SECS,
         SYNC_IP_MAX_REQS_PER_WINDOW,
@@ -608,9 +636,11 @@ async fn handle_sync_req(
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
 
-    // `NETWORK-012`: Optional constant-time Bearer token auth on `:9090` sync endpoints (exempting `/sync/healthz`).
-    if path != "/sync/healthz" {
-        if let Some(ref expected) = sync_auth_token {
+    // `NETWORK-012` & `NETWORK-004`: Constant-time Bearer token auth on `:9090` sync endpoints.
+    // `/sync/healthz` returns minimal `{"ok": true}` unauthenticated for ALB healthchecks and
+    // reveals operational signer/fencing/lease telemetry ONLY to authenticated callers!
+    let bearer_authed = match sync_auth_token {
+        Some(ref expected) => {
             use subtle::ConstantTimeEq;
             let provided = req
                 .headers()
@@ -618,15 +648,16 @@ async fn handle_sync_req(
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.strip_prefix("Bearer "))
                 .unwrap_or("");
-            let ok = provided.len() == expected.len()
-                && bool::from(provided.as_bytes().ct_eq(expected.as_bytes()));
-            if !ok {
-                return json_resp(
-                    StatusCode::UNAUTHORIZED,
-                    json!({ "error": "missing or invalid sync bearer token" }),
-                );
-            }
+            provided.len() == expected.len()
+                && bool::from(provided.as_bytes().ct_eq(expected.as_bytes()))
         }
+        None => false,
+    };
+    if path != "/sync/healthz" && sync_auth_token.is_some() && !bearer_authed {
+        return json_resp(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "missing or invalid sync bearer token" }),
+        );
     }
 
     if readonly_history_only {
@@ -644,6 +675,9 @@ async fn handle_sync_req(
     }
 
     if method == Method::GET && path == "/sync/healthz" {
+        if !bearer_authed {
+            return json_resp(StatusCode::OK, json!({ "ok": true }));
+        }
         let signer = node.signer_status_summary().ok();
         return json_resp(
             StatusCode::OK,

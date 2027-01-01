@@ -2099,8 +2099,32 @@ impl BftEngine {
                 };
 
                 if let Some((proposal_env, staged_opt)) = proposal_opt {
-                    // [A-C06] Durably WAL-record our proposal BEFORE broadcasting onto P2P!
+                    // [A-C06] & `CONSENSUS-001`: If re-proposing a competing candidate justified
+                    // by a strictly higher-round `PrepareQC`/`PreCommitQC`, durably persist
+                    // `valid_round`/`valid_block_hash`/`high_qc_json` BEFORE `record_bft_proposal_durably`
+                    // so the storage-layer lock backstop verifies the justifying QC!
                     let bh = proposal_env.block.header.block_hash();
+                    if let (Some(lr), Some(locked_bh)) =
+                        (self.lock_state.locked_round, self.lock_state.locked_block_hash)
+                    {
+                        if locked_bh != bh {
+                            if let Some(ref jqc) = proposal_env.justify_qc {
+                                if jqc.round > lr && jqc.block_hash == bh {
+                                    self.lock_state.highest_round =
+                                        self.lock_state.highest_round.max(self.round).max(jqc.round);
+                                    if self.lock_state.valid_round.is_none_or(|vr| jqc.round >= vr) {
+                                        self.lock_state.valid_round = Some(jqc.round);
+                                        self.lock_state.valid_block_hash = Some(jqc.block_hash);
+                                        self.lock_state.high_qc_json =
+                                            serde_json::to_string(jqc).ok();
+                                        self.lock_state.locked_block_json =
+                                            serde_json::to_string(&proposal_env.block).ok();
+                                    }
+                                    self.node.save_bft_lock_state_for_height(&self.lock_state)?;
+                                }
+                            }
+                        }
+                    }
                     self.node
                         .record_bft_proposal_durably(self.height, self.round, bh)?;
                     self.proposed_in_round = true;
@@ -2287,20 +2311,50 @@ impl BftEngine {
                     return Ok(out);
                 }
                 // Chained HotStuff fast-advance: if `Proposal(H+1)` arrives carrying a valid
-                // `Prepare` QC for `(H, self.round)` compatible with any lock, adopt `QC(H)`!
+                // `Prepare` QC for `(H, self.round)` compatible with any lock (including unlocking
+                // on a strictly higher-round verified `PrepareQC`, `CONSENSUS-001`), adopt `QC(H)`!
                 if self.is_chained_hotstuff_active() && env.height == self.height + 1 {
                     if let Some(ref pqc) = env.justify_qc {
+                        let lock_compatible = match (
+                            self.lock_state.locked_round,
+                            self.lock_state.locked_block_hash,
+                        ) {
+                            (_, None) => true,
+                            (_, Some(lbh)) if lbh == pqc.block_hash => true,
+                            (Some(lr), Some(_)) => pqc.round > lr,
+                            (None, Some(_)) => false,
+                        };
                         if pqc.height == self.height
                             && pqc.vote_type == BftVoteType::Prepare
                             && pqc.round == self.round
-                            && self
-                                .lock_state
-                                .locked_block_hash
-                                .is_none_or(|lbh| lbh == pqc.block_hash)
+                            && lock_compatible
                         {
                             let comm = self.effective_committee();
                             if self.verify_qc_for_height_with_comm(pqc, &comm) {
                                 if let Some(staged_h) = self.staged_proposals.get(&pqc.block_hash).cloned() {
+                                    if self.is_active_validator()
+                                        && self
+                                            .lock_state
+                                            .locked_block_hash
+                                            .is_some_and(|lbh| lbh != pqc.block_hash)
+                                    {
+                                        self.lock_state.highest_round =
+                                            self.lock_state.highest_round.max(pqc.round);
+                                        if self
+                                            .lock_state
+                                            .valid_round
+                                            .is_none_or(|vr| pqc.round >= vr)
+                                        {
+                                            self.lock_state.valid_round = Some(pqc.round);
+                                            self.lock_state.valid_block_hash = Some(pqc.block_hash);
+                                            self.lock_state.high_qc_json =
+                                                serde_json::to_string(pqc).ok();
+                                            self.lock_state.locked_block_json =
+                                                serde_json::to_string(&staged_h.block).ok();
+                                        }
+                                        self.node
+                                            .save_bft_lock_state_for_height(&self.lock_state)?;
+                                    }
                                     self.advance_chained_height(staged_h, pqc.clone(), &mut out)?;
                                 }
                             }
@@ -3104,14 +3158,18 @@ impl BftEngine {
         if !safe_to_vote {
             return Ok(());
         }
-        // CONSENSUS-009: When unlocking to a new candidate via a higher-round Prepare/PreCommit QC,
-        // durably persist `high_qc_json` BEFORE `record_bft_vote_durably` so the storage-layer
-        // anti-equivocation backstop verifies the justifying higher-round QC!
+        // CONSENSUS-009 & CONSENSUS-001: When unlocking to a new candidate via a higher-round
+        // Prepare/PreCommit QC, durably persist `high_qc_json` BEFORE `record_bft_vote_durably`
+        // so the storage-layer anti-equivocation backstop verifies the justifying higher-round QC!
         if let Some(ref jqc) = unlocking_with_higher_qc {
-            self.lock_state.valid_round = Some(jqc.round);
-            self.lock_state.valid_block_hash = Some(jqc.block_hash);
-            self.lock_state.high_qc_json = serde_json::to_string(jqc).ok();
-            self.lock_state.locked_block_json = serde_json::to_string(&staged.block).ok();
+            self.lock_state.highest_round =
+                self.lock_state.highest_round.max(self.round).max(jqc.round);
+            if self.lock_state.valid_round.is_none_or(|vr| jqc.round >= vr) {
+                self.lock_state.valid_round = Some(jqc.round);
+                self.lock_state.valid_block_hash = Some(jqc.block_hash);
+                self.lock_state.high_qc_json = serde_json::to_string(jqc).ok();
+                self.lock_state.locked_block_json = serde_json::to_string(&staged.block).ok();
+            }
             self.node.save_bft_lock_state_for_height(&self.lock_state)?;
         }
 
@@ -3600,16 +3658,37 @@ impl BftEngine {
         match qc.vote_type {
             BftVoteType::Prepare => {
                 // Protocol V14 Chained HotStuff: 1-RTT Prepare QC advances the pipeline to `height + 1`
-                // ONLY when `qc.round == self.round` and `qc.block_hash` is compatible with any durable lock
-                // (`CONSENSUS-001`), preventing withheld prior-round PrepareQCs or conflicting-hash QCs
-                // from bypassing lock safety!
+                // ONLY when `qc.round == self.round` and `qc.block_hash` is compatible with any durable
+                // lock — either matching `locked_block_hash` OR unlocking via a strictly higher-round
+                // verified `PrepareQC` (`qc.round > locked_round`, `CONSENSUS-001`), preventing
+                // withheld prior-round PrepareQCs from breaking safety while preserving liveness!
                 if self.is_chained_hotstuff_active() {
                     if qc.round != self.round {
                         return Ok(());
                     }
                     if let Some(locked_bh) = self.lock_state.locked_block_hash {
                         if locked_bh != qc.block_hash {
-                            return Ok(());
+                            let can_unlock =
+                                self.lock_state.locked_round.is_some_and(|lr| qc.round > lr);
+                            if !can_unlock {
+                                return Ok(());
+                            }
+                            if self.is_active_validator()
+                                && self.lock_state.height == self.node.latest_height() + 1
+                            {
+                                self.lock_state.highest_round =
+                                    self.lock_state.highest_round.max(qc.round);
+                                if self.lock_state.valid_round.is_none_or(|vr| qc.round >= vr) {
+                                    self.lock_state.valid_round = Some(qc.round);
+                                    self.lock_state.valid_block_hash = Some(qc.block_hash);
+                                    self.lock_state.high_qc_json = serde_json::to_string(&qc).ok();
+                                    if let Some(st) = self.staged_proposals.get(&qc.block_hash) {
+                                        self.lock_state.locked_block_json =
+                                            serde_json::to_string(&st.block).ok();
+                                    }
+                                }
+                                self.node.save_bft_lock_state_for_height(&self.lock_state)?;
+                            }
                         }
                     }
                     if let Some(staged) = self.staged_proposals.get(&qc.block_hash).cloned() {
@@ -5188,8 +5267,45 @@ mod tests {
         .unwrap();
         assert_eq!(restarted_v1.lock_state.locked_block_hash, Some(bh_a));
 
-        // Deliver Proposal(1, 1, B_B) and PrepareQC(1, 1, B_B) to restarted V1:
-        // V1 MUST refuse pipeline advancement onto PrepareQC(1, 1, B_B)!
+        // First, a same-round (`r=0 <= locked_round=0`) conflicting `PrepareQC(1, 0, B_B)` MUST
+        // be refused by locked `restarted_v1` (safety: cannot unlock without strictly higher round!).
+        let same_round_votes_b: Vec<BftVote> = [v1_idx, honest_idxs[2], byz_idx]
+            .iter()
+            .map(|&idx| {
+                BftVote::sign_with_signer(
+                    v1_node.chain_id(),
+                    v1_node.genesis_hash(),
+                    PROTOCOL_VERSION_V16_089,
+                    Some(croot),
+                    Some(prof),
+                    1,
+                    0,
+                    BftVoteType::Prepare,
+                    bh_b,
+                    staged_b.block.header.timestamp_ms,
+                    staged_b.roots,
+                    staged_b.manifest_hash,
+                    None,
+                    nodes[idx].validator_signer().as_ref(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let same_round_qc_b = QuorumCertificate::from_votes(&same_round_votes_b).unwrap();
+        let _ = restarted_v1
+            .on_message(BftInboundMsg::Qc(same_round_qc_b))
+            .await
+            .unwrap();
+        assert_eq!(
+            restarted_v1.height(),
+            1,
+            "CONSENSUS-001 safety: locked V1 must refuse conflicting PrepareQC at round <= locked_round"
+        );
+
+        // Next, deliver Proposal(1, 1, B_B) and strictly higher-round PrepareQC(1, 1, B_B) (`1 > 0`):
+        // Per `CONSENSUS-001` liveness fix, restarted V1 MUST unlock on verified higher-round
+        // `PrepareQC(1, 1, B_B)` and advance the Chained HotStuff pipeline to height 2 (avoiding
+        // permanent liveness deadlock when a Byzantine node drops offline after forming PrepareQC)!
         let _ = restarted_v1
             .on_message(BftInboundMsg::Proposal(env_b))
             .await
@@ -5200,12 +5316,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             restarted_v1.height(),
-            1,
-            "CONSENSUS-001: locked V1 must refuse pipeline advancement onto conflicting PrepareQC(1, 1, B_B)"
+            2,
+            "CONSENSUS-001 liveness: locked V1 must unlock and advance pipeline on verified strictly higher-round PrepareQC(1, 1, B_B)"
         );
 
-        // And node.rs:verify_bft_lock_replacement MUST forbid replacing Commit-stage lock (0, bh_a)
-        // with bare 1-phase PrepareQC(1, 1, bh_b)!
+        // And node.rs:verify_bft_lock_replacement MUST STILL forbid replacing a durable Commit-stage
+        // lock (0, bh_a) with a bare 1-phase PrepareQC(1, 1, bh_b) (requires PreCommitQC)!
         let illegal_replace_lock = BftLockState {
             height: 1,
             highest_round: 1,

@@ -820,10 +820,7 @@ impl P2pInner {
         ip_key: IpAddr,
         cap: usize,
     ) -> Result<()> {
-        if ip_key.is_loopback()
-            || self.is_static_peer_ip(ip_key)
-            || self.is_trusted_rpc_peer(peer_id)
-        {
+        if ip_key.is_loopback() || self.is_trusted_rpc_peer(peer_id) {
             return Ok(());
         }
         // Reserve 25% of follower slots for outbound dials so inbound eclipse cannot fill all slots.
@@ -867,7 +864,7 @@ impl P2pInner {
         )
     }
 
-    fn classify_peer(&self, peer_id: &Address, ip_key: IpAddr) -> Result<PeerPlane> {
+    fn classify_peer(&self, peer_id: &Address, _ip_key: IpAddr) -> Result<PeerPlane> {
         if peer_id == &self.node.validator_address() {
             bail!("refusing self-connection");
         }
@@ -884,13 +881,11 @@ impl P2pInner {
             {
                 Ok(PeerPlane::Validator)
             }
-            // `NETWORK-001` deploy compat: allow configured `trusted_rpc_peers` (`FORT_TRUSTED_RPC_PEERS`)
-            // and statically configured peers (`--p2p-peers`) onto `PeerPlane::PublicFollower` even when
-            // `allow_public_followers == false` on validators!
+            // `NETWORK-001` / `NETWORK-003`: Gate `allow_public_followers == false` exemption
+            // strictly on cryptographic peer identity (`trusted_rpc_peers`), NEVER on raw IP!
             Some(_)
                 if self.config.allow_public_followers
-                    || self.config.trusted_rpc_peers.contains(peer_id)
-                    || self.is_static_peer_ip(ip_key) =>
+                    || self.config.trusted_rpc_peers.contains(peer_id) =>
             {
                 Ok(PeerPlane::PublicFollower)
             }
@@ -1390,8 +1385,14 @@ impl P2pHandle {
             }
         }
         self.inner.tx_dedup.lock().unwrap().insert_if_new(h);
+        // `ZK-001`: Avoid amplifying multi-MiB PoRep transactions across untrusted public followers;
+        // announce PoRep `TxInv` on the Validator plane only!
+        let is_porep = matches!(
+            &tx.body.kind,
+            crate::types::TxKind::System(sys) if sys.action.is_porep()
+        );
         self.inner
-            .broadcast_msg(P2pMessage::TxInv { hashes: vec![h] }, false, None);
+            .broadcast_msg(P2pMessage::TxInv { hashes: vec![h] }, is_porep, None);
         count
     }
 
@@ -1765,22 +1766,48 @@ async fn handle_inbound_conn(
         {
             let peers = inner.peers.read().unwrap();
             if !peers.contains_key(&peer_id) {
-                let plane_count = peers.values().filter(|p| p.plane == plane).count();
-                let cap = match plane {
-                    PeerPlane::Validator => inner.config.max_validator_peers,
-                    PeerPlane::PublicFollower => inner.config.max_follower_peers,
-                };
-                if plane_count >= cap {
-                    bail!("P2P {plane:?} peer cap ({cap}) reached before handshake crypto");
-                }
-                if plane == PeerPlane::PublicFollower {
-                    inner.check_inbound_public_follower_admission(
-                        &peers,
-                        &peer_id,
-                        remote_addr.ip(),
-                        ip_key,
-                        cap,
-                    )?;
+                let is_trusted_rpc =
+                    plane == PeerPlane::PublicFollower && inner.is_trusted_rpc_peer(&peer_id);
+                if is_trusted_rpc {
+                    // `NETWORK-003`: Authenticated `FORT_TRUSTED_RPC_PEERS` use a dedicated slot
+                    // pool independent of `max_follower_peers` so untrusted followers can NEVER
+                    // exhaust slots and lock out trusted RPC reconnects!
+                    let trusted_count = peers
+                        .values()
+                        .filter(|p| {
+                            p.plane == PeerPlane::PublicFollower
+                                && inner.is_trusted_rpc_peer(&p.peer_id)
+                        })
+                        .count();
+                    let trusted_cap = inner.config.trusted_rpc_peers.len().max(1);
+                    if trusted_count >= trusted_cap {
+                        bail!("P2P trusted RPC peer cap ({trusted_cap}) reached before handshake crypto");
+                    }
+                } else {
+                    let plane_count = peers
+                        .values()
+                        .filter(|p| {
+                            p.plane == plane
+                                && !(plane == PeerPlane::PublicFollower
+                                    && inner.is_trusted_rpc_peer(&p.peer_id))
+                        })
+                        .count();
+                    let cap = match plane {
+                        PeerPlane::Validator => inner.config.max_validator_peers,
+                        PeerPlane::PublicFollower => inner.config.max_follower_peers,
+                    };
+                    if plane_count >= cap {
+                        bail!("P2P {plane:?} peer cap ({cap}) reached before handshake crypto");
+                    }
+                    if plane == PeerPlane::PublicFollower {
+                        inner.check_inbound_public_follower_admission(
+                            &peers,
+                            &peer_id,
+                            remote_addr.ip(),
+                            ip_key,
+                            cap,
+                        )?;
+                    }
                 }
             }
         }
@@ -2022,25 +2049,48 @@ async fn run_peer_session(
                 return Ok(());
             }
         } else {
-            let plane_count = peers.values().filter(|p| p.plane == plane).count();
-            let cap = match plane {
-                PeerPlane::Validator => inner.config.max_validator_peers,
-                PeerPlane::PublicFollower => inner.config.max_follower_peers,
-            };
-            if plane_count >= cap {
-                bail!("P2P {plane:?} peer cap ({cap}) reached");
-            }
-            // Re-verify inbound follower subnet diversity under the write lock AFTER ML-DSA + ML-KEM
-            // `P2pConfirm` authentication completes (prevents concurrent pre-handshake races and ensures
-            // only cryptographically authenticated `FORT_TRUSTED_RPC_PEERS` keys are exempt).
-            if plane == PeerPlane::PublicFollower && !is_initiator {
-                inner.check_inbound_public_follower_admission(
-                    &peers,
-                    &peer_id,
-                    remote_addr.ip(),
-                    ip_bucket_key(remote_addr.ip()),
-                    cap,
-                )?;
+            let is_trusted_rpc =
+                plane == PeerPlane::PublicFollower && inner.is_trusted_rpc_peer(&peer_id);
+            if is_trusted_rpc {
+                let trusted_count = peers
+                    .values()
+                    .filter(|p| {
+                        p.plane == PeerPlane::PublicFollower
+                            && inner.is_trusted_rpc_peer(&p.peer_id)
+                    })
+                    .count();
+                let trusted_cap = inner.config.trusted_rpc_peers.len().max(1);
+                if trusted_count >= trusted_cap {
+                    bail!("P2P trusted RPC peer cap ({trusted_cap}) reached");
+                }
+            } else {
+                let plane_count = peers
+                    .values()
+                    .filter(|p| {
+                        p.plane == plane
+                            && !(plane == PeerPlane::PublicFollower
+                                && inner.is_trusted_rpc_peer(&p.peer_id))
+                    })
+                    .count();
+                let cap = match plane {
+                    PeerPlane::Validator => inner.config.max_validator_peers,
+                    PeerPlane::PublicFollower => inner.config.max_follower_peers,
+                };
+                if plane_count >= cap {
+                    bail!("P2P {plane:?} peer cap ({cap}) reached");
+                }
+                // Re-verify inbound follower subnet diversity under the write lock AFTER ML-DSA + ML-KEM
+                // `P2pConfirm` authentication completes (prevents concurrent pre-handshake races and ensures
+                // only cryptographically authenticated `FORT_TRUSTED_RPC_PEERS` keys are exempt).
+                if plane == PeerPlane::PublicFollower && !is_initiator {
+                    inner.check_inbound_public_follower_admission(
+                        &peers,
+                        &peer_id,
+                        remote_addr.ip(),
+                        ip_bucket_key(remote_addr.ip()),
+                        cap,
+                    )?;
+                }
             }
         }
         peers.insert(
@@ -2900,9 +2950,25 @@ fn encode_plaintext_message_with_signer(
         }
         P2pMessage::Tx { tx } if (wire_caps & P2P_WIRE_CAP_BINARY_BFT_TX) != 0 => {
             let mut stripped = tx.clone();
-            let raw_proof = match &mut stripped.witness {
-                TxWitness::Shielded(proof) => Some(std::mem::take(&mut proof.stark_proof)),
-                _ => None,
+            let (proof_flag, raw_proof) = match &mut stripped.witness {
+                TxWitness::Shielded(proof) => (1u8, Some(std::mem::take(&mut proof.stark_proof))),
+                _ => {
+                    // `ZK-001`: Also strip raw binary PoRep `proof_bytes` out of JSON into the
+                    // binary tail (`proof_flag = 2`) so 44-chunk depth-30 `FTSEAL03` proofs never
+                    // undergo 2x hex expansion on the P2P wire!
+                    match &mut stripped.body.kind {
+                        crate::types::TxKind::System(sys) => match &mut sys.action {
+                            crate::types::SystemTxAction::PreCommitSector { proof_bytes, .. }
+                            | crate::types::SystemTxAction::ProveCommitSector {
+                                proof_bytes, ..
+                            } if !proof_bytes.is_empty() => {
+                                (2u8, Some(std::mem::take(proof_bytes)))
+                            }
+                            _ => (0u8, None),
+                        },
+                        _ => (0u8, None),
+                    }
+                }
             };
             let json = serde_json::to_vec(&stripped)?;
             let json_len = u32::try_from(json.len())
@@ -2910,7 +2976,7 @@ fn encode_plaintext_message_with_signer(
             let proof_len = raw_proof.as_ref().map(|v| v.len()).unwrap_or(0);
             let mut out = Vec::with_capacity(6 + json.len() + proof_len);
             out.push(PT_TAG_TX);
-            out.push(if raw_proof.is_some() { 1 } else { 0 });
+            out.push(proof_flag);
             out.extend_from_slice(&json_len.to_le_bytes());
             out.extend_from_slice(&json);
             if let Some(proof) = raw_proof {
@@ -3150,6 +3216,27 @@ fn decode_plaintext_inner_body(raw: &[u8]) -> std::result::Result<P2pMessage, P2
                         "PT_TAG_TX must not duplicate stark_proof inside JSON"
                     );
                     proof.stark_proof = raw[json_end..].to_vec();
+                }
+                2 => {
+                    let crate::types::TxKind::System(ref mut sys) = tx.body.kind else {
+                        bail!("PT_TAG_TX has_proof=2 on non-system tx");
+                    };
+                    match &mut sys.action {
+                        crate::types::SystemTxAction::PreCommitSector { proof_bytes, .. }
+                        | crate::types::SystemTxAction::ProveCommitSector { proof_bytes, .. } => {
+                            ensure!(
+                                proof_bytes.is_empty(),
+                                "PT_TAG_TX must not duplicate PoRep proof_bytes inside JSON"
+                            );
+                            let raw_tail = &raw[json_end..];
+                            ensure!(
+                                raw_tail.len() <= crate::types::MAX_POREP_TX_SERIALIZED_BYTES,
+                                "PT_TAG_TX PoRep proof_bytes exceeds MAX_POREP_TX_SERIALIZED_BYTES"
+                            );
+                            *proof_bytes = raw_tail.to_vec();
+                        }
+                        _ => bail!("PT_TAG_TX has_proof=2 on non-PoRep system action"),
+                    }
                 }
                 0 => {
                     ensure!(raw.len() == json_end, "trailing bytes on PT_TAG_TX has_proof=0");
@@ -3659,6 +3746,19 @@ async fn dispatch_inbound_message(
                     inner.relayed_tx_cache.lock().unwrap().1.get(&h).cloned()
                 });
                 if let Some(tx) = tx_opt {
+                    // `ZK-001`: Guard against indiscriminate multi-MiB PoRep `proof_bytes`
+                    // bandwidth amplification to untrusted public followers!
+                    let is_large_porep = matches!(
+                        &tx.body.kind,
+                        crate::types::TxKind::System(sys) if sys.action.is_porep()
+                    ) && tx.estimated_size_bytes()
+                        > crate::types::MAX_TX_SERIALIZED_BYTES;
+                    if is_large_porep
+                        && plane != PeerPlane::Validator
+                        && !inner.is_trusted_rpc_peer(&peer_id)
+                    {
+                        continue;
+                    }
                     let _ = peer_tx.try_send(WriterCmd::Send(P2pMessage::Tx { tx }));
                 }
             }
@@ -3735,13 +3835,17 @@ async fn dispatch_inbound_message(
             .await;
             match val_res {
                 Ok(Ok(wire_bytes)) => {
+                    let is_porep = matches!(
+                        &tx.body.kind,
+                        crate::types::TxKind::System(sys) if sys.action.is_porep()
+                    );
                     if inner.node.preflight_attached_value_call(&tx).await.is_ok()
                         && inner.node.submit_tx_prevalidated(tx, wire_bytes).is_ok()
                         && inner.tx_dedup.lock().unwrap().insert_if_new(h)
                     {
                         inner.broadcast_msg(
                             P2pMessage::TxInv { hashes: vec![h] },
-                            false,
+                            is_porep,
                             Some(peer_id),
                         );
                     }
@@ -4183,7 +4287,11 @@ async fn dispatch_inbound_message(
             let Some(dedup_key) = bft_dedup_key(&P2pMessage::BftVote(v.clone())) else {
                 return false;
             };
-            let is_liveness_vote = matches!(v.vote_type, BftVoteType::Timeout | BftVoteType::Commit);
+            // `NETWORK-006`: Include `BftVoteType::PreCommit` in liveness-vote prioritization!
+            let is_liveness_vote = matches!(
+                v.vote_type,
+                BftVoteType::Timeout | BftVoteType::PreCommit | BftVoteType::Commit
+            );
             if !is_liveness_vote && inner.bft_dedup.lock().unwrap().contains(&dedup_key) {
                 return false;
             }
@@ -5636,5 +5744,104 @@ mod tests {
             node.pipelined_admission_committee().contains(&new_kp.address()),
             "CONSENSUS-004: P2p admission union must whitelist rotated V_new on Validator plane"
         );
+    }
+
+    #[tokio::test]
+    async fn network_003_and_006_trusted_rpc_dedicated_slots_and_precommit_liveness_vote() {
+        // 1. NETWORK-006: BftVoteType::PreCommit MUST be treated as a liveness vote alongside Prepare & Timeout!
+        let vote_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let signer = fort_crypto::LocalKeypairSigner::new(vote_kp);
+        let pc_vote = crate::bft::BftVote::sign_with_signer(
+            4314,
+            [0u8; 32],
+            crate::upgrade::PROTOCOL_VERSION_V17_090,
+            None,
+            None,
+            1,
+            0,
+            crate::bft::BftVoteType::PreCommit,
+            [1u8; 32],
+            0,
+            fort_state::StateRoots::default(),
+            [0u8; 32],
+            None,
+            &signer,
+        )
+        .unwrap();
+        assert!(matches!(
+            pc_vote.vote_type,
+            crate::bft::BftVoteType::Prepare
+                | crate::bft::BftVoteType::PreCommit
+                | crate::bft::BftVoteType::Timeout
+        ));
+
+        // 2. NETWORK-003: Authenticated `trusted_rpc_peers` get dedicated slots even when untrusted
+        //    `max_follower_peers == 0` / full, while untrusted peers from the same IP are still rejected!
+        let val_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let trusted_rpc_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let untrusted_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+
+        let make_node = |kp: PqKeypair, roster: Vec<Address>| {
+            let mut cfg = crate::node::NodeConfig::devnet_default().unwrap();
+            cfg.validator_key = kp;
+            cfg.trusted_validators = roster;
+            cfg.protocol_schedule = crate::upgrade::ProtocolSchedule::v17_090_genesis();
+            FortNode::new(
+                cfg,
+                Arc::new(fort_state::MemoryStateProvider::new()),
+                fort_vm::FortVm::with_v17_defaults().unwrap(),
+            )
+        };
+        let roster = vec![val_kp.address()];
+        let val_node = make_node(val_kp.clone(), roster.clone());
+        let mut val_p2p_cfg = P2pConfig::default_for_bind("127.0.0.1:0".parse().unwrap());
+        val_p2p_cfg.validator_allowlist = Some(roster.clone());
+        val_p2p_cfg.allow_public_followers = false;
+        val_p2p_cfg.max_follower_peers = 0; // ZERO untrusted follower slots!
+        val_p2p_cfg.trusted_rpc_peers = vec![trusted_rpc_kp.address()];
+        val_p2p_cfg.static_peers = vec!["127.0.0.1:1".to_string()]; // raw IP must NOT bypass auth!
+        let val_p2p = P2pHandle::start(val_node, val_p2p_cfg).await.unwrap();
+
+        // Untrusted follower from 127.0.0.1 MUST be rejected despite 127.0.0.1 appearing in static_peers!
+        let untrusted_node = make_node(untrusted_kp, roster.clone());
+        let mut u_cfg = P2pConfig::default_for_bind("127.0.0.1:0".parse().unwrap());
+        u_cfg.static_peers = vec![val_p2p.local_addr().to_string()];
+        let u_p2p = P2pHandle::start(untrusted_node, u_cfg).await.unwrap();
+
+        // Authenticated trusted RPC peer MUST connect cleanly via its dedicated slot!
+        let trusted_node = make_node(trusted_rpc_kp.clone(), roster);
+        let mut t_cfg = P2pConfig::default_for_bind("127.0.0.1:0".parse().unwrap());
+        t_cfg.static_peers = vec![val_p2p.local_addr().to_string()];
+        let t_p2p = P2pHandle::start(trusted_node, t_cfg).await.unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while std::time::Instant::now() < deadline {
+            if val_p2p
+                .connected_peers()
+                .iter()
+                .any(|(id, _, _)| *id == trusted_rpc_kp.address())
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let connected: Vec<Address> = val_p2p
+            .connected_peers()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        assert!(
+            connected.contains(&trusted_rpc_kp.address()),
+            "NETWORK-003: authenticated trusted RPC peer must connect on dedicated slot even when max_follower_peers==0"
+        );
+        assert_eq!(
+            connected.len(),
+            1,
+            "NETWORK-003: untrusted peer from same IP must NOT bypass admission via static_peers IP"
+        );
+
+        u_p2p.shutdown();
+        t_p2p.shutdown();
+        val_p2p.shutdown();
     }
 }

@@ -1255,7 +1255,12 @@ async fn v070_epic2_3_fixed_fees_sponsor_rpc_and_vesting_supply() {
                 fee_sponsor: None,
             }),
         };
-        let digest = body.unsigned_sponsored_body_digest().unwrap();
+        let proto = node
+            .active_protocol_params(node.latest_height() + 1)
+            .protocol_version;
+        let digest = body
+            .unsigned_sponsored_body_digest_for_protocol(proto)
+            .unwrap();
         let auth = FeeSponsorAuth::sign(
             node.chain_id(),
             node.genesis_hash(),

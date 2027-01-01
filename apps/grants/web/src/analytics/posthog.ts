@@ -14,27 +14,6 @@ export interface PostHogAnalyticsConfig {
 
 export interface PostHogClientLike {
   init: typeof posthog.init;
-  set_config?: typeof posthog.set_config;
-  startSessionRecording?: typeof posthog.startSessionRecording;
-  stopSessionRecording?: typeof posthog.stopSessionRecording;
-  sessionRecordingStarted?: typeof posthog.sessionRecordingStarted;
-  get_session_id?: typeof posthog.get_session_id;
-  get_session_replay_url?: typeof posthog.get_session_replay_url;
-}
-
-export interface SupportReplayOptInResult {
-  supported: boolean;
-  active: boolean;
-  sessionId: string | null;
-  replayUrl: string | null;
-}
-
-export interface GrexieSupportReplayBridge {
-  optInSessionReplay(): SupportReplayOptInResult;
-  optOutSessionReplay(): void;
-  isSessionReplayActive(): boolean;
-  getSessionId(): string | null;
-  getReplayUrl(): string | null;
 }
 
 export interface InitPostHogOptions {
@@ -48,14 +27,7 @@ export interface InitPostHogOptions {
   };
   doc?: Pick<Document, "querySelector"> | null;
   client?: PostHogClientLike;
-  targetWindow?: Window & { __grexieSupportReplay?: GrexieSupportReplayBridge };
   force?: boolean;
-}
-
-declare global {
-  interface Window {
-    __grexieSupportReplay?: GrexieSupportReplayBridge;
-  }
 }
 
 const URL_PROPERTY_KEYS = new Set([
@@ -94,7 +66,7 @@ const PRESERVED_SYSTEM_KEYS = new Set([
 
 const SESSION_REPLAY_BLOCK_SELECTOR =
   '.ph-no-capture, [data-ph-no-capture], [data-pii], input[type="file"], canvas[data-qr], [data-qr]';
-const SESSION_REPLAY_MASK_TEXT_SELECTOR = ".ph-mask, [data-pii-text]";
+const SESSION_REPLAY_MASK_TEXT_SELECTOR = "*";
 
 let analyticsInitialized = false;
 let activeProjectToken: string | null = null;
@@ -248,97 +220,6 @@ export function sanitizePostHogEvent(
   return next;
 }
 
-function installSupportReplayBridge(
-  client: PostHogClientLike,
-  enabled: boolean,
-  targetWin?: Window & { __grexieSupportReplay?: GrexieSupportReplayBridge },
-): void {
-  const win = targetWin ?? (typeof window !== "undefined" ? window : undefined);
-  if (!win) return;
-
-  const bridge: GrexieSupportReplayBridge = Object.freeze({
-    optInSessionReplay(): SupportReplayOptInResult {
-      if (!enabled) {
-        return { supported: false, active: false, sessionId: null, replayUrl: null };
-      }
-      try {
-        client.set_config?.({ enable_recording_console_log: true });
-      } catch {}
-      try {
-        client.startSessionRecording?.({
-          sampling: true,
-          linked_flag: true,
-          url_trigger: true,
-          event_trigger: true,
-        });
-      } catch {}
-      let sessionId: string | null = null;
-      let replayUrl: string | null = null;
-      let active = false;
-      try {
-        active = Boolean(client.sessionRecordingStarted?.());
-      } catch {}
-      try {
-        const sid = client.get_session_id?.();
-        sessionId = sid ? sid : null;
-      } catch {}
-      try {
-        const url = client.get_session_replay_url?.();
-        replayUrl = url ? url : null;
-      } catch {}
-      return { supported: true, active, sessionId, replayUrl };
-    },
-    optOutSessionReplay(): void {
-      if (!enabled) return;
-      try {
-        client.set_config?.({ enable_recording_console_log: false });
-      } catch {}
-      try {
-        client.stopSessionRecording?.();
-      } catch {}
-    },
-    isSessionReplayActive(): boolean {
-      if (!enabled) return false;
-      try {
-        return Boolean(client.sessionRecordingStarted?.());
-      } catch {
-        return false;
-      }
-    },
-    getSessionId(): string | null {
-      if (!enabled) return null;
-      try {
-        const sid = client.get_session_id?.();
-        return sid ? sid : null;
-      } catch {
-        return null;
-      }
-    },
-    getReplayUrl(): string | null {
-      if (!enabled) return null;
-      try {
-        const url = client.get_session_replay_url?.({ withTimestamp: true });
-        if (typeof url === "string" && /^https:\/\//i.test(url.trim())) {
-          return url.trim();
-        }
-      } catch {}
-      try {
-        const sid = client.get_session_id?.();
-        return sid ? `posthog-session:${sid}` : null;
-      } catch {
-        return null;
-      }
-    },
-  });
-
-  Object.defineProperty(win, "__grexieSupportReplay", {
-    value: bridge,
-    configurable: true,
-    enumerable: true,
-    writable: false,
-  });
-}
-
 export function initPostHog(options: InitPostHogOptions = {}): boolean {
   if (analyticsInitialized && !options.force) {
     return false;
@@ -354,27 +235,35 @@ export function initPostHog(options: InitPostHogOptions = {}): boolean {
         "[analytics] PostHog disabled: POSTHOG_PROJECT_TOKEN / POSTHOG_HOST not configured.",
       );
     }
-    installSupportReplayBridge(client, false, options.targetWindow);
     return false;
   }
 
   activeProjectToken = config.token;
+  // `[WALLET-003]` `[PRIVACY-001]` Session replay, console log recording, and remote PostHog
+  // external script loading are strictly disabled; `window.__grexieSupportReplay` is removed.
+  const sessionRecordingConfig = {
+    maskAllInputs: true,
+    blockSelector: SESSION_REPLAY_BLOCK_SELECTOR,
+    maskTextSelector: SESSION_REPLAY_MASK_TEXT_SELECTOR,
+    recordHeaders: false,
+    recordBody: false,
+    recordCrossOriginIframes: false,
+    recordConsoleLogs: false,
+    maskCapturedNetworkRequestFn: (data: CapturedNetworkRequest) =>
+      sanitizeCapturedNetworkRequest(data),
+    maskTextFn: (text: string) => redactSensitiveText(text),
+    maskAttributeFn: (name: string, value: string) => sanitizeReplayAttribute(name, value),
+  };
   client.init(config.token, {
     api_host: config.host,
     ...(config.uiHost ? { ui_host: config.uiHost } : {}),
     defaults: "2026-08-30",
     disable_session_recording: true,
-    session_recording: {
-      maskAllInputs: true,
-      blockSelector: SESSION_REPLAY_BLOCK_SELECTOR,
-      maskTextSelector: SESSION_REPLAY_MASK_TEXT_SELECTOR,
-      recordHeaders: false,
-      recordBody: false,
-      recordCrossOriginIframes: false,
-      maskCapturedNetworkRequestFn: (data) => sanitizeCapturedNetworkRequest(data),
-      maskTextFn: (text) => redactSensitiveText(text),
-      maskAttributeFn: (name, value) => sanitizeReplayAttribute(name, value),
-    },
+    disable_external_dependency_loading: true,
+    enable_recording_console_log: false,
+    session_recording: sessionRecordingConfig as NonNullable<
+      Parameters<typeof posthog.init>[1]
+    >["session_recording"],
     disable_surveys: true,
     capture_performance: { web_vitals: true },
     person_profiles: "identified_only",
@@ -384,7 +273,6 @@ export function initPostHog(options: InitPostHogOptions = {}): boolean {
     before_send: sanitizePostHogEvent,
   });
   analyticsInitialized = true;
-  installSupportReplayBridge(client, true, options.targetWindow);
   return true;
 }
 

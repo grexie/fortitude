@@ -300,7 +300,7 @@ systemd-run --on-active={max_lifetime_min}m /sbin/poweroff || (sleep {max_lifeti
 dnf install -y docker awscli >/dev/null 2>&1 || yum install -y docker awscli >/dev/null 2>&1
 systemctl enable --now docker
 mkdir -p /data /etc/fortitude
-chmod 777 /data
+chown 65532:65532 /data && chmod 750 /data
 cat >/etc/fortitude/node.env <<'ENVEOF'
 {env_content}
 ENVEOF
@@ -359,6 +359,7 @@ def build_prover_userdata(
     max_lifetime_min: int = 55,
     *,
     bulk_seed_secret_id: Optional[str] = None,
+    ctrl_token_secret_id: Optional[str] = None,
     secrets_region: str = paw.BOT_REGION,
 ) -> str:
     server_py = r'''
@@ -445,12 +446,13 @@ def run_seal():
     try:
         STATE["status"] = "sealing"
         os.makedirs("/data/batches", exist_ok=True)
-        os.chmod("/data/batches", 0o777)
+        os.chmod("/data/batches", 0o750)
         cmd = [
-            "docker", "run", "--rm", "--network", "host", "-v", "/data:/data", IMAGE,
+            "docker", "run", "--rm", "--network", "host",
+            "-e", "FORT_BULK_SEED_HEX",
+            "-v", "/data:/data", IMAGE,
             "chaos-batch", "--action", "seal-to-dir",
             "--chain-id", CHAIN_ID,
-            "--bulk-seed-hex", BULK_SEED,
             "--total-accounts", str(BULK_ACCOUNTS),
             "--start-index", str(START_IDX),
             "--batches", str(BATCHES),
@@ -458,7 +460,7 @@ def run_seal():
             "--payout-hex", PAYOUT_HEX,
             "--dir", "/data/batches",
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, env={**os.environ, "FORT_BULK_SEED_HEX": BULK_SEED})
         if res.returncode != 0:
             STATE["status"] = "error"
             STATE["error"] = (res.stderr or res.stdout)[-2000:]
@@ -620,10 +622,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             bsz = int(body.get("batch_size", 256))
             rpcs = ",".join(body["rpcs"])
             cmd = [
-                "docker", "run", "--rm", "--network", "host", "-v", "/data:/data", IMAGE,
+                "docker", "run", "--rm", "--network", "host",
+                "-e", "FORT_BULK_SEED_HEX",
+                "-v", "/data:/data", IMAGE,
                 "chaos-batch", "--action", "live-fold",
                 "--chain-id", CHAIN_ID,
-                "--bulk-seed-hex", BULK_SEED,
                 "--total-accounts", str(BULK_ACCOUNTS),
                 "--start-index", str(s_idx),
                 "--batches", str(cnt),
@@ -631,7 +634,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "--payout-hex", PAYOUT_HEX,
                 "--rpcs", rpcs,
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env={**os.environ, "FORT_BULK_SEED_HEX": BULK_SEED})
             if res.returncode != 0:
                 self._send(500, {"error": (res.stderr or res.stdout)[-1500:]})
                 return
@@ -650,17 +653,21 @@ http.server.ThreadingHTTPServer(("0.0.0.0", 9750), Handler).serve_forever()
 '''
     srv_b64 = base64.b64encode(server_py.encode()).decode()
     eff_bulk_sec = bulk_seed_secret_id or f"fortitude/chaos/{chain_id}/bulk-seed"
+    eff_ctrl_sec = ctrl_token_secret_id or f"fortitude/chaos/{chain_id}/ctrl-token"
     return f"""#!/bin/bash
 set -euo pipefail
 systemd-run --on-active={max_lifetime_min}m /sbin/poweroff || (sleep {max_lifetime_min*60} && /sbin/poweroff) &
 dnf install -y docker python3 awscli >/dev/null 2>&1 || yum install -y docker python3 awscli >/dev/null 2>&1
 systemctl enable --now docker
 mkdir -p /data /etc/fortitude
-chmod 777 /data
+chown 65532:65532 /data && chmod 750 /data
 docker pull "{image}" >/dev/null 2>&1
 echo '{srv_b64}' | base64 -d > /usr/local/bin/prover_ctrl.py
 umask 077
-echo "FORT_BULK_SEED=$(aws secretsmanager get-secret-value --region {secrets_region} --secret-id {eff_bulk_sec} --query SecretString --output text)" > /etc/fortitude/prover-secret.env
+{{
+  echo "FORT_BULK_SEED=$(aws secretsmanager get-secret-value --region {secrets_region} --secret-id {eff_bulk_sec} --query SecretString --output text)"
+  echo "FORT_CTRL_TOKEN=$(aws secretsmanager get-secret-value --region {secrets_region} --secret-id {eff_ctrl_sec} --query SecretString --output text)"
+}} > /etc/fortitude/prover-secret.env
 chmod 600 /etc/fortitude/prover-secret.env
 cat >/etc/systemd/system/prover-ctrl.service <<SVCEOF
 [Unit]
@@ -679,7 +686,6 @@ Environment=FORT_BATCHES={batches}
 Environment=FORT_BATCH_SIZE={batch_size}
 Environment=FORT_PAYOUT_HEX={payout_hex}
 Environment=FORT_WORKER_IDX={worker_idx}
-Environment=FORT_CTRL_TOKEN={ctrl_token}
 ExecStart=/usr/bin/python3 /usr/local/bin/prover_ctrl.py
 
 [Install]

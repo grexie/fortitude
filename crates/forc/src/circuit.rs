@@ -1536,7 +1536,9 @@ fn check_before_circuit_purity(
         state_vars: HashMap<&'a str, &'a StateVarDecl>,
         fn_muts: HashMap<&'a str, Mutability>,
         fn_transitively_has_assembly: HashSet<&'a str>,
+        fn_mutated_params: HashMap<&'a str, HashSet<usize>>,
         param_names: HashSet<String>,
+        param_aliases: HashMap<String, HashSet<String>>,
         local_vars: HashSet<String>,
         storage_ref_locals: HashSet<String>,
         type_names: HashSet<String>,
@@ -1803,6 +1805,15 @@ fn check_before_circuit_purity(
                                 self.fn_name
                             );
                         }
+                        if matches!(method, "push" | "pop")
+                            && (self.param_names.contains(obj)
+                                || self.param_aliases.contains_key(obj))
+                        {
+                            bail!(
+                                "shielded function `{}` cannot mutate parameter `{obj}.{method}()` before `circuit {{ ... }}`",
+                                self.fn_name
+                            );
+                        }
                         if method == "cancel" {
                             bail!(
                                 "shielded function `{}` cannot call `{callee}()` before `circuit {{ ... }}` (check-then-effect rule)",
@@ -1846,6 +1857,24 @@ fn check_before_circuit_purity(
                                 "shielded function `{}` cannot call helper `{callee}()` containing inline `assembly` before `circuit {{ ... }}` (Yul `return`/`stop` could bypass STARK proof verification)",
                                 self.fn_name
                             );
+                        }
+                        if let Some(mut_idxs) = self.fn_mutated_params.get(callee.as_str()) {
+                            for (arg_i, arg) in args.iter().enumerate() {
+                                if mut_idxs.contains(&arg_i) {
+                                    let mut roots = HashSet::new();
+                                    collect_expr_root_idents(arg, &mut roots);
+                                    for r in roots {
+                                        if self.param_names.contains(&r)
+                                            || self.param_aliases.contains_key(&r)
+                                        {
+                                            bail!(
+                                                "shielded function `{}` cannot pass parameter `{r}` to mutating helper `{callee}()` before `circuit {{ ... }}`",
+                                                self.fn_name
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         }
                         return Ok(());
                     }
@@ -1974,6 +2003,12 @@ fn check_before_circuit_purity(
                     } => {
                         if let Some(e) = init {
                             self.check_expr(e)?;
+                            record_alias_from_expr(
+                                name,
+                                e,
+                                &self.param_names,
+                                &mut self.param_aliases,
+                            );
                         }
                         self.local_vars.insert(name.clone());
                         if *is_storage_ref {
@@ -1983,6 +2018,14 @@ fn check_before_circuit_purity(
                     Stmt::Assign { target, value, .. } => {
                         self.check_expr(value)?;
                         self.check_lvalue_mutable_target(target)?;
+                        if let LValue::Var(name) = target {
+                            record_alias_from_expr(
+                                name,
+                                value,
+                                &self.param_names,
+                                &mut self.param_aliases,
+                            );
+                        }
                     }
                     Stmt::TupleAssign { targets, value } => {
                         self.check_expr(value)?;
@@ -2148,223 +2191,8 @@ fn check_before_circuit_purity(
         }
     }
 
-    // Compute transitive inline-assembly reachability across contract functions so a `view`/`pure`
-    // helper using Yul `return()`/`stop()` can NEVER bypass STARK verification before `circuit {}`!
-    fn scan_fn_asm_and_calls<'b>(
-        stmts: &'b [Stmt],
-        has_asm: &mut bool,
-        calls: &mut Vec<&'b str>,
-    ) {
-        fn scan_expr<'b>(e: &'b Expr, calls: &mut Vec<&'b str>) {
-            match e {
-                Expr::Call { callee, args } => {
-                    calls.push(callee.as_str());
-                    for a in args {
-                        scan_expr(a, calls);
-                    }
-                }
-                Expr::MethodCall {
-                    receiver,
-                    value_opt,
-                    gas_opt,
-                    args,
-                    ..
-                } => {
-                    scan_expr(receiver, calls);
-                    if let Some(v) = value_opt {
-                        scan_expr(v, calls);
-                    }
-                    if let Some(g) = gas_opt {
-                        scan_expr(g, calls);
-                    }
-                    for a in args {
-                        scan_expr(a, calls);
-                    }
-                }
-                Expr::Member { object, .. } => scan_expr(object, calls),
-                Expr::Index { target, index } => {
-                    scan_expr(target, calls);
-                    scan_expr(index, calls);
-                }
-                Expr::Unary { expr: inner, .. } => scan_expr(inner, calls),
-                Expr::Binary { lhs, rhs, .. } => {
-                    scan_expr(lhs, calls);
-                    scan_expr(rhs, calls);
-                }
-                Expr::Ternary {
-                    cond,
-                    then_expr,
-                    else_expr,
-                } => {
-                    scan_expr(cond, calls);
-                    scan_expr(then_expr, calls);
-                    scan_expr(else_expr, calls);
-                }
-                Expr::Tuple(es) => {
-                    for x in es {
-                        scan_expr(x, calls);
-                    }
-                }
-                Expr::NewArray { len, .. } => scan_expr(len, calls),
-                Expr::StructLit { fields, .. } => {
-                    for (_, v) in fields {
-                        scan_expr(v, calls);
-                    }
-                }
-                Expr::Update { target, .. } => scan_lv(target, calls),
-                Expr::IntLit(_)
-                | Expr::BoolLit(_)
-                | Expr::StrLit(_)
-                | Expr::HexLit(_)
-                | Expr::Ident(_)
-                | Expr::TypeMeta { .. } => {}
-            }
-        }
-        fn scan_lv<'b>(lv: &'b LValue, calls: &mut Vec<&'b str>) {
-            match lv {
-                LValue::Var(_) => {}
-                LValue::Index { base, index } => {
-                    scan_lv(base, calls);
-                    scan_expr(index, calls);
-                }
-                LValue::Member { base, .. } => scan_lv(base, calls),
-            }
-        }
-        for s in stmts {
-            match s {
-                Stmt::Assembly(_) => *has_asm = true,
-                Stmt::VarDecl { init: Some(e), .. }
-                | Stmt::Require { cond: e, .. }
-                | Stmt::Assert { cond: e }
-                | Stmt::ExprStmt(e)
-                | Stmt::Return(Some(e)) => scan_expr(e, calls),
-                Stmt::Assign { target, value, .. } => {
-                    scan_lv(target, calls);
-                    scan_expr(value, calls);
-                }
-                Stmt::TupleAssign { targets, value } => {
-                    scan_expr(value, calls);
-                    for t in targets {
-                        if let TupleTarget::Existing(lv) = t {
-                            scan_lv(lv, calls);
-                        }
-                    }
-                }
-                Stmt::Delete(lv) => scan_lv(lv, calls),
-                Stmt::RevertCustom { args, .. } | Stmt::Emit { args, .. } => {
-                    for a in args {
-                        scan_expr(a, calls);
-                    }
-                }
-                Stmt::If {
-                    cond,
-                    then_body,
-                    else_body,
-                } => {
-                    scan_expr(cond, calls);
-                    scan_fn_asm_and_calls(then_body, has_asm, calls);
-                    scan_fn_asm_and_calls(else_body, has_asm, calls);
-                }
-                Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
-                    scan_expr(cond, calls);
-                    scan_fn_asm_and_calls(body, has_asm, calls);
-                }
-                Stmt::For { body, .. }
-                | Stmt::Block(body)
-                | Stmt::Unchecked(body)
-                | Stmt::CircuitBlock(body) => scan_fn_asm_and_calls(body, has_asm, calls),
-                Stmt::GeneralFor {
-                    init,
-                    cond,
-                    post,
-                    body,
-                } => {
-                    if let Some(i) = init {
-                        scan_fn_asm_and_calls(std::slice::from_ref(i), has_asm, calls);
-                    }
-                    if let Some(c) = cond {
-                        scan_expr(c, calls);
-                    }
-                    if let Some(p) = post {
-                        scan_fn_asm_and_calls(std::slice::from_ref(p), has_asm, calls);
-                    }
-                    scan_fn_asm_and_calls(body, has_asm, calls);
-                }
-                Stmt::Defer {
-                    timestamp,
-                    gas_limit,
-                    guard,
-                    body,
-                    target,
-                } => {
-                    scan_expr(timestamp, calls);
-                    if let Some(g) = gas_limit {
-                        scan_expr(g, calls);
-                    }
-                    if let Some(g) = guard {
-                        scan_expr(g, calls);
-                    }
-                    if let Some(lv) = target {
-                        scan_lv(lv, calls);
-                    }
-                    scan_fn_asm_and_calls(body, has_asm, calls);
-                }
-                Stmt::TryCatch {
-                    call,
-                    then_body,
-                    catch_clauses,
-                    ..
-                } => {
-                    scan_expr(call, calls);
-                    scan_fn_asm_and_calls(then_body, has_asm, calls);
-                    for cl in catch_clauses {
-                        match cl {
-                            CatchClause::Error { body, .. }
-                            | CatchClause::Bytes { body, .. }
-                            | CatchClause::Any { body } => {
-                                scan_fn_asm_and_calls(body, has_asm, calls);
-                            }
-                        }
-                    }
-                }
-                Stmt::VarDecl { init: None, .. }
-                | Stmt::Revert { .. }
-                | Stmt::Return(None)
-                | Stmt::Break
-                | Stmt::Continue
-                | Stmt::ModifierPlaceholder => {}
-            }
-        }
-    }
-    let mut fn_transitively_has_assembly: HashSet<&str> = HashSet::new();
-    let mut fn_callees: HashMap<&str, Vec<&str>> = HashMap::new();
-    for cf in &contract.functions {
-        let mut has_asm = false;
-        let mut calls = Vec::new();
-        if let Some(b) = &cf.body {
-            scan_fn_asm_and_calls(b, &mut has_asm, &mut calls);
-        }
-        if has_asm {
-            fn_transitively_has_assembly.insert(cf.sig.name.as_str());
-        }
-        fn_callees.insert(cf.sig.name.as_str(), calls);
-    }
-    loop {
-        let mut changed = false;
-        for (&caller, callees) in &fn_callees {
-            if !fn_transitively_has_assembly.contains(caller)
-                && callees
-                    .iter()
-                    .any(|c| fn_transitively_has_assembly.contains(c))
-            {
-                fn_transitively_has_assembly.insert(caller);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    let fn_transitively_has_assembly = compute_fn_transitively_has_assembly(contract);
+    let fn_mutated_params = compute_fn_mutated_params(contract, &fn_transitively_has_assembly);
 
     let mut ctx = PurityCtx {
         fn_name: &f.sig.name,
@@ -2373,7 +2201,9 @@ fn check_before_circuit_purity(
         state_vars,
         fn_muts,
         fn_transitively_has_assembly,
+        fn_mutated_params,
         param_names,
+        param_aliases: HashMap::new(),
         local_vars: HashSet::new(),
         storage_ref_locals: HashSet::new(),
         type_names,
@@ -2584,17 +2414,28 @@ fn compile_shielded_function(
             PublicBinding::ContractAddress => None,
         })
         .collect();
+    let fn_transitively_has_assembly = compute_fn_transitively_has_assembly(contract);
+    let fn_mutated_params = compute_fn_mutated_params(contract, &fn_transitively_has_assembly);
     let pub_params_list: Vec<&Param> = f.sig.params.iter().filter(|p| !p.is_private).collect();
     for (idx, p) in pub_params_list.iter().enumerate() {
-        let is_trailing_zk_proof =
-            idx + 1 == pub_params_list.len() && p.name == "zkProof" && p.ty == Type::Bytes;
+        // `FORLICA-005`: The trailing `bytes` parameter of a `shielded` function is the
+        // STARK proof transport parameter regardless of its identifier name.
+        let is_trailing_zk_proof = idx + 1 == pub_params_list.len() && p.ty == Type::Bytes;
         if is_trailing_zk_proof {
             continue;
         }
         if bound_names.contains(p.name.as_str()) {
             continue;
         }
-        if p.ty.is_dynamic() && is_dynamic_param_committed_in_settlement(body, &p.name, &bound_names) {
+        if p.ty.is_dynamic()
+            && is_dynamic_param_committed_in_settlement(
+                body,
+                &p.name,
+                &bound_names,
+                &fn_transitively_has_assembly,
+                &fn_mutated_params,
+            )
+        {
             continue;
         }
         bail!(
@@ -2662,9 +2503,518 @@ fn compile_shielded_function(
     })
 }
 
+/// Computes the transitive set of internal contract functions that execute inline `assembly`
+/// (directly or via helper call chains). Used by BOTH `check_before_circuit_purity` and
+/// `scan_settlement_commitments` (`FORLICA-003`) so Yul `return()`/`stop()` in a helper can
+/// NEVER bypass STARK verification or post-circuit commitment checks.
+fn compute_fn_transitively_has_assembly(contract: &ContractDecl) -> HashSet<&str> {
+    fn scan_expr<'b>(e: &'b Expr, calls: &mut Vec<&'b str>) {
+        match e {
+            Expr::Call { callee, args } => {
+                calls.push(callee.as_str());
+                for a in args {
+                    scan_expr(a, calls);
+                }
+            }
+            Expr::MethodCall {
+                receiver,
+                value_opt,
+                gas_opt,
+                args,
+                ..
+            } => {
+                scan_expr(receiver, calls);
+                if let Some(v) = value_opt {
+                    scan_expr(v, calls);
+                }
+                if let Some(g) = gas_opt {
+                    scan_expr(g, calls);
+                }
+                for a in args {
+                    scan_expr(a, calls);
+                }
+            }
+            Expr::Member { object, .. } => scan_expr(object, calls),
+            Expr::Index { target, index } => {
+                scan_expr(target, calls);
+                scan_expr(index, calls);
+            }
+            Expr::Unary { expr: inner, .. } => scan_expr(inner, calls),
+            Expr::Binary { lhs, rhs, .. } => {
+                scan_expr(lhs, calls);
+                scan_expr(rhs, calls);
+            }
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                scan_expr(cond, calls);
+                scan_expr(then_expr, calls);
+                scan_expr(else_expr, calls);
+            }
+            Expr::Tuple(es) => {
+                for x in es {
+                    scan_expr(x, calls);
+                }
+            }
+            Expr::NewArray { len, .. } => scan_expr(len, calls),
+            Expr::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    scan_expr(v, calls);
+                }
+            }
+            Expr::Update { target, .. } => scan_lv(target, calls),
+            Expr::IntLit(_)
+            | Expr::BoolLit(_)
+            | Expr::StrLit(_)
+            | Expr::HexLit(_)
+            | Expr::Ident(_)
+            | Expr::TypeMeta { .. } => {}
+        }
+    }
+    fn scan_lv<'b>(lv: &'b LValue, calls: &mut Vec<&'b str>) {
+        match lv {
+            LValue::Var(_) => {}
+            LValue::Index { base, index } => {
+                scan_lv(base, calls);
+                scan_expr(index, calls);
+            }
+            LValue::Member { base, .. } => scan_lv(base, calls),
+        }
+    }
+    fn scan_stmts<'b>(stmts: &'b [Stmt], has_asm: &mut bool, calls: &mut Vec<&'b str>) {
+        for s in stmts {
+            match s {
+                Stmt::Assembly(_) => *has_asm = true,
+                Stmt::VarDecl { init: Some(e), .. }
+                | Stmt::Require { cond: e, .. }
+                | Stmt::Assert { cond: e }
+                | Stmt::ExprStmt(e)
+                | Stmt::Return(Some(e)) => scan_expr(e, calls),
+                Stmt::Assign { target, value, .. } => {
+                    scan_lv(target, calls);
+                    scan_expr(value, calls);
+                }
+                Stmt::TupleAssign { targets, value } => {
+                    scan_expr(value, calls);
+                    for t in targets {
+                        if let TupleTarget::Existing(lv) = t {
+                            scan_lv(lv, calls);
+                        }
+                    }
+                }
+                Stmt::Delete(lv) => scan_lv(lv, calls),
+                Stmt::RevertCustom { args, .. } | Stmt::Emit { args, .. } => {
+                    for a in args {
+                        scan_expr(a, calls);
+                    }
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    scan_expr(cond, calls);
+                    scan_stmts(then_body, has_asm, calls);
+                    scan_stmts(else_body, has_asm, calls);
+                }
+                Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+                    scan_expr(cond, calls);
+                    scan_stmts(body, has_asm, calls);
+                }
+                Stmt::For { body, .. }
+                | Stmt::Block(body)
+                | Stmt::Unchecked(body)
+                | Stmt::CircuitBlock(body) => scan_stmts(body, has_asm, calls),
+                Stmt::GeneralFor {
+                    init,
+                    cond,
+                    post,
+                    body,
+                } => {
+                    if let Some(i) = init {
+                        scan_stmts(std::slice::from_ref(i), has_asm, calls);
+                    }
+                    if let Some(c) = cond {
+                        scan_expr(c, calls);
+                    }
+                    if let Some(p) = post {
+                        scan_stmts(std::slice::from_ref(p), has_asm, calls);
+                    }
+                    scan_stmts(body, has_asm, calls);
+                }
+                Stmt::Defer {
+                    timestamp,
+                    gas_limit,
+                    guard,
+                    body,
+                    target,
+                } => {
+                    scan_expr(timestamp, calls);
+                    if let Some(g) = gas_limit {
+                        scan_expr(g, calls);
+                    }
+                    if let Some(g) = guard {
+                        scan_expr(g, calls);
+                    }
+                    if let Some(lv) = target {
+                        scan_lv(lv, calls);
+                    }
+                    scan_stmts(body, has_asm, calls);
+                }
+                Stmt::TryCatch {
+                    call,
+                    then_body,
+                    catch_clauses,
+                    ..
+                } => {
+                    scan_expr(call, calls);
+                    scan_stmts(then_body, has_asm, calls);
+                    for cl in catch_clauses {
+                        match cl {
+                            CatchClause::Error { body, .. }
+                            | CatchClause::Bytes { body, .. }
+                            | CatchClause::Any { body } => {
+                                scan_stmts(body, has_asm, calls);
+                            }
+                        }
+                    }
+                }
+                Stmt::VarDecl { init: None, .. }
+                | Stmt::Revert { .. }
+                | Stmt::Return(None)
+                | Stmt::Break
+                | Stmt::Continue
+                | Stmt::ModifierPlaceholder => {}
+            }
+        }
+    }
+    let mut fn_transitively_has_assembly: HashSet<&str> = HashSet::new();
+    let mut fn_callees: HashMap<&str, Vec<&str>> = HashMap::new();
+    for cf in &contract.functions {
+        let mut has_asm = false;
+        let mut calls = Vec::new();
+        if let Some(b) = &cf.body {
+            scan_stmts(b, &mut has_asm, &mut calls);
+        }
+        if has_asm {
+            fn_transitively_has_assembly.insert(cf.sig.name.as_str());
+        }
+        fn_callees.insert(cf.sig.name.as_str(), calls);
+    }
+    loop {
+        let mut changed = false;
+        for (&caller, callees) in &fn_callees {
+            if !fn_transitively_has_assembly.contains(caller)
+                && callees
+                    .iter()
+                    .any(|c| fn_transitively_has_assembly.contains(c))
+            {
+                fn_transitively_has_assembly.insert(caller);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    fn_transitively_has_assembly
+}
+
+fn is_ref_param_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Array(_) | Type::FixedArray(_, _) | Type::Bytes | Type::String | Type::Named(_)
+    )
+}
+
+fn collect_expr_root_idents(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Ident(n) => {
+            out.insert(n.clone());
+        }
+        Expr::Member { object, .. } | Expr::Unary { expr: object, .. } => {
+            collect_expr_root_idents(object, out);
+        }
+        Expr::Index { target, .. } => collect_expr_root_idents(target, out),
+        Expr::Ternary {
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_expr_root_idents(then_expr, out);
+            collect_expr_root_idents(else_expr, out);
+        }
+        Expr::Call { callee, args }
+            if matches!(callee.as_str(), "bytes" | "string") && args.len() == 1 =>
+        {
+            collect_expr_root_idents(&args[0], out);
+        }
+        _ => {}
+    }
+}
+
+fn record_alias_from_expr(
+    var_name: &str,
+    expr: &Expr,
+    tracked_roots: &HashSet<String>,
+    aliases: &mut HashMap<String, HashSet<String>>,
+) {
+    let mut roots = HashSet::new();
+    collect_expr_root_idents(expr, &mut roots);
+    let mut mapped = HashSet::new();
+    for r in roots {
+        if tracked_roots.contains(&r) {
+            mapped.insert(r.clone());
+        }
+        if let Some(prev) = aliases.get(&r) {
+            mapped.extend(prev.iter().cloned());
+        }
+    }
+    if !mapped.is_empty() {
+        aliases.entry(var_name.to_string()).or_default().extend(mapped);
+    }
+}
+
+fn mark_mutated_with_aliases(
+    name: &str,
+    aliases: &HashMap<String, HashSet<String>>,
+    mutated: &mut HashSet<String>,
+) {
+    mutated.insert(name.to_string());
+    if let Some(targets) = aliases.get(name) {
+        for t in targets {
+            mutated.insert(t.clone());
+        }
+    }
+}
+
+/// Inter-procedural analysis (`FORLICA-004`): computes for each contract function which parameter
+/// indices (especially reference types `T[]`, `bytes`, `string`, `struct`) may be mutated in place
+/// directly, via local aliases, via inline assembly, or transitively by passing to another mutating helper.
+fn compute_fn_mutated_params<'a>(
+    contract: &'a ContractDecl,
+    fn_transitively_has_assembly: &HashSet<&'a str>,
+) -> HashMap<&'a str, HashSet<usize>> {
+    let empty_mut: HashMap<&str, HashSet<usize>> = HashMap::new();
+    let mut mutated_params: HashMap<&'a str, HashSet<usize>> = HashMap::new();
+
+    // Seed conservative inline-assembly mutations on reference params.
+    for cf in &contract.functions {
+        let entry = mutated_params.entry(cf.sig.name.as_str()).or_default();
+        if fn_transitively_has_assembly.contains(cf.sig.name.as_str()) {
+            for (idx, p) in cf.sig.params.iter().enumerate() {
+                if is_ref_param_type(&p.ty) {
+                    entry.insert(idx);
+                }
+            }
+        }
+    }
+
+    // Iterate to fixed point so transitive `helper1(arr) -> helper2(arr) -> arr[0] = 1` is caught.
+    loop {
+        let mut changed = false;
+        let snapshot = mutated_params.clone();
+        for cf in &contract.functions {
+            let Some(body) = &cf.body else {
+                continue;
+            };
+            let param_idx_by_name: HashMap<String, usize> = cf
+                .sig
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.name.clone(), i))
+                .collect();
+            let param_names: HashSet<String> = param_idx_by_name.keys().cloned().collect();
+            let mut aliases: HashMap<String, HashSet<String>> = HashMap::new();
+            let mut mutated_names: HashSet<String> = HashSet::new();
+            record_mutated_in_stmts_full(
+                body,
+                &param_names,
+                &mut aliases,
+                &snapshot,
+                &mut mutated_names,
+            );
+            let entry = mutated_params.entry(cf.sig.name.as_str()).or_default();
+            for mname in mutated_names {
+                if let Some(&idx) = param_idx_by_name.get(&mname) {
+                    if entry.insert(idx) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let _ = empty_mut;
+    mutated_params
+}
+
+fn lvalue_calls_assembly_fn(lv: &LValue, asm_fns: &HashSet<&str>) -> bool {
+    match lv {
+        LValue::Var(_) => false,
+        LValue::Index { base, index } => {
+            lvalue_calls_assembly_fn(base, asm_fns) || expr_calls_assembly_fn(index, asm_fns)
+        }
+        LValue::Member { base, .. } => lvalue_calls_assembly_fn(base, asm_fns),
+    }
+}
+
+fn expr_calls_assembly_fn(expr: &Expr, asm_fns: &HashSet<&str>) -> bool {
+    if asm_fns.is_empty() {
+        return false;
+    }
+    match expr {
+        Expr::Call { callee, args } => {
+            asm_fns.contains(callee.as_str())
+                || args.iter().any(|a| expr_calls_assembly_fn(a, asm_fns))
+        }
+        Expr::MethodCall {
+            receiver,
+            value_opt,
+            gas_opt,
+            args,
+            ..
+        } => {
+            expr_calls_assembly_fn(receiver, asm_fns)
+                || value_opt
+                    .as_deref()
+                    .is_some_and(|v| expr_calls_assembly_fn(v, asm_fns))
+                || gas_opt
+                    .as_deref()
+                    .is_some_and(|g| expr_calls_assembly_fn(g, asm_fns))
+                || args.iter().any(|a| expr_calls_assembly_fn(a, asm_fns))
+        }
+        Expr::Member { object, .. } | Expr::Unary { expr: object, .. } => {
+            expr_calls_assembly_fn(object, asm_fns)
+        }
+        Expr::Index { target, index } => {
+            expr_calls_assembly_fn(target, asm_fns) || expr_calls_assembly_fn(index, asm_fns)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_calls_assembly_fn(lhs, asm_fns) || expr_calls_assembly_fn(rhs, asm_fns)
+        }
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_calls_assembly_fn(cond, asm_fns)
+                || expr_calls_assembly_fn(then_expr, asm_fns)
+                || expr_calls_assembly_fn(else_expr, asm_fns)
+        }
+        Expr::Tuple(args) => args.iter().any(|a| expr_calls_assembly_fn(a, asm_fns)),
+        Expr::StructLit { fields, .. } => fields
+            .iter()
+            .any(|(_, v)| expr_calls_assembly_fn(v, asm_fns)),
+        Expr::NewArray { len, .. } => expr_calls_assembly_fn(len, asm_fns),
+        Expr::Update { target, .. } => lvalue_calls_assembly_fn(target, asm_fns),
+        _ => false,
+    }
+}
+
+fn stmts_call_assembly_fn(stmts: &[Stmt], asm_fns: &HashSet<&str>) -> bool {
+    for s in stmts {
+        let hit = match s {
+            Stmt::Assembly(_) => true,
+            Stmt::VarDecl { init: Some(e), .. }
+            | Stmt::Require { cond: e, .. }
+            | Stmt::Assert { cond: e }
+            | Stmt::ExprStmt(e)
+            | Stmt::Return(Some(e)) => expr_calls_assembly_fn(e, asm_fns),
+            Stmt::Assign { target, value, .. } => {
+                lvalue_calls_assembly_fn(target, asm_fns) || expr_calls_assembly_fn(value, asm_fns)
+            }
+            Stmt::TupleAssign { targets, value } => {
+                expr_calls_assembly_fn(value, asm_fns)
+                    || targets.iter().any(|t| match t {
+                        TupleTarget::Existing(lv) => lvalue_calls_assembly_fn(lv, asm_fns),
+                        _ => false,
+                    })
+            }
+            Stmt::Delete(lv) => lvalue_calls_assembly_fn(lv, asm_fns),
+            Stmt::RevertCustom { args, .. } | Stmt::Emit { args, .. } => {
+                args.iter().any(|a| expr_calls_assembly_fn(a, asm_fns))
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                expr_calls_assembly_fn(cond, asm_fns)
+                    || stmts_call_assembly_fn(then_body, asm_fns)
+                    || stmts_call_assembly_fn(else_body, asm_fns)
+            }
+            Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+                expr_calls_assembly_fn(cond, asm_fns) || stmts_call_assembly_fn(body, asm_fns)
+            }
+            Stmt::For { body, .. } | Stmt::Block(body) | Stmt::Unchecked(body) => {
+                stmts_call_assembly_fn(body, asm_fns)
+            }
+            Stmt::GeneralFor {
+                init,
+                cond,
+                post,
+                body,
+            } => {
+                init.as_deref()
+                    .is_some_and(|i| stmts_call_assembly_fn(std::slice::from_ref(i), asm_fns))
+                    || cond
+                        .as_ref()
+                        .is_some_and(|c| expr_calls_assembly_fn(c, asm_fns))
+                    || post
+                        .as_deref()
+                        .is_some_and(|p| stmts_call_assembly_fn(std::slice::from_ref(p), asm_fns))
+                    || stmts_call_assembly_fn(body, asm_fns)
+            }
+            Stmt::Defer {
+                timestamp,
+                gas_limit,
+                guard,
+                target,
+                ..
+            } => {
+                expr_calls_assembly_fn(timestamp, asm_fns)
+                    || gas_limit
+                        .as_ref()
+                        .is_some_and(|g| expr_calls_assembly_fn(g, asm_fns))
+                    || guard
+                        .as_ref()
+                        .is_some_and(|g| expr_calls_assembly_fn(g, asm_fns))
+                    || target
+                        .as_ref()
+                        .is_some_and(|lv| lvalue_calls_assembly_fn(lv, asm_fns))
+            }
+            Stmt::TryCatch {
+                call,
+                then_body,
+                catch_clauses,
+                ..
+            } => {
+                expr_calls_assembly_fn(call, asm_fns)
+                    || stmts_call_assembly_fn(then_body, asm_fns)
+                    || catch_clauses.iter().any(|c| match c {
+                        CatchClause::Error { body, .. }
+                        | CatchClause::Bytes { body, .. }
+                        | CatchClause::Any { body } => stmts_call_assembly_fn(body, asm_fns),
+                    })
+            }
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
 /// Checks whether a dynamic public parameter (`bytes`, `string`, `T[]`) is unconditionally committed
 /// to a circuit-bound `bytes32` parameter via a top-level settlement `require(...)` before either
-/// variable is mutated (`Grok FORLICA-005`).
+/// variable is mutated (`Grok FORLICA-005`, `FORLICA-003`, `FORLICA-004`).
 ///
 /// Matches canonical patterns such as:
 /// - `require(auxHash == crypto.poseidon2(encryptedNotes), "...");`
@@ -2673,10 +3023,24 @@ fn is_dynamic_param_committed_in_settlement(
     stmts: &[Stmt],
     param_name: &str,
     bound_names: &HashSet<&str>,
+    asm_fns: &HashSet<&str>,
+    fn_mutated_params: &HashMap<&str, HashSet<usize>>,
 ) -> bool {
     let mut mutated = HashSet::<String>::new();
+    let mut tracked_roots: HashSet<String> = bound_names.iter().map(|s| (*s).to_string()).collect();
+    tracked_roots.insert(param_name.to_string());
+    let mut aliases = HashMap::<String, HashSet<String>>::new();
     matches!(
-        scan_settlement_commitments(stmts, param_name, bound_names, &mut mutated),
+        scan_settlement_commitments(
+            stmts,
+            param_name,
+            bound_names,
+            &tracked_roots,
+            asm_fns,
+            fn_mutated_params,
+            &mut aliases,
+            &mut mutated,
+        ),
         PathCommitOutcome::CommittedOrReverted
     )
 }
@@ -2688,43 +3052,94 @@ enum PathCommitOutcome {
     EarlyReturnUncommitted,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_settlement_commitments(
     stmts: &[Stmt],
     param_name: &str,
     bound_names: &HashSet<&str>,
+    tracked_roots: &HashSet<String>,
+    asm_fns: &HashSet<&str>,
+    fn_mutated_params: &HashMap<&str, HashSet<usize>>,
+    aliases: &mut HashMap<String, HashSet<String>>,
     mutated: &mut HashSet<String>,
 ) -> PathCommitOutcome {
     for stmt in stmts {
         match stmt {
             Stmt::CircuitBlock(_) => {}
             Stmt::Block(inner) | Stmt::Unchecked(inner) => {
-                match scan_settlement_commitments(inner, param_name, bound_names, mutated) {
+                match scan_settlement_commitments(
+                    inner,
+                    param_name,
+                    bound_names,
+                    tracked_roots,
+                    asm_fns,
+                    fn_mutated_params,
+                    aliases,
+                    mutated,
+                ) {
                     PathCommitOutcome::FallsThrough => {}
                     outcome => return outcome,
                 }
             }
             Stmt::Require { cond, .. } | Stmt::Assert { cond } => {
-                if expr_unconditionally_commits_param(cond, param_name, bound_names, mutated) {
+                // `FORLICA-003`: Any helper transitively invoking inline Yul `return()`/`stop()`
+                // inside a `require`/`assert` condition can early-exit before verifying commitment!
+                if expr_calls_assembly_fn(cond, asm_fns) {
+                    return PathCommitOutcome::EarlyReturnUncommitted;
+                }
+                if expr_unconditionally_commits_param(
+                    cond,
+                    param_name,
+                    bound_names,
+                    aliases,
+                    fn_mutated_params,
+                    mutated,
+                ) {
                     return PathCommitOutcome::CommittedOrReverted;
                 }
-                record_mutated_in_expr(cond, mutated);
+                record_mutated_in_expr_full(cond, aliases, fn_mutated_params, mutated);
             }
             Stmt::Assign { target, value, .. } => {
-                record_mutated_in_expr(value, mutated);
-                record_mutated_lvalue(target, mutated);
+                if lvalue_calls_assembly_fn(target, asm_fns)
+                    || expr_calls_assembly_fn(value, asm_fns)
+                {
+                    return PathCommitOutcome::EarlyReturnUncommitted;
+                }
+                record_mutated_in_expr_full(value, aliases, fn_mutated_params, mutated);
+                record_mutated_lvalue_full(target, aliases, fn_mutated_params, mutated);
+                if let LValue::Var(vname) = target {
+                    record_alias_from_expr(vname, value, tracked_roots, aliases);
+                }
             }
             Stmt::TupleAssign { targets, value } => {
-                record_mutated_in_expr(value, mutated);
+                if expr_calls_assembly_fn(value, asm_fns)
+                    || targets.iter().any(|t| match t {
+                        TupleTarget::Existing(lv) => lvalue_calls_assembly_fn(lv, asm_fns),
+                        _ => false,
+                    })
+                {
+                    return PathCommitOutcome::EarlyReturnUncommitted;
+                }
+                record_mutated_in_expr_full(value, aliases, fn_mutated_params, mutated);
                 for t in targets {
                     if let TupleTarget::Existing(lv) = t {
-                        record_mutated_lvalue(lv, mutated);
+                        record_mutated_lvalue_full(lv, aliases, fn_mutated_params, mutated);
                     }
                 }
             }
-            Stmt::Delete(lv) => record_mutated_lvalue(lv, mutated),
-            Stmt::VarDecl { init, .. } => {
+            Stmt::Delete(lv) => {
+                if lvalue_calls_assembly_fn(lv, asm_fns) {
+                    return PathCommitOutcome::EarlyReturnUncommitted;
+                }
+                record_mutated_lvalue_full(lv, aliases, fn_mutated_params, mutated);
+            }
+            Stmt::VarDecl { name, init, .. } => {
                 if let Some(e) = init {
-                    record_mutated_in_expr(e, mutated);
+                    if expr_calls_assembly_fn(e, asm_fns) {
+                        return PathCommitOutcome::EarlyReturnUncommitted;
+                    }
+                    record_mutated_in_expr_full(e, aliases, fn_mutated_params, mutated);
+                    record_alias_from_expr(name, e, tracked_roots, aliases);
                 }
             }
             Stmt::If {
@@ -2732,13 +3147,34 @@ fn scan_settlement_commitments(
                 then_body,
                 else_body,
             } => {
-                record_mutated_in_expr(cond, mutated);
+                if expr_calls_assembly_fn(cond, asm_fns) {
+                    return PathCommitOutcome::EarlyReturnUncommitted;
+                }
+                record_mutated_in_expr_full(cond, aliases, fn_mutated_params, mutated);
                 let mut then_mut = mutated.clone();
                 let mut else_mut = mutated.clone();
-                let then_res =
-                    scan_settlement_commitments(then_body, param_name, bound_names, &mut then_mut);
-                let else_res =
-                    scan_settlement_commitments(else_body, param_name, bound_names, &mut else_mut);
+                let mut then_al = aliases.clone();
+                let mut else_al = aliases.clone();
+                let then_res = scan_settlement_commitments(
+                    then_body,
+                    param_name,
+                    bound_names,
+                    tracked_roots,
+                    asm_fns,
+                    fn_mutated_params,
+                    &mut then_al,
+                    &mut then_mut,
+                );
+                let else_res = scan_settlement_commitments(
+                    else_body,
+                    param_name,
+                    bound_names,
+                    tracked_roots,
+                    asm_fns,
+                    fn_mutated_params,
+                    &mut else_al,
+                    &mut else_mut,
+                );
                 if then_res == PathCommitOutcome::EarlyReturnUncommitted
                     || else_res == PathCommitOutcome::EarlyReturnUncommitted
                 {
@@ -2751,26 +3187,56 @@ fn scan_settlement_commitments(
                 }
                 if then_res == PathCommitOutcome::FallsThrough {
                     mutated.extend(then_mut);
+                    for (k, v) in then_al {
+                        aliases.entry(k).or_default().extend(v);
+                    }
                 }
                 if else_res == PathCommitOutcome::FallsThrough {
                     mutated.extend(else_mut);
+                    for (k, v) in else_al {
+                        aliases.entry(k).or_default().extend(v);
+                    }
                 }
             }
             Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
-                record_mutated_in_expr(cond, mutated);
-                record_mutated_in_stmts(body, mutated);
+                if expr_calls_assembly_fn(cond, asm_fns) {
+                    return PathCommitOutcome::EarlyReturnUncommitted;
+                }
+                record_mutated_in_expr_full(cond, aliases, fn_mutated_params, mutated);
+                record_mutated_in_stmts_full(body, tracked_roots, aliases, fn_mutated_params, mutated);
                 let mut loop_mut = mutated.clone();
-                if scan_settlement_commitments(body, param_name, bound_names, &mut loop_mut)
-                    == PathCommitOutcome::EarlyReturnUncommitted
+                let mut loop_al = aliases.clone();
+                if scan_settlement_commitments(
+                    body,
+                    param_name,
+                    bound_names,
+                    tracked_roots,
+                    asm_fns,
+                    fn_mutated_params,
+                    &mut loop_al,
+                    &mut loop_mut,
+                ) == PathCommitOutcome::EarlyReturnUncommitted
                 {
                     return PathCommitOutcome::EarlyReturnUncommitted;
                 }
             }
             Stmt::For { body, .. } => {
-                record_mutated_in_stmts(body, mutated);
+                if stmts_call_assembly_fn(body, asm_fns) {
+                    return PathCommitOutcome::EarlyReturnUncommitted;
+                }
+                record_mutated_in_stmts_full(body, tracked_roots, aliases, fn_mutated_params, mutated);
                 let mut loop_mut = mutated.clone();
-                if scan_settlement_commitments(body, param_name, bound_names, &mut loop_mut)
-                    == PathCommitOutcome::EarlyReturnUncommitted
+                let mut loop_al = aliases.clone();
+                if scan_settlement_commitments(
+                    body,
+                    param_name,
+                    bound_names,
+                    tracked_roots,
+                    asm_fns,
+                    fn_mutated_params,
+                    &mut loop_al,
+                    &mut loop_mut,
+                ) == PathCommitOutcome::EarlyReturnUncommitted
                 {
                     return PathCommitOutcome::EarlyReturnUncommitted;
                 }
@@ -2782,17 +3248,30 @@ fn scan_settlement_commitments(
                 body,
                 target,
             } => {
-                if let Some(lv) = target {
-                    record_mutated_lvalue(lv, mutated);
+                if target
+                    .as_ref()
+                    .is_some_and(|lv| lvalue_calls_assembly_fn(lv, asm_fns))
+                    || expr_calls_assembly_fn(timestamp, asm_fns)
+                    || gas_limit
+                        .as_ref()
+                        .is_some_and(|g| expr_calls_assembly_fn(g, asm_fns))
+                    || guard
+                        .as_ref()
+                        .is_some_and(|g| expr_calls_assembly_fn(g, asm_fns))
+                {
+                    return PathCommitOutcome::EarlyReturnUncommitted;
                 }
-                record_mutated_in_expr(timestamp, mutated);
+                if let Some(lv) = target {
+                    record_mutated_lvalue_full(lv, aliases, fn_mutated_params, mutated);
+                }
+                record_mutated_in_expr_full(timestamp, aliases, fn_mutated_params, mutated);
                 if let Some(g) = gas_limit {
-                    record_mutated_in_expr(g, mutated);
+                    record_mutated_in_expr_full(g, aliases, fn_mutated_params, mutated);
                 }
                 if let Some(g) = guard {
-                    record_mutated_in_expr(g, mutated);
+                    record_mutated_in_expr_full(g, aliases, fn_mutated_params, mutated);
                 }
-                record_mutated_in_stmts(body, mutated);
+                record_mutated_in_stmts_full(body, tracked_roots, aliases, fn_mutated_params, mutated);
             }
             Stmt::GeneralFor {
                 init,
@@ -2800,19 +3279,72 @@ fn scan_settlement_commitments(
                 post,
                 body,
             } => {
+                // `FORLICA-003`: Scan `init`, `cond`, and `post` bound/step expressions for
+                // early-returning assembly helpers, returns, and mutations BEFORE loop body!
                 if let Some(i) = init {
-                    record_mutated_in_stmts(std::slice::from_ref(i.as_ref()), mutated);
+                    if stmts_call_assembly_fn(std::slice::from_ref(i.as_ref()), asm_fns) {
+                        return PathCommitOutcome::EarlyReturnUncommitted;
+                    }
+                    let init_res = scan_settlement_commitments(
+                        std::slice::from_ref(i.as_ref()),
+                        param_name,
+                        bound_names,
+                        tracked_roots,
+                        asm_fns,
+                        fn_mutated_params,
+                        aliases,
+                        mutated,
+                    );
+                    if init_res != PathCommitOutcome::FallsThrough {
+                        return init_res;
+                    }
                 }
                 if let Some(c) = cond {
-                    record_mutated_in_expr(c, mutated);
+                    if expr_calls_assembly_fn(c, asm_fns) {
+                        return PathCommitOutcome::EarlyReturnUncommitted;
+                    }
+                    record_mutated_in_expr_full(c, aliases, fn_mutated_params, mutated);
                 }
                 if let Some(p) = post {
-                    record_mutated_in_stmts(std::slice::from_ref(p.as_ref()), mutated);
+                    if stmts_call_assembly_fn(std::slice::from_ref(p.as_ref()), asm_fns) {
+                        return PathCommitOutcome::EarlyReturnUncommitted;
+                    }
+                    record_mutated_in_stmts_full(
+                        std::slice::from_ref(p.as_ref()),
+                        tracked_roots,
+                        aliases,
+                        fn_mutated_params,
+                        mutated,
+                    );
+                    let mut post_mut = mutated.clone();
+                    let mut post_al = aliases.clone();
+                    if scan_settlement_commitments(
+                        std::slice::from_ref(p.as_ref()),
+                        param_name,
+                        bound_names,
+                        tracked_roots,
+                        asm_fns,
+                        fn_mutated_params,
+                        &mut post_al,
+                        &mut post_mut,
+                    ) == PathCommitOutcome::EarlyReturnUncommitted
+                    {
+                        return PathCommitOutcome::EarlyReturnUncommitted;
+                    }
                 }
-                record_mutated_in_stmts(body, mutated);
+                record_mutated_in_stmts_full(body, tracked_roots, aliases, fn_mutated_params, mutated);
                 let mut loop_mut = mutated.clone();
-                if scan_settlement_commitments(body, param_name, bound_names, &mut loop_mut)
-                    == PathCommitOutcome::EarlyReturnUncommitted
+                let mut loop_al = aliases.clone();
+                if scan_settlement_commitments(
+                    body,
+                    param_name,
+                    bound_names,
+                    tracked_roots,
+                    asm_fns,
+                    fn_mutated_params,
+                    &mut loop_al,
+                    &mut loop_mut,
+                ) == PathCommitOutcome::EarlyReturnUncommitted
                 {
                     return PathCommitOutcome::EarlyReturnUncommitted;
                 }
@@ -2823,17 +3355,33 @@ fn scan_settlement_commitments(
                 catch_clauses,
                 ..
             } => {
-                record_mutated_in_expr(call, mutated);
+                if expr_calls_assembly_fn(call, asm_fns) {
+                    return PathCommitOutcome::EarlyReturnUncommitted;
+                }
+                record_mutated_in_expr_full(call, aliases, fn_mutated_params, mutated);
                 let mut then_mut = mutated.clone();
-                let then_res =
-                    scan_settlement_commitments(then_body, param_name, bound_names, &mut then_mut);
+                let mut then_al = aliases.clone();
+                let then_res = scan_settlement_commitments(
+                    then_body,
+                    param_name,
+                    bound_names,
+                    tracked_roots,
+                    asm_fns,
+                    fn_mutated_params,
+                    &mut then_al,
+                    &mut then_mut,
+                );
                 if then_res == PathCommitOutcome::EarlyReturnUncommitted {
                     return PathCommitOutcome::EarlyReturnUncommitted;
                 }
                 let mut all_committed = then_res == PathCommitOutcome::CommittedOrReverted;
                 let mut fallthrough_mut = HashSet::new();
+                let mut fallthrough_al: HashMap<String, HashSet<String>> = HashMap::new();
                 if then_res == PathCommitOutcome::FallsThrough {
                     fallthrough_mut.extend(then_mut);
+                    for (k, v) in then_al {
+                        fallthrough_al.entry(k).or_default().extend(v);
+                    }
                 }
                 for cl in catch_clauses {
                     let body = match cl {
@@ -2842,34 +3390,63 @@ fn scan_settlement_commitments(
                         | CatchClause::Any { body } => body,
                     };
                     let mut c_mut = mutated.clone();
-                    let c_res =
-                        scan_settlement_commitments(body, param_name, bound_names, &mut c_mut);
+                    let mut c_al = aliases.clone();
+                    let c_res = scan_settlement_commitments(
+                        body,
+                        param_name,
+                        bound_names,
+                        tracked_roots,
+                        asm_fns,
+                        fn_mutated_params,
+                        &mut c_al,
+                        &mut c_mut,
+                    );
                     if c_res == PathCommitOutcome::EarlyReturnUncommitted {
                         return PathCommitOutcome::EarlyReturnUncommitted;
                     }
                     if c_res != PathCommitOutcome::CommittedOrReverted {
                         all_committed = false;
                         fallthrough_mut.extend(c_mut);
+                        for (k, v) in c_al {
+                            fallthrough_al.entry(k).or_default().extend(v);
+                        }
                     }
                 }
                 if all_committed {
                     return PathCommitOutcome::CommittedOrReverted;
                 }
                 mutated.extend(fallthrough_mut);
+                for (k, v) in fallthrough_al {
+                    aliases.entry(k).or_default().extend(v);
+                }
             }
-            Stmt::Revert { .. } | Stmt::RevertCustom { .. } => {
+            Stmt::Revert { .. } => {
+                return PathCommitOutcome::CommittedOrReverted;
+            }
+            Stmt::RevertCustom { args, .. } => {
+                if args.iter().any(|a| expr_calls_assembly_fn(a, asm_fns)) {
+                    return PathCommitOutcome::EarlyReturnUncommitted;
+                }
                 return PathCommitOutcome::CommittedOrReverted;
             }
             Stmt::Return(e) => {
                 if let Some(ex) = e {
-                    record_mutated_in_expr(ex, mutated);
+                    record_mutated_in_expr_full(ex, aliases, fn_mutated_params, mutated);
                 }
                 return PathCommitOutcome::EarlyReturnUncommitted;
             }
-            Stmt::ExprStmt(e) => record_mutated_in_expr(e, mutated),
+            Stmt::ExprStmt(e) => {
+                if expr_calls_assembly_fn(e, asm_fns) {
+                    return PathCommitOutcome::EarlyReturnUncommitted;
+                }
+                record_mutated_in_expr_full(e, aliases, fn_mutated_params, mutated);
+            }
             Stmt::Emit { args, .. } => {
+                if args.iter().any(|a| expr_calls_assembly_fn(a, asm_fns)) {
+                    return PathCommitOutcome::EarlyReturnUncommitted;
+                }
                 for a in args {
-                    record_mutated_in_expr(a, mutated);
+                    record_mutated_in_expr_full(a, aliases, fn_mutated_params, mutated);
                 }
             }
             Stmt::Assembly(_) => {
@@ -2882,32 +3459,71 @@ fn scan_settlement_commitments(
     PathCommitOutcome::FallsThrough
 }
 
-fn record_mutated_lvalue(lv: &LValue, mutated: &mut HashSet<String>) {
+fn record_mutated_lvalue_full(
+    lv: &LValue,
+    aliases: &HashMap<String, HashSet<String>>,
+    fn_mutated_params: &HashMap<&str, HashSet<usize>>,
+    mutated: &mut HashSet<String>,
+) {
     match lv {
         LValue::Var(n) => {
-            mutated.insert(n.clone());
+            mark_mutated_with_aliases(n, aliases, mutated);
         }
         LValue::Index { base, index } => {
-            record_mutated_lvalue(base, mutated);
-            record_mutated_in_expr(index, mutated);
+            record_mutated_lvalue_full(base, aliases, fn_mutated_params, mutated);
+            record_mutated_in_expr_full(index, aliases, fn_mutated_params, mutated);
         }
-        LValue::Member { base, .. } => record_mutated_lvalue(base, mutated),
+        LValue::Member { base, .. } => {
+            record_mutated_lvalue_full(base, aliases, fn_mutated_params, mutated);
+        }
     }
 }
 
-fn record_mutated_in_expr(expr: &Expr, mutated: &mut HashSet<String>) {
+fn record_mutated_in_expr_full(
+    expr: &Expr,
+    aliases: &HashMap<String, HashSet<String>>,
+    fn_mutated_params: &HashMap<&str, HashSet<usize>>,
+    mutated: &mut HashSet<String>,
+) {
     match expr {
-        Expr::Update { target, .. } => record_mutated_lvalue(target, mutated),
+        Expr::Update { target, .. } => {
+            record_mutated_lvalue_full(target, aliases, fn_mutated_params, mutated);
+        }
         Expr::Member { object, .. } | Expr::Unary { expr: object, .. } => {
-            record_mutated_in_expr(object, mutated);
+            record_mutated_in_expr_full(object, aliases, fn_mutated_params, mutated);
         }
         Expr::Index { target, index } => {
-            record_mutated_in_expr(target, mutated);
-            record_mutated_in_expr(index, mutated);
+            record_mutated_in_expr_full(target, aliases, fn_mutated_params, mutated);
+            record_mutated_in_expr_full(index, aliases, fn_mutated_params, mutated);
         }
-        Expr::Call { args, .. } | Expr::Tuple(args) => {
+        Expr::Call { callee, args } => {
+            // `FORLICA-004`: Parser lowers `ident.push(...)` / `ident.pop()` to
+            // `Expr::Call { callee: "<ident>.push" | "<ident>.pop", .. }`!
+            if let Some((obj, method)) = callee.split_once('.') {
+                if matches!(method, "push" | "pop") {
+                    mark_mutated_with_aliases(obj, aliases, mutated);
+                }
+            }
+            // `FORLICA-004`: Passing a reference variable (`T[]`, `bytes`, `string`, `struct`)
+            // into an internal helper that mutates that parameter in place mutates the caller's buffer!
+            if let Some(mut_idxs) = fn_mutated_params.get(callee.as_str()) {
+                for (arg_i, arg) in args.iter().enumerate() {
+                    if mut_idxs.contains(&arg_i) {
+                        let mut roots = HashSet::new();
+                        collect_expr_root_idents(arg, &mut roots);
+                        for r in roots {
+                            mark_mutated_with_aliases(&r, aliases, mutated);
+                        }
+                    }
+                }
+            }
             for a in args {
-                record_mutated_in_expr(a, mutated);
+                record_mutated_in_expr_full(a, aliases, fn_mutated_params, mutated);
+            }
+        }
+        Expr::Tuple(args) => {
+            for a in args {
+                record_mutated_in_expr_full(a, aliases, fn_mutated_params, mutated);
             }
         }
         Expr::MethodCall {
@@ -2918,77 +3534,104 @@ fn record_mutated_in_expr(expr: &Expr, mutated: &mut HashSet<String>) {
             args,
         } => {
             if matches!(method.as_str(), "push" | "pop") {
-                if let Expr::Ident(n) = receiver.as_ref() {
-                    mutated.insert(n.clone());
+                let mut roots = HashSet::new();
+                collect_expr_root_idents(receiver, &mut roots);
+                for r in roots {
+                    mark_mutated_with_aliases(&r, aliases, mutated);
                 }
             }
-            record_mutated_in_expr(receiver, mutated);
+            record_mutated_in_expr_full(receiver, aliases, fn_mutated_params, mutated);
             if let Some(v) = value_opt {
-                record_mutated_in_expr(v, mutated);
+                record_mutated_in_expr_full(v, aliases, fn_mutated_params, mutated);
             }
             if let Some(g) = gas_opt {
-                record_mutated_in_expr(g, mutated);
+                record_mutated_in_expr_full(g, aliases, fn_mutated_params, mutated);
             }
             for a in args {
-                record_mutated_in_expr(a, mutated);
+                record_mutated_in_expr_full(a, aliases, fn_mutated_params, mutated);
             }
         }
         Expr::Binary { lhs, rhs, .. } => {
-            record_mutated_in_expr(lhs, mutated);
-            record_mutated_in_expr(rhs, mutated);
+            record_mutated_in_expr_full(lhs, aliases, fn_mutated_params, mutated);
+            record_mutated_in_expr_full(rhs, aliases, fn_mutated_params, mutated);
         }
         Expr::Ternary {
             cond,
             then_expr,
             else_expr,
         } => {
-            record_mutated_in_expr(cond, mutated);
-            record_mutated_in_expr(then_expr, mutated);
-            record_mutated_in_expr(else_expr, mutated);
+            record_mutated_in_expr_full(cond, aliases, fn_mutated_params, mutated);
+            record_mutated_in_expr_full(then_expr, aliases, fn_mutated_params, mutated);
+            record_mutated_in_expr_full(else_expr, aliases, fn_mutated_params, mutated);
         }
         Expr::StructLit { fields, .. } => {
             for (_, v) in fields {
-                record_mutated_in_expr(v, mutated);
+                record_mutated_in_expr_full(v, aliases, fn_mutated_params, mutated);
             }
         }
-        Expr::NewArray { len, .. } => record_mutated_in_expr(len, mutated),
+        Expr::NewArray { len, .. } => {
+            record_mutated_in_expr_full(len, aliases, fn_mutated_params, mutated);
+        }
         _ => {}
     }
 }
 
-fn record_mutated_in_stmts(stmts: &[Stmt], mutated: &mut HashSet<String>) {
+fn record_mutated_in_stmts_full(
+    stmts: &[Stmt],
+    tracked_roots: &HashSet<String>,
+    aliases: &mut HashMap<String, HashSet<String>>,
+    fn_mutated_params: &HashMap<&str, HashSet<usize>>,
+    mutated: &mut HashSet<String>,
+) {
     for s in stmts {
         match s {
             Stmt::Assign { target, value, .. } => {
-                record_mutated_in_expr(value, mutated);
-                record_mutated_lvalue(target, mutated);
+                record_mutated_in_expr_full(value, aliases, fn_mutated_params, mutated);
+                record_mutated_lvalue_full(target, aliases, fn_mutated_params, mutated);
+                if let LValue::Var(vname) = target {
+                    record_alias_from_expr(vname, value, tracked_roots, aliases);
+                }
             }
             Stmt::TupleAssign { targets, value } => {
-                record_mutated_in_expr(value, mutated);
+                record_mutated_in_expr_full(value, aliases, fn_mutated_params, mutated);
                 for t in targets {
                     if let TupleTarget::Existing(lv) = t {
-                        record_mutated_lvalue(lv, mutated);
+                        record_mutated_lvalue_full(lv, aliases, fn_mutated_params, mutated);
                     }
                 }
             }
-            Stmt::Delete(lv) => record_mutated_lvalue(lv, mutated),
+            Stmt::Delete(lv) => record_mutated_lvalue_full(lv, aliases, fn_mutated_params, mutated),
             Stmt::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                record_mutated_in_expr(cond, mutated);
-                record_mutated_in_stmts(then_body, mutated);
-                record_mutated_in_stmts(else_body, mutated);
+                record_mutated_in_expr_full(cond, aliases, fn_mutated_params, mutated);
+                record_mutated_in_stmts_full(
+                    then_body,
+                    tracked_roots,
+                    aliases,
+                    fn_mutated_params,
+                    mutated,
+                );
+                record_mutated_in_stmts_full(
+                    else_body,
+                    tracked_roots,
+                    aliases,
+                    fn_mutated_params,
+                    mutated,
+                );
             }
             Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
-                record_mutated_in_expr(cond, mutated);
-                record_mutated_in_stmts(body, mutated);
+                record_mutated_in_expr_full(cond, aliases, fn_mutated_params, mutated);
+                record_mutated_in_stmts_full(body, tracked_roots, aliases, fn_mutated_params, mutated);
             }
             Stmt::For { body, .. }
             | Stmt::Block(body)
             | Stmt::Unchecked(body)
-            | Stmt::Defer { body, .. } => record_mutated_in_stmts(body, mutated),
+            | Stmt::Defer { body, .. } => {
+                record_mutated_in_stmts_full(body, tracked_roots, aliases, fn_mutated_params, mutated);
+            }
             Stmt::GeneralFor {
                 init,
                 cond,
@@ -2996,15 +3639,27 @@ fn record_mutated_in_stmts(stmts: &[Stmt], mutated: &mut HashSet<String>) {
                 body,
             } => {
                 if let Some(i) = init {
-                    record_mutated_in_stmts(std::slice::from_ref(i.as_ref()), mutated);
+                    record_mutated_in_stmts_full(
+                        std::slice::from_ref(i.as_ref()),
+                        tracked_roots,
+                        aliases,
+                        fn_mutated_params,
+                        mutated,
+                    );
                 }
                 if let Some(c) = cond {
-                    record_mutated_in_expr(c, mutated);
+                    record_mutated_in_expr_full(c, aliases, fn_mutated_params, mutated);
                 }
                 if let Some(p) = post {
-                    record_mutated_in_stmts(std::slice::from_ref(p.as_ref()), mutated);
+                    record_mutated_in_stmts_full(
+                        std::slice::from_ref(p.as_ref()),
+                        tracked_roots,
+                        aliases,
+                        fn_mutated_params,
+                        mutated,
+                    );
                 }
-                record_mutated_in_stmts(body, mutated);
+                record_mutated_in_stmts_full(body, tracked_roots, aliases, fn_mutated_params, mutated);
             }
             Stmt::TryCatch {
                 call,
@@ -3012,21 +3667,43 @@ fn record_mutated_in_stmts(stmts: &[Stmt], mutated: &mut HashSet<String>) {
                 catch_clauses,
                 ..
             } => {
-                record_mutated_in_expr(call, mutated);
-                record_mutated_in_stmts(then_body, mutated);
+                record_mutated_in_expr_full(call, aliases, fn_mutated_params, mutated);
+                record_mutated_in_stmts_full(
+                    then_body,
+                    tracked_roots,
+                    aliases,
+                    fn_mutated_params,
+                    mutated,
+                );
                 for cl in catch_clauses {
                     match cl {
                         CatchClause::Error { body, .. }
                         | CatchClause::Bytes { body, .. }
-                        | CatchClause::Any { body } => record_mutated_in_stmts(body, mutated),
+                        | CatchClause::Any { body } => record_mutated_in_stmts_full(
+                            body,
+                            tracked_roots,
+                            aliases,
+                            fn_mutated_params,
+                            mutated,
+                        ),
                     }
                 }
             }
-            Stmt::VarDecl { init: Some(e), .. }
-            | Stmt::Return(Some(e))
+            Stmt::VarDecl { name, init: Some(e), .. } => {
+                record_mutated_in_expr_full(e, aliases, fn_mutated_params, mutated);
+                record_alias_from_expr(name, e, tracked_roots, aliases);
+            }
+            Stmt::Return(Some(e))
             | Stmt::ExprStmt(e)
             | Stmt::Require { cond: e, .. }
-            | Stmt::Assert { cond: e } => record_mutated_in_expr(e, mutated),
+            | Stmt::Assert { cond: e } => {
+                record_mutated_in_expr_full(e, aliases, fn_mutated_params, mutated);
+            }
+            Stmt::Emit { args, .. } | Stmt::RevertCustom { args, .. } => {
+                for a in args {
+                    record_mutated_in_expr_full(a, aliases, fn_mutated_params, mutated);
+                }
+            }
             _ => {}
         }
     }
@@ -3036,6 +3713,8 @@ fn expr_unconditionally_commits_param(
     cond: &Expr,
     param_name: &str,
     bound_names: &HashSet<&str>,
+    aliases: &HashMap<String, HashSet<String>>,
+    fn_mutated_params: &HashMap<&str, HashSet<usize>>,
     mutated: &HashSet<String>,
 ) -> bool {
     match cond {
@@ -3044,15 +3723,29 @@ fn expr_unconditionally_commits_param(
             lhs,
             rhs,
         } => {
-            if expr_unconditionally_commits_param(lhs, param_name, bound_names, mutated) {
+            if expr_unconditionally_commits_param(
+                lhs,
+                param_name,
+                bound_names,
+                aliases,
+                fn_mutated_params,
+                mutated,
+            ) {
                 return true;
             }
             if expr_has_impure_call_or_mutation(lhs) {
                 return false;
             }
             let mut after_lhs = mutated.clone();
-            record_mutated_in_expr(lhs, &mut after_lhs);
-            expr_unconditionally_commits_param(rhs, param_name, bound_names, &after_lhs)
+            record_mutated_in_expr_full(lhs, aliases, fn_mutated_params, &mut after_lhs);
+            expr_unconditionally_commits_param(
+                rhs,
+                param_name,
+                bound_names,
+                aliases,
+                fn_mutated_params,
+                &after_lhs,
+            )
         }
         Expr::Binary {
             op: BinaryOp::Eq,
@@ -3195,5 +3888,97 @@ fn hash_arg_binds_param(expr: &Expr, param_name: &str, mutated: &HashSet<String>
             hash_arg_binds_param(&args[0], param_name, mutated)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod forlica_004_push_pop_unit_tests {
+    use super::*;
+
+    fn mk_commit_req(param: &str) -> Stmt {
+        Stmt::Require {
+            cond: Expr::Binary {
+                op: BinaryOp::Eq,
+                lhs: Box::new(Expr::Ident("auxHash".into())),
+                rhs: Box::new(Expr::Call {
+                    callee: "crypto.poseidon2".into(),
+                    args: vec![Expr::Call {
+                        callee: "abi.encode".into(),
+                        args: vec![Expr::Ident(param.into())],
+                    }],
+                }),
+            },
+            reason: "bad aux".into(),
+        }
+    }
+
+    #[test]
+    fn expr_call_push_and_pop_mark_committed_param_mutated() {
+        let bound: HashSet<&str> = ["auxHash"].into_iter().collect();
+        let asm_fns: HashSet<&str> = HashSet::new();
+        let mut_params: HashMap<&str, HashSet<usize>> = HashMap::new();
+
+        // Baseline: unmodified `amounts` followed by commitment `require` passes.
+        assert!(is_dynamic_param_committed_in_settlement(
+            &[mk_commit_req("amounts")],
+            "amounts",
+            &bound,
+            &asm_fns,
+            &mut_params,
+        ));
+
+        // `amounts.push(1)` parsed as `Expr::Call { callee: "amounts.push" }` MUST fail!
+        let push_stmt = Stmt::ExprStmt(Expr::Call {
+            callee: "amounts.push".into(),
+            args: vec![Expr::IntLit("1".into())],
+        });
+        assert!(
+            !is_dynamic_param_committed_in_settlement(
+                &[push_stmt, mk_commit_req("amounts")],
+                "amounts",
+                &bound,
+                &asm_fns,
+                &mut_params,
+            ),
+            "FORLICA-004: amounts.push(1) before commitment require MUST mark amounts mutated"
+        );
+
+        // `amounts.pop()` parsed as `Expr::Call { callee: "amounts.pop" }` MUST fail!
+        let pop_stmt = Stmt::ExprStmt(Expr::Call {
+            callee: "amounts.pop".into(),
+            args: vec![],
+        });
+        assert!(
+            !is_dynamic_param_committed_in_settlement(
+                &[pop_stmt, mk_commit_req("amounts")],
+                "amounts",
+                &bound,
+                &asm_fns,
+                &mut_params,
+            ),
+            "FORLICA-004: amounts.pop() before commitment require MUST mark amounts mutated"
+        );
+
+        // Chained `Expr::MethodCall { receiver: amounts[0], method: "push" }` MUST also fail!
+        let mcall_push = Stmt::ExprStmt(Expr::MethodCall {
+            receiver: Box::new(Expr::Index {
+                target: Box::new(Expr::Ident("amounts".into())),
+                index: Box::new(Expr::IntLit("0".into())),
+            }),
+            method: "push".into(),
+            value_opt: None,
+            gas_opt: None,
+            args: vec![Expr::IntLit("7".into())],
+        });
+        assert!(
+            !is_dynamic_param_committed_in_settlement(
+                &[mcall_push, mk_commit_req("amounts")],
+                "amounts",
+                &bound,
+                &asm_fns,
+                &mut_params,
+            ),
+            "FORLICA-004: MethodCall amounts[0].push(7) before commitment require MUST mark amounts mutated"
+        );
     }
 }

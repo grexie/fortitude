@@ -43,6 +43,11 @@ const SENSITIVE_PARAM_KEYS = new Set([
   "symkey",
   "relay-protocol",
   "wc",
+  "poll_secret",
+  "auth_id",
+  "sponsor_auth_token",
+  "session_id",
+  "bearer",
 ]);
 
 export const CREDENTIAL_OBJECT_KEYS = new Set([
@@ -53,6 +58,18 @@ export const CREDENTIAL_OBJECT_KEYS = new Set([
   "secret",
   "client_secret",
   "clientsecret",
+  "poll_secret",
+  "pollsecret",
+  "auth_id",
+  "authid",
+  "sponsor_auth_token",
+  "sponsorauthtoken",
+  "sponsor_auth_header",
+  "sponsorauthheader",
+  "zkproofhex",
+  "zk_proof_hex",
+  "sponsorpopsighex",
+  "sponsor_pop_sig_hex",
   "token",
   "access_token",
   "accesstoken",
@@ -122,7 +139,7 @@ export function isSensitivePathSegment(seg: string): boolean {
   ) {
     return true;
   }
-  if (/^(?:gc|gma|usr|rpt|act|sh_live)_[A-Za-z0-9_-]{8,}$/.test(seg)) return true;
+  if (/^(?:gc|gma|gps|gs|usr|rpt|act|sh_live)_[A-Za-z0-9_-]{6,}$/.test(seg)) return true;
   if (/^ph[a-z]_[A-Za-z0-9_-]{12,}$/.test(seg)) return true;
   return false;
 }
@@ -145,13 +162,16 @@ function filterSearchParams(rawQuery: string, keepAllowlistOnly: boolean): strin
       if (ALLOWED_QUERY_PARAMS.has(k)) {
         kept.append(k, redactSensitiveText(v));
       }
-    } else if (SENSITIVE_PARAM_KEYS.has(low)) {
+    } else if (
+      SENSITIVE_PARAM_KEYS.has(low) ||
+      (low === "id" && /^gma_[A-Za-z0-9_-]+$/i.test(v.trim()))
+    ) {
       kept.append(k, REDACTED);
     } else {
       kept.append(k, redactSensitiveText(v));
     }
   }
-  const out = kept.toString();
+  const out = kept.toString().replace(/%5Bredacted%5D/gi, REDACTED);
   return out ? `?${out}` : "";
 }
 
@@ -191,7 +211,7 @@ function scrubUrlOccurrences(input: string): string {
 
 function scrubKvPairs(input: string): string {
   const keyPat =
-    "(?:session_token|access_token|refresh_token|id_token|private_key|spend_key|viewing_key|client_secret|authorization|api_key|apikey|password|passwd|signature|mnemonic|secret|cookie|pepper|token|seed|sig)";
+    "(?:sponsor_auth_token|sponsor_auth_header|session_token|access_token|refresh_token|id_token|private_key|spend_key|viewing_key|client_secret|poll_secret|authorization|api_key|apikey|auth_id|password|passwd|signature|mnemonic|secret|cookie|pepper|token|seed|sig)";
   // JSON / quoted key-value pairs and unquoted key=val / key: val pairs
   let s = input.replace(
     new RegExp(`(["']?${keyPat}["']?\\s*[:=]\\s*)(["'])((?:\\\\.|(?!\\2).)*)\\2`, "gi"),
@@ -201,6 +221,8 @@ function scrubKvPairs(input: string): string {
     new RegExp(`(\\b${keyPat}\\s*[:=]\\s*)([^\\s,;\\&\\}\\)]+)`, "gi"),
     `$1${REDACTED}`,
   );
+  // Explicitly scrub `?id=gma_...` / `&id=gma_...` even inside relative URLs or plain text
+  s = s.replace(/([?&]id=)gma_[A-Za-z0-9_-]+/gi, `$1${REDACTED}`);
   return s;
 }
 
@@ -212,6 +234,11 @@ export function scrubPrimitiveSecrets(input: string): string {
   s = s.replace(/0x[0-9a-fA-F]{16,}/g, REDACTED);
   s = s.replace(/wc:[^\s"',;]+/g, REDACTED);
   s = s.replace(/ph[a-z]_[A-Za-z0-9_-]{20,}/g, REDACTED);
+  // `[PRIVACY-001]` Grants, MCP auth, session, user, report, action & Solid Hosted tokens
+  s = s.replace(
+    /(?<![A-Za-z0-9_])(?:gc|gma|gps|gs|usr|rpt|act|sh_live)_[A-Za-z0-9_-]{6,}/g,
+    REDACTED,
+  );
   // Standalone 64+ hex secrets
   s = s.replace(/\b[0-9a-fA-F]{64,}\b/g, REDACTED);
   // Bearer & JWT tokens

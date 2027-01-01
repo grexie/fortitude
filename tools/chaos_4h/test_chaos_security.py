@@ -141,6 +141,7 @@ class ChaosSecurityTests(unittest.TestCase):
             bulk_seed_secret_id="arn:aws:secretsmanager:eu-west-1:123456789012:secret:bulk",
         )
         self._assert_safe_userdata(c3_prover_ud, "chaos3.build_prover_userdata", expect_secrets_manager=True)
+        self.assertNotIn("bb" * 32, c3_prover_ud, "AWS-004: chaos3 prover UserData must not embed plaintext FORT_CTRL_TOKEN")
 
         p1_val_ud = planetary1.build_validator_userdata(
             "ghcr.io/grexie/fortitude:v0.9.0",
@@ -171,6 +172,7 @@ class ChaosSecurityTests(unittest.TestCase):
             bulk_seed_secret_id="arn:aws:secretsmanager:eu-west-1:123456789012:secret:bulk",
         )
         self._assert_safe_userdata(p1_prover_ud, "planetary1.build_prover_userdata", expect_secrets_manager=True)
+        self.assertNotIn("bb" * 32, p1_prover_ud, "AWS-004: planetary1 prover UserData must not embed plaintext FORT_CTRL_TOKEN")
 
     def test_no_hardcoded_account_or_stale_rpc_or_v08_defaults(self):
         for name in (
@@ -189,6 +191,14 @@ class ChaosSecurityTests(unittest.TestCase):
 
         bot_src = (CHAOS_DIR / "bot.py").read_text(encoding="utf-8")
         self.assertIn("fort_blockNumber", bot_src)
+        # BENCH-001 / AWS-004: bot.py must never widen SG rules to 0.0.0.0/0,
+        # chaos scripts must never chmod 777 /data, pass plaintext FORT_CTRL_TOKEN in UserData,
+        # or pass --bulk-seed-hex on CLI argv!
+        self.assertNotIn("0.0.0.0/0", bot_src)
+        for name in ("bot.py", "chaos3_1000tps.py", "planetary1_visa_scale.py", "provision_and_watchdog.py"):
+            src = (CHAOS_DIR / name).read_text(encoding="utf-8")
+            self.assertNotIn("chmod 777", src, f"{name}: BENCH-001 forbids chmod 777 /data")
+            self.assertNotIn("--bulk-seed-hex", src, f"{name}: AWS-004 forbids --bulk-seed-hex on CLI argv")
 
         old_env = os.environ.pop("CHAOS_REAPER_ROLE_ARN", None)
         try:

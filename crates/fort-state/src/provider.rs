@@ -539,7 +539,9 @@ pub struct BftLockState {
 }
 
 /// Verifies that `next.high_qc_json` carries structural justifying Prepare/PreCommit QC evidence
-/// for replacing a previously persisted lock `(prev_lr, prev_bh)` with `(next_lr, next_bh)` (`CONSENSUS-009`).
+/// for unlocking (`require_precommit_qc = false`, Prepare/Proposal votes) or replacing a durable
+/// Commit-stage lock (`require_precommit_qc = true`, Commit/PreCommit lock replacement)
+/// (`CONSENSUS-009`, `CONSENSUS-001`).
 /// Full cryptographic ML-DSA quorum verification is additionally enforced in `FortNode::save_bft_lock_state_for_height`
 /// and `FortNode::record_bft_commit_vote_with_lock`.
 fn validate_high_qc_justifies_lock_replacement(
@@ -547,6 +549,7 @@ fn validate_high_qc_justifies_lock_replacement(
     next: &BftLockState,
     next_lr: u32,
     next_bh: [u8; 32],
+    require_precommit_qc: bool,
 ) -> Result<()> {
     ensure!(
         next_lr > prev_lr,
@@ -613,11 +616,19 @@ fn validate_high_qc_justifies_lock_replacement(
         qc_bh == next_bh,
         "CONSENSUS-009: justifying QC block_hash does not match replacement locked_block_hash"
     );
-    ensure!(
-        qc_vote_type == "pre_commit",
-        "CONSENSUS-001: replacing durable Commit-stage lock at height {} requires justifying PreCommitQC (got '{qc_vote_type}'; bare 1-phase PrepareQC is forbidden)",
-        next.height
-    );
+    if require_precommit_qc {
+        ensure!(
+            qc_vote_type == "pre_commit",
+            "CONSENSUS-001: replacing durable Commit-stage lock at height {} requires justifying PreCommitQC (got '{qc_vote_type}'; bare 1-phase PrepareQC is forbidden)",
+            next.height
+        );
+    } else {
+        ensure!(
+            matches!(qc_vote_type, "prepare" | "pre_commit"),
+            "CONSENSUS-001: unlocking Prepare/Proposal vote at height {} requires justifying PrepareQC or PreCommitQC (got '{qc_vote_type}')",
+            next.height
+        );
+    }
     ensure!(
         sig_count > 0,
         "CONSENSUS-009: justifying QC must contain at least one validator signature"
@@ -673,7 +684,7 @@ fn validate_bft_lock_transition(prev: Option<&BftLockState>, next: &BftLockState
                             next.height
                         )
                     })?;
-                    validate_high_qc_justifies_lock_replacement(prev_lr, next, next_lr, next_bh)?;
+                    validate_high_qc_justifies_lock_replacement(prev_lr, next, next_lr, next_bh, true)?;
                 }
                 _ => {}
             }
@@ -4726,6 +4737,8 @@ impl MemoryStateInner {
         build_note_records: bool,
         smt_loader: Option<&dyn SmtPageLoader>,
         sql_rollover_packed_prefix: Option<&[u8]>,
+        base_historical_epoch_notes: Option<&BTreeMap<u64, Vec<ShieldedNoteRecord>>>,
+        precomputed_v17_epoch_digests: Option<&BTreeMap<u64, ([u8; 32], [u8; 32])>>,
     ) -> Result<AppliedBatchOutput> {
         // `MONETARY-005`: reject duplicate shielded note commitments within the batch or colliding
         // with already-committed notes before mutating any state!
@@ -5056,6 +5069,21 @@ impl MemoryStateInner {
                     merged.retained_epoch_note_roots.push(*r);
                 }
             }
+            // Preserve monotonic non-consensus finality watermark (`STORAGE-004`).
+            if self.meta.finalized_height > merged.finalized_height {
+                merged.finalized_height = self.meta.finalized_height;
+                merged.finalized_block_hash = self.meta.finalized_block_hash;
+            }
+            // Preserve persisted FIP-1 upgrade readiness votes and signed anti-equivocation
+            // checkpoint hashes updated concurrently via `update_chain_meta` (`STORAGE-004`).
+            for v in &self.meta.pending_upgrade_votes_json {
+                if !merged.pending_upgrade_votes_json.contains(v) {
+                    merged.pending_upgrade_votes_json.push(v.clone());
+                }
+            }
+            for (&h, &bh) in &self.meta.signed_checkpoint_hashes {
+                merged.signed_checkpoint_hashes.entry(h).or_insert(bh);
+            }
             // Preserve monotonic non-consensus local sync cursors updated concurrently via
             // `update_chain_meta` (e.g. async `FORTAR01` backfill lowering `history_synced_floor`
             // or peer cert sync advancing cursors) so block commits never regress background sync!
@@ -5075,26 +5103,43 @@ impl MemoryStateInner {
                 }
             }
             for (peer, &cur) in &self.meta.cert_reconcile_peer_cursors {
-                merged
+                let e = merged
                     .cert_reconcile_peer_cursors
                     .entry(peer.clone())
-                    .or_insert(cur);
+                    .or_insert(0);
+                if cur > *e {
+                    *e = cur;
+                }
             }
             self.meta = merged;
         }
-        if prev_proto_for_hist < 17
-            && self.meta.active_protocol_version >= 17
-            && !self.historical_epoch_notes.is_empty()
-        {
-            for (&ep, notes) in &self.historical_epoch_notes {
-                if let Some((root, _)) = self.cached_historical_epoch_digests.get(&ep).copied() {
-                    let d = compute_archived_epoch_digest_for_protocol(
-                        ep,
-                        &root,
-                        notes,
-                        self.meta.active_protocol_version,
-                    );
-                    self.cached_historical_epoch_digests.insert(ep, (root, d));
+        if prev_proto_for_hist < 17 && self.meta.active_protocol_version >= 17 {
+            if let Some(precomputed) = precomputed_v17_epoch_digests {
+                for (&ep, &(root, d)) in precomputed {
+                    if self.cached_historical_epoch_digests.contains_key(&ep) {
+                        self.cached_historical_epoch_digests.insert(ep, (root, d));
+                    }
+                }
+            } else {
+                let hist_notes = if !self.historical_epoch_notes.is_empty() {
+                    Some(&self.historical_epoch_notes)
+                } else {
+                    base_historical_epoch_notes
+                };
+                if let Some(notes_map) = hist_notes {
+                    for (&ep, notes) in notes_map {
+                        if let Some((root, _)) =
+                            self.cached_historical_epoch_digests.get(&ep).copied()
+                        {
+                            let d = compute_archived_epoch_digest_for_protocol(
+                                ep,
+                                &root,
+                                notes,
+                                self.meta.active_protocol_version,
+                            );
+                            self.cached_historical_epoch_digests.insert(ep, (root, d));
+                        }
+                    }
                 }
             }
         }
@@ -5126,6 +5171,8 @@ impl MemoryStateInner {
             None,
             None,
             true,
+            None,
+            None,
             None,
             None,
         )
@@ -5618,6 +5665,475 @@ impl MemoryStateProvider {
     fn set_smt_page_loader(&mut self, loader: Arc<dyn SmtPageLoader>) {
         self.smt_page_loader = Some(loader);
     }
+
+    fn preview_batch_roots_with_v17_digests(
+        &self,
+        batch: &StateWriteBatch,
+        precomputed_v17_epoch_digests: Option<&BTreeMap<u64, ([u8; 32], [u8; 32])>>,
+    ) -> Result<StateRoots> {
+        let guard = self.inner.read().unwrap();
+        let cap = guard
+            .note_tree_epoch_capacity
+            .clamp(1, 1u64 << NOTE_TREE_DEPTH);
+        let will_rollover = !batch.new_notes.is_empty()
+            && ((guard.note_tree.len() as u64).saturating_add(batch.new_notes.len() as u64) > cap
+                || (guard.note_tree.len() as u64) >= cap);
+        let mut cloned = MemoryStateInner {
+            accounts: guard.accounts.clone(),
+            // Roots depend on the tries. No staging pass reads the raw value map.
+            storage: BTreeMap::new(),
+            storage_tries: guard.storage_tries.clone(),
+            accounts_trie: guard.accounts_trie.clone(),
+            code: BTreeMap::new(),
+            nullifiers: BTreeSet::new(),
+            paged_nullifiers: guard.paged_nullifiers,
+            nullifier_trie: guard.nullifier_trie.clone(),
+            note_tree: if will_rollover {
+                guard.note_tree.clone()
+            } else {
+                NoteCommitmentTree::default()
+            },
+            notes: Vec::new(),
+            note_commitments: HashSet::new(),
+            historical_epoch_notes: BTreeMap::new(),
+            historical_epoch_trees: BTreeMap::new(),
+            cached_historical_epoch_digests: guard.cached_historical_epoch_digests.clone(),
+            sponsor_budgets: guard.sponsor_budgets.clone(),
+            sponsor_meta: guard.sponsor_meta.clone(),
+            sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
+            sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
+            custody_states: guard.custody_states.clone(),
+            custody_buckets: guard.custody_buckets.clone(),
+            custody_notes: guard.custody_notes.clone(),
+            spent_custody_notes: guard.spent_custody_notes.clone(),
+            deferred_next_seq: guard.deferred_next_seq,
+            deferred_executions: if batch.deferred_updates.is_empty() {
+                BTreeMap::new()
+            } else {
+                guard.deferred_executions.clone()
+            },
+            deferred_trie: guard.deferred_trie.clone(),
+            deferred_by_id: if batch.deferred_updates.is_empty() {
+                HashMap::new()
+            } else {
+                guard.deferred_by_id.clone()
+            },
+            deferred_by_seq: if batch.deferred_updates.is_empty() {
+                HashMap::new()
+            } else {
+                guard.deferred_by_seq.clone()
+            },
+            deferred_by_contract: if batch.deferred_updates.is_empty() {
+                HashMap::new()
+            } else {
+                guard.deferred_by_contract.clone()
+            },
+            deferred_by_slot: if batch.deferred_updates.is_empty() {
+                BTreeMap::new()
+            } else {
+                guard.deferred_by_slot.clone()
+            },
+            deferred_count_cached: guard.deferred_count_cached,
+            deferred_escrow_cached: guard.deferred_escrow_cached,
+            note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
+            known_note_roots: guard.known_note_roots.clone(),
+            note_root_history: guard.note_root_history.clone(),
+            roots: guard.roots,
+            meta: guard.meta.clone(),
+            chain_meta_ext: guard.chain_meta_ext.clone(),
+            supply_ext: guard.supply_ext.clone(),
+            finality_certs: BTreeMap::new(),
+            deferred_receipts_by_height: BTreeMap::new(),
+            deferred_receipts_by_id: HashMap::new(),
+            local_signer_watermarks: BTreeMap::new(),
+            signer_watermark_floors: BTreeMap::new(),
+            initialized_signers: BTreeSet::new(),
+            local_bft_votes: BTreeMap::new(),
+            local_bft_locks: BTreeMap::new(),
+            local_bft_locks_by_height: BTreeMap::new(),
+            pending_evidence: BTreeMap::new(),
+            cached_notes_manifest: Arc::new(Mutex::new((0, false, 0, Vec::new()))),
+            earliest_historical_state_height: guard.earliest_historical_state_height,
+            account_history: BTreeMap::new(),
+            storage_history: BTreeMap::new(),
+            custody_history: BTreeMap::new(),
+            custody_bucket_history: BTreeMap::new(),
+        };
+        let out = cloned.apply_batch_incremental_with_base(
+            batch,
+            false,
+            if will_rollover { None } else { Some(&guard.note_tree) },
+            Some(&guard.nullifiers),
+            Some(&guard.note_commitments),
+            false,
+            self.smt_page_loader.as_deref(),
+            None,
+            Some(&guard.historical_epoch_notes),
+            precomputed_v17_epoch_digests,
+        )?;
+        Ok(out.roots)
+    }
+
+    fn preview_batch_roots_staged_with_v17_digests(
+        &self,
+        batch: &mut StateWriteBatch,
+        precomputed_v17_epoch_digests: Option<&BTreeMap<u64, ([u8; 32], [u8; 32])>>,
+    ) -> Result<StateRoots> {
+        let guard = self.inner.read().unwrap();
+        let cap = guard
+            .note_tree_epoch_capacity
+            .clamp(1, 1u64 << NOTE_TREE_DEPTH);
+        let will_rollover = !batch.new_notes.is_empty()
+            && ((guard.note_tree.len() as u64).saturating_add(batch.new_notes.len() as u64) > cap
+                || (guard.note_tree.len() as u64) >= cap);
+        let base_nf_root = guard.nullifier_trie.root();
+        let base_note_root = guard.note_tree.root();
+        let base_note_len = guard.note_tree.len();
+        let defer_mutated = !batch.deferred_updates.is_empty();
+        let mut cloned = MemoryStateInner {
+            accounts: guard.accounts.clone(),
+            storage: BTreeMap::new(),
+            storage_tries: guard.storage_tries.clone(),
+            accounts_trie: guard.accounts_trie.clone(),
+            code: BTreeMap::new(),
+            nullifiers: BTreeSet::new(),
+            paged_nullifiers: guard.paged_nullifiers,
+            nullifier_trie: guard.nullifier_trie.clone(),
+            note_tree: if will_rollover {
+                guard.note_tree.clone()
+            } else {
+                NoteCommitmentTree::default()
+            },
+            notes: Vec::new(),
+            note_commitments: HashSet::new(),
+            historical_epoch_notes: BTreeMap::new(),
+            historical_epoch_trees: BTreeMap::new(),
+            cached_historical_epoch_digests: guard.cached_historical_epoch_digests.clone(),
+            sponsor_budgets: guard.sponsor_budgets.clone(),
+            sponsor_meta: guard.sponsor_meta.clone(),
+            sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
+            sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
+            custody_states: guard.custody_states.clone(),
+            custody_buckets: guard.custody_buckets.clone(),
+            custody_notes: guard.custody_notes.clone(),
+            spent_custody_notes: guard.spent_custody_notes.clone(),
+            deferred_next_seq: guard.deferred_next_seq,
+            deferred_executions: if defer_mutated {
+                guard.deferred_executions.clone()
+            } else {
+                BTreeMap::new()
+            },
+            deferred_trie: guard.deferred_trie.clone(),
+            deferred_by_id: if defer_mutated {
+                guard.deferred_by_id.clone()
+            } else {
+                HashMap::new()
+            },
+            deferred_by_seq: if defer_mutated {
+                guard.deferred_by_seq.clone()
+            } else {
+                HashMap::new()
+            },
+            deferred_by_contract: if defer_mutated {
+                guard.deferred_by_contract.clone()
+            } else {
+                HashMap::new()
+            },
+            deferred_by_slot: if defer_mutated {
+                guard.deferred_by_slot.clone()
+            } else {
+                BTreeMap::new()
+            },
+            deferred_count_cached: guard.deferred_count_cached,
+            deferred_escrow_cached: guard.deferred_escrow_cached,
+            note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
+            known_note_roots: guard.known_note_roots.clone(),
+            note_root_history: guard.note_root_history.clone(),
+            roots: guard.roots,
+            meta: guard.meta.clone(),
+            chain_meta_ext: guard.chain_meta_ext.clone(),
+            supply_ext: guard.supply_ext.clone(),
+            finality_certs: BTreeMap::new(),
+            deferred_receipts_by_height: BTreeMap::new(),
+            deferred_receipts_by_id: HashMap::new(),
+            local_signer_watermarks: BTreeMap::new(),
+            signer_watermark_floors: BTreeMap::new(),
+            initialized_signers: BTreeSet::new(),
+            local_bft_votes: BTreeMap::new(),
+            local_bft_locks: BTreeMap::new(),
+            local_bft_locks_by_height: BTreeMap::new(),
+            pending_evidence: BTreeMap::new(),
+            cached_notes_manifest: Arc::new(Mutex::new((0, false, 0, Vec::new()))),
+            earliest_historical_state_height: guard.earliest_historical_state_height,
+            account_history: BTreeMap::new(),
+            storage_history: BTreeMap::new(),
+            custody_history: BTreeMap::new(),
+            custody_bucket_history: BTreeMap::new(),
+        };
+        let out = cloned.apply_batch_incremental_with_base(
+            batch,
+            false,
+            if will_rollover { None } else { Some(&guard.note_tree) },
+            Some(&guard.nullifiers),
+            Some(&guard.note_commitments),
+            false,
+            self.smt_page_loader.as_deref(),
+            None,
+            Some(&guard.historical_epoch_notes),
+            precomputed_v17_epoch_digests,
+        )?;
+        if !will_rollover && (batch.nullifiers.len() >= 16 || batch.new_notes.len() >= 16) {
+            batch.precomputed_transition = Some(PrecomputedStateTransition {
+                base_nullifier_root: base_nf_root,
+                nullifiers_len: batch.nullifiers.len(),
+                updated_nullifier_trie: cloned.nullifier_trie,
+                base_note_root,
+                base_note_len,
+                new_notes_len: batch.new_notes.len(),
+                updated_note_root: out.roots.note_root,
+            });
+        }
+        Ok(out.roots)
+    }
+
+    fn preview_chained_batch_roots_staged_with_v17_digests(
+        &self,
+        ancestors: &[(&StateWriteBatch, StateRoots)],
+        batch: &mut StateWriteBatch,
+        precomputed_v17_epoch_digests: Option<&BTreeMap<u64, ([u8; 32], [u8; 32])>>,
+    ) -> Result<StateRoots> {
+        let guard = self.inner.read().unwrap();
+        let active: Vec<(&StateWriteBatch, StateRoots)> = ancestors
+            .iter()
+            .copied()
+            .filter(|(b, _)| {
+                b.meta
+                    .as_ref()
+                    .map(|m| m.height)
+                    .unwrap_or(u64::MAX)
+                    > guard.meta.height
+            })
+            .collect();
+        if active.is_empty() {
+            drop(guard);
+            return self.preview_batch_roots_staged_with_v17_digests(
+                batch,
+                precomputed_v17_epoch_digests,
+            );
+        }
+
+        let cap = guard
+            .note_tree_epoch_capacity
+            .clamp(1, 1u64 << NOTE_TREE_DEPTH);
+        let anc_note_count: u64 = active.iter().map(|(b, _)| b.new_notes.len() as u64).sum();
+        let total_new_notes = anc_note_count.saturating_add(batch.new_notes.len() as u64);
+        let will_rollover = total_new_notes > 0
+            && ((guard.note_tree.len() as u64).saturating_add(total_new_notes) > cap
+                || (guard.note_tree.len() as u64) >= cap);
+
+        let defer_mutated = active.iter().any(|(b, _)| !b.deferred_updates.is_empty())
+            || !batch.deferred_updates.is_empty();
+        let mut cloned = MemoryStateInner {
+            accounts: guard.accounts.clone(),
+            storage: BTreeMap::new(),
+            storage_tries: guard.storage_tries.clone(),
+            accounts_trie: guard.accounts_trie.clone(),
+            code: BTreeMap::new(),
+            nullifiers: BTreeSet::new(),
+            paged_nullifiers: guard.paged_nullifiers,
+            nullifier_trie: guard.nullifier_trie.clone(),
+            note_tree: if will_rollover {
+                guard.note_tree.clone()
+            } else {
+                NoteCommitmentTree::default()
+            },
+            notes: Vec::new(),
+            note_commitments: HashSet::new(),
+            historical_epoch_notes: BTreeMap::new(),
+            historical_epoch_trees: BTreeMap::new(),
+            cached_historical_epoch_digests: guard.cached_historical_epoch_digests.clone(),
+            sponsor_budgets: guard.sponsor_budgets.clone(),
+            sponsor_meta: guard.sponsor_meta.clone(),
+            sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
+            sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
+            custody_states: guard.custody_states.clone(),
+            custody_buckets: guard.custody_buckets.clone(),
+            custody_notes: guard.custody_notes.clone(),
+            spent_custody_notes: guard.spent_custody_notes.clone(),
+            deferred_next_seq: guard.deferred_next_seq,
+            deferred_executions: if defer_mutated {
+                guard.deferred_executions.clone()
+            } else {
+                BTreeMap::new()
+            },
+            deferred_trie: guard.deferred_trie.clone(),
+            deferred_by_id: if defer_mutated {
+                guard.deferred_by_id.clone()
+            } else {
+                HashMap::new()
+            },
+            deferred_by_seq: if defer_mutated {
+                guard.deferred_by_seq.clone()
+            } else {
+                HashMap::new()
+            },
+            deferred_by_contract: if defer_mutated {
+                guard.deferred_by_contract.clone()
+            } else {
+                HashMap::new()
+            },
+            deferred_by_slot: if defer_mutated {
+                guard.deferred_by_slot.clone()
+            } else {
+                BTreeMap::new()
+            },
+            deferred_count_cached: guard.deferred_count_cached,
+            deferred_escrow_cached: guard.deferred_escrow_cached,
+            note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
+            known_note_roots: guard.known_note_roots.clone(),
+            note_root_history: guard.note_root_history.clone(),
+            roots: guard.roots,
+            meta: guard.meta.clone(),
+            chain_meta_ext: guard.chain_meta_ext.clone(),
+            supply_ext: guard.supply_ext.clone(),
+            finality_certs: BTreeMap::new(),
+            deferred_receipts_by_height: BTreeMap::new(),
+            deferred_receipts_by_id: HashMap::new(),
+            local_signer_watermarks: BTreeMap::new(),
+            signer_watermark_floors: BTreeMap::new(),
+            initialized_signers: BTreeSet::new(),
+            local_bft_votes: BTreeMap::new(),
+            local_bft_locks: BTreeMap::new(),
+            local_bft_locks_by_height: BTreeMap::new(),
+            pending_evidence: BTreeMap::new(),
+            cached_notes_manifest: Arc::new(Mutex::new((0, false, 0, Vec::new()))),
+            earliest_historical_state_height: guard.earliest_historical_state_height,
+            account_history: BTreeMap::new(),
+            storage_history: BTreeMap::new(),
+            custody_history: BTreeMap::new(),
+            custody_bucket_history: BTreeMap::new(),
+        };
+
+        if will_rollover {
+            for (anc, _) in &active {
+                let _ = cloned.apply_batch_incremental_with_base(
+                    anc,
+                    false,
+                    None,
+                    Some(&guard.nullifiers),
+                    Some(&guard.note_commitments),
+                    false,
+                    self.smt_page_loader.as_deref(),
+                    None,
+                    Some(&guard.historical_epoch_notes),
+                    precomputed_v17_epoch_digests,
+                )?;
+                if !cloned.paged_nullifiers {
+                    for nf in &anc.nullifiers {
+                        cloned.nullifiers.insert(*nf);
+                    }
+                }
+            }
+            let out = cloned.apply_batch_incremental_with_base(
+                batch,
+                false,
+                None,
+                Some(&guard.nullifiers),
+                Some(&guard.note_commitments),
+                false,
+                self.smt_page_loader.as_deref(),
+                None,
+                Some(&guard.historical_epoch_notes),
+                precomputed_v17_epoch_digests,
+            )?;
+            return Ok(out.roots);
+        }
+
+        // Track exact per-ancestor note roots into `cloned.note_root_history` so `chain_meta_root`
+        // matches sequential commit bit-for-bit!
+        let mut running_cms: Vec<[u8; 32]> = Vec::with_capacity(total_new_notes as usize);
+        let mut exact_history = guard.note_root_history.clone();
+        let mut exact_known = guard.known_note_roots.clone();
+        let mut push_exact_root = |r: [u8; 32]| {
+            if exact_known.insert(r) {
+                exact_history.push_back(r);
+                while exact_history.len() > MAX_RETAINED_NOTE_ROOTS {
+                    if let Some(ev) = exact_history.pop_front() {
+                        exact_known.remove(&ev);
+                    }
+                }
+            }
+        };
+        for (anc, anc_roots) in &active {
+            let _ = cloned.apply_batch_incremental_with_base(
+                anc,
+                false,
+                Some(&guard.note_tree),
+                Some(&guard.nullifiers),
+                Some(&guard.note_commitments),
+                false,
+                self.smt_page_loader.as_deref(),
+                None,
+                Some(&guard.historical_epoch_notes),
+                precomputed_v17_epoch_digests,
+            )?;
+            running_cms.extend(anc.new_notes.iter().map(|(cm, _)| *cm));
+            push_exact_root(anc_roots.note_root);
+            if !cloned.paged_nullifiers {
+                for nf in &anc.nullifiers {
+                    cloned.nullifiers.insert(*nf);
+                }
+            }
+        }
+        let base_nf_root = cloned.nullifier_trie.root();
+        let out = cloned.apply_batch_incremental_with_base(
+            batch,
+            false,
+            Some(&guard.note_tree),
+            Some(&guard.nullifiers),
+            Some(&guard.note_commitments),
+            false,
+            self.smt_page_loader.as_deref(),
+            None,
+            Some(&guard.historical_epoch_notes),
+            precomputed_v17_epoch_digests,
+        )?;
+
+        let base_note_len = guard.note_tree.len() + running_cms.len();
+        let base_note_root = active
+            .last()
+            .map(|(_, r)| r.note_root)
+            .unwrap_or_else(|| guard.note_tree.root());
+        running_cms.extend(batch.new_notes.iter().map(|(cm, _)| *cm));
+        let updated_note_root = guard.note_tree.preview_root_with_appends(&running_cms);
+        push_exact_root(updated_note_root);
+        cloned.note_root_history = exact_history;
+        cloned.known_note_roots = exact_known;
+
+        let state_root = cloned.compute_current_state_root(
+            &out.roots.accounts_root,
+            &updated_note_root,
+            &out.roots.nullifier_root,
+        );
+        let final_roots = StateRoots {
+            state_root,
+            accounts_root: out.roots.accounts_root,
+            note_root: updated_note_root,
+            nullifier_root: out.roots.nullifier_root,
+        };
+        if batch.nullifiers.len() >= 16 || batch.new_notes.len() >= 16 {
+            batch.precomputed_transition = Some(PrecomputedStateTransition {
+                base_nullifier_root: base_nf_root,
+                nullifiers_len: batch.nullifiers.len(),
+                updated_nullifier_trie: cloned.nullifier_trie,
+                base_note_root,
+                base_note_len,
+                new_notes_len: batch.new_notes.len(),
+                updated_note_root,
+            });
+        }
+        Ok(final_roots)
+    }
 }
 
 impl StateProvider for MemoryStateProvider {
@@ -5738,9 +6254,28 @@ impl StateProvider for MemoryStateProvider {
 
     fn update_chain_meta(&self, mutate: &mut dyn FnMut(&mut ChainMeta) -> bool) -> Result<()> {
         let mut guard = self.inner.write().unwrap();
-        if mutate(&mut guard.meta) {
-            guard.recompute_state_root_in_place();
+        let cur_height = guard.meta.height;
+        let cur_finalized = guard.meta.finalized_height;
+        let mut next = guard.meta.clone();
+        if !mutate(&mut next) {
+            return Ok(());
         }
+        if next.height < cur_height {
+            anyhow::bail!(
+                "update_chain_meta refused to regress ChainMeta height ({} < {})",
+                next.height,
+                cur_height
+            );
+        }
+        if next.finalized_height < cur_finalized {
+            anyhow::bail!(
+                "update_chain_meta refused to regress ChainMeta finalized_height ({} < {})",
+                next.finalized_height,
+                cur_finalized
+            );
+        }
+        guard.meta = next;
+        guard.recompute_state_root_in_place();
         Ok(())
     }
 
@@ -6107,6 +6642,7 @@ impl StateProvider for MemoryStateProvider {
                                 lk,
                                 lk.valid_round.unwrap_or(0),
                                 block_hash,
+                                false,
                             )
                             .is_ok()
                         });
@@ -6826,221 +7362,11 @@ impl StateProvider for MemoryStateProvider {
     }
 
     fn preview_batch_roots(&self, batch: &StateWriteBatch) -> Result<StateRoots> {
-        let guard = self.inner.read().unwrap();
-        let cap = guard
-            .note_tree_epoch_capacity
-            .clamp(1, 1u64 << NOTE_TREE_DEPTH);
-        let will_rollover = !batch.new_notes.is_empty()
-            && ((guard.note_tree.len() as u64).saturating_add(batch.new_notes.len() as u64) > cap
-                || (guard.note_tree.len() as u64) >= cap);
-        let mut cloned = MemoryStateInner {
-            accounts: guard.accounts.clone(),
-            // Roots depend on the tries. No staging pass reads the raw value map.
-            storage: BTreeMap::new(),
-            storage_tries: guard.storage_tries.clone(),
-            accounts_trie: guard.accounts_trie.clone(),
-            code: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
-            paged_nullifiers: guard.paged_nullifiers,
-            nullifier_trie: guard.nullifier_trie.clone(),
-            note_tree: if will_rollover {
-                guard.note_tree.clone()
-            } else {
-                NoteCommitmentTree::default()
-            },
-            notes: Vec::new(),
-            note_commitments: HashSet::new(),
-            historical_epoch_notes: BTreeMap::new(),
-            historical_epoch_trees: BTreeMap::new(),
-            cached_historical_epoch_digests: guard.cached_historical_epoch_digests.clone(),
-            sponsor_budgets: guard.sponsor_budgets.clone(),
-            sponsor_meta: guard.sponsor_meta.clone(),
-            sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
-            sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
-            custody_states: guard.custody_states.clone(),
-            custody_buckets: guard.custody_buckets.clone(),
-            custody_notes: guard.custody_notes.clone(),
-            spent_custody_notes: guard.spent_custody_notes.clone(),
-            deferred_next_seq: guard.deferred_next_seq,
-            deferred_executions: if batch.deferred_updates.is_empty() {
-                BTreeMap::new()
-            } else {
-                guard.deferred_executions.clone()
-            },
-            deferred_trie: guard.deferred_trie.clone(),
-            deferred_by_id: if batch.deferred_updates.is_empty() {
-                HashMap::new()
-            } else {
-                guard.deferred_by_id.clone()
-            },
-            deferred_by_seq: if batch.deferred_updates.is_empty() {
-                HashMap::new()
-            } else {
-                guard.deferred_by_seq.clone()
-            },
-            deferred_by_contract: if batch.deferred_updates.is_empty() {
-                HashMap::new()
-            } else {
-                guard.deferred_by_contract.clone()
-            },
-            deferred_by_slot: if batch.deferred_updates.is_empty() {
-                BTreeMap::new()
-            } else {
-                guard.deferred_by_slot.clone()
-            },
-            deferred_count_cached: guard.deferred_count_cached,
-            deferred_escrow_cached: guard.deferred_escrow_cached,
-            note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
-            known_note_roots: guard.known_note_roots.clone(),
-            note_root_history: guard.note_root_history.clone(),
-            roots: guard.roots,
-            meta: guard.meta.clone(),
-            chain_meta_ext: guard.chain_meta_ext.clone(),
-            supply_ext: guard.supply_ext.clone(),
-            finality_certs: BTreeMap::new(),
-            deferred_receipts_by_height: BTreeMap::new(),
-            deferred_receipts_by_id: HashMap::new(),
-            local_signer_watermarks: BTreeMap::new(),
-            signer_watermark_floors: BTreeMap::new(),
-            initialized_signers: BTreeSet::new(),
-            local_bft_votes: BTreeMap::new(),
-            local_bft_locks: BTreeMap::new(),
-            local_bft_locks_by_height: BTreeMap::new(),
-            pending_evidence: BTreeMap::new(),
-            cached_notes_manifest: Arc::new(Mutex::new((0, false, 0, Vec::new()))),
-            earliest_historical_state_height: guard.earliest_historical_state_height,
-            account_history: BTreeMap::new(),
-            storage_history: BTreeMap::new(),
-            custody_history: BTreeMap::new(),
-            custody_bucket_history: BTreeMap::new(),
-        };
-        let out = cloned.apply_batch_incremental_with_base(
-            batch,
-            false,
-            if will_rollover { None } else { Some(&guard.note_tree) },
-            Some(&guard.nullifiers),
-            Some(&guard.note_commitments),
-            false,
-            self.smt_page_loader.as_deref(),
-            None,
-        )?;
-        Ok(out.roots)
+        self.preview_batch_roots_with_v17_digests(batch, None)
     }
 
     fn preview_batch_roots_staged(&self, batch: &mut StateWriteBatch) -> Result<StateRoots> {
-        let guard = self.inner.read().unwrap();
-        let cap = guard
-            .note_tree_epoch_capacity
-            .clamp(1, 1u64 << NOTE_TREE_DEPTH);
-        let will_rollover = !batch.new_notes.is_empty()
-            && ((guard.note_tree.len() as u64).saturating_add(batch.new_notes.len() as u64) > cap
-                || (guard.note_tree.len() as u64) >= cap);
-        let base_nf_root = guard.nullifier_trie.root();
-        let base_note_root = guard.note_tree.root();
-        let base_note_len = guard.note_tree.len();
-        let defer_mutated = !batch.deferred_updates.is_empty();
-        let mut cloned = MemoryStateInner {
-            accounts: guard.accounts.clone(),
-            storage: BTreeMap::new(),
-            storage_tries: guard.storage_tries.clone(),
-            accounts_trie: guard.accounts_trie.clone(),
-            code: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
-            paged_nullifiers: guard.paged_nullifiers,
-            nullifier_trie: guard.nullifier_trie.clone(),
-            note_tree: if will_rollover {
-                guard.note_tree.clone()
-            } else {
-                NoteCommitmentTree::default()
-            },
-            notes: Vec::new(),
-            note_commitments: HashSet::new(),
-            historical_epoch_notes: BTreeMap::new(),
-            historical_epoch_trees: BTreeMap::new(),
-            cached_historical_epoch_digests: guard.cached_historical_epoch_digests.clone(),
-            sponsor_budgets: guard.sponsor_budgets.clone(),
-            sponsor_meta: guard.sponsor_meta.clone(),
-            sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
-            sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
-            custody_states: guard.custody_states.clone(),
-            custody_buckets: guard.custody_buckets.clone(),
-            custody_notes: guard.custody_notes.clone(),
-            spent_custody_notes: guard.spent_custody_notes.clone(),
-            deferred_next_seq: guard.deferred_next_seq,
-            deferred_executions: if defer_mutated {
-                guard.deferred_executions.clone()
-            } else {
-                BTreeMap::new()
-            },
-            deferred_trie: guard.deferred_trie.clone(),
-            deferred_by_id: if defer_mutated {
-                guard.deferred_by_id.clone()
-            } else {
-                HashMap::new()
-            },
-            deferred_by_seq: if defer_mutated {
-                guard.deferred_by_seq.clone()
-            } else {
-                HashMap::new()
-            },
-            deferred_by_contract: if defer_mutated {
-                guard.deferred_by_contract.clone()
-            } else {
-                HashMap::new()
-            },
-            deferred_by_slot: if defer_mutated {
-                guard.deferred_by_slot.clone()
-            } else {
-                BTreeMap::new()
-            },
-            deferred_count_cached: guard.deferred_count_cached,
-            deferred_escrow_cached: guard.deferred_escrow_cached,
-            note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
-            known_note_roots: guard.known_note_roots.clone(),
-            note_root_history: guard.note_root_history.clone(),
-            roots: guard.roots,
-            meta: guard.meta.clone(),
-            chain_meta_ext: guard.chain_meta_ext.clone(),
-            supply_ext: guard.supply_ext.clone(),
-            finality_certs: BTreeMap::new(),
-            deferred_receipts_by_height: BTreeMap::new(),
-            deferred_receipts_by_id: HashMap::new(),
-            local_signer_watermarks: BTreeMap::new(),
-            signer_watermark_floors: BTreeMap::new(),
-            initialized_signers: BTreeSet::new(),
-            local_bft_votes: BTreeMap::new(),
-            local_bft_locks: BTreeMap::new(),
-            local_bft_locks_by_height: BTreeMap::new(),
-            pending_evidence: BTreeMap::new(),
-            cached_notes_manifest: Arc::new(Mutex::new((0, false, 0, Vec::new()))),
-            earliest_historical_state_height: guard.earliest_historical_state_height,
-            account_history: BTreeMap::new(),
-            storage_history: BTreeMap::new(),
-            custody_history: BTreeMap::new(),
-            custody_bucket_history: BTreeMap::new(),
-        };
-        let out = cloned.apply_batch_incremental_with_base(
-            batch,
-            false,
-            if will_rollover { None } else { Some(&guard.note_tree) },
-            Some(&guard.nullifiers),
-            Some(&guard.note_commitments),
-            false,
-            self.smt_page_loader.as_deref(),
-            None,
-        )?;
-        if !will_rollover && (batch.nullifiers.len() >= 16 || batch.new_notes.len() >= 16) {
-            batch.precomputed_transition = Some(PrecomputedStateTransition {
-                base_nullifier_root: base_nf_root,
-                nullifiers_len: batch.nullifiers.len(),
-                updated_nullifier_trie: cloned.nullifier_trie,
-                base_note_root,
-                base_note_len,
-                new_notes_len: batch.new_notes.len(),
-                updated_note_root: out.roots.note_root,
-            });
-        }
-        Ok(out.roots)
+        self.preview_batch_roots_staged_with_v17_digests(batch, None)
     }
 
     fn preview_chained_batch_roots_staged(
@@ -7048,226 +7374,7 @@ impl StateProvider for MemoryStateProvider {
         ancestors: &[(&StateWriteBatch, StateRoots)],
         batch: &mut StateWriteBatch,
     ) -> Result<StateRoots> {
-        let guard = self.inner.read().unwrap();
-        let active: Vec<(&StateWriteBatch, StateRoots)> = ancestors
-            .iter()
-            .copied()
-            .filter(|(b, _)| {
-                b.meta
-                    .as_ref()
-                    .map(|m| m.height)
-                    .unwrap_or(u64::MAX)
-                    > guard.meta.height
-            })
-            .collect();
-        if active.is_empty() {
-            drop(guard);
-            return self.preview_batch_roots_staged(batch);
-        }
-
-        let cap = guard
-            .note_tree_epoch_capacity
-            .clamp(1, 1u64 << NOTE_TREE_DEPTH);
-        let anc_note_count: u64 = active.iter().map(|(b, _)| b.new_notes.len() as u64).sum();
-        let total_new_notes = anc_note_count.saturating_add(batch.new_notes.len() as u64);
-        let will_rollover = total_new_notes > 0
-            && ((guard.note_tree.len() as u64).saturating_add(total_new_notes) > cap
-                || (guard.note_tree.len() as u64) >= cap);
-
-        let defer_mutated = active.iter().any(|(b, _)| !b.deferred_updates.is_empty())
-            || !batch.deferred_updates.is_empty();
-        let mut cloned = MemoryStateInner {
-            accounts: guard.accounts.clone(),
-            storage: BTreeMap::new(),
-            storage_tries: guard.storage_tries.clone(),
-            accounts_trie: guard.accounts_trie.clone(),
-            code: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
-            paged_nullifiers: guard.paged_nullifiers,
-            nullifier_trie: guard.nullifier_trie.clone(),
-            note_tree: if will_rollover {
-                guard.note_tree.clone()
-            } else {
-                NoteCommitmentTree::default()
-            },
-            notes: Vec::new(),
-            note_commitments: HashSet::new(),
-            historical_epoch_notes: BTreeMap::new(),
-            historical_epoch_trees: BTreeMap::new(),
-            cached_historical_epoch_digests: guard.cached_historical_epoch_digests.clone(),
-            sponsor_budgets: guard.sponsor_budgets.clone(),
-            sponsor_meta: guard.sponsor_meta.clone(),
-            sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
-            sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
-            custody_states: guard.custody_states.clone(),
-            custody_buckets: guard.custody_buckets.clone(),
-            custody_notes: guard.custody_notes.clone(),
-            spent_custody_notes: guard.spent_custody_notes.clone(),
-            deferred_next_seq: guard.deferred_next_seq,
-            deferred_executions: if defer_mutated {
-                guard.deferred_executions.clone()
-            } else {
-                BTreeMap::new()
-            },
-            deferred_trie: guard.deferred_trie.clone(),
-            deferred_by_id: if defer_mutated {
-                guard.deferred_by_id.clone()
-            } else {
-                HashMap::new()
-            },
-            deferred_by_seq: if defer_mutated {
-                guard.deferred_by_seq.clone()
-            } else {
-                HashMap::new()
-            },
-            deferred_by_contract: if defer_mutated {
-                guard.deferred_by_contract.clone()
-            } else {
-                HashMap::new()
-            },
-            deferred_by_slot: if defer_mutated {
-                guard.deferred_by_slot.clone()
-            } else {
-                BTreeMap::new()
-            },
-            deferred_count_cached: guard.deferred_count_cached,
-            deferred_escrow_cached: guard.deferred_escrow_cached,
-            note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
-            known_note_roots: guard.known_note_roots.clone(),
-            note_root_history: guard.note_root_history.clone(),
-            roots: guard.roots,
-            meta: guard.meta.clone(),
-            chain_meta_ext: guard.chain_meta_ext.clone(),
-            supply_ext: guard.supply_ext.clone(),
-            finality_certs: BTreeMap::new(),
-            deferred_receipts_by_height: BTreeMap::new(),
-            deferred_receipts_by_id: HashMap::new(),
-            local_signer_watermarks: BTreeMap::new(),
-            signer_watermark_floors: BTreeMap::new(),
-            initialized_signers: BTreeSet::new(),
-            local_bft_votes: BTreeMap::new(),
-            local_bft_locks: BTreeMap::new(),
-            local_bft_locks_by_height: BTreeMap::new(),
-            pending_evidence: BTreeMap::new(),
-            cached_notes_manifest: Arc::new(Mutex::new((0, false, 0, Vec::new()))),
-            earliest_historical_state_height: guard.earliest_historical_state_height,
-            account_history: BTreeMap::new(),
-            storage_history: BTreeMap::new(),
-            custody_history: BTreeMap::new(),
-            custody_bucket_history: BTreeMap::new(),
-        };
-
-        if will_rollover {
-            for (anc, _) in &active {
-                let _ = cloned.apply_batch_incremental_with_base(
-                    anc,
-                    false,
-                    None,
-                    Some(&guard.nullifiers),
-                    Some(&guard.note_commitments),
-                    false,
-                    self.smt_page_loader.as_deref(),
-                    None,
-                )?;
-                if !cloned.paged_nullifiers {
-                    for nf in &anc.nullifiers {
-                        cloned.nullifiers.insert(*nf);
-                    }
-                }
-            }
-            let out = cloned.apply_batch_incremental_with_base(
-                batch,
-                false,
-                None,
-                Some(&guard.nullifiers),
-                Some(&guard.note_commitments),
-                false,
-                self.smt_page_loader.as_deref(),
-                None,
-            )?;
-            return Ok(out.roots);
-        }
-
-        // Track exact per-ancestor note roots into `cloned.note_root_history` so `chain_meta_root`
-        // matches sequential commit bit-for-bit!
-        let mut running_cms: Vec<[u8; 32]> = Vec::with_capacity(total_new_notes as usize);
-        let mut exact_history = guard.note_root_history.clone();
-        let mut exact_known = guard.known_note_roots.clone();
-        let mut push_exact_root = |r: [u8; 32]| {
-            if exact_known.insert(r) {
-                exact_history.push_back(r);
-                while exact_history.len() > MAX_RETAINED_NOTE_ROOTS {
-                    if let Some(ev) = exact_history.pop_front() {
-                        exact_known.remove(&ev);
-                    }
-                }
-            }
-        };
-        for (anc, anc_roots) in &active {
-            let _ = cloned.apply_batch_incremental_with_base(
-                anc,
-                false,
-                Some(&guard.note_tree),
-                Some(&guard.nullifiers),
-                Some(&guard.note_commitments),
-                false,
-                self.smt_page_loader.as_deref(),
-                None,
-            )?;
-            running_cms.extend(anc.new_notes.iter().map(|(cm, _)| *cm));
-            push_exact_root(anc_roots.note_root);
-            if !cloned.paged_nullifiers {
-                for nf in &anc.nullifiers {
-                    cloned.nullifiers.insert(*nf);
-                }
-            }
-        }
-        let base_nf_root = cloned.nullifier_trie.root();
-        let out = cloned.apply_batch_incremental_with_base(
-            batch,
-            false,
-            Some(&guard.note_tree),
-            Some(&guard.nullifiers),
-            Some(&guard.note_commitments),
-            false,
-            self.smt_page_loader.as_deref(),
-            None,
-        )?;
-
-        let base_note_len = guard.note_tree.len() + running_cms.len();
-        let base_note_root = active
-            .last()
-            .map(|(_, r)| r.note_root)
-            .unwrap_or_else(|| guard.note_tree.root());
-        running_cms.extend(batch.new_notes.iter().map(|(cm, _)| *cm));
-        let updated_note_root = guard.note_tree.preview_root_with_appends(&running_cms);
-        push_exact_root(updated_note_root);
-        cloned.note_root_history = exact_history;
-        cloned.known_note_roots = exact_known;
-
-        let state_root = cloned.compute_current_state_root(
-            &out.roots.accounts_root,
-            &updated_note_root,
-            &out.roots.nullifier_root,
-        );
-        let final_roots = StateRoots {
-            state_root,
-            accounts_root: out.roots.accounts_root,
-            note_root: updated_note_root,
-            nullifier_root: out.roots.nullifier_root,
-        };
-        if batch.nullifiers.len() >= 16 || batch.new_notes.len() >= 16 {
-            batch.precomputed_transition = Some(PrecomputedStateTransition {
-                base_nullifier_root: base_nf_root,
-                nullifiers_len: batch.nullifiers.len(),
-                updated_nullifier_trie: cloned.nullifier_trie,
-                base_note_root,
-                base_note_len,
-                new_notes_len: batch.new_notes.len(),
-                updated_note_root,
-            });
-        }
-        Ok(final_roots)
+        self.preview_chained_batch_roots_staged_with_v17_digests(ancestors, batch, None)
     }
 
     fn preview_chained_batch_manifest_hash(
@@ -10632,6 +10739,39 @@ impl SqliteStateProvider {
             Ok(())
         })
     }
+
+    /// `STORAGE-002`: Computes v2 archived-epoch digests from SQLite whenever a batch crosses
+    /// `< 17 -> >= 17` and archived epochs exist (`note_tree_epoch >= 1`). Called BEFORE
+    /// `state_root` calculation in both `preview_*` and `commit_batch` so `SqliteStateProvider`
+    /// matches `MemoryStateProvider` bit-for-bit on the `H_v17` activation block.
+    fn compute_v17_upgraded_epoch_digests_if_crossing(
+        &self,
+        target_proto: Option<u32>,
+    ) -> Result<Option<BTreeMap<u64, ([u8; 32], [u8; 32])>>> {
+        let Some(next_proto) = target_proto.filter(|&p| p >= 17) else {
+            return Ok(None);
+        };
+        let existing: Vec<(u64, [u8; 32])> = {
+            let guard = self.cache.inner.read().unwrap();
+            if guard.meta.active_protocol_version >= 17
+                || guard.cached_historical_epoch_digests.is_empty()
+            {
+                return Ok(None);
+            }
+            guard
+                .cached_historical_epoch_digests
+                .iter()
+                .map(|(&ep, &(root, _))| (ep, root))
+                .collect()
+        };
+        let conn = self.conn.lock().unwrap();
+        let mut out = BTreeMap::new();
+        for (ep, root) in existing {
+            let d = stream_sqlite_epoch_digest_for_protocol(&conn, ep, &root, next_proto)?;
+            out.insert(ep, (root, d));
+        }
+        Ok(Some(out))
+    }
 }
 
 impl StateProvider for SqliteStateProvider {
@@ -10786,6 +10926,7 @@ impl StateProvider for SqliteStateProvider {
         let _snap_guard = self.snapshot_barrier.write().unwrap();
         let mut meta = self.cache.inner.read().unwrap().meta.clone();
         let cur_height = meta.height;
+        let cur_finalized = meta.finalized_height;
         if !mutate(&mut meta) {
             return Ok(());
         }
@@ -10794,6 +10935,13 @@ impl StateProvider for SqliteStateProvider {
                 "update_chain_meta refused to regress ChainMeta height ({} < {})",
                 meta.height,
                 cur_height
+            );
+        }
+        if meta.finalized_height < cur_finalized {
+            anyhow::bail!(
+                "update_chain_meta refused to regress ChainMeta finalized_height ({} < {})",
+                meta.finalized_height,
+                cur_finalized
             );
         }
         let json = serde_json::to_string(&meta)?;
@@ -12172,6 +12320,7 @@ impl StateProvider for SqliteStateProvider {
                                 lk,
                                 lk.valid_round.unwrap_or(0),
                                 block_hash,
+                                false,
                             )
                             .is_ok()
                         });
@@ -12812,12 +12961,18 @@ impl StateProvider for SqliteStateProvider {
 
     fn preview_batch_roots(&self, batch: &StateWriteBatch) -> Result<StateRoots> {
         self.check_historical_note_commitments_unique(&batch.new_notes)?;
-        self.cache.preview_batch_roots(batch)
+        let target_proto = batch.meta.as_ref().map(|m| m.active_protocol_version);
+        let upgraded = self.compute_v17_upgraded_epoch_digests_if_crossing(target_proto)?;
+        self.cache
+            .preview_batch_roots_with_v17_digests(batch, upgraded.as_ref())
     }
 
     fn preview_batch_roots_staged(&self, batch: &mut StateWriteBatch) -> Result<StateRoots> {
         self.check_historical_note_commitments_unique(&batch.new_notes)?;
-        self.cache.preview_batch_roots_staged(batch)
+        let target_proto = batch.meta.as_ref().map(|m| m.active_protocol_version);
+        let upgraded = self.compute_v17_upgraded_epoch_digests_if_crossing(target_proto)?;
+        self.cache
+            .preview_batch_roots_staged_with_v17_digests(batch, upgraded.as_ref())
     }
 
     fn preview_chained_batch_roots_staged(
@@ -12829,8 +12984,19 @@ impl StateProvider for SqliteStateProvider {
             self.check_historical_note_commitments_unique(&anc.new_notes)?;
         }
         self.check_historical_note_commitments_unique(&batch.new_notes)?;
+        let target_proto = batch
+            .meta
+            .as_ref()
+            .map(|m| m.active_protocol_version)
+            .or_else(|| {
+                ancestors
+                    .iter()
+                    .rev()
+                    .find_map(|(b, _)| b.meta.as_ref().map(|m| m.active_protocol_version))
+            });
+        let upgraded = self.compute_v17_upgraded_epoch_digests_if_crossing(target_proto)?;
         self.cache
-            .preview_chained_batch_roots_staged(ancestors, batch)
+            .preview_chained_batch_roots_staged_with_v17_digests(ancestors, batch, upgraded.as_ref())
     }
 
     fn commit_batch(&self, batch: StateWriteBatch) -> Result<StateRoots> {
@@ -12843,6 +13009,13 @@ impl StateProvider for SqliteStateProvider {
         let _writer = self.writer_lock.lock().unwrap();
         // `MONETARY-005`: reject duplicate shielded note commitments across rolled-over historical epochs!
         self.check_historical_note_commitments_unique(&batch.new_notes)?;
+        // `STORAGE-002`: Precompute v2 archived-epoch digests from SQLite BEFORE `staged` calculates
+        // `state_root` on the exact `H_v17` activation block so `SqliteStateProvider` matches
+        // `MemoryStateProvider` bit-for-bit on `H_v17` AND persists the upgraded digests atomically
+        // inside the same SQLite transaction!
+        let target_proto = batch.meta.as_ref().map(|m| m.active_protocol_version);
+        let precomputed_v17_digests =
+            self.compute_v17_upgraded_epoch_digests_if_crossing(target_proto)?;
         let (
             will_rollover,
             prev_nf_trie,
@@ -12974,6 +13147,8 @@ impl StateProvider for SqliteStateProvider {
                 true,
                 Some(self.page_store.as_ref()),
                 sql_rollover_prefix.as_deref(),
+                None,
+                precomputed_v17_digests.as_ref(),
             )?;
             let note_root_history_changed = staged.note_root_history != guard.note_root_history;
             let prev_note_root_history_len = guard.note_root_history.len();
@@ -13577,24 +13752,14 @@ impl StateProvider for SqliteStateProvider {
             // Certificate RAM cache updated post-commit below (zero full-map clone!)
         }
 
-            if crossed_v17_upgrade && !staged.cached_historical_epoch_digests.is_empty() {
-                let existing: Vec<(u64, [u8; 32])> = staged
-                    .cached_historical_epoch_digests
-                    .iter()
-                    .map(|(&ep, &(root, _))| (ep, root))
-                    .collect();
-                for (ep, root) in existing {
-                    let d = stream_sqlite_epoch_digest_for_protocol(
-                        &tx,
-                        ep,
-                        &root,
-                        staged.meta.active_protocol_version,
-                    )?;
-                    tx.execute(
-                        "UPDATE historical_epoch_roots SET epoch_digest = ?1 WHERE epoch = ?2",
-                        params![d.as_slice(), i64::try_from(ep)?],
-                    )?;
-                    staged.cached_historical_epoch_digests.insert(ep, (root, d));
+            if crossed_v17_upgrade {
+                if let Some(ref upgraded) = precomputed_v17_digests {
+                    for (&ep, &(_root, d)) in upgraded {
+                        tx.execute(
+                            "UPDATE historical_epoch_roots SET epoch_digest = ?1 WHERE epoch = ?2",
+                            params![d.as_slice(), i64::try_from(ep)?],
+                        )?;
+                    }
                 }
             }
 

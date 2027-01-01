@@ -245,7 +245,11 @@ fn main() -> Result<()> {
                 );
             }
             if let Some(p) = layout {
-                let manifest = serde_json::json!({"format":"forlica-slots-v1","protocol":7,"contract":compiled.contract_name,"storage":compiled.layout});
+                let manifest = forc::layout::layout_manifest_json(
+                    &compiled.contract_name,
+                    &compiled.layout,
+                    &compiled.abi.deferred_opcodes,
+                );
                 std::fs::write(p, serde_json::to_string_pretty(&manifest)?)?;
             }
             let wasm_path = out.unwrap_or_else(|| input.with_extension("wasm"));

@@ -646,7 +646,10 @@ async fn dao_001_grants_dao_fort103f_and_fort103r_block_execution_and_conservati
                 fee_sponsor: None,
             }),
         };
-        let digest = body.unsigned_sponsored_body_digest().unwrap();
+        let proto = node.active_protocol_params(height + 1).protocol_version;
+        let digest = body
+            .unsigned_sponsored_body_digest_for_protocol(proto)
+            .unwrap();
         let auth = FeeSponsorAuth::sign(
             MARANAIA_CHAIN_ID,
             node.genesis_hash(),
@@ -1368,7 +1371,12 @@ async fn mainnet_4134_atomic_dao_genesis_and_block1_sponsored_tx() {
             fee_sponsor: None,
         }),
     };
-    let digest = body.unsigned_sponsored_body_digest().unwrap();
+    let proto = node
+        .active_protocol_params(node.latest_height() + 1)
+        .protocol_version;
+    let digest = body
+        .unsigned_sponsored_body_digest_for_protocol(proto)
+        .unwrap();
     let auth = FeeSponsorAuth::sign(
         MAINNET_CHAIN_ID,
         node.genesis_hash(),

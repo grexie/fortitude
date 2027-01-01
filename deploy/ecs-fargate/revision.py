@@ -39,14 +39,22 @@ def revision(task, image, proxies=(), new_reader=None, reader_role=None):
             raise ValueError("expected at least three distinct peers and pinned identities")
         env = {k: v for k, v in env.items() if k in {
             "AWS_REGION", "FORT_ARCHIVE_S3_BUCKET", "FORT_ARCHIVE_S3_PREFIX", "RUST_LOG",
-            "FORT_GENESIS_FILE", "FORT_SYNC_AUTH_TOKEN",
+            "FORT_GENESIS_FILE",
             "FORT_RPC_API_KEY_HASHES", "FORT_RPC_API_KEY_RPS",
             "FORT_RPC_API_KEY_MAX_INFLIGHT", "FORT_RPC_API_KEY_MAX_WS"}}
+        # AWS-004: Carry forward only non-signer sync-auth Secrets Manager refs (never faucet/validator seeds!).
+        reader_secrets = [
+            copy.deepcopy(s)
+            for s in c.get("secrets", [])
+            if s.get("name") == "FORT_SYNC_AUTH_TOKEN"
+        ]
         env.update(FORT_TRUSTED_VALIDATORS=roster, FORT_BOOTSTRAP_PEERS=peers)
         env.setdefault("FORT_GENESIS_FILE", "/etc/fortitude/genesis/maranaia-v0.8.10.json")
         out = {k: out[k] for k in ("networkMode", "requiresCompatibilities", "cpu", "memory",
                                     "runtimePlatform", "executionRoleArn")}
         c = {k: copy.deepcopy(c[k]) for k in ("name", "healthCheck", "logConfiguration")}
+        if reader_secrets:
+            c["secrets"] = reader_secrets
         c["healthCheck"]["startPeriod"] = 300
         log = c["logConfiguration"]
         if log.get("logDriver") == "awslogs":
@@ -88,8 +96,9 @@ def revision(task, image, proxies=(), new_reader=None, reader_role=None):
             cmd[cmd.index("--rpc-requests-per-second")+1] = "40"
         else:
             cmd.extend(["--rpc-requests-per-second", "40"])
-    # Never propagate plaintext RPC API keys in ECS task definitions (`[DEPLOY-01]`).
+    # Never propagate plaintext RPC API keys or sync auth tokens in ECS task definitions (`[DEPLOY-01]`, `AWS-004`).
     env.pop("FORT_RPC_API_KEYS", None)
+    env.pop("FORT_SYNC_AUTH_TOKEN", None)
     env["FORT_IMAGE_DIGEST"] = image.split("@")[1]
     c.update(command=cmd, image=image, environment=[dict(name=k, value=v) for k,v in env.items()])
     return out

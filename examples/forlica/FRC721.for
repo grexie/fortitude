@@ -121,14 +121,19 @@ contract FRC721 is IFRC721, IFRC721Push, IFRC165 {
         return true;
     }
 
-    /// @notice Transfers `tokenId` and invokes `IFRC721Receiver(to).onFRC721Received` (CEI order)
-    ///         when `data.length > 0` (`FRC-721.md` §5). For contract targets with empty `data`,
-    ///         use `transferAndCall`.
+    /// @notice Transfers `tokenId` and unconditionally invokes `IFRC721Receiver(to).onFRC721Received`
+    ///         (CEI order) whenever `to` is a deployed contract, even when `data.length == 0` (`FRC-003`).
+    ///         Transfers to EOAs (no deployed code) succeed when `data.length == 0`, whereas non-empty
+    ///         `data` strictly requires a contract implementing `IFRC721Receiver`.
     function safeTransferFrom(tag32 from, tag32 to, uint256 tokenId, bytes memory data) external returns (bool) {
         _transfer(from, to, tokenId);
-        if (data.length > 0) {
-            bytes4 magic = IFRC721Receiver(to).onFRC721Received(msg.sender, from, tokenId, data);
+        try IFRC721Receiver(to).onFRC721Received(msg.sender, from, tokenId, data) returns (bytes4 magic) {
             require(magic == IFRC721Receiver.onFRC721Received.selector, "FRC721: receiver rejected");
+        } catch Error(string memory reason) {
+            require(
+                data.length == 0 && sha3(reason) == sha3("call-contract target has no deployed code"),
+                "FRC721: receiver rejected"
+            );
         }
         return true;
     }

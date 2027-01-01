@@ -4454,21 +4454,35 @@ mod descriptor_audit_tests {
         let p2_hash_cr = 123usize;
         let blake3_hash_cr = 128usize;
         let _dim = <Challenge as BasedVectorSpace<F>>::DIMENSION;
-        fn adjust_report_terms(terms: &[p3_security::report::SecurityTerm], ext_delta: f64) -> f64 {
-            terms
-                .iter()
-                .map(|t| {
-                    let b = t.bits.bits();
-                    if matches!(
-                        t.label,
-                        "air-composition" | "deep-ali" | "batch-combination" | "logup-fingerprint"
-                    ) {
-                        b + ext_delta
-                    } else {
-                        b
-                    }
-                })
-                .fold(f64::INFINITY, f64::min)
+        // `PLONKY3-002`: Apply exact `ext_delta = exact_ext_bits - 124.0 = -0.045261` to EVERY
+        // `F_{p^4}` Schwartz-Zippel & LDT folding term (`air-composition`, `deep-ali`,
+        // `batch-combination`, `logup-fingerprint`, `ldt`, `ldt-commit`), and expose both
+        // per-stage-min and strict all-terms additive soundness bits!
+        fn adjust_report_terms_min_and_sum(
+            terms: &[p3_security::report::SecurityTerm],
+            ext_delta: f64,
+        ) -> (f64, f64) {
+            let mut min_bits = f64::INFINITY;
+            let mut err_sum = 0.0f64;
+            for t in terms {
+                let raw = t.bits.bits();
+                let b = if matches!(
+                    t.label,
+                    "air-composition"
+                        | "deep-ali"
+                        | "batch-combination"
+                        | "logup-fingerprint"
+                        | "ldt"
+                        | "ldt-commit"
+                ) {
+                    raw + ext_delta
+                } else {
+                    raw
+                };
+                min_bits = min_bits.min(b);
+                err_sum += (-b).exp2();
+            }
+            (min_bits, -err_sum.log2())
         }
 
         // 1. FortV05KoalaAir (recursive leaf, HidingFriPcs, 4 random codewords, q=54, batch_pow=20)
@@ -4534,54 +4548,195 @@ mod descriptor_audit_tests {
             &[],
             &leaf_params.grinding,
         );
-        let leaf_proven_bits = {
-            let u = adjust_report_terms(leaf_proven.udr.terms(), ext_delta);
-            let l = leaf_proven
+        let (leaf_proven_bits, leaf_proven_additive_bits) = {
+            let (u_min, u_sum) = adjust_report_terms_min_and_sum(leaf_proven.udr.terms(), ext_delta);
+            let (l_min, l_sum) = leaf_proven
                 .ldr
                 .as_ref()
-                .map_or(0.0, |r| adjust_report_terms(r.terms(), ext_delta));
-            u.max(l)
+                .map_or((0.0, 0.0), |r| adjust_report_terms_min_and_sum(r.terms(), ext_delta));
+            if l_min >= u_min {
+                (l_min, l_sum)
+            } else {
+                (u_min, u_sum)
+            }
         };
-        let leaf_conj_bits = adjust_report_terms(leaf_conj.terms(), ext_delta);
+        let (leaf_conj_bits, leaf_conj_additive_bits) =
+            adjust_report_terms_min_and_sum(leaf_conj.terms(), ext_delta);
         println!(
-            "p3-security FortV05KoalaAir (ext={exact_ext_bits:.4}, p2_cr={p2_hash_cr}): single=(proven={leaf_proven_bits:.2}, conj={leaf_conj_bits:.2}) (constraints={}, deg={}, batched={})\n  proven={leaf_proven:?}\n  conj={leaf_conj:?}",
+            "p3-security FortV05KoalaAir (ext={exact_ext_bits:.4}, p2_cr={p2_hash_cr}): single=(proven={leaf_proven_bits:.2}b [add={leaf_proven_additive_bits:.2}b], conj={leaf_conj_bits:.2}b [add={leaf_conj_additive_bits:.2}b]) (constraints={}, deg={}, batched={})\n  proven={leaf_proven:?}\n  conj={leaf_conj:?}",
             leaf_params.num_constraints,
             leaf_params.air_max_constraint_degree,
             leaf_params.num_batched_functions,
         );
 
         // 2. Standalone non-recursive STARKs (`CustodyTransformAir`, `KoalaSdrSealAir`, `Fip114L2Air`)
+        //    `PLONKY3-002`: Derive TRUE constraint counts, degrees, quotient chunks, and batched
+        //    openings dynamically via `StarkSecurityParams::from_air` instead of hardcoded guesses!
         let standalone_grinding = GrindingSites {
             batch_combination: super::super::prover::STANDALONE_BATCH_POW_BITS,
             out_of_domain: super::super::prover::STANDALONE_OOD_POW_BITS,
             ..GrindingSites::NONE
         };
-        let standalone_inst_cases = [
-            ("CustodyTransformAir", super::super::custody_air::CUSTODY_LOG_ROWS + 1, 250usize, 5usize, 16usize, 260usize),
-            ("KoalaSdrSealAir", super::super::storage_seal::KOALA_SDR_LOG_ROWS + 1, 400usize, 5usize, 16usize, 460usize),
-            ("Fip114L2Air(2048)", super::super::l2::MAX_L2_LOG_ROWS + 1, 500usize, 5usize, 16usize, 480usize),
-        ];
-        for (name, deg_bits, num_constraints, max_deg, q_chunks, batched) in standalone_inst_cases {
+        let check_standalone_air = |name: &str,
+                                    log_rows: usize,
+                                    params: StarkSecurityParams,
+                                    min_proven: f64,
+                                    min_conj: f64| {
             let air_s = StarkAirParams {
-                num_constraints,
-                max_constraint_degree: max_deg,
-                num_quotient_chunks: q_chunks,
-                max_combo: 2,
+                num_constraints: params.num_constraints,
+                max_constraint_degree: params.air_max_constraint_degree,
+                num_quotient_chunks: params.num_quotient_chunks,
+                max_combo: params.max_combo,
             };
             let inst_s = InstanceShape {
-                log_trace_length: deg_bits,
+                log_trace_length: log_rows + 1,
                 modulus_bits: ext_bits,
                 collision_resistance: p2_hash_cr,
-                num_batched_functions: batched,
+                num_batched_functions: params.num_batched_functions,
             };
-            let prov = proven_security_report(&leaf_regime, &air_s, &inst_s, &[], &standalone_grinding);
-            let conj = conjectured_security_report(&leaf_regime, &air_s, &inst_s, &[], &standalone_grinding);
-            println!(
-                "p3-security {name}: proven={:.2} bits, conjectured={:.2} bits",
-                prov.security_bits(),
-                conj.security_bits()
+            let prov = proven_security_report(
+                &leaf_regime,
+                &air_s,
+                &inst_s,
+                &[],
+                &params.grinding,
             );
-            assert!(prov.security_bits() >= 95.0 && conj.security_bits() >= 112.0);
+            let conj = conjectured_security_report(
+                &leaf_regime,
+                &air_s,
+                &inst_s,
+                &[],
+                &params.grinding,
+            );
+            let (prov_min, prov_sum) = {
+                let (u_min, u_sum) = adjust_report_terms_min_and_sum(prov.udr.terms(), ext_delta);
+                let (l_min, l_sum) = prov
+                    .ldr
+                    .as_ref()
+                    .map_or((0.0, 0.0), |r| adjust_report_terms_min_and_sum(r.terms(), ext_delta));
+                if l_min >= u_min {
+                    (l_min, l_sum)
+                } else {
+                    (u_min, u_sum)
+                }
+            };
+            let (conj_min, conj_sum) = adjust_report_terms_min_and_sum(conj.terms(), ext_delta);
+            println!(
+                "p3-security {name} (live AIR: constraints={}, deg={}, q_chunks={}, batched={}): proven={prov_min:.2}b [add={prov_sum:.2}b], conj={conj_min:.2}b [add={conj_sum:.2}b]",
+                params.num_constraints,
+                params.air_max_constraint_degree,
+                params.num_quotient_chunks,
+                params.num_batched_functions,
+            );
+            assert!(
+                prov_min >= min_proven && conj_min >= min_conj,
+                "{name} below floor: proven={prov_min:.2}b (floor {min_proven}), conj={conj_min:.2}b (floor {min_conj})"
+            );
+        };
+        {
+            let custody_air = super::super::custody_air::CustodyTransformAir;
+            let custody_dom = p3_commit::Pcs::<Challenge, P2Challenger>::natural_domain_for_degree(
+                leaf_cfg.pcs(),
+                1usize << super::super::custody_air::CUSTODY_LOG_ROWS,
+            );
+            let custody_layout = AirLayout {
+                main_width: BaseAir::<F>::width(&custody_air),
+                preprocessed_width: BaseAir::<F>::preprocessed_width(&custody_air),
+                num_public_values: BaseAir::<F>::num_public_values(&custody_air),
+                ..Default::default()
+            };
+            let custody_params = StarkSecurityParams::from_air::<
+                F,
+                Challenge,
+                super::super::custody_air::CustodyTransformAir,
+            >(
+                leaf_regime,
+                &custody_air,
+                custody_layout,
+                custody_dom,
+                ext_bits,
+                p2_hash_cr,
+                2,
+                OpeningShape::hiding(4),
+                standalone_grinding,
+            );
+            check_standalone_air(
+                "CustodyTransformAir",
+                super::super::custody_air::CUSTODY_LOG_ROWS,
+                custody_params,
+                100.0,
+                112.0,
+            );
+        }
+        {
+            let seal_air = super::super::storage_seal::KoalaSdrSealAir;
+            let seal_dom = p3_commit::Pcs::<Challenge, P2Challenger>::natural_domain_for_degree(
+                leaf_cfg.pcs(),
+                1usize << super::super::storage_seal::KOALA_SDR_LOG_ROWS,
+            );
+            let seal_layout = AirLayout {
+                main_width: BaseAir::<F>::width(&seal_air),
+                preprocessed_width: BaseAir::<F>::preprocessed_width(&seal_air),
+                num_public_values: BaseAir::<F>::num_public_values(&seal_air),
+                ..Default::default()
+            };
+            let seal_params = StarkSecurityParams::from_air::<
+                F,
+                Challenge,
+                super::super::storage_seal::KoalaSdrSealAir,
+            >(
+                leaf_regime,
+                &seal_air,
+                seal_layout,
+                seal_dom,
+                ext_bits,
+                p2_hash_cr,
+                2,
+                OpeningShape::hiding(4),
+                standalone_grinding,
+            );
+            check_standalone_air(
+                "KoalaSdrSealAir",
+                super::super::storage_seal::KOALA_SDR_LOG_ROWS,
+                seal_params,
+                100.0,
+                112.0,
+            );
+        }
+        {
+            let l2_air = super::super::l2::Fip114L2Air::verifier_v2(
+                super::super::l2::MAX_L2_LOG_ROWS,
+                super::super::l2::MAX_L2_PUBLIC_BLOCKS,
+            );
+            let l2_dom = p3_commit::Pcs::<Challenge, P2Challenger>::natural_domain_for_degree(
+                leaf_cfg.pcs(),
+                1usize << super::super::l2::MAX_L2_LOG_ROWS,
+            );
+            let l2_layout = AirLayout {
+                main_width: BaseAir::<F>::width(&l2_air),
+                preprocessed_width: BaseAir::<F>::preprocessed_width(&l2_air),
+                num_public_values: BaseAir::<F>::num_public_values(&l2_air),
+                ..Default::default()
+            };
+            let l2_params =
+                StarkSecurityParams::from_air::<F, Challenge, super::super::l2::Fip114L2Air>(
+                    leaf_regime,
+                    &l2_air,
+                    l2_layout,
+                    l2_dom,
+                    ext_bits,
+                    p2_hash_cr,
+                    2,
+                    OpeningShape::hiding(4),
+                    standalone_grinding,
+                );
+            check_standalone_air(
+                "Fip114L2Air(2048)",
+                super::super::l2::MAX_L2_LOG_ROWS,
+                l2_params,
+                100.0,
+                112.0,
+            );
         }
 
         // 3. Exact compiled stage extraction helper: inspects `BatchStarkProof` + `CommonData`
@@ -4598,30 +4753,34 @@ mod descriptor_audit_tests {
             ext_bits: usize,
             exact_ext_bits: f64,
             ext_delta: f64,
-        ) -> (f64, f64)
+        ) -> (f64, f64, f64, f64)
         where
             SC: p3_batch_stark::StarkGenericConfig<Challenge = Challenge> + 'static,
             <SC::Pcs as p3_commit::Pcs<Challenge, SC::Challenger>>::Domain:
                 PolynomialSpace<Val = F>,
         {
-            fn adj(terms: &[p3_security::report::SecurityTerm], d: f64) -> f64 {
-                terms
-                    .iter()
-                    .map(|t| {
-                        let b = t.bits.bits();
-                        if matches!(
-                            t.label,
-                            "air-composition"
-                                | "deep-ali"
-                                | "batch-combination"
-                                | "logup-fingerprint"
-                        ) {
-                            b + d
-                        } else {
-                            b
-                        }
-                    })
-                    .fold(f64::INFINITY, f64::min)
+            fn adj_min_sum(terms: &[p3_security::report::SecurityTerm], d: f64) -> (f64, f64) {
+                let mut min_b = f64::INFINITY;
+                let mut err_sum = 0.0f64;
+                for t in terms {
+                    let raw = t.bits.bits();
+                    let b = if matches!(
+                        t.label,
+                        "air-composition"
+                            | "deep-ali"
+                            | "batch-combination"
+                            | "logup-fingerprint"
+                            | "ldt"
+                            | "ldt-commit"
+                    ) {
+                        raw + d
+                    } else {
+                        raw
+                    };
+                    min_b = min_b.min(b);
+                    err_sum += (-b).exp2();
+                }
+                (min_b, -err_sum.log2())
             }
             let mut total_batched = 0usize;
             let mut total_logup_evals = 0usize;
@@ -4686,12 +4845,19 @@ mod descriptor_audit_tests {
             let extras: Vec<_> = logup_term.iter().copied().collect();
             let prov = proven_security_report(&regime, &air_s, &inst_s, &extras, &grinding);
             let conj = conjectured_security_report(&regime, &air_s, &inst_s, &extras, &grinding);
-            let prov_bits = {
-                let u = adj(prov.udr.terms(), ext_delta);
-                let l = prov.ldr.as_ref().map_or(0.0, |r| adj(r.terms(), ext_delta));
-                u.max(l)
+            let (prov_bits, prov_add_bits) = {
+                let (u_min, u_sum) = adj_min_sum(prov.udr.terms(), ext_delta);
+                let (l_min, l_sum) = prov
+                    .ldr
+                    .as_ref()
+                    .map_or((0.0, 0.0), |r| adj_min_sum(r.terms(), ext_delta));
+                if l_min >= u_min {
+                    (l_min, l_sum)
+                } else {
+                    (u_min, u_sum)
+                }
             };
-            let conj_bits = adj(conj.terms(), ext_delta);
+            let (conj_bits, conj_add_bits) = adj_min_sum(conj.terms(), ext_delta);
             let exact_logup_bits = if total_logup_evals > 0 {
                 exact_ext_bits
                     - (total_logup_evals as f64).log2()
@@ -4701,11 +4867,11 @@ mod descriptor_audit_tests {
                 f64::INFINITY
             };
             println!(
-                "p3-security {name}: batched={total_batched}, max_deg={max_deg_bits}, table_h={max_table_h}, logup_evals={total_logup_evals}, equiv_int={equiv_interactions}, max_w={max_message_width}, logup_exact={exact_logup_bits:.2}b => proven={prov_bits:.2}b, conj={conj_bits:.2}b\n  prov_terms={:?}\n  conj_terms={:?}",
+                "p3-security {name}: batched={total_batched}, max_deg={max_deg_bits}, table_h={max_table_h}, logup_evals={total_logup_evals}, equiv_int={equiv_interactions}, max_w={max_message_width}, logup_exact={exact_logup_bits:.2}b => proven={prov_bits:.2}b [add={prov_add_bits:.2}b], conj={conj_bits:.2}b [add={conj_add_bits:.2}b]\n  prov_terms={:?}\n  conj_terms={:?}",
                 prov.ldr.as_ref().unwrap_or(&prov.udr).terms(),
                 conj.terms(),
             );
-            (prov_bits, conj_bits)
+            (prov_bits, conj_bits, prov_add_bits, conj_add_bits)
         }
 
         let union_sum = |stages: &[(usize, f64, f64)]| -> (f64, f64) {
@@ -4857,12 +5023,19 @@ mod descriptor_audit_tests {
             (2, b1024_l3_sec.0, b1024_l3_sec.1),
             (1, b1024_out_sec.0, b1024_out_sec.1),
         ]);
+        let (b1024_add_prov, b1024_add_conj) = union_sum(&[
+            (1024, leaf_proven_additive_bits, leaf_conj_additive_bits),
+            (64, l1q_sec.2, l1q_sec.3),
+            (8, l2q_sec.2, l2q_sec.3),
+            (2, b1024_l3_sec.2, b1024_l3_sec.3),
+            (1, b1024_out_sec.2, b1024_out_sec.3),
+        ]);
         println!(
-            "p3-security Batch1024 composite (union sum): proven={b1024_u_prov:.2}b, conj={b1024_u_conj:.2}b (Note: immutable 508-constraint FortV05KoalaAir union ceiling is 4*log2(p)-log2(508)-10 = 104.97b)"
+            "p3-security Batch1024 composite (V17 frozen verifier IDs): per_stage_union=(proven={b1024_u_prov:.2}b, conj={b1024_u_conj:.2}b), strict_additive_union=(proven={b1024_add_prov:.2}b, conj={b1024_add_conj:.2}b) (Note: immutable 508-constraint FortV05KoalaAir D4 algebraic ceiling is 4*log2(p)-log2(508)-10 = 104.97b; V18+ D5 or +1 PoW raises strict additive > 100.0b)"
         );
         assert!(
-            b1024_u_prov >= 100.0 && b1024_u_conj >= 104.7,
-            "Batch1024 union sum below floor: prov={b1024_u_prov:.2}, conj={b1024_u_conj:.2}"
+            b1024_u_prov >= 100.0 && b1024_u_conj >= 104.7 && b1024_add_prov >= 99.0,
+            "Batch1024 union sum below floor: prov={b1024_u_prov:.2} (add={b1024_add_prov:.2}), conj={b1024_u_conj:.2} (add={b1024_add_conj:.2})"
         );
     }
 }

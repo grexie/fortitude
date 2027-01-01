@@ -83,6 +83,15 @@ pub(crate) struct FaucetCommand {
     github_code: Option<String>,
     /// Exact redirect URI used in the GitHub OAuth authorize step (must be in allowlist).
     redirect_uri: Option<String>,
+    /// Start a server-signed OAuth `state` (+ optional PKCE S256 challenge) session (`NETWORK-005`).
+    #[serde(default)]
+    github_oauth_start: bool,
+    /// Optional server-signed `state` token returned by `github_oauth_start` (`NETWORK-005`).
+    oauth_state: Option<String>,
+    /// Optional PKCE S256 `code_challenge` bound into `state` during `github_oauth_start` (`NETWORK-005`).
+    code_challenge: Option<String>,
+    /// Optional PKCE `code_verifier` validated against `code_challenge` on completion (`NETWORK-005`).
+    code_verifier: Option<String>,
     /// Start a GitHub OAuth Device Flow for CLI/terminal users (`github-oauth-v1`).
     #[serde(default)]
     github_device_start: bool,
@@ -266,6 +275,8 @@ impl TestnetFaucet {
                 client_secret: zeroize::Zeroizing::new(client_secret.to_string()),
                 redirect_uris,
                 device_flow_enabled,
+                min_account_age_days: 30,
+                require_oauth_state: false,
             },
         )?;
         self.guard = Some(Arc::new(guard));
@@ -304,6 +315,23 @@ impl TestnetFaucet {
                 )
                 .into());
             }
+            if cmd.github_oauth_start {
+                let redirect_uri = cmd
+                    .redirect_uri
+                    .as_deref()
+                    .ok_or(FaucetRejection::Invalid("redirect_uri is required"))?;
+                available(
+                    &self.cooldowns.lock().unwrap(),
+                    &recipient.keys(client),
+                    Instant::now(),
+                    self.cfg.cooldown,
+                )?;
+                return guard.issue_oauth_state(
+                    &recipient,
+                    redirect_uri,
+                    cmd.code_challenge.as_deref(),
+                );
+            }
             if cmd.github_device_start {
                 available(
                     &self.cooldowns.lock().unwrap(),
@@ -334,7 +362,14 @@ impl TestnetFaucet {
                     self.cfg.cooldown,
                 )?;
                 let permit = guard
-                    .verify_oauth_code(client, &recipient, &code, &redirect_uri)
+                    .verify_oauth_code_with_state(
+                        client,
+                        &recipient,
+                        &code,
+                        &redirect_uri,
+                        cmd.oauth_state.as_deref(),
+                        cmd.code_verifier.as_deref(),
+                    )
                     .await?;
                 let result = self.dispense(client, recipient, Some(permit)).await?;
                 return Ok(serde_json::to_value(result)?);

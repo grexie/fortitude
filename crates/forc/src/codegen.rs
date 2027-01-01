@@ -113,6 +113,11 @@ pub(crate) fn generate_for(
                 .iter()
                 .map(|(_, ty)| ty.canonical_fip4())
                 .collect(),
+            captures: s
+                .captures
+                .iter()
+                .map(|(name, ty)| (name.clone(), ty.canonical_fip4()))
+                .collect(),
             body_opcode: format!("0x{:08x}", s.body_opcode),
             guard_opcode: s.guard_opcode.map(|op| format!("0x{:08x}", op)),
         })
@@ -425,6 +430,8 @@ struct Codegen<'a> {
     in_shielded_fn: bool,
     /// Name of the currently emitting `shielded` function (used when emitting STARK verify at `Stmt::CircuitBlock`).
     current_shielded_fn: Option<String>,
+    /// Name of the trailing `bytes` STARK proof parameter in the currently emitting `shielded` function (`FORLICA-005`).
+    current_proof_param: Option<String>,
     /// Tracks that `Stmt::CircuitBlock` emitted STARK proof verification exactly once per shielded function.
     emitted_circuit_verify: bool,
     /// Compiled FIP-114 Level 2 circuits keyed by function name.
@@ -534,6 +541,7 @@ impl<'a> Codegen<'a> {
             in_constructor: false,
             in_shielded_fn: false,
             current_shielded_fn: None,
+            current_proof_param: None,
             emitted_circuit_verify: false,
             err_len16: (0, 0),
             circuits,
@@ -1142,6 +1150,11 @@ impl<'a> Codegen<'a> {
         } else {
             16 * 65_536
         };
+        let set_revert_guard = if self.uses_yul {
+            "(i32.eqz (i32.or (global.get $reverted) (global.get $evm_early_return)))"
+        } else {
+            "(i32.eqz (global.get $reverted))"
+        };
         let _ = write!(
             out,
             r#"  ;; Bump allocator (bounds-checked to {mem_bytes} B) & Canonical ABI cabi_realloc (`[VM-L01]`)
@@ -1176,7 +1189,7 @@ impl<'a> Codegen<'a> {
   )
 
   (func $set_revert (param $p i32) (param $l i32)
-    (if (i32.eqz (global.get $reverted))
+    (if {set_revert_guard}
       (then
         (global.set $reverted (i32.const 1))
         (global.set $rev_ptr (local.get $p))
@@ -2521,6 +2534,7 @@ impl<'a> Codegen<'a> {
         self.in_constructor = true;
         self.in_shielded_fn = false;
         self.current_shielded_fn = None;
+        self.current_proof_param = None;
         self.emitted_circuit_verify = false;
         self.in_deferred_body = false;
         self.current_fn_scope = "constructor".to_string();
@@ -2600,6 +2614,11 @@ impl<'a> Codegen<'a> {
         } else {
             None
         };
+        self.current_proof_param = if f.sig.is_shielded {
+            effective_params.last().map(|p| p.name.clone())
+        } else {
+            None
+        };
         self.emitted_circuit_verify = false;
         self.in_deferred_body = false;
         self.current_fn_scope = f.sig.name.clone();
@@ -2626,6 +2645,7 @@ impl<'a> Codegen<'a> {
         }
         self.in_shielded_fn = false;
         self.current_shielded_fn = None;
+        self.current_proof_param = None;
         self.emitted_circuit_verify = false;
 
         let extra = self.extra_locals.concat();
@@ -2713,9 +2733,10 @@ impl<'a> Codegen<'a> {
                 }
             }
         }
+        let proof_param = self.current_proof_param.as_deref().unwrap_or("zkProof");
         let _ = writeln!(
             body_wat,
-            "    (if (i64.eqz (call $host_verify_stark (i32.const {vid_p}) (local.get $l_zkProof) (local.get {stmt_buf})))\n      (then\n        (call $set_revert (i32.const {err_pf_p}) (i32.const {err_pf_l}))"
+            "    (if (i64.eqz (call $host_verify_stark (i32.const {vid_p}) (local.get $l_{proof_param}) (local.get {stmt_buf})))\n      (then\n        (call $set_revert (i32.const {err_pf_p}) (i32.const {err_pf_l}))"
         );
         if let Some(rt) = ret_ty {
             self.emit_default_val(body_wat, rt);
@@ -2948,6 +2969,7 @@ impl<'a> Codegen<'a> {
         self.in_constructor = false;
         self.in_shielded_fn = false;
         self.current_shielded_fn = None;
+        self.current_proof_param = None;
         self.emitted_circuit_verify = false;
         self.in_deferred_body = true;
         self.current_fn_scope = format!("{}::defer{}", spec.enclosing_fn, spec.fn_local_index);
@@ -3240,9 +3262,12 @@ impl<'a> Codegen<'a> {
                 let enclosing_fn = self.current_fn_scope.clone();
                 let fn_local_index = self.current_fn_defer_idx;
                 self.current_fn_defer_idx = self.current_fn_defer_idx.wrapping_add(1);
+                // `FORLICA-008`: Include ordered `(name, type)` capture tuples in continuation opcode
+                // domain hashing so renaming or reordering same-typed captured variables across a
+                // FIP-1967 proxy upgrade produces a distinct opcode and is caught by `check-upgrade`.
                 let capture_sig: String = captures
                     .iter()
-                    .map(|(_, ty)| ty.canonical_fip4())
+                    .map(|(name, ty)| format!("{name}:{}", ty.canonical_fip4()))
                     .collect::<Vec<_>>()
                     .join(",");
                 let body_opcode = self.alloc_deferred_opcode(
@@ -4713,6 +4738,46 @@ impl<'a> Codegen<'a> {
             out.push_str("    (call $host_is_deferred_pending)\n");
             return Ok(());
         }
+        // `FORLICA-006`: Forbid implicit numeric, bool, or fixed-bytes coercions involving `Timer`
+        // or `ContractRef` (only `Timer <-> Bytes32`, `Timer -> Bool`, `ContractRef(A) -> ContractRef(A)`,
+        // and `ContractRef <-> Tag32` are permitted implicitly).
+        if *from == Type::Timer && !matches!(to, Type::Timer | Type::Bytes32) {
+            bail!(
+                "cannot implicitly coerce `timer` to {:?}; use an explicit `bytes32(...)` cast",
+                to
+            );
+        }
+        if *to == Type::Timer && !matches!(from, Type::Timer | Type::Bytes32) {
+            bail!(
+                "cannot implicitly coerce {:?} to `timer`; use an explicit `timer(...)` cast",
+                from
+            );
+        }
+        if let Type::ContractRef(fa) = from {
+            match to {
+                Type::ContractRef(tb) => {
+                    if fa != tb {
+                        bail!("cannot coerce contract reference `{fa}` to unrelated `{tb}`");
+                    }
+                    return Ok(());
+                }
+                Type::Tag32 => return Ok(()),
+                _ => bail!(
+                    "cannot implicitly coerce contract reference `{fa}` to {:?}; cast via `address(...)` first",
+                    to
+                ),
+            }
+        }
+        if matches!(to, Type::ContractRef(_)) {
+            if *from != Type::Tag32 {
+                bail!(
+                    "cannot implicitly coerce {:?} to {:?}; use an explicit contract cast",
+                    from,
+                    to
+                );
+            }
+            return Ok(());
+        }
         // Helper for fixed-bytes byte width (`bytes1`..`bytes32`).
         let fixed_bytes_len = |t: &Type| -> Option<u8> {
             match t {
@@ -4917,7 +4982,11 @@ impl<'a> Codegen<'a> {
                 }
                 self.emit_wide_width_check(out, to, false);
             } else if from.is_wide_int() && to.is_bytes32_like() {
-                // `FORLICA-001`: Reverse LE wide int -> big-endian `bytes32`/`tag32`/`bytes9..31`.
+                // `FORLICA-001` & `FORLICA-006`: Validate non-negative sign on signed `int -> bytesN`/`bytes32`,
+                // then reverse LE wide int -> big-endian `bytes32`/`tag32`/`bytes9..31`.
+                if from.is_signed() {
+                    out.push_str("    (call $b32_nonneg_check)\n");
+                }
                 if let Type::FixedBytes(n) = *to {
                     if n < 32 {
                         self.uses_nonpow2_wide = true;
@@ -4966,9 +5035,10 @@ impl<'a> Codegen<'a> {
             }
             return Ok(());
         }
-        // [FORC-01] Checked scalar -> wide int OR `bytes32_like` (`FORLICA-001`)
+        // [FORC-01] Checked scalar -> wide int OR `bytes32_like` (`FORLICA-001`, `FORLICA-006`)
         if from.is_scalar_int() && (to.is_wide_int() || to.is_bytes32_like()) {
-            if from.is_signed() && !to.is_signed() && to.is_wide_int() {
+            if from.is_signed() && !to.is_signed() {
+                // Reject negative signed scalars when converting to unsigned wide ints OR `bytes9..bytes32`/`tag32`!
                 out.push_str("    (i64.const -1)\n    (call $i64_to_u_check)\n    (call $u256_from_u64)\n");
             } else if from.is_signed() {
                 out.push_str("    (call $i256_from_i64)\n");
@@ -5434,15 +5504,20 @@ impl<'a> Codegen<'a> {
                             Type::Tag32 | Type::Bytes32 | Type::Timer | Type::ContractRef(_) => {
                                 // Already big-endian 32-byte heap pointer -> pass through
                             }
-                            Type::Uint(72..=256) | Type::Int(72..=256) => {
-                                // LE 256-bit integer -> big-endian 32-byte value
+                            Type::Uint(72..=256) => {
+                                // LE 256-bit unsigned integer -> big-endian 32-byte value
                                 out.push_str("    (call $b32_rev)\n");
+                            }
+                            Type::Int(72..=256) => {
+                                // `FORLICA-006`: Reject negative signed wide int -> `bytes32`/`tag32`/`timer`.
+                                out.push_str("    (call $b32_nonneg_check)\n    (call $b32_rev)\n");
                             }
                             Type::Bool | Type::Uint(8..=64) => {
                                 out.push_str("    (call $u256_from_u64)\n    (call $b32_rev)\n");
                             }
                             Type::Int(8..=64) => {
-                                out.push_str("    (call $i256_from_i64)\n    (call $b32_rev)\n");
+                                // `FORLICA-006`: Reject negative signed scalar int -> `bytes32`/`tag32`/`timer`.
+                                out.push_str("    (i64.const -1)\n    (call $i64_to_u_check)\n    (call $u256_from_u64)\n    (call $b32_rev)\n");
                             }
                             other => {
                                 bail!("cannot cast {:?} to {}", other, callee);
@@ -5757,7 +5832,7 @@ impl<'a> Codegen<'a> {
                         let Expr::Ident(iname) = iface_obj.as_ref() else {
                             bail!("abi.encodeCall first arg must be Interface.method");
                         };
-                        let is_iface = self.unit.interfaces.iter().any(|i| i.name == *iname);
+                        let _ = self.unit.interfaces.iter().any(|i| i.name == *iname);
                         let sig = self
                             .resolve_external_method_sig(iname, mname)
                             .ok_or_else(|| anyhow!("unknown method `{iname}.{mname}` in abi.encodeCall"))?;
@@ -5781,11 +5856,10 @@ impl<'a> Codegen<'a> {
                         for (i, (a, p)) in call_args.iter().zip(pub_params.iter()).enumerate() {
                             let aty = self.emit_expr(out, a, locals, Some(&p.ty))?;
                             self.emit_coerce(out, &aty, &p.ty)?;
-                            if (sig.is_shielded || is_iface)
-                                && i + 1 == pub_params.len()
-                                && p.name == "zkProof"
-                                && p.ty == Type::Bytes
-                            {
+                            // `FORLICA-005`: Only `shielded` signatures encode their trailing `bytes`
+                            // proof parameter with a 4-byte `u32` LE length prefix (with ANY param name).
+                            // Non-shielded interfaces/functions ALWAYS encode `bytes` with `u16` LE!
+                            if sig.is_shielded && i + 1 == pub_params.len() && p.ty == Type::Bytes {
                                 self.emit_fip4_append_l2_proof(out, &buf)?;
                             } else {
                                 self.emit_fip4_append_val(out, &buf, &p.ty)?;
@@ -6285,16 +6359,24 @@ impl<'a> Codegen<'a> {
                     (None, None) => hint.cloned().unwrap_or(Type::Uint(256)),
                 };
                 let wty = wasm_ty(&common);
+                // `FORLICA-008`: Guard BOTH ternary branches against `$reverted` / `$evm_early_return`
+                // so neither arm executes if `cond` reverted or triggered Yul `return()`/`stop()`.
+                let exit_cond = self.early_exit_cond();
                 let _ = writeln!(
                     out,
-                    "    (if (result {wty}) (i64.ne (local.get {cloc}) (i64.const 0))\n      (then"
+                    "    (if (result {wty}) (i32.ne {exit_cond} (i32.const 0))\n      (then"
+                );
+                self.emit_default_val(out, &common);
+                let _ = writeln!(
+                    out,
+                    "\n      )\n      (else\n        (if (result {wty}) (i64.ne (local.get {cloc}) (i64.const 0))\n          (then"
                 );
                 let a = self.emit_expr(out, then_expr, locals, Some(&common))?;
                 self.emit_coerce(out, &a, &common)?;
-                out.push_str("      )\n      (else\n");
+                out.push_str("          )\n          (else\n");
                 let b = self.emit_expr(out, else_expr, locals, Some(&common))?;
                 self.emit_coerce(out, &b, &common)?;
-                out.push_str("      )\n    )\n");
+                out.push_str("          )\n        )\n      )\n    )\n");
                 Ok(common)
             }
             Expr::Tuple(elems) => {
@@ -6446,6 +6528,9 @@ impl<'a> Codegen<'a> {
             Expr::Unary { op, expr } => match op {
                 UnaryOp::BitNot => {
                     let ety = self.emit_expr(out, expr, locals, hint)?;
+                    if matches!(ety, Type::Timer | Type::ContractRef(_)) {
+                        bail!("bitwise `~` is not supported on {:?}", ety);
+                    }
                     if ety.is_scalar_int() {
                         let mask = scalar_bit_mask(&ety);
                         if ety.is_signed() {
@@ -6613,11 +6698,35 @@ impl<'a> Codegen<'a> {
                     return Ok(target);
                 }
 
+                // `FORLICA-006`: Comparison operators (`==`, `!=`, `<`, `<=`, `>`, `>=`) produce
+                // `bool` regardless of operand type, so NEVER propagate `hint` (e.g. `Some(Bool)`
+                // from `require(100 < 200)`) down to the operands!
+                let operand_hint = if matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                ) {
+                    None
+                } else {
+                    hint
+                };
                 let common = match (&lhs_ty, &rhs_ty) {
                     (Some(a), Some(b)) => promote_binary_types(a, b)?,
                     (Some(a), None) => a.clone(),
                     (None, Some(b)) => b.clone(),
-                    (None, None) => hint.cloned().unwrap_or(Type::Uint(256)),
+                    (None, None) => operand_hint.cloned().unwrap_or_else(|| {
+                        if matches!(lhs.as_ref(), Expr::Unary { op: UnaryOp::Neg, .. })
+                            || matches!(rhs.as_ref(), Expr::Unary { op: UnaryOp::Neg, .. })
+                        {
+                            Type::Int(256)
+                        } else {
+                            Type::Uint(256)
+                        }
+                    }),
                 };
 
                 let a_ty = self.emit_expr(out, lhs, locals, Some(&common))?;
@@ -6948,6 +7057,9 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_shift_code(&mut self, out: &mut String, op: BinaryOp, ty: &Type) -> Result<()> {
+        if matches!(ty, Type::Timer | Type::ContractRef(_)) {
+            bail!("shift {:?} is not supported on {:?}", op, ty);
+        }
         if ty.is_scalar_int() {
             let bits = scalar_bit_width(ty);
             let mask = scalar_bit_mask(ty);
@@ -7039,6 +7151,12 @@ impl<'a> Codegen<'a> {
                 op,
                 ty
             );
+        }
+        // `FORLICA-006`: Forbid bitwise ops on opaque handle types `Timer` and `ContractRef`.
+        if matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor)
+            && matches!(ty, Type::Timer | Type::ContractRef(_))
+        {
+            bail!("bitwise operator {:?} is not supported on {:?}", op, ty);
         }
         let unchecked = self.unchecked_depth > 0;
         if ty.is_scalar_int() {
@@ -7413,7 +7531,7 @@ impl<'a> Codegen<'a> {
             let explicit_accept = rc
                 .body
                 .as_deref()
-                .map(stmts_mention_custody_accept)
+                .map(|b| stmts_mention_custody_accept(b, self.contract))
                 .unwrap_or(false);
             w.push_str("      (if (i32.eqz (local.get $len)) (then\n");
             if self.slots && !explicit_accept {
@@ -7551,9 +7669,9 @@ impl<'a> Codegen<'a> {
                 "      (if (i32.and (i32.ge_u (local.get $len) (i32.const 4)) (i32.eq (local.get $sel) (i32.const {sel}))) (then"
             );
             for (i, p) in pub_params.iter().enumerate() {
-                if f.sig.is_shielded && i + 1 == pub_params.len() && p.name == "zkProof" && p.ty == Type::Bytes {
-                    // FIP-114 Level 2 trailing `zkProof` uses a 4-byte u32 LE length prefix
-                    // (supports >64 KiB KoalaBear STARK proofs up to MAX_STARK_PROOF_BYTES = 524,544 B).
+                if f.sig.is_shielded && i + 1 == pub_params.len() && p.ty == Type::Bytes {
+                    // `FORLICA-005`: FIP-114 Level 2 trailing `bytes` proof param (with ANY name)
+                    // uses a 4-byte u32 LE length prefix (supports >64 KiB KoalaBear STARK proofs).
                     self.emit_decode_l2_proof_param(&mut w, 33024 + i * 8, err_trunc)?;
                 } else {
                     self.emit_decode_param(&mut w, &p.ty, 33024 + i * 8, err_trunc, err_bool)?;
@@ -8633,6 +8751,7 @@ impl<'a> Codegen<'a> {
                     is_shielded: false,
                     is_virtual: false,
                     is_override: false,
+                    override_bases: vec![],
                     modifiers: vec![],
                 });
             }
@@ -8654,6 +8773,7 @@ impl<'a> Codegen<'a> {
                 is_shielded: false,
                 is_virtual: false,
                 is_override: false,
+                override_bases: vec![],
                 modifiers: vec![],
             });
         }
@@ -8805,7 +8925,6 @@ impl<'a> Codegen<'a> {
         locals: &HashMap<String, Type>,
         catch_err: bool,
     ) -> Result<Type> {
-        let is_iface = self.unit.interfaces.iter().any(|i| i.name == target_type);
         let sig = self
             .resolve_external_method_sig(target_type, method)
             .ok_or_else(|| anyhow!("unknown external method `{target_type}.{method}()`"))?;
@@ -8867,11 +8986,9 @@ impl<'a> Codegen<'a> {
                 let crt = self.current_ret_ty.clone();
                 self.emit_revert_guard(out, crt.as_ref());
             }
-            if (sig.is_shielded || is_iface)
-                && i + 1 == pub_params.len()
-                && p.name == "zkProof"
-                && p.ty == Type::Bytes
-            {
+            // `FORLICA-005`: Only `shielded` signatures encode their trailing `bytes` proof
+            // parameter with a 4-byte `u32` LE length prefix (regardless of parameter name).
+            if sig.is_shielded && i + 1 == pub_params.len() && p.ty == Type::Bytes {
                 self.emit_fip4_append_l2_proof(out, &pl_loc)?;
             } else {
                 self.emit_fip4_append_val(out, &pl_loc, &p.ty)?;
@@ -10904,11 +11021,53 @@ fn yul_stmts_may_mutate_mem(stmts: &[crate::yul::YulStmt]) -> bool {
     false
 }
 
-fn stmts_mention_custody_accept(stmts: &[Stmt]) -> bool {
-    fn expr_has(e: &Expr) -> bool {
+fn stmts_mention_custody_accept(stmts: &[Stmt], contract: &ContractDecl) -> bool {
+    fn lvalue_has<'a>(
+        lv: &LValue,
+        contract: &'a ContractDecl,
+        visited_fns: &mut HashSet<&'a str>,
+    ) -> bool {
+        match lv {
+            LValue::Var(_) => false,
+            LValue::Index { base, index } => {
+                lvalue_has(base, contract, visited_fns) || expr_has(index, contract, visited_fns)
+            }
+            LValue::Member { base, .. } => lvalue_has(base, contract, visited_fns),
+        }
+    }
+    fn expr_has<'a>(
+        e: &Expr,
+        contract: &'a ContractDecl,
+        visited_fns: &mut HashSet<&'a str>,
+    ) -> bool {
         match e {
             Expr::Call { callee, args } => {
-                callee == "custody.accept" || args.iter().any(expr_has)
+                if callee == "custody.accept" {
+                    return true;
+                }
+                if args.iter().any(|a| expr_has(a, contract, visited_fns)) {
+                    return true;
+                }
+                // `FORLICA-008`: Traverse internal contract helpers called from `receive()`
+                // so `receive() { _onDeposit(); }` does not double-accept attached custody value!
+                if !callee.contains('.') {
+                    if let Some(cf) = contract
+                        .functions
+                        .iter()
+                        .find(|f| f.sig.name == callee.as_str())
+                    {
+                        if visited_fns.insert(cf.sig.name.as_str()) {
+                            if cf
+                                .body
+                                .as_deref()
+                                .is_some_and(|b| walk_stmts(b, contract, visited_fns))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
             }
             Expr::MethodCall {
                 receiver,
@@ -10917,62 +11076,144 @@ fn stmts_mention_custody_accept(stmts: &[Stmt]) -> bool {
                 args,
                 ..
             } => {
-                expr_has(receiver)
-                    || value_opt.as_deref().map_or(false, expr_has)
-                    || gas_opt.as_deref().map_or(false, expr_has)
-                    || args.iter().any(expr_has)
+                expr_has(receiver, contract, visited_fns)
+                    || value_opt
+                        .as_deref()
+                        .is_some_and(|v| expr_has(v, contract, visited_fns))
+                    || gas_opt
+                        .as_deref()
+                        .is_some_and(|g| expr_has(g, contract, visited_fns))
+                    || args.iter().any(|a| expr_has(a, contract, visited_fns))
             }
-            Expr::Binary { lhs, rhs, .. } => expr_has(lhs) || expr_has(rhs),
-            Expr::Unary { expr, .. } => expr_has(expr),
+            Expr::Member { object, .. } | Expr::Unary { expr: object, .. } => {
+                expr_has(object, contract, visited_fns)
+            }
+            Expr::Index { target, index } => {
+                expr_has(target, contract, visited_fns) || expr_has(index, contract, visited_fns)
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                expr_has(lhs, contract, visited_fns) || expr_has(rhs, contract, visited_fns)
+            }
             Expr::Ternary {
                 cond,
                 then_expr,
                 else_expr,
-            } => expr_has(cond) || expr_has(then_expr) || expr_has(else_expr),
-            Expr::Tuple(es) => es.iter().any(expr_has),
+            } => {
+                expr_has(cond, contract, visited_fns)
+                    || expr_has(then_expr, contract, visited_fns)
+                    || expr_has(else_expr, contract, visited_fns)
+            }
+            Expr::Tuple(es) => es.iter().any(|x| expr_has(x, contract, visited_fns)),
+            Expr::StructLit { fields, .. } => fields
+                .iter()
+                .any(|(_, v)| expr_has(v, contract, visited_fns)),
+            Expr::NewArray { len, .. } => expr_has(len, contract, visited_fns),
+            Expr::Update { target, .. } => lvalue_has(target, contract, visited_fns),
             _ => false,
         }
     }
-    for s in stmts {
-        let hit = match s {
-            Stmt::ExprStmt(e) | Stmt::Return(Some(e)) => expr_has(e),
-            Stmt::VarDecl { init: Some(e), .. } | Stmt::Assign { value: e, .. } => expr_has(e),
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                expr_has(cond)
-                    || stmts_mention_custody_accept(then_body)
-                    || stmts_mention_custody_accept(else_body)
+    fn walk_stmts<'a>(
+        stmts: &[Stmt],
+        contract: &'a ContractDecl,
+        visited_fns: &mut HashSet<&'a str>,
+    ) -> bool {
+        for s in stmts {
+            let hit = match s {
+                Stmt::ExprStmt(e)
+                | Stmt::Return(Some(e))
+                | Stmt::VarDecl { init: Some(e), .. }
+                | Stmt::Require { cond: e, .. }
+                | Stmt::Assert { cond: e } => expr_has(e, contract, visited_fns),
+                Stmt::Assign { target, value, .. } => {
+                    lvalue_has(target, contract, visited_fns)
+                        || expr_has(value, contract, visited_fns)
+                }
+                Stmt::TupleAssign { targets, value } => {
+                    expr_has(value, contract, visited_fns)
+                        || targets.iter().any(|t| match t {
+                            TupleTarget::Existing(lv) => lvalue_has(lv, contract, visited_fns),
+                            _ => false,
+                        })
+                }
+                Stmt::Delete(lv) => lvalue_has(lv, contract, visited_fns),
+                Stmt::Emit { args, .. } | Stmt::RevertCustom { args, .. } => {
+                    args.iter().any(|a| expr_has(a, contract, visited_fns))
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    expr_has(cond, contract, visited_fns)
+                        || walk_stmts(then_body, contract, visited_fns)
+                        || walk_stmts(else_body, contract, visited_fns)
+                }
+                Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+                    expr_has(cond, contract, visited_fns)
+                        || walk_stmts(body, contract, visited_fns)
+                }
+                Stmt::For { body, .. } | Stmt::Unchecked(body) | Stmt::Block(body) => {
+                    walk_stmts(body, contract, visited_fns)
+                }
+                Stmt::GeneralFor {
+                    init,
+                    cond,
+                    post,
+                    body,
+                } => {
+                    init.as_deref()
+                        .is_some_and(|i| walk_stmts(std::slice::from_ref(i), contract, visited_fns))
+                        || cond
+                            .as_ref()
+                            .is_some_and(|c| expr_has(c, contract, visited_fns))
+                        || post.as_deref().is_some_and(|p| {
+                            walk_stmts(std::slice::from_ref(p), contract, visited_fns)
+                        })
+                        || walk_stmts(body, contract, visited_fns)
+                }
+                Stmt::Defer {
+                    timestamp,
+                    gas_limit,
+                    guard,
+                    target,
+                    ..
+                } => {
+                    // Note: `defer` body runs in a future transaction; only synchronous args run in `receive()`.
+                    expr_has(timestamp, contract, visited_fns)
+                        || gas_limit
+                            .as_ref()
+                            .is_some_and(|g| expr_has(g, contract, visited_fns))
+                        || guard
+                            .as_ref()
+                            .is_some_and(|g| expr_has(g, contract, visited_fns))
+                        || target
+                            .as_ref()
+                            .is_some_and(|lv| lvalue_has(lv, contract, visited_fns))
+                }
+                Stmt::TryCatch {
+                    call,
+                    then_body,
+                    catch_clauses,
+                    ..
+                } => {
+                    expr_has(call, contract, visited_fns)
+                        || walk_stmts(then_body, contract, visited_fns)
+                        || catch_clauses.iter().any(|c| match c {
+                            CatchClause::Error { body, .. }
+                            | CatchClause::Bytes { body, .. }
+                            | CatchClause::Any { body } => walk_stmts(body, contract, visited_fns),
+                        })
+                }
+                _ => false,
+            };
+            if hit {
+                return true;
             }
-            Stmt::While { body, .. }
-            | Stmt::DoWhile { body, .. }
-            | Stmt::For { body, .. }
-            | Stmt::GeneralFor { body, .. }
-            | Stmt::Unchecked(body)
-            | Stmt::Block(body) => stmts_mention_custody_accept(body),
-            Stmt::TryCatch {
-                call,
-                then_body,
-                catch_clauses,
-                ..
-            } => {
-                expr_has(call)
-                    || stmts_mention_custody_accept(then_body)
-                    || catch_clauses.iter().any(|c| match c {
-                        CatchClause::Error { body, .. }
-                        | CatchClause::Bytes { body, .. }
-                        | CatchClause::Any { body } => stmts_mention_custody_accept(body),
-                    })
-            }
-            _ => false,
-        };
-        if hit {
-            return true;
         }
+        false
     }
-    false
+    let mut visited = HashSet::new();
+    walk_stmts(stmts, contract, &mut visited)
 }
 
 fn scalar_bit_width(ty: &Type) -> u16 {

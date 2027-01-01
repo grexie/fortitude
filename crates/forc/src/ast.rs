@@ -335,6 +335,8 @@ pub struct FunctionSig {
     pub is_shielded: bool,
     pub is_virtual: bool,
     pub is_override: bool,
+    /// Explicit base list from `override(A, B)` (empty for plain `override` or non-override).
+    pub override_bases: Vec<String>,
     pub modifiers: Vec<ModifierInvocation>,
 }
 

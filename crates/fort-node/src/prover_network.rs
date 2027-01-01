@@ -171,7 +171,7 @@ pub fn extract_shielded_koala_publics_for_protocol(
             );
             if let Some(spi) = body.shielded_public_inputs_for_protocol(genesis_hash, protocol_version)
             {
-                fort_crypto::validate_sealed_batch_tx_fields(
+                fort_crypto::validate_sealed_batch_tx_fields_for_protocol(
                     &s.nullifiers,
                     &s.output_commitments,
                     &s.encrypted_notes,
@@ -180,6 +180,7 @@ pub fn extract_shielded_koala_publics_for_protocol(
                     spi.disclosed_value,
                     spi.has_mode_b_deposit,
                     &pq_fuel,
+                    protocol_version,
                 )
                 .map_err(|e| {
                     anyhow::anyhow!("ZK-001: batch-sealed shielded tx[{i}] invalid: {e}")
@@ -1450,13 +1451,28 @@ impl ProverWorker {
         );
         let chain_id_u32 = u32::try_from(self.config.chain_id)
             .map_err(|_| anyhow::anyhow!("ProverWorker chain_id overflows u32"))?;
+        let pq_fuel = PqFuelSchedule::default();
         let mut leaf_proofs: Vec<&[u8]> = Vec::new();
         let mut pubs: Vec<KoalaPublic> = Vec::new();
-        for (body, wit) in txs.iter().zip(witnesses.iter()) {
-            if let (TxKind::Shielded(_), TxWitness::Shielded(proof)) = (&body.kind, wit) {
+        for (i, (body, wit)) in txs.iter().zip(witnesses.iter()).enumerate() {
+            if let (TxKind::Shielded(ref s), TxWitness::Shielded(proof)) = (&body.kind, wit) {
                 let spi = body
                     .shielded_public_inputs_for_protocol(self.config.genesis_hash, protocol_version)
                     .ok_or_else(|| anyhow::anyhow!("missing shielded public inputs"))?;
+                fort_crypto::validate_sealed_batch_tx_fields_for_protocol(
+                    &s.nullifiers,
+                    &s.output_commitments,
+                    &s.encrypted_notes,
+                    spi.fee,
+                    spi.gas_limit,
+                    spi.disclosed_value,
+                    spi.has_mode_b_deposit,
+                    &pq_fuel,
+                    protocol_version,
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!("PQ-001: ProverWorker shielded tx[{i}] invalid: {e}")
+                })?;
                 let kp = spi.to_koala_inputs()?;
                 leaf_proofs.push(proof.stark_proof.as_slice());
                 pubs.push(kp);
@@ -1510,15 +1526,30 @@ impl ProverWorker {
         );
         let chain_id_u32 = u32::try_from(self.config.chain_id)
             .map_err(|_| anyhow::anyhow!("ProverWorker chain_id overflows u32"))?;
+        let pq_fuel = PqFuelSchedule::default();
         let mut txs: Vec<TxBody> = Vec::with_capacity(self.config.shape.batch_size());
         let mut leaf_proofs: Vec<&[u8]> = Vec::with_capacity(self.config.shape.batch_size());
         let mut pubs: Vec<KoalaPublic> = Vec::with_capacity(self.config.shape.batch_size());
-        for env in envs {
-            if let (TxKind::Shielded(_), TxWitness::Shielded(proof)) = (&env.body.kind, &env.witness) {
+        for (i, env) in envs.iter().enumerate() {
+            if let (TxKind::Shielded(ref s), TxWitness::Shielded(proof)) = (&env.body.kind, &env.witness) {
                 let spi = env
                     .body
                     .shielded_public_inputs_for_protocol(self.config.genesis_hash, protocol_version)
                     .ok_or_else(|| anyhow::anyhow!("missing shielded public inputs"))?;
+                fort_crypto::validate_sealed_batch_tx_fields_for_protocol(
+                    &s.nullifiers,
+                    &s.output_commitments,
+                    &s.encrypted_notes,
+                    spi.fee,
+                    spi.gas_limit,
+                    spi.disclosed_value,
+                    spi.has_mode_b_deposit,
+                    &pq_fuel,
+                    protocol_version,
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!("PQ-001: ProverWorker mempool tx[{i}] invalid: {e}")
+                })?;
                 let kp = spi.to_koala_inputs()?;
                 txs.push(env.body.clone());
                 leaf_proofs.push(proof.stark_proof.as_slice());

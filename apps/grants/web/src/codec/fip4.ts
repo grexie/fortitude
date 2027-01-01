@@ -17,6 +17,9 @@ export const VIEWING_EK_LEN = 1568; // ML-KEM-1024 encapsulation key (FIP-118)
 export const FORTS3_PUB_LEN = 1 + 32 + VIEWING_EK_LEN; // 1,601 bytes (kem_alg || spend_pk || viewing_ek)
 export const FORTS3_RAW_LEN = FORTS3_PUB_LEN + 4; // 1,605 bytes (+ 4-byte SHA3 checksum)
 export const SEALED_ENVELOPE_BYTES = 1813; // FIP-115 + FIP-118 ML-KEM-1024 sealed envelope
+export const ML_DSA_65_PUBKEY_LEN = 1952; // NIST FIPS 204 ML-DSA-65 public key length
+export const ML_DSA_65_SIG_LEN = 3309; // NIST FIPS 204 ML-DSA-65 signature length
+export const FIP103_SPONSOR_ID_DOMAIN = "fort:fip103:sponsor-id:v1:";
 export const BPS_DENOM = 10_000n;
 
 const te = new TextEncoder();
@@ -60,6 +63,19 @@ export function sha3Hex(input: string | Uint8Array): string {
   return bytesToHex(sha3_256(bytes), true);
 }
 
+/**
+ * Derives canonical `FIP-103` `sponsor_id = SHA3-256("fort:fip103:sponsor-id:v1:" || sponsor_pubkey)`
+ * matching `fort_crypto::derive_fip103_sponsor_id` and `FortitudeGrantsDAO::bridgePool4ToL1`.
+ */
+export function deriveFip103SponsorId(sponsorPubkey: Uint8Array): Uint8Array {
+  if (sponsorPubkey.length !== ML_DSA_65_PUBKEY_LEN) {
+    throw new Error(
+      `ML-DSA-65 sponsor public key must be ${ML_DSA_65_PUBKEY_LEN} bytes (got ${sponsorPubkey.length})`
+    );
+  }
+  return sha3_256(concatBytes(te.encode(FIP103_SPONSOR_ID_DOMAIN), sponsorPubkey));
+}
+
 // --- FIP-4 Selectors & Primitive Encoders ---
 
 export function fip4Selector(signature: string): Uint8Array {
@@ -75,19 +91,18 @@ export function fip4SelectorHex(signature: string): string {
 }
 
 /**
- * Exact user-only `FortitudeGrantsDAO` write methods allowlisted by the L1 FIP-103 paymaster
- * (`apps/grants/solid-app/src/sponsor.rs::ALLOWED_DAO_SIGNATURES`).
- * Privileged/bootstrap authority actions (`setReputation`, `authorityAwardGrant`, `revokeGrant`,
- * `fundPool`, `setModerator`, `setProposalBlacklist`, etc.) are never sponsored and must submit
- * as standard wallet-funded transactions.
+ * Exact hardened v0.9.3+ user-only `FortitudeGrantsDAO` write methods allowlisted by the L1
+ * FIP-103 paymaster (`apps/grants/solid-app/src/sponsor.rs::ALLOWED_DAO_SIGNATURES`).
+ * Legacy v0.8.10 fallback selectors and privileged/bootstrap authority actions (`setReputation`,
+ * `authorityAwardGrant`, `revokeGrant`, `fundPool`, `setModerator`, `setProposalBlacklist`, etc.)
+ * are never sponsored.
  */
 export const SPONSOR_ALLOWLISTED_DAO_SIGNATURES: readonly string[] = [
-  "registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)",
   "registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)",
   "linkDisplayAddress(bytes32,bytes,bytes)",
-  "updateReceivingAddress(bytes32,bytes,bytes4)",
   "updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)",
   "syncDecayedReputation(tag32)",
+  "refreshMyActivity()",
   "submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)",
   "castVote(u64,u8)",
   "queueProposal(u64)",
@@ -98,7 +113,6 @@ export const SPONSOR_ALLOWLISTED_DAO_SIGNATURES: readonly string[] = [
   "challengeMilestone(u64)",
   "claimGrantVested(u64,uint128,bytes)",
   "voteRevokeGrant(u64,bool)",
-  "bridgePool4ToL1(bytes32,bytes32)",
   "bridgePool4ToL1(bytes32,bytes32,bytes,bytes)",
   "reclaimExpiredSponsorship(bytes32)",
 ];

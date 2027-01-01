@@ -10,23 +10,35 @@
 //! - Enforces per-IP hourly rate limits in `solid:db` and generates collision-free 52-bit
 //!   JS-safe `sponsor_nonce` values across stateless auto-scaling Solid Hosted replicas.
 
+use crate::comments;
 use crate::db;
 use crate::http_client;
-use crate::mldsa65_fast::{derive_rho_from_seed, FastSigner, PublicAMatrix};
+use crate::mldsa65_fast::{
+    derive_rho_from_seed, verify_mldsa65, FastSigner, PublicAMatrix, PK_LEN, SIG_LEN,
+};
 use bech32::{Bech32m, Hrp};
 use serde_json::{json, Value};
 use sha3::{Digest, Sha3_256};
 use wasi::clocks::wall_clock;
 use wasi::random::random as wasi_random;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const DEFAULT_DAO_CONTRACT_4314: &str =
-    "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h";
+    "fort1jtayf3yme06e4d58znjxgk0yk8znkullhpym23xfypd4jnyj78sq6u4ww7";
 pub const DEFAULT_DAO_CONTRACT_4134: &str =
     "fort1sngsy2vfvywy290mjtsdcps6nmatn96hjk8rasw3lj8gfw75vngsxdwlcg";
 
 const FORT_SIG_CONTEXT: &[u8] = b"fort:sig:v1";
+const FORT_MSG_DOMAIN_SEP: &[u8] = b"fort:msg:v1:";
+const ADDR_DOMAIN_SEP: &[u8] = b"fort:addr:v1:";
+/// `[DAO-002]` Canonical `FIP-103` sponsor ID derivation domain matching `fort_crypto::DOMAIN_FIP103_SPONSOR_ID`.
+const DOMAIN_FIP103_SPONSOR_ID: &[u8] = b"fort:fip103:sponsor-id:v1:";
+/// `[PQ-004]` Protocol V17 canonical encrypted-notes outer & inner digest domains (absorbing `kem_alg`).
+const ENC_NOTES_HASH_DOMAIN_V2: &[u8] = b"fort:enc-notes:v2:";
+const ENC_NOTE_SINGLE_DOMAIN_V3: &[u8] = b"fort:enc-note:v3:";
+const KEM_ALG_ML_KEM_1024: u8 = 0x02;
 const SPONSOR_PROFILE_DOMAIN: &[u8] = b"fort:grants:sponsor:v1:";
+const SPONSOR_CALLER_AUTH_DOMAIN: &[u8] = b"fort:grants:sponsor-auth:v1:";
 const TABLE_SPONSOR: &str = "grants_sponsor";
 const DEFAULT_MAX_GAS_LIMIT: u64 = 2_000_000;
 const MIN_GAS_LIMIT: u64 = 150_000;
@@ -34,21 +46,29 @@ const DEFAULT_MAX_FEE_PER_TX: u128 = 50_000_000_000_000_000; // 0.05 FORT ceilin
 const DEFAULT_MAX_GAS_PRICE: u128 = 1_000_000_000;
 const DEFAULT_IP_LIMIT_PER_HOUR: u64 = 30;
 const DEFAULT_TAG_LIMIT_PER_HOUR: u64 = 20;
-const MAX_INTERNAL_SIGN_ATTEMPTS: u16 = 48;
+const SPONSOR_AUTH_TOKEN_TTL_MS: u64 = 5 * 60 * 1000; // 5 minutes
+const CALLER_AUTH_MAX_SKEW_MS: u64 = 5 * 60 * 1000; // 5 minutes
+/// `[PQ-005]` Solid Hosted Starter tier fuel budget (`10,000,000` instructions per request):
+/// `ExpandA (~2.4M) + keygen (~2.4M) + 2 attempts (~3.8M) + HTTP/JSON/DB (~1.2M) = ~9.8M <= 10M`.
+/// Operators on higher fuel tiers may raise `FORT_GRANTS_SPONSOR_MAX_SIGN_ATTEMPTS` up to `48`.
+const STARTER_FUEL_BUDGET: u64 = 10_000_000;
+const SIGN_SETUP_EST_FUEL: u64 = 4_800_000;
+const SIGN_ATTEMPT_EST_FUEL: u64 = 1_900_000;
+const SIGN_RESERVE_FUEL: u64 = 1_200_000;
+const DEFAULT_STARTER_SIGN_ATTEMPTS: u16 =
+    ((STARTER_FUEL_BUDGET - SIGN_SETUP_EST_FUEL - SIGN_RESERVE_FUEL) / SIGN_ATTEMPT_EST_FUEL)
+        as u16;
+const MAX_CONFIGURABLE_SIGN_ATTEMPTS: u16 = 48;
 const EXPIRY_LEAD_BLOCKS: u64 = 40;
 const SIMPLE_CALL_FUEL: u64 = 100_000;
 const FIXED_CALL_BASE: u128 = 100_000_000_000;
 
-/// `[DAO-006]` Strict user-only allowlist of `FortitudeGrantsDAO` write method signatures.
-/// Privileged/bootstrap admin methods (`authorityAwardGrant`, `setReputation`,
-/// `slashValidatorStanding`, `setPoolQuarterlyCap`, `setGovernanceParams`,
-/// `transferGrantAuthority`, `enablePermissionlessDaoMode`, `revokeGrant`,
-/// `recordSponsoredUsage`, `fundPool`) and `init` (`0x00000000`) are NEVER gas-sponsored.
+/// `[DAO-001]` `[DAO-006]` Strict hardened v0.9.3+ user-only allowlist of `FortitudeGrantsDAO`
+/// write method signatures. Legacy v0.8.10 fallback selectors, privileged/bootstrap admin methods,
+/// and `init` (`0x00000000`) are NEVER gas-sponsored.
 const ALLOWED_DAO_SIGNATURES: &[&str] = &[
-    "registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)",
     "registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)",
     "linkDisplayAddress(bytes32,bytes,bytes)",
-    "updateReceivingAddress(bytes32,bytes,bytes4)",
     "updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)",
     "syncDecayedReputation(tag32)",
     "refreshMyActivity()",
@@ -64,7 +84,6 @@ const ALLOWED_DAO_SIGNATURES: &[&str] = &[
     "challengeMilestone(u64)",
     "claimGrantVested(u64,uint128,bytes)",
     "voteRevokeGrant(u64,bool)",
-    "bridgePool4ToL1(bytes32,bytes32)",
     "bridgePool4ToL1(bytes32,bytes32,bytes,bytes)",
     "reclaimExpiredSponsorship(bytes32)",
 ];
@@ -219,42 +238,89 @@ fn render_signed_ticket_json(
     out
 }
 
-fn derive_sponsor_id_from_pk(pubkey: &[u8]) -> [u8; 32] {
-    let mut id_buf = Vec::with_capacity(20 + pubkey.len());
-    id_buf.extend_from_slice(b"fort:sponsor:id:v1:");
+/// `[DAO-002]` Derives canonical `FIP-103` `sponsor_id = SHA3-256("fort:fip103:sponsor-id:v1:" || pk)`
+/// matching `fort_crypto::derive_fip103_sponsor_id` and `FortitudeGrantsDAO::bridgePool4ToL1`.
+fn derive_sponsor_id_from_pk(pubkey: &[u8]) -> Result<[u8; 32], String> {
+    if pubkey.len() != PK_LEN {
+        return Err(format!(
+            "FIP-103 sponsor pubkey must be {PK_LEN} bytes (ML-DSA-65), got {}",
+            pubkey.len()
+        ));
+    }
+    let mut id_buf = Vec::with_capacity(DOMAIN_FIP103_SPONSOR_ID.len() + pubkey.len());
+    id_buf.extend_from_slice(DOMAIN_FIP103_SPONSOR_ID);
     id_buf.extend_from_slice(pubkey);
-    sha3_256(&id_buf)
+    Ok(sha3_256(&id_buf))
 }
 
-fn load_configured_sponsor_id() -> Option<[u8; 32]> {
-    let raw = std::env::var("FORT_GRANTS_SPONSOR_ID")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())?;
+fn parse_configured_sponsor_id(raw_opt: Option<&str>) -> Result<Option<[u8; 32]>, String> {
+    let Some(raw) = raw_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
     let clean = raw
         .strip_prefix("0x")
         .or_else(|| raw.strip_prefix("0X"))
-        .unwrap_or(&raw);
+        .unwrap_or(raw);
     if clean.len() != 64 {
-        return None;
+        return Err("FORT_GRANTS_SPONSOR_ID must be 64 hex chars".into());
     }
     let mut out = [0u8; 32];
-    hex::decode_to_slice(clean, &mut out).ok()?;
+    hex::decode_to_slice(clean, &mut out)
+        .map_err(|_| "FORT_GRANTS_SPONSOR_ID invalid hex".to_string())?;
     if out.iter().all(|&b| b == 0) {
-        return None;
+        return Err("FORT_GRANTS_SPONSOR_ID cannot be all-zero".into());
     }
-    Some(out)
+    Ok(Some(out))
 }
 
-fn resolve_sponsor_id_fast() -> Result<[u8; 32], String> {
-    let seed = load_sponsor_seed()?;
-    if let Some(id) = load_configured_sponsor_id() {
-        return Ok(id);
+fn load_configured_sponsor_id() -> Result<Option<[u8; 32]>, String> {
+    let raw = std::env::var("FORT_GRANTS_SPONSOR_ID").ok();
+    parse_configured_sponsor_id(raw.as_deref())
+}
+
+/// `[DAO-002]` Verifies that any configured `FORT_GRANTS_SPONSOR_ID` matches the canonical
+/// `FIP-103` sponsor ID derived from `FORT_GRANTS_SPONSOR_SEED`'s ML-DSA-65 public key.
+/// Fails closed on any mismatch so status reporting and signing never diverge.
+fn verify_configured_sponsor_id(
+    derived_id: &[u8; 32],
+    configured: Option<[u8; 32]>,
+) -> Result<[u8; 32], String> {
+    if let Some(cfg) = configured {
+        if cfg != *derived_id {
+            return Err(format!(
+                "FORT_GRANTS_SPONSOR_ID ({}) does not match canonical FIP-103 sponsor_id derived from FORT_GRANTS_SPONSOR_SEED ({})",
+                hex::encode(cfg),
+                hex::encode(derived_id)
+            ));
+        }
     }
-    let rho = derive_rho_from_seed(&seed);
+    Ok(*derived_id)
+}
+
+fn init_verified_signer_with_override(
+    seed: &[u8; 32],
+    configured_override: Option<[u8; 32]>,
+) -> Result<(PublicAMatrix, FastSigner, [u8; 32]), String> {
+    let rho = derive_rho_from_seed(seed);
     let a_mat = PublicAMatrix::expand(&rho);
-    let signer = FastSigner::from_seed_with_a(&seed, &a_mat).map_err(|e| e.to_string())?;
-    Ok(derive_sponsor_id_from_pk(&signer.pk))
+    let signer = FastSigner::from_seed_with_a(seed, &a_mat).map_err(|e| e.to_string())?;
+    let derived = derive_sponsor_id_from_pk(&signer.pk)?;
+    let sponsor_id = verify_configured_sponsor_id(&derived, configured_override)?;
+    Ok((a_mat, signer, sponsor_id))
+}
+
+fn init_verified_signer() -> Result<(PublicAMatrix, FastSigner, [u8; 32]), String> {
+    let seed = load_sponsor_seed()?;
+    let configured = load_configured_sponsor_id()?;
+    init_verified_signer_with_override(&seed, configured)
+}
+
+fn max_sign_attempts_cfg() -> u16 {
+    std::env::var("FORT_GRANTS_SPONSOR_MAX_SIGN_ATTEMPTS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&v| (1..=MAX_CONFIGURABLE_SIGN_ATTEMPTS).contains(&v))
+        .unwrap_or(DEFAULT_STARTER_SIGN_ATTEMPTS)
 }
 
 fn tag_limit_per_hour_cfg() -> u64 {
@@ -382,11 +448,47 @@ fn encode_state_keys(buf: &mut Vec<u8>, keys: &[Value], label: &str) -> Result<(
     Ok(())
 }
 
-fn hash_encrypted_notes(notes: &[Value]) -> Result<[u8; 32], String> {
-    let mut outer = Vec::with_capacity(24 + notes.len() * 32);
-    outer.extend_from_slice(b"fort:enc-notes:v1:");
+fn parse_note_kem_alg(val: Option<&Value>, idx: usize) -> Result<u8, String> {
+    match val {
+        None | Some(Value::Null) => Ok(KEM_ALG_ML_KEM_1024),
+        Some(v) => {
+            if let Some(n) = v.as_u64() {
+                if n <= 255 {
+                    return Ok(n as u8);
+                }
+                return Err(format!("encrypted_notes[{idx}].kem_alg out of byte range"));
+            }
+            if let Some(s) = v.as_str() {
+                let t = s.trim();
+                if t.eq_ignore_ascii_case("mlkem1024") || t.eq_ignore_ascii_case("ml_kem_1024") {
+                    return Ok(0x02);
+                }
+                if t.eq_ignore_ascii_case("mlkem768") || t.eq_ignore_ascii_case("ml_kem_768") {
+                    return Ok(0x01);
+                }
+                if let Some(hex_s) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                    return u8::from_str_radix(hex_s, 16)
+                        .map_err(|_| format!("invalid hex encrypted_notes[{idx}].kem_alg"));
+                }
+                return t
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid encrypted_notes[{idx}].kem_alg"));
+            }
+            Err(format!("invalid encrypted_notes[{idx}].kem_alg"))
+        }
+    }
+}
+
+/// `[PQ-004]` Protocol V17 canonical `encrypted_notes_hash` matching
+/// `fort_crypto::hash_encrypted_notes_for_protocol(notes, 17)`:
+/// - Outer domain: `b"fort:enc-notes:v2:" || len_u32_le || canonical_hash_v2(note_0) || ...`
+/// - Inner domain: `b"fort:enc-note:v3:" || kem_alg(1B) || len(kem_ct) || kem_ct || etag(4B) || len(ct) || ct || mac(32B)`
+fn hash_encrypted_notes_v17(notes: &[Value]) -> Result<[u8; 32], String> {
+    let mut outer = Vec::with_capacity(ENC_NOTES_HASH_DOMAIN_V2.len() + 4 + notes.len() * 32);
+    outer.extend_from_slice(ENC_NOTES_HASH_DOMAIN_V2);
     outer.extend_from_slice(&(notes.len() as u32).to_le_bytes());
     for (i, n) in notes.iter().enumerate() {
+        let kem_alg = parse_note_kem_alg(n.get("kem_alg"), i)?;
         let kem_ct = parse_bytes_field(
             n.get("kem_ciphertext")
                 .ok_or_else(|| format!("encrypted_notes[{i}].kem_ciphertext missing"))?,
@@ -410,8 +512,11 @@ fn hash_encrypted_notes(notes: &[Value]) -> Result<[u8; 32], String> {
                 .ok_or_else(|| format!("encrypted_notes[{i}].mac missing"))?,
             "mac",
         )?;
-        let mut inner = Vec::with_capacity(24 + kem_ct.len() + 4 + 4 + ct.len() + 32);
-        inner.extend_from_slice(b"fort:enc-note:v1:");
+        let mut inner = Vec::with_capacity(
+            ENC_NOTE_SINGLE_DOMAIN_V3.len() + 1 + 4 + kem_ct.len() + 4 + 4 + ct.len() + 32,
+        );
+        inner.extend_from_slice(ENC_NOTE_SINGLE_DOMAIN_V3);
+        inner.push(kem_alg);
         inner.extend_from_slice(&(kem_ct.len() as u32).to_le_bytes());
         inner.extend_from_slice(&kem_ct);
         inner.extend_from_slice(&etag);
@@ -421,6 +526,69 @@ fn hash_encrypted_notes(notes: &[Value]) -> Result<[u8; 32], String> {
         outer.extend_from_slice(&sha3_256(&inner));
     }
     Ok(sha3_256(&outer))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_unsigned_sponsored_body_digest_v17(
+    chain_id: u64,
+    gas_limit: u64,
+    gas_price: u128,
+    read_set: &[Value],
+    write_set: &[Value],
+    anchor_root: &[u8; 32],
+    nullifiers: &[[u8; 32]],
+    output_commitments: &[[u8; 32]],
+    enc_notes_arr: &[Value],
+    attached_value_commitment: &[u8; 32],
+    disclosed_value: Option<u128>,
+    has_mode_b_deposit: bool,
+    fee: u128,
+    caller_tag: &[u8; 32],
+    target_bytes: &[u8; 32],
+    payload: &[u8],
+) -> Result<[u8; 32], String> {
+    let enc_notes_hash = hash_encrypted_notes_v17(enc_notes_arr)?;
+    let mut acl_buf = Vec::with_capacity(64 + (read_set.len() + write_set.len()) * 40);
+    acl_buf.extend_from_slice(b"fort:tx:acl:v1:");
+    encode_state_keys(&mut acl_buf, read_set, "read_set")?;
+    encode_state_keys(&mut acl_buf, write_set, "write_set")?;
+    let acl_hash = sha3_256(&acl_buf);
+
+    let mut unsigned_buf = Vec::with_capacity(320 + payload.len());
+    unsigned_buf.extend_from_slice(b"fort:fip103:sponsor:body:v5:");
+    unsigned_buf.extend_from_slice(&chain_id.to_le_bytes());
+    unsigned_buf.extend_from_slice(&gas_limit.to_le_bytes());
+    unsigned_buf.extend_from_slice(&gas_price.to_le_bytes());
+    unsigned_buf.extend_from_slice(&acl_hash);
+    unsigned_buf.push(1);
+    unsigned_buf.extend_from_slice(anchor_root);
+    unsigned_buf.extend_from_slice(&(nullifiers.len() as u32).to_le_bytes());
+    for nf in nullifiers {
+        unsigned_buf.extend_from_slice(nf);
+    }
+    unsigned_buf.extend_from_slice(&(output_commitments.len() as u32).to_le_bytes());
+    for cm in output_commitments {
+        unsigned_buf.extend_from_slice(cm);
+    }
+    unsigned_buf.extend_from_slice(&enc_notes_hash);
+    unsigned_buf.extend_from_slice(attached_value_commitment);
+    match disclosed_value {
+        Some(v) => {
+            unsigned_buf.push(1);
+            unsigned_buf.extend_from_slice(&v.to_le_bytes());
+        }
+        None => unsigned_buf.push(0),
+    }
+    // Unconditional 1-byte discriminant (`ZK-006`, `PQ-004`): NEVER omit `0u8`!
+    unsigned_buf.push(u8::from(has_mode_b_deposit));
+    unsigned_buf.extend_from_slice(&fee.to_le_bytes());
+    unsigned_buf.extend_from_slice(caller_tag);
+    unsigned_buf.push(1);
+    unsigned_buf.extend_from_slice(target_bytes);
+    unsigned_buf.push(0); // deploy_salt == None
+    unsigned_buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    unsigned_buf.extend_from_slice(payload);
+    Ok(sha3_256(&unsigned_buf))
 }
 
 fn rpc_post_json(chain_id: u64, subpath: &str, payload: &Value) -> Result<Value, String> {
@@ -924,7 +1092,7 @@ pub fn handle_sponsor_status(chain_id: u64) -> (u16, Value) {
             }),
         );
     };
-    let sponsor_id = match resolve_sponsor_id_fast() {
+    let (_a_mat, signer, sponsor_id) = match init_verified_signer() {
         Ok(v) => v,
         Err(reason) => {
             return (
@@ -940,6 +1108,7 @@ pub fn handle_sponsor_status(chain_id: u64) -> (u16, Value) {
         }
     };
     let sponsor_id_hex = hex::encode(sponsor_id);
+    let sponsor_pubkey_hex = hex::encode(&signer.pk);
     let min_fee = fixed_call_fee(max_gas);
     let now_ms = wall_clock::now().seconds.saturating_mul(1000);
     let dao_grant = decode_fort_address(&dao_contract)
@@ -1003,6 +1172,7 @@ pub fn handle_sponsor_status(chain_id: u64) -> (u16, Value) {
                     "chain_id": chain_id,
                     "dao_contract": dao_contract,
                     "sponsor_id": sponsor_id_hex,
+                    "sponsor_pubkey_hex": sponsor_pubkey_hex,
                     "remaining_budget": rem.to_string(),
                     "max_fee_per_tx": eff_max_tx.to_string(),
                     "max_spend_per_epoch": eff_max_ep.to_string(),
@@ -1022,6 +1192,7 @@ pub fn handle_sponsor_status(chain_id: u64) -> (u16, Value) {
                 "chain_id": chain_id,
                 "dao_contract": dao_contract,
                 "sponsor_id": sponsor_id_hex,
+                "sponsor_pubkey_hex": sponsor_pubkey_hex,
                 "remaining_budget": "0",
                 "max_gas_limit": max_gas,
                 "dao_grant": dao_grant_json,
@@ -1043,6 +1214,347 @@ pub fn handle_sponsor_status(chain_id: u64) -> (u16, Value) {
     }
 }
 
+/// `[DAO-003]` Builds the canonical ML-DSA-65 signed message proving ownership of `caller_tag`
+/// for direct paymaster requests carrying `caller_auth`.
+fn build_caller_auth_framed_msg(
+    chain_id: u64,
+    dao_bytes: &[u8; 32],
+    caller_tag: &[u8; 32],
+    payload: &[u8],
+    timestamp_ms: u64,
+) -> Vec<u8> {
+    let payload_hash = sha3_256(payload);
+    let mut dig_buf = Vec::with_capacity(SPONSOR_CALLER_AUTH_DOMAIN.len() + 8 + 32 + 32 + 32 + 8);
+    dig_buf.extend_from_slice(SPONSOR_CALLER_AUTH_DOMAIN);
+    dig_buf.extend_from_slice(&chain_id.to_le_bytes());
+    dig_buf.extend_from_slice(dao_bytes);
+    dig_buf.extend_from_slice(caller_tag);
+    dig_buf.extend_from_slice(&payload_hash);
+    dig_buf.extend_from_slice(&timestamp_ms.to_le_bytes());
+    let digest = sha3_256(&dig_buf);
+    let mut framed = Vec::with_capacity(FORT_MSG_DOMAIN_SEP.len() + 32);
+    framed.extend_from_slice(FORT_MSG_DOMAIN_SEP);
+    framed.extend_from_slice(&digest);
+    framed
+}
+
+fn verify_caller_auth_proof_with<L>(
+    caller_auth: &Value,
+    chain_id: u64,
+    dao_bytes: &[u8; 32],
+    caller_tag: &[u8; 32],
+    payload: &[u8],
+    now_ms: u64,
+    lookup_tag_by_addr: L,
+) -> Result<(), (u16, Value)>
+where
+    L: FnOnce(&[u8; 32]) -> Option<String>,
+{
+    let ts_ms = caller_auth
+        .get("timestamp_ms")
+        .and_then(|v| parse_u64_field(v, "caller_auth.timestamp_ms").ok())
+        .ok_or_else(|| {
+            (
+                401,
+                json!({ "ok": false, "error": "caller_auth missing valid timestamp_ms" }),
+            )
+        })?;
+    if now_ms.abs_diff(ts_ms) > CALLER_AUTH_MAX_SKEW_MS {
+        return Err((
+            403,
+            json!({ "ok": false, "error": "caller_auth timestamp expired or skewed" }),
+        ));
+    }
+    let pk_bytes = caller_auth
+        .get("public_key_hex")
+        .ok_or_else(|| {
+            (
+                401,
+                json!({ "ok": false, "error": "caller_auth missing public_key_hex" }),
+            )
+        })
+        .and_then(|v| {
+            parse_bytes_field(v, "caller_auth.public_key_hex")
+                .map_err(|e| (400, json!({ "ok": false, "error": e })))
+        })?;
+    if pk_bytes.len() != PK_LEN {
+        return Err((
+            403,
+            json!({ "ok": false, "error": "caller_auth invalid ML-DSA-65 public key length" }),
+        ));
+    }
+    let sig_bytes = caller_auth
+        .get("signature_hex")
+        .ok_or_else(|| {
+            (
+                401,
+                json!({ "ok": false, "error": "caller_auth missing signature_hex" }),
+            )
+        })
+        .and_then(|v| {
+            parse_bytes_field(v, "caller_auth.signature_hex")
+                .map_err(|e| (400, json!({ "ok": false, "error": e })))
+        })?;
+    if sig_bytes.len() != SIG_LEN {
+        return Err((
+            403,
+            json!({ "ok": false, "error": "caller_auth invalid ML-DSA-65 signature length" }),
+        ));
+    }
+    let mut addr_buf = Vec::with_capacity(ADDR_DOMAIN_SEP.len() + pk_bytes.len());
+    addr_buf.extend_from_slice(ADDR_DOMAIN_SEP);
+    addr_buf.extend_from_slice(&pk_bytes);
+    let addr_bytes = sha3_256(&addr_buf);
+    let expected_tag_hex = hex::encode(caller_tag);
+    let Some(onchain_tag) = lookup_tag_by_addr(&addr_bytes) else {
+        return Err((
+            403,
+            json!({ "ok": false, "error": "caller_auth key has no linked on-chain caller_tag" }),
+        ));
+    };
+    if !onchain_tag.eq_ignore_ascii_case(&expected_tag_hex) {
+        return Err((
+            403,
+            json!({ "ok": false, "error": "caller_auth public key does not own requested caller_tag" }),
+        ));
+    }
+    let framed = build_caller_auth_framed_msg(chain_id, dao_bytes, caller_tag, payload, ts_ms);
+    if !verify_mldsa65(&pk_bytes, &framed, FORT_SIG_CONTEXT, &sig_bytes) {
+        return Err((
+            403,
+            json!({ "ok": false, "error": "caller_auth ML-DSA-65 ownership proof verification failed" }),
+        ));
+    }
+    Ok(())
+}
+
+fn extract_bearer_token(auth_header: Option<&str>) -> Option<&str> {
+    let hdr = auth_header?.trim();
+    let tok = hdr
+        .strip_prefix("Bearer ")
+        .or_else(|| hdr.strip_prefix("bearer "))?
+        .trim();
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok)
+    }
+}
+
+fn extract_gs_token<'a>(auth_header: Option<&'a str>, req_val: &'a Value) -> Option<&'a str> {
+    if let Some(tok) = extract_bearer_token(auth_header) {
+        if tok.starts_with("gs_") {
+            return Some(tok);
+        }
+    }
+    req_val
+        .get("sponsor_auth_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("gs_"))
+}
+
+fn has_any_auth_credential(auth_header: Option<&str>, req_val: &Value) -> bool {
+    extract_bearer_token(auth_header).is_some()
+        || extract_gs_token(auth_header, req_val).is_some()
+        || req_val.get("caller_auth").is_some_and(|v| !v.is_null())
+}
+
+fn verify_gs_token_doc(
+    raw_doc: Option<String>,
+    chain_id: u64,
+    caller_tag: &[u8; 32],
+    now_ms: u64,
+) -> Result<(), (u16, Value)> {
+    let Some(raw) = raw_doc else {
+        return Err((
+            401,
+            json!({ "ok": false, "error": "invalid or expired sponsor_auth_token" }),
+        ));
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+        return Err((
+            401,
+            json!({ "ok": false, "error": "corrupt sponsor_auth_token record" }),
+        ));
+    };
+    let exp = doc.get("expires_at_ms").and_then(Value::as_u64).unwrap_or(0);
+    if now_ms > exp {
+        return Err((
+            401,
+            json!({ "ok": false, "error": "sponsor_auth_token expired" }),
+        ));
+    }
+    let tok_chain = doc.get("chain_id").and_then(Value::as_u64).unwrap_or(0);
+    let tok_tag = doc.get("caller_tag").and_then(Value::as_str).unwrap_or("");
+    if tok_chain != chain_id || !tok_tag.eq_ignore_ascii_case(&hex::encode(caller_tag)) {
+        return Err((
+            403,
+            json!({ "ok": false, "error": "sponsor_auth_token is not bound to this chain_id and caller_tag" }),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn authorize_sponsor_caller_with<Fgc, Fgs, Fca>(
+    auth_header: Option<&str>,
+    req_val: &Value,
+    chain_id: u64,
+    dao_bytes: &[u8; 32],
+    caller_tag: &[u8; 32],
+    payload: &[u8],
+    now_ms: u64,
+    verify_gc_session: Fgc,
+    load_gs_token_doc: Fgs,
+    lookup_tag_by_addr: Fca,
+) -> Result<(), (u16, Value)>
+where
+    Fgc: FnOnce(&str) -> Result<String, (u16, Value)>,
+    Fgs: FnOnce(&str) -> Option<String>,
+    Fca: FnOnce(&[u8; 32]) -> Option<String>,
+{
+    if let Some(tok) = extract_bearer_token(auth_header) {
+        if tok.starts_with("gc_") {
+            verify_gc_session(auth_header.unwrap_or(""))?;
+            return Ok(());
+        }
+    }
+    if let Some(gs_tok) = extract_gs_token(auth_header, req_val) {
+        if gs_tok.len() < 32
+            || gs_tok.len() > 128
+            || !gs_tok[3..].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err((
+                401,
+                json!({ "ok": false, "error": "malformed sponsor_auth_token" }),
+            ));
+        }
+        let doc = load_gs_token_doc(gs_tok);
+        return verify_gs_token_doc(doc, chain_id, caller_tag, now_ms);
+    }
+    if let Some(caller_auth) = req_val.get("caller_auth").filter(|v| !v.is_null()) {
+        return verify_caller_auth_proof_with(
+            caller_auth,
+            chain_id,
+            dao_bytes,
+            caller_tag,
+            payload,
+            now_ms,
+            lookup_tag_by_addr,
+        );
+    }
+    Err((
+        401,
+        json!({
+            "ok": false,
+            "error": "authentication required: supply a Grants wallet session (`gc_...`/`gs_...`) bound to caller_tag or a verified ML-DSA-65 caller_auth ownership proof"
+        }),
+    ))
+}
+
+fn verify_sponsor_caller_auth(
+    auth_header: Option<&str>,
+    req_val: &Value,
+    chain_id: u64,
+    dao_bytes: &[u8; 32],
+    caller_tag: &[u8; 32],
+    payload: &[u8],
+) -> Result<(), (u16, Value)> {
+    let now_ms = wall_clock::now()
+        .seconds
+        .saturating_mul(1000)
+        .saturating_add(u64::from(wall_clock::now().nanoseconds) / 1_000_000);
+    authorize_sponsor_caller_with(
+        auth_header,
+        req_val,
+        chain_id,
+        dao_bytes,
+        caller_tag,
+        payload,
+        now_ms,
+        |hdr| comments::verify_session_for_caller_tag(Some(hdr), chain_id, caller_tag),
+        |gs_tok| {
+            let tok_hash = hex::encode(sha3_256(gs_tok.as_bytes()));
+            let key = db::KeyValue {
+                pk: format!("SPONSOR_AUTH#{tok_hash}"),
+                sk: None,
+            };
+            db::get_item(TABLE_SPONSOR, &key, true)
+                .ok()
+                .flatten()
+                .map(|it| it.attributes_json)
+        },
+        |addr_bytes| comments::lookup_dao_tag_by_display_addr(chain_id, addr_bytes),
+    )
+}
+
+/// `[DAO-003]` `POST /api/sponsor/auth-token` (same-origin CSRF-protected Grants web route).
+/// Exchanges an active `HttpOnly` `grants_session` cookie (or `Authorization: Bearer gc_...`)
+/// bound to `caller_tag` for a short-lived (5-minute), single-purpose `gs_...` sponsor token
+/// that Honeypot can send cross-origin to `/api/sponsor/sign` without ever exposing the 30-day
+/// `gc_...` cookie to browser JS.
+pub fn handle_mint_sponsor_auth_token(req_bytes: &[u8], auth_header: Option<&str>) -> (u16, Value) {
+    let Ok(val) = serde_json::from_slice::<Value>(req_bytes) else {
+        return (400, json!({ "ok": false, "error": "invalid JSON body" }));
+    };
+    let chain_id = match val.get("chain_id").and_then(|v| parse_u64_field(v, "chain_id").ok()) {
+        Some(c) if c == 4314 || c == 4134 => c,
+        _ => return (400, json!({ "ok": false, "error": "unsupported chain_id (expected 4314 or 4134)" })),
+    };
+    let caller_tag = match val
+        .get("caller_tag")
+        .ok_or_else(|| "missing caller_tag".to_string())
+        .and_then(|v| parse_bytes32_field(v, "caller_tag"))
+    {
+        Ok(b) if b != [0u8; 32] => b,
+        Ok(_) => return (400, json!({ "ok": false, "error": "caller_tag must be non-zero" })),
+        Err(e) => return (400, json!({ "ok": false, "error": e })),
+    };
+    let author_id = match comments::verify_session_for_caller_tag(auth_header, chain_id, &caller_tag) {
+        Ok(aid) => aid,
+        Err(e) => return e,
+    };
+    let raw_bytes = wasi_random::get_random_bytes(24);
+    if raw_bytes.len() != 24 {
+        return (503, json!({ "ok": false, "error": "CSPRNG entropy unavailable" }));
+    }
+    let tok = format!("gs_{}", hex::encode(&raw_bytes));
+    let tok_hash = hex::encode(sha3_256(tok.as_bytes()));
+    let now = wall_clock::now();
+    let now_ms = now
+        .seconds
+        .saturating_mul(1000)
+        .saturating_add(u64::from(now.nanoseconds) / 1_000_000);
+    let expires_at_ms = now_ms.saturating_add(SPONSOR_AUTH_TOKEN_TTL_MS);
+    let tag_hex = hex::encode(caller_tag);
+    let item = db::Item {
+        pk: format!("SPONSOR_AUTH#{tok_hash}"),
+        sk: None,
+        attributes_json: json!({
+            "chain_id": chain_id,
+            "caller_tag": tag_hex,
+            "author_id": author_id,
+            "created_at_ms": now_ms,
+            "expires_at_ms": expires_at_ms,
+        })
+        .to_string(),
+    };
+    if db::put_item(TABLE_SPONSOR, &item).is_err() {
+        return (503, json!({ "ok": false, "error": "failed to store sponsor_auth_token" }));
+    }
+    (
+        200,
+        json!({
+            "ok": true,
+            "sponsor_auth_token": tok,
+            "chain_id": chain_id,
+            "caller_tag": format!("0x{tag_hex}"),
+            "expires_at_ms": expires_at_ms,
+        }),
+    )
+}
+
 struct PreparedSign {
     chain_id: u64,
     height: u64,
@@ -1051,10 +1563,17 @@ struct PreparedSign {
     canonical_target_scope: String,
     unsigned_digest: [u8; 32],
     desired_cap: u128,
+    a_mat: PublicAMatrix,
+    signer: FastSigner,
+    sponsor_id: [u8; 32],
 }
 
-pub fn handle_sponsor_sign_bytes(req_bytes: &[u8], client_ip: &str) -> (u16, Vec<u8>) {
-    let prep = match prepare_sponsor_sign(req_bytes, client_ip) {
+pub fn handle_sponsor_sign_bytes(
+    req_bytes: &[u8],
+    client_ip: &str,
+    auth_header: Option<&str>,
+) -> (u16, Vec<u8>) {
+    let prep = match prepare_sponsor_sign(req_bytes, client_ip, auth_header) {
         Ok(p) => p,
         Err((code, val)) => {
             return (
@@ -1064,32 +1583,7 @@ pub fn handle_sponsor_sign_bytes(req_bytes: &[u8], client_ip: &str) -> (u16, Vec
         }
     };
 
-    let seed = match load_sponsor_seed() {
-        Ok(s) => s,
-        Err(e) => {
-            return (
-                503,
-                serde_json::to_vec(&json!({ "ok": false, "error": e }))
-                    .unwrap_or_else(|_| b"{}".to_vec()),
-            );
-        }
-    };
-
-    // Pure stateless expansion (~2.4M) + keygen (~2.4M) + 1 attempt (~1.9M) = ~7-8.5M fuel
-    // (well inside Solid Hosted Starter's 10M limit with ZERO DynamoDB WCU overhead!).
-    let rho = derive_rho_from_seed(&seed);
-    let a_mat = PublicAMatrix::expand(&rho);
-    let signer = match FastSigner::from_seed_with_a(&seed, &a_mat) {
-        Ok(s) => s,
-        Err(e) => {
-            return (
-                500,
-                serde_json::to_vec(&json!({ "ok": false, "error": format!("sponsor key init failed: {e}") }))
-                    .unwrap_or_else(|_| b"{}".to_vec()),
-            );
-        }
-    };
-    let sponsor_id = derive_sponsor_id_from_pk(&signer.pk);
+    let sponsor_id = prep.sponsor_id;
     let profile = sha3_256(SPONSOR_PROFILE_DOMAIN);
     let sponsor_nonce = generate_sponsor_nonce();
     let expiry_height = prep.height.saturating_add(EXPIRY_LEAD_BLOCKS);
@@ -1108,10 +1602,11 @@ pub fn handle_sponsor_sign_bytes(req_bytes: &[u8], client_ip: &str) -> (u16, Vec
     sign_buf.extend_from_slice(&prep.unsigned_digest);
     let sign_digest = sha3_256(&sign_buf);
 
-    let rnd_vec = wasi_random::get_random_bytes(32);
-    sign_ticket_with_rng(
-        &signer,
-        &a_mat,
+    // `[PQ-005]` Hold raw CSPRNG output in Zeroizing<Vec<u8>> and bound attempts to Starter fuel budget.
+    let rnd_vec = Zeroizing::new(wasi_random::get_random_bytes(32));
+    sign_ticket_with_rng_bounded(
+        &prep.signer,
+        &prep.a_mat,
         &sign_digest,
         &rnd_vec,
         &sponsor_id,
@@ -1122,11 +1617,27 @@ pub fn handle_sponsor_sign_bytes(req_bytes: &[u8], client_ip: &str) -> (u16, Vec
         sponsor_nonce,
         prep.desired_cap,
         &prep.canonical_target_scope,
+        max_sign_attempts_cfg(),
     )
 }
 
+/// `[PQ-005]` Executes bounded ML-DSA-65 signing and immediately zeroizes `rnd` before returning
+/// across all outcome paths (`Ok(Some)`, `Ok(None)`, and `Err`).
+fn sign_bounded_and_zeroize_rnd(
+    signer: &FastSigner,
+    a_mat: &PublicAMatrix,
+    sign_digest: &[u8; 32],
+    ctx: &[u8],
+    rnd: &mut [u8; 32],
+    max_attempts: u16,
+) -> Result<Option<[u8; SIG_LEN]>, &'static str> {
+    let res = signer.sign_bounded(a_mat, sign_digest, ctx, rnd, 0, max_attempts);
+    rnd.zeroize();
+    res
+}
+
 #[allow(clippy::too_many_arguments)]
-fn sign_ticket_with_rng(
+fn sign_ticket_with_rng_bounded(
     signer: &FastSigner,
     a_mat: &PublicAMatrix,
     sign_digest: &[u8; 32],
@@ -1139,6 +1650,7 @@ fn sign_ticket_with_rng(
     sponsor_nonce: u64,
     desired_cap: u128,
     canonical_target_scope: &str,
+    max_attempts: u16,
 ) -> (u16, Vec<u8>) {
     // `[PQ-007]` Fail closed with HTTP 503 if OS CSPRNG entropy returns fewer than 32 bytes
     // (NEVER silently fall back to all-zero deterministic signing!).
@@ -1148,19 +1660,20 @@ fn sign_ticket_with_rng(
             br#"{"ok":false,"error":"CSPRNG entropy unavailable for sponsor signing"}"#.to_vec(),
         );
     }
-    let mut rnd = [0u8; 32];
+    let mut rnd = Zeroizing::new([0u8; 32]);
     rnd.copy_from_slice(rnd_vec);
 
-    // `[PQ-007]` Run bounded internal signing attempts using branchless constant-time
-    // rejection checks without exposing `{"retry":true}` timing/stage oracle responses.
-    match signer.sign_bounded(
+    // `[PQ-005]` `[PQ-007]` Run Starter-fuel-bounded internal signing attempts using branchless
+    // constant-time rejection checks and immediately zeroize `rnd` after signing.
+    let sign_res = sign_bounded_and_zeroize_rnd(
+        signer,
         a_mat,
         sign_digest,
         FORT_SIG_CONTEXT,
-        &rnd,
-        0,
-        MAX_INTERNAL_SIGN_ATTEMPTS,
-    ) {
+        &mut rnd,
+        max_attempts,
+    );
+    match sign_res {
         Ok(Some(sig)) => (
             200,
             render_signed_ticket_json(
@@ -1188,9 +1701,18 @@ fn sign_ticket_with_rng(
     }
 }
 
-fn prepare_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> Result<PreparedSign, (u16, Value)> {
-    // Cheap validation BEFORE any ML-DSA-65 math or RPC calls so bad requests burn < 100K fuel!
-    let sponsor_id = match resolve_sponsor_id_fast() {
+fn prepare_sponsor_sign(
+    req_bytes: &[u8],
+    client_ip: &str,
+    auth_header: Option<&str>,
+) -> Result<PreparedSign, (u16, Value)> {
+    // Cheap validation BEFORE any ML-DSA-65 math, DB writes, or RPC calls so bad/unauthenticated
+    // requests burn < 100K fuel and zero victim caller_tag quota!
+    let seed = match load_sponsor_seed() {
+        Ok(s) => s,
+        Err(e) => return Err((503, json!({ "ok": false, "error": e }))),
+    };
+    let configured_sponsor_id = match load_configured_sponsor_id() {
         Ok(v) => v,
         Err(e) => return Err((503, json!({ "ok": false, "error": e }))),
     };
@@ -1395,11 +1917,34 @@ fn prepare_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> Result<PreparedSig
         ));
     }
 
-    // `[DAO-002]` Reserve ONLY the per-IP rate-limit slot BEFORE dry-run simulation, run
-    // `simulate_dao_call`, and reserve `caller_tag` quota ONLY AFTER simulation succeeds so
-    // unauthenticated callers cannot exhaust a victim's `caller_tag` quota via failing sims!
+    // `[DAO-003]` Fail closed 401 IMMEDIATELY if no Grants session (`gc_...`/`gs_...`) or
+    // `caller_auth` proof is attached — burning zero DB ops, zero caller_tag quota, zero sim RPC,
+    // and zero ML-DSA-65 fuel!
+    if !has_any_auth_credential(auth_header, &req_val) {
+        return Err((
+            401,
+            json!({
+                "ok": false,
+                "error": "authentication required: supply a Grants wallet session (`gc_...`/`gs_...`) bound to caller_tag or a verified ML-DSA-65 caller_auth ownership proof"
+            }),
+        ));
+    }
+
+    // `[DAO-003]` Enforce per-IP rate limit -> verify caller_tag ownership -> dry-run simulation
+    // -> reserve caller_tag quota. Unauthenticated or mismatched callers NEVER burn a victim's
+    // caller_tag rate-limit bucket or trigger ML-DSA-65 signing!
     reserve_with_ip_sim_tag(
-        || reserve_ip_rate_limit_slot(client_ip),
+        || {
+            reserve_ip_rate_limit_slot(client_ip)?;
+            verify_sponsor_caller_auth(
+                auth_header,
+                &req_val,
+                chain_id,
+                &expected_dao_bytes,
+                &caller_tag,
+                &payload,
+            )
+        },
         || {
             simulate_dao_call(
                 chain_id,
@@ -1413,57 +1958,37 @@ fn prepare_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> Result<PreparedSig
         || reserve_tag_rate_limit_slot(&caller_tag),
     )?;
 
-    // Compute exact non-circular v5 unsigned sponsored body digest matching
-    // `fort_crypto::compute_unsigned_sponsored_body_digest_v5` (`ZK-006` / `PQ-004`).
-    let enc_notes_hash = match hash_encrypted_notes(enc_notes_arr) {
-        Ok(h) => h,
+    // `[PQ-004]` Compute exact V17 unsigned sponsored body digest absorbing `kem_alg`
+    // (`fort:enc-notes:v2:` / `fort:enc-note:v3:`).
+    let unsigned_digest = match compute_unsigned_sponsored_body_digest_v17(
+        chain_id,
+        gas_limit,
+        gas_price,
+        read_set,
+        write_set,
+        &anchor_root,
+        &nullifiers,
+        &output_commitments,
+        enc_notes_arr,
+        &attached_value_commitment,
+        disclosed_value,
+        has_mode_b_deposit,
+        fee,
+        &caller_tag,
+        &target_bytes,
+        &payload,
+    ) {
+        Ok(d) => d,
         Err(e) => return Err((400, json!({ "ok": false, "error": e }))),
     };
-    let mut acl_buf = Vec::with_capacity(64 + (read_set.len() + write_set.len()) * 40);
-    acl_buf.extend_from_slice(b"fort:tx:acl:v1:");
-    if let Err(e) = encode_state_keys(&mut acl_buf, read_set, "read_set") {
-        return Err((400, json!({ "ok": false, "error": e })));
-    }
-    if let Err(e) = encode_state_keys(&mut acl_buf, write_set, "write_set") {
-        return Err((400, json!({ "ok": false, "error": e })));
-    }
-    let acl_hash = sha3_256(&acl_buf);
 
-    let mut unsigned_buf = Vec::with_capacity(320 + payload.len());
-    unsigned_buf.extend_from_slice(b"fort:fip103:sponsor:body:v5:");
-    unsigned_buf.extend_from_slice(&chain_id.to_le_bytes());
-    unsigned_buf.extend_from_slice(&gas_limit.to_le_bytes());
-    unsigned_buf.extend_from_slice(&gas_price.to_le_bytes());
-    unsigned_buf.extend_from_slice(&acl_hash);
-    unsigned_buf.push(1);
-    unsigned_buf.extend_from_slice(&anchor_root);
-    unsigned_buf.extend_from_slice(&(nullifiers.len() as u32).to_le_bytes());
-    for nf in &nullifiers {
-        unsigned_buf.extend_from_slice(nf);
-    }
-    unsigned_buf.extend_from_slice(&(output_commitments.len() as u32).to_le_bytes());
-    for cm in &output_commitments {
-        unsigned_buf.extend_from_slice(cm);
-    }
-    unsigned_buf.extend_from_slice(&enc_notes_hash);
-    unsigned_buf.extend_from_slice(&attached_value_commitment);
-    match disclosed_value {
-        Some(v) => {
-            unsigned_buf.push(1);
-            unsigned_buf.extend_from_slice(&v.to_le_bytes());
-        }
-        None => unsigned_buf.push(0),
-    }
-    // Unconditional 1-byte discriminant (`ZK-006`, `PQ-004`): NEVER omit `0u8`!
-    unsigned_buf.push(u8::from(has_mode_b_deposit));
-    unsigned_buf.extend_from_slice(&fee.to_le_bytes());
-    unsigned_buf.extend_from_slice(&caller_tag);
-    unsigned_buf.push(1);
-    unsigned_buf.extend_from_slice(&target_bytes);
-    unsigned_buf.push(0); // deploy_salt == None
-    unsigned_buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    unsigned_buf.extend_from_slice(&payload);
-    let unsigned_digest = sha3_256(&unsigned_buf);
+    // `[DAO-002]` Expand A_hat + FastSigner ONCE after authentication & simulation succeed,
+    // derive canonical `"fort:fip103:sponsor-id:v1:"` sponsor_id, and fail closed if
+    // `FORT_GRANTS_SPONSOR_ID` mismatches the derived pubkey ID.
+    let (a_mat, signer, sponsor_id) = match init_verified_signer_with_override(&seed, configured_sponsor_id) {
+        Ok(v) => v,
+        Err(e) => return Err((503, json!({ "ok": false, "error": e }))),
+    };
 
     // Query live RPC /status & /sponsor/{id} to pin exact genesis_hash, height, and budget headroom
     let status = match rpc_get_json(chain_id, "/status") {
@@ -1590,6 +2115,9 @@ fn prepare_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> Result<PreparedSig
         canonical_target_scope,
         unsigned_digest,
         desired_cap,
+        a_mat,
+        signer,
+        sponsor_id,
     })
 }
 
@@ -1856,7 +2384,7 @@ mod tests {
         let rho = derive_rho_from_seed(&seed);
         let a_mat = PublicAMatrix::expand(&rho);
         let signer = FastSigner::from_seed_with_a(&seed, &a_mat).unwrap();
-        let (code_short, body_short) = sign_ticket_with_rng(
+        let (code_short, body_short) = sign_ticket_with_rng_bounded(
             &signer,
             &a_mat,
             &[0x11u8; 32],
@@ -1869,14 +2397,15 @@ mod tests {
             1,
             fixed_call_fee(200_000),
             DEFAULT_DAO_CONTRACT_4314,
+            DEFAULT_STARTER_SIGN_ATTEMPTS,
         );
         assert_eq!(code_short, 503, "PQ-007: short RNG must fail closed 503");
         let v_short: Value = serde_json::from_slice(&body_short).unwrap();
         assert_eq!(v_short.get("ok").and_then(Value::as_bool), Some(false));
         assert!(v_short.get("retry").is_none());
 
-        // Full 32-byte RNG succeeds internally within bounded attempts and matches exact fixed_call_fee.
-        let (code_ok, body_ok) = sign_ticket_with_rng(
+        // Full 32-byte RNG succeeds internally within configurable bounded attempts and matches exact fixed_call_fee.
+        let (code_ok, body_ok) = sign_ticket_with_rng_bounded(
             &signer,
             &a_mat,
             &[0x11u8; 32],
@@ -1889,6 +2418,7 @@ mod tests {
             1,
             fixed_call_fee(200_000),
             DEFAULT_DAO_CONTRACT_4314,
+            MAX_CONFIGURABLE_SIGN_ATTEMPTS,
         );
         assert_eq!(code_ok, 200);
         let v_ok: Value = serde_json::from_slice(&body_ok).unwrap();
@@ -1926,7 +2456,366 @@ mod tests {
                 }
             }
         });
-        let (code_notes, _) = handle_sponsor_sign_bytes(req_with_notes.to_string().as_bytes(), "1.2.3.4");
+        let (code_notes, _) = handle_sponsor_sign_bytes(req_with_notes.to_string().as_bytes(), "1.2.3.4", None);
         assert_eq!(code_notes, 403, "DAO-002: piggybacked shielded notes must return 403");
+    }
+
+    #[test]
+    fn dao001_allowlist_rejects_legacy_v0810_selectors() {
+        let legacy = [
+            "registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)",
+            "updateReceivingAddress(bytes32,bytes,bytes4)",
+            "bridgePool4ToL1(bytes32,bytes32)",
+        ];
+        for sig in legacy {
+            assert!(
+                !is_allowed_dao_selector(sel(sig)),
+                "DAO-001: legacy v0.8.10 selector must NOT be allowlisted: {sig}"
+            );
+        }
+    }
+
+    #[test]
+    fn dao002_canonical_fip103_sponsor_id_derivation_and_override_fail_closed() {
+        let seed = [0x21u8; 32];
+        let (_a_mat, signer, derived) = init_verified_signer_with_override(&seed, None).unwrap();
+
+        // Must match canonical `SHA3-256("fort:fip103:sponsor-id:v1:" || pk)` (NOT retired `"fort:sponsor:id:v1:"`).
+        let mut expected_buf = Vec::with_capacity(DOMAIN_FIP103_SPONSOR_ID.len() + PK_LEN);
+        expected_buf.extend_from_slice(b"fort:fip103:sponsor-id:v1:");
+        expected_buf.extend_from_slice(&signer.pk);
+        let expected = sha3_256(&expected_buf);
+        assert_eq!(derived, expected);
+
+        let mut legacy_buf = Vec::with_capacity(19 + PK_LEN);
+        legacy_buf.extend_from_slice(b"fort:sponsor:id:v1:");
+        legacy_buf.extend_from_slice(&signer.pk);
+        assert_ne!(derived, sha3_256(&legacy_buf));
+
+        // Exact matching FORT_GRANTS_SPONSOR_ID override succeeds.
+        assert_eq!(
+            init_verified_signer_with_override(&seed, Some(expected)).unwrap().2,
+            expected
+        );
+
+        // Mismatched FORT_GRANTS_SPONSOR_ID override MUST fail closed!
+        let mut wrong = expected;
+        wrong[0] ^= 0xff;
+        assert!(init_verified_signer_with_override(&seed, Some(wrong)).is_err());
+
+        // Malformed or all-zero FORT_GRANTS_SPONSOR_ID MUST fail closed!
+        assert!(parse_configured_sponsor_id(Some("not-hex")).is_err());
+        assert!(parse_configured_sponsor_id(Some(&"00".repeat(32))).is_err());
+        assert_eq!(
+            parse_configured_sponsor_id(Some(&format!("0x{}", hex::encode(expected)))).unwrap(),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn pq004_v17_encrypted_notes_hash_absorbs_kem_alg_and_matches_canonical_spec() {
+        // 1. Empty notes list uses V17 `fort:enc-notes:v2:` domain (distinct from legacy `v1:`).
+        let empty_v17 = hash_encrypted_notes_v17(&[]).unwrap();
+        let mut exp_empty = Vec::new();
+        exp_empty.extend_from_slice(b"fort:enc-notes:v2:");
+        exp_empty.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(empty_v17, sha3_256(&exp_empty));
+
+        let mut legacy_empty = Vec::new();
+        legacy_empty.extend_from_slice(b"fort:enc-notes:v1:");
+        legacy_empty.extend_from_slice(&0u32.to_le_bytes());
+        assert_ne!(empty_v17, sha3_256(&legacy_empty));
+
+        // 2. Single note digest matches canonical V17 layout and changes when `kem_alg` changes.
+        let note_1024 = json!({
+            "kem_alg": 2,
+            "kem_ciphertext": "0x".to_string() + &"aa".repeat(16),
+            "ephemeral_tag": "0x01020304",
+            "ciphertext": "0x".to_string() + &"bb".repeat(32),
+            "mac": "0x".to_string() + &"cc".repeat(32),
+        });
+        let note_768 = json!({
+            "kem_alg": 1,
+            "kem_ciphertext": "0x".to_string() + &"aa".repeat(16),
+            "ephemeral_tag": "0x01020304",
+            "ciphertext": "0x".to_string() + &"bb".repeat(32),
+            "mac": "0x".to_string() + &"cc".repeat(32),
+        });
+        let note_00 = json!({
+            "kem_alg": 0,
+            "kem_ciphertext": "0x".to_string() + &"aa".repeat(16),
+            "ephemeral_tag": "0x01020304",
+            "ciphertext": "0x".to_string() + &"bb".repeat(32),
+            "mac": "0x".to_string() + &"cc".repeat(32),
+        });
+        let note_default = json!({
+            "kem_ciphertext": "0x".to_string() + &"aa".repeat(16),
+            "ephemeral_tag": "0x01020304",
+            "ciphertext": "0x".to_string() + &"bb".repeat(32),
+            "mac": "0x".to_string() + &"cc".repeat(32),
+        });
+
+        let h_1024 = hash_encrypted_notes_v17(&[note_1024.clone()]).unwrap();
+        let h_768 = hash_encrypted_notes_v17(&[note_768.clone()]).unwrap();
+        let h_00 = hash_encrypted_notes_v17(&[note_00]).unwrap();
+        let h_def = hash_encrypted_notes_v17(&[note_default]).unwrap();
+
+        assert_eq!(h_1024, h_def, "default kem_alg must be ML-KEM-1024 (0x02)");
+        assert_ne!(h_1024, h_768, "PQ-004: changing kem_alg 0x02 -> 0x01 MUST change digest");
+        assert_ne!(h_768, h_00, "PQ-004: changing kem_alg 0x01 -> 0x00 MUST change digest");
+
+        // Verify byte-for-byte against explicit V17 spec formula
+        let mut inner = Vec::new();
+        inner.extend_from_slice(b"fort:enc-note:v3:");
+        inner.push(0x02u8);
+        inner.extend_from_slice(&16u32.to_le_bytes());
+        inner.extend_from_slice(&[0xaau8; 16]);
+        inner.extend_from_slice(&[1, 2, 3, 4]);
+        inner.extend_from_slice(&32u32.to_le_bytes());
+        inner.extend_from_slice(&[0xbbu8; 32]);
+        inner.extend_from_slice(&[0xccu8; 32]);
+        let inner_h = sha3_256(&inner);
+        let mut outer = Vec::new();
+        outer.extend_from_slice(b"fort:enc-notes:v2:");
+        outer.extend_from_slice(&1u32.to_le_bytes());
+        outer.extend_from_slice(&inner_h);
+        assert_eq!(h_1024, sha3_256(&outer));
+
+        // 3. Full unsigned sponsored body digest changes when note kem_alg changes.
+        let dao_b = decode_fort_address(DEFAULT_DAO_CONTRACT_4314).unwrap();
+        let d1 = compute_unsigned_sponsored_body_digest_v17(
+            4314,
+            250_000,
+            1,
+            &[],
+            &[],
+            &[0u8; 32],
+            &[],
+            &[],
+            &[note_1024],
+            &[0u8; 32],
+            None,
+            false,
+            0,
+            &[0x22u8; 32],
+            &dao_b,
+            &sel("refreshMyActivity()"),
+        )
+        .unwrap();
+        let d2 = compute_unsigned_sponsored_body_digest_v17(
+            4314,
+            250_000,
+            1,
+            &[],
+            &[],
+            &[0u8; 32],
+            &[],
+            &[],
+            &[note_768],
+            &[0u8; 32],
+            None,
+            false,
+            0,
+            &[0x22u8; 32],
+            &dao_b,
+            &sel("refreshMyActivity()"),
+        )
+        .unwrap();
+        assert_ne!(d1, d2, "PQ-004: unsigned sponsored body digest MUST depend on kem_alg");
+    }
+
+    #[test]
+    fn dao003_unauthenticated_victim_caller_tag_rejected_with_zero_quota_and_zero_signing() {
+        std::env::set_var(
+            "FORT_GRANTS_SPONSOR_SEED",
+            "1111111111111111111111111111111111111111111111111111111111111111",
+        );
+        std::env::remove_var("FORT_GRANTS_SPONSOR_ID");
+
+        let refresh_payload = format!("0x{}", hex::encode(sel("refreshMyActivity()")));
+        let victim_tag = [0x99u8; 32];
+        let req = json!({
+            "chain_id": 4314,
+            "gas_limit": 250_000,
+            "gas_price": 1,
+            "read_set": [],
+            "write_set": [],
+            "kind": {
+                "Shielded": {
+                    "target_contract": DEFAULT_DAO_CONTRACT_4314,
+                    "fee": "0",
+                    "anchor_root": "0x".to_string() + &"00".repeat(32),
+                    "caller_tag": format!("0x{}", hex::encode(victim_tag)),
+                    "attached_value_commitment": "0x".to_string() + &"00".repeat(32),
+                    "nullifiers": [],
+                    "output_commitments": [],
+                    "encrypted_notes": [],
+                    "payload": refresh_payload
+                }
+            }
+        });
+
+        // 1. Unauthenticated request targeting permissionless refreshMyActivity() MUST fail 401!
+        let (code, body) = handle_sponsor_sign_bytes(req.to_string().as_bytes(), "1.2.3.4", None);
+        assert_eq!(code, 401, "DAO-003: unauthenticated paymaster request MUST return 401");
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v.get("ok").and_then(Value::as_bool), Some(false));
+
+        // 2. Mismatched gc_ session or gs_ token MUST fail 403 BEFORE tag quota or signing.
+        let dao_bytes = decode_fort_address(DEFAULT_DAO_CONTRACT_4314).unwrap();
+        let payload_bytes = sel("refreshMyActivity()");
+        let wrong_gs_doc = json!({
+            "chain_id": 4314,
+            "caller_tag": hex::encode([0x11u8; 32]),
+            "expires_at_ms": 2_000_000u64,
+        })
+        .to_string();
+        let mut req_gs = req.clone();
+        req_gs["sponsor_auth_token"] = json!(format!("gs_{}", "ab".repeat(24)));
+        let err_wrong_gs = authorize_sponsor_caller_with(
+            None,
+            &req_gs,
+            4314,
+            &dao_bytes,
+            &victim_tag,
+            &payload_bytes,
+            1_000_000,
+            |_| unreachable!(),
+            |_| Some(wrong_gs_doc.clone()),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert_eq!(err_wrong_gs.0, 403);
+
+        // Matching gs_ token succeeds!
+        let ok_gs_doc = json!({
+            "chain_id": 4314,
+            "caller_tag": hex::encode(victim_tag),
+            "expires_at_ms": 2_000_000u64,
+        })
+        .to_string();
+        assert!(authorize_sponsor_caller_with(
+            None,
+            &req_gs,
+            4314,
+            &dao_bytes,
+            &victim_tag,
+            &payload_bytes,
+            1_000_000,
+            |_| unreachable!(),
+            |_| Some(ok_gs_doc),
+            |_| unreachable!(),
+        )
+        .is_ok());
+
+        // 3. Verified ML-DSA-65 caller_auth ownership proof passes for owner and fails 403 for victim/tampered!
+        let user_seed = [0x77u8; 32];
+        let user_a = PublicAMatrix::expand(&derive_rho_from_seed(&user_seed));
+        let user_signer = FastSigner::from_seed_with_a(&user_seed, &user_a).unwrap();
+        let ts_ms = 1_000_000u64;
+        let framed = build_caller_auth_framed_msg(4314, &dao_bytes, &victim_tag, &payload_bytes, ts_ms);
+        let sig = user_signer
+            .sign_bounded(&user_a, &framed, FORT_SIG_CONTEXT, &[0x55u8; 32], 0, 64)
+            .unwrap()
+            .unwrap();
+        let mut req_ca = req.clone();
+        req_ca["caller_auth"] = json!({
+            "public_key_hex": hex::encode(&user_signer.pk),
+            "signature_hex": hex::encode(&sig),
+            "timestamp_ms": ts_ms,
+        });
+        assert!(authorize_sponsor_caller_with(
+            None,
+            &req_ca,
+            4314,
+            &dao_bytes,
+            &victim_tag,
+            &payload_bytes,
+            ts_ms + 5_000,
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| Some(hex::encode(victim_tag)),
+        )
+        .is_ok());
+        // Different on-chain tag -> 403
+        assert_eq!(
+            authorize_sponsor_caller_with(
+                None,
+                &req_ca,
+                4314,
+                &dao_bytes,
+                &victim_tag,
+                &payload_bytes,
+                ts_ms + 5_000,
+                |_| unreachable!(),
+                |_| unreachable!(),
+                |_| Some(hex::encode([0x55u8; 32])),
+            )
+            .unwrap_err()
+            .0,
+            403
+        );
+        // Expired timestamp -> 403
+        assert_eq!(
+            authorize_sponsor_caller_with(
+                None,
+                &req_ca,
+                4314,
+                &dao_bytes,
+                &victim_tag,
+                &payload_bytes,
+                ts_ms + CALLER_AUTH_MAX_SKEW_MS + 1,
+                |_| unreachable!(),
+                |_| unreachable!(),
+                |_| Some(hex::encode(victim_tag)),
+            )
+            .unwrap_err()
+            .0,
+            403
+        );
+    }
+
+    #[test]
+    fn pq005_starter_fuel_budget_and_immediate_rnd_zeroization() {
+        // 1. Default Starter attempt cap fits cleanly within Starter 10M fuel budget.
+        assert!(DEFAULT_STARTER_SIGN_ATTEMPTS >= 1);
+        let worst_case_fuel = SIGN_SETUP_EST_FUEL
+            + u64::from(DEFAULT_STARTER_SIGN_ATTEMPTS) * SIGN_ATTEMPT_EST_FUEL
+            + SIGN_RESERVE_FUEL;
+        assert!(
+            worst_case_fuel <= STARTER_FUEL_BUDGET,
+            "PQ-005: worst-case Starter fuel ({worst_case_fuel}) must fit inside {STARTER_FUEL_BUDGET}"
+        );
+
+        // 2. `rnd` MUST be zeroized immediately after signing on BOTH success and exhausted-attempts paths.
+        let seed = [0x44u8; 32];
+        let a_mat = PublicAMatrix::expand(&derive_rho_from_seed(&seed));
+        let signer = FastSigner::from_seed_with_a(&seed, &a_mat).unwrap();
+
+        let mut rnd_ok = [0xBBu8; 32];
+        let res_ok = sign_bounded_and_zeroize_rnd(
+            &signer,
+            &a_mat,
+            &[0x11u8; 32],
+            FORT_SIG_CONTEXT,
+            &mut rnd_ok,
+            MAX_CONFIGURABLE_SIGN_ATTEMPTS,
+        )
+        .unwrap();
+        assert!(res_ok.is_some());
+        assert_eq!(rnd_ok, [0u8; 32], "PQ-005: rnd MUST be zeroized immediately after signing success");
+
+        // Error path (max_attempts = 0) MUST also zeroize rnd immediately.
+        let mut rnd_err = [0xCCu8; 32];
+        let res_err = sign_bounded_and_zeroize_rnd(
+            &signer,
+            &a_mat,
+            &[0x11u8; 32],
+            FORT_SIG_CONTEXT,
+            &mut rnd_err,
+            0,
+        );
+        assert!(res_err.is_err());
+        assert_eq!(rnd_err, [0u8; 32], "PQ-005: rnd MUST be zeroized immediately even on signing error");
     }
 }

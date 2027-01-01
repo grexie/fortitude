@@ -13,6 +13,9 @@ pub struct AbiEntry {
     pub inputs: Vec<AbiParam>,
     pub outputs: Vec<AbiParam>,
     pub mutability: String,
+    /// `FORLICA-005`: Explicit `FIP-114` Level 2 shielded metadata for ABI consumers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shielded: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -36,9 +39,10 @@ pub fn public_abi_params(sig: &FunctionSig) -> Vec<Param> {
         .filter(|p| !p.is_private)
         .cloned()
         .collect();
-    let has_trailing_proof = pub_params
-        .last()
-        .is_some_and(|p| p.ty == Type::Bytes && p.name == "zkProof");
+    // `FORLICA-005`: A `shielded` function's trailing `bytes` parameter IS the FIP-114 L2 STARK
+    // proof transport parameter regardless of its identifier name (`zkProof`, `proof`, etc.).
+    // If omitted, synthesize the canonical trailing `bytes zkProof` parameter.
+    let has_trailing_proof = pub_params.last().is_some_and(|p| p.ty == Type::Bytes);
     if !has_trailing_proof {
         pub_params.push(Param {
             ty: Type::Bytes,
@@ -69,6 +73,9 @@ pub struct DeferredOpcodeAbi {
     pub enclosing_function: String,
     pub fn_local_index: u32,
     pub capture_types: Vec<String>,
+    /// `FORLICA-008`: Ordered `(name, canonical_type)` capture tuples for strict upgrade diffing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captures: Vec<(String, String)>,
     pub body_opcode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guard_opcode: Option<String>,
@@ -165,19 +172,19 @@ pub fn public_getter_signature(sv: &StateVarDecl) -> (Vec<Type>, Type) {
 /// with matching return types, compatible mutability, and known base declarations before advertising
 /// its FRC-165 interface ID (`[P1-07]`, `[FORC-M03]`).
 pub fn verify_interface_conformance(unit: &SourceUnit, contract: &ContractDecl) -> anyhow::Result<()> {
-    let mut implemented: std::collections::HashMap<String, (Option<Type>, Mutability)> =
+    let mut implemented: std::collections::HashMap<String, (Option<Type>, Mutability, bool)> =
         std::collections::HashMap::new();
     // Auto-synthesized FRC-165
     implemented.insert(
         "supportsInterface(bytes4)".to_string(),
-        (Some(Type::Bool), Mutability::View),
+        (Some(Type::Bool), Mutability::View, false),
     );
     for sv in &contract.state_vars {
         if sv.visibility == Visibility::Public {
             let (keys, ret) = public_getter_signature(sv);
             implemented.insert(
                 canonical_signature(&sv.name, &keys),
-                (Some(ret), Mutability::View),
+                (Some(ret), Mutability::View, false),
             );
         }
     }
@@ -187,7 +194,7 @@ pub fn verify_interface_conformance(unit: &SourceUnit, contract: &ContractDecl) 
             let tys: Vec<Type> = pub_params.iter().map(|p| p.ty.clone()).collect();
             implemented.insert(
                 canonical_signature(&f.sig.name, &tys),
-                (f.sig.returns.clone(), f.sig.mutability.clone()),
+                (f.sig.returns.clone(), f.sig.mutability.clone(), f.sig.is_shielded),
             );
         }
     }
@@ -204,7 +211,7 @@ pub fn verify_interface_conformance(unit: &SourceUnit, contract: &ContractDecl) 
             let pub_params = public_abi_params(f);
             let tys: Vec<Type> = pub_params.iter().map(|p| p.ty.clone()).collect();
             let sig = canonical_signature(&f.name, &tys);
-            let Some((impl_ret, impl_mut)) = implemented.get(&sig) else {
+            let Some((impl_ret, impl_mut, impl_shielded)) = implemented.get(&sig) else {
                 anyhow::bail!(
                     "contract `{}` declares `is {}` but does not implement `{}`",
                     contract.name,
@@ -212,6 +219,34 @@ pub fn verify_interface_conformance(unit: &SourceUnit, contract: &ContractDecl) 
                     sig
                 );
             };
+            // `FORLICA-005`: A `shielded` interface method MUST be implemented as `shielded`.
+            // For backward compatibility with legacy FRC-{34,734,3455,2634,4634} interfaces whose
+            // declarations omitted `shielded` but explicitly declare trailing `bytes zkProof`,
+            // allow a `shielded` contract method to satisfy that legacy interface method.
+            if f.is_shielded && !*impl_shielded {
+                anyhow::bail!(
+                    "contract `{}` method `{}` must be declared `shielded` to implement `{}.{}`",
+                    contract.name,
+                    sig,
+                    base,
+                    f.name
+                );
+            }
+            if !f.is_shielded
+                && *impl_shielded
+                && !f
+                    .params
+                    .last()
+                    .is_some_and(|p| p.ty == Type::Bytes && p.name == "zkProof")
+            {
+                anyhow::bail!(
+                    "contract `{}` method `{}` is `shielded`, but interface `{}.{}` is not declared `shielded` (add `shielded` to the interface declaration)",
+                    contract.name,
+                    sig,
+                    base,
+                    f.name
+                );
+            }
             if impl_ret != &f.returns {
                 anyhow::bail!(
                     "contract `{}` method `{}` return type {:?} does not match interface `{}` return type {:?}",
@@ -268,6 +303,7 @@ pub fn build_contract_abi(unit: &SourceUnit, contract: &ContractDecl) -> Contrac
                 .collect(),
             outputs: vec![],
             mutability: "mutable".into(),
+            shielded: false,
         });
     } else if contract.state_vars.iter().any(|sv| sv.init.is_some()) {
         // Synthesized default constructor `init()` for state-var initializers (`[FORC-H04]`, Protocol V12).
@@ -281,6 +317,7 @@ pub fn build_contract_abi(unit: &SourceUnit, contract: &ContractDecl) -> Contrac
             inputs: vec![],
             outputs: vec![],
             mutability: "mutable".into(),
+            shielded: false,
         });
     }
 
@@ -310,6 +347,7 @@ pub fn build_contract_abi(unit: &SourceUnit, contract: &ContractDecl) -> Contrac
                 ty: ret.canonical_fip4(),
             }],
             mutability: "view".into(),
+            shielded: false,
         });
     }
 
@@ -359,6 +397,7 @@ pub fn build_contract_abi(unit: &SourceUnit, contract: &ContractDecl) -> Contrac
                 Mutability::Mutable => "mutable",
             }
             .into(),
+            shielded: f.sig.is_shielded,
         });
     }
 
@@ -387,6 +426,7 @@ pub fn build_contract_abi(unit: &SourceUnit, contract: &ContractDecl) -> Contrac
                 ty: "bool".into(),
             }],
             mutability: "view".into(),
+            shielded: false,
         });
     }
 

@@ -65,7 +65,7 @@ const MAINNET_VESTING_CONTRACTS: &[&str] = &[
     "fort1ws36qfsnf78605j2g70kwqxrsy7868j9tkzm094l449f8yacvfeszalr78",
 ];
 
-const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self' https://p.grexie.com https://hello.grexie.com; style-src 'self' 'unsafe-inline' https://hello.grexie.com; img-src 'self' data: https:; connect-src 'self' https://p.grexie.com https://hello.grexie.com wss://hello.grexie.com https://honeypot.grexie.com wss://honeypot.grexie.com https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com; worker-src 'self' blob:; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://p.grexie.com https://honeypot.grexie.com wss://honeypot.grexie.com https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com; worker-src 'self' blob:; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 struct GrantsServer;
 
@@ -262,6 +262,50 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
             return;
         }
 
+        if path == "/api/sponsor/auth-token" {
+            if !matches!(method, Method::Post) {
+                send_json(
+                    response_out,
+                    405,
+                    "no-store",
+                    &json!({ "ok": false, "error": "method not allowed" }),
+                    false,
+                );
+                return;
+            }
+            let referer_hdr = request
+                .headers()
+                .get(&"referer".to_string())
+                .first()
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .map(|s| s.trim().to_string());
+            let content_type_hdr = request
+                .headers()
+                .get(&"content-type".to_string())
+                .first()
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .map(|s| s.trim().to_string());
+            if let Err((code, msg)) = validate_comments_post_csrf(
+                origin_hdr.as_deref(),
+                referer_hdr.as_deref(),
+                content_type_hdr.as_deref(),
+            ) {
+                send_json(response_out, code, "no-store", &json!({ "ok": false, "error": msg }), false);
+                return;
+            }
+            let req_body = match read_incoming_body(&request, 8 * 1024) {
+                Ok(b) => b,
+                Err(e) => {
+                    send_json(response_out, 413, "no-store", &json!({ "ok": false, "error": e }), false);
+                    return;
+                }
+            };
+            let (auth_hdr, _used_cookie) = extract_session_auth(&request);
+            let (st, val) = sponsor::handle_mint_sponsor_auth_token(&req_body, auth_hdr.as_deref());
+            send_json(response_out, st, "no-store", &val, false);
+            return;
+        }
+
         if path == "/api/sponsor/sign" {
             if !matches!(method, Method::Post) {
                 send_json_with_cors(
@@ -289,7 +333,9 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
                 }
             };
             let client_ip = extract_client_ip(&request);
-            let (st, resp_bytes) = sponsor::handle_sponsor_sign_bytes(&req_body, &client_ip);
+            let (auth_hdr, _used_cookie) = extract_session_auth(&request);
+            let (st, resp_bytes) =
+                sponsor::handle_sponsor_sign_bytes(&req_body, &client_ip, auth_hdr.as_deref());
             send_bytes_with_cors(
                 response_out,
                 st,
@@ -1695,13 +1741,17 @@ mod tests {
     fn posthog_csp_allows_posthog_without_unsafe_inline_or_blob() {
         assert!(!DEFAULT_CSP.contains("us.i.posthog.com"));
         assert!(!DEFAULT_CSP.contains("us-assets.i.posthog.com"));
+        assert!(!DEFAULT_CSP.contains("hello.grexie.com"));
 
         let script_src = DEFAULT_CSP
             .split(';')
             .map(str::trim)
             .find(|d| d.starts_with("script-src "))
             .expect("script-src directive");
-        assert_eq!(script_src, "script-src 'self' https://p.grexie.com https://hello.grexie.com");
+        // WALLET-003: strict first-party `script-src 'self'` (zero remote script origins).
+        assert_eq!(script_src, "script-src 'self'");
+        assert!(!script_src.contains("https://p.grexie.com"));
+        assert!(!script_src.contains("https://hello.grexie.com"));
         assert!(!script_src.contains("'unsafe-inline'"));
         assert!(!script_src.contains("blob:"));
 
@@ -1710,7 +1760,7 @@ mod tests {
             .map(str::trim)
             .find(|d| d.starts_with("style-src "))
             .expect("style-src directive");
-        assert!(style_src.contains("https://hello.grexie.com"));
+        assert_eq!(style_src, "style-src 'self' 'unsafe-inline'");
 
         let connect_src = DEFAULT_CSP
             .split(';')
@@ -1718,8 +1768,7 @@ mod tests {
             .find(|d| d.starts_with("connect-src "))
             .expect("connect-src directive");
         assert!(connect_src.contains("https://p.grexie.com"));
-        assert!(connect_src.contains("https://hello.grexie.com"));
-        assert!(connect_src.contains("wss://hello.grexie.com"));
+        assert!(!connect_src.contains("hello.grexie.com"));
 
         let worker_src = DEFAULT_CSP
             .split(';')

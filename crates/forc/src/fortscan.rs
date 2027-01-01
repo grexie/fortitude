@@ -628,6 +628,7 @@ pub fn build_verify_payload(
             "version": "forlica-slots-v1",
             "contract": compiled.contract_name,
             "fields": layout_fields,
+            "deferred_opcodes": compiled.abi.deferred_opcodes,
         },
         "l2_circuits": l2_circuits_payload,
     });

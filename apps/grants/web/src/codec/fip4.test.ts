@@ -9,12 +9,16 @@ import {
 import { parseSafeHttpUrl, tokenizeTextWithLinks } from "../components/ExternalLinkGuard";
 import {
   KEM_ALG_ML_KEM_1024,
+  ML_DSA_65_PUBKEY_LEN,
+  ML_DSA_65_SIG_LEN,
   ONE_FORT,
   VIEWING_EK_LEN,
+  bytesToHex,
   computeClaimableAt,
   computeL1SponsorTelemetry,
   computeVestedAt,
   concatBytes,
+  deriveFip103SponsorId,
   fip4SelectorHex,
   formatFort,
   formatFortMetric,
@@ -90,6 +94,20 @@ describe("FIP-4 FortitudeGrantsDAO selectors & forts3 validation", () => {
     expect(
       isSponsorAllowlistedCalldata(fip4SelectorHex("bridgePool4ToL1(bytes32,bytes32,bytes,bytes)"))
     ).toBe(true); // bridgePool4ToL1
+    // Legacy v0.8.10 selectors MUST NOT be allowlisted (DAO-001)
+    expect(
+      isSponsorAllowlistedCalldata(
+        fip4SelectorHex("registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)")
+      )
+    ).toBe(false);
+    expect(
+      isSponsorAllowlistedCalldata(
+        fip4SelectorHex("updateReceivingAddress(bytes32,bytes,bytes4)")
+      )
+    ).toBe(false);
+    expect(
+      isSponsorAllowlistedCalldata(fip4SelectorHex("bridgePool4ToL1(bytes32,bytes32)"))
+    ).toBe(false);
     // Privileged authority / admin methods and init: must NOT request paymaster sponsorship
     expect(isSponsorAllowlistedCalldata("0x5f9edaee335af812")).toBe(false); // setReputation
     expect(isSponsorAllowlistedCalldata("0x3cda9d8a01")).toBe(false); // authorityAwardGrant
@@ -163,6 +181,8 @@ describe("FIP-4 FortitudeGrantsDAO selectors & forts3 validation", () => {
       profileUri: "https://alice.example",
       fort1DisplayAddress: "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h",
       forts3Address: forts3,
+      callerTagHex: "0x" + "11".repeat(32),
+      zkProofHex: "0xdeadbeef",
     });
     // Selector (4B) + handle (2+5=7B) + profileUri (2+21=23B) = offset 34B -> next 32B MUST be all zeros
     const rawHex = calldata.replace(/^0x/, "");
@@ -170,7 +190,7 @@ describe("FIP-4 FortitudeGrantsDAO selectors & forts3 validation", () => {
     expect(displayHex).toBe("00".repeat(32));
   });
 
-  it("validates canonical FIP-118 ML-KEM-1024 forts3: addresses and rejects corrupted checksums or legacy forts2:", () => {
+  it("validates canonical FIP-118 ML-KEM-1024 forts3: addresses and enforces hardened v0.9.3+ ABI (DAO-001)", () => {
     const spendPk = new Uint8Array(32);
     spendPk[0] = 42; // < KOALABEAR_PRIME
     const viewingEk = new Uint8Array(VIEWING_EK_LEN);
@@ -194,14 +214,25 @@ describe("FIP-4 FortitudeGrantsDAO selectors & forts3 validation", () => {
     // Legacy forts2: must be rejected on Protocol V16
     expect(() => parseAndValidateForts3(`forts2:${"A".repeat(1627)}`)).toThrow(/rejected on Protocol V16/i);
 
-    // Live Maranaia 4314 genesis DAO ABI compatibility (v0.8.10 6-arg / 3-arg / 2-arg selectors by default)
-    const regDefault = encodeRegisterParticipantCalldata({
-      handle: "grexie",
-      profileUri: "https://grexie.com",
-      forts3Address: forts3,
-    });
-    expect(regDefault.slice(0, 10)).toBe("0x851df4ef");
-    expect(isSponsorAllowlistedCalldata(regDefault)).toBe(true);
+    // `[DAO-001]` Hardened v0.9.3+ registerParticipant MUST fail closed when zkProofHex or callerTagHex is missing/zero
+    expect(() =>
+      encodeRegisterParticipantCalldata({
+        handle: "grexie",
+        profileUri: "https://grexie.com",
+        forts3Address: forts3,
+        callerTagHex: "0x" + "11".repeat(32),
+        zkProofHex: "",
+      })
+    ).toThrow(/zkProofHex/i);
+    expect(() =>
+      encodeRegisterParticipantCalldata({
+        handle: "grexie",
+        profileUri: "https://grexie.com",
+        forts3Address: forts3,
+        callerTagHex: "0x" + "00".repeat(32),
+        zkProofHex: "0xdeadbeef",
+      })
+    ).toThrow(/callerTagHex/i);
 
     const regZk = encodeRegisterParticipantCalldata({
       handle: "grexie",
@@ -213,23 +244,50 @@ describe("FIP-4 FortitudeGrantsDAO selectors & forts3 validation", () => {
     expect(regZk.slice(0, 10)).toBe("0xca046b13");
     expect(isSponsorAllowlistedCalldata(regZk)).toBe(true);
 
-    const updDefault = encodeUpdateReceivingAddressCalldata(forts3);
-    expect(updDefault.slice(0, 10)).toBe("0x6999bdde");
-    expect(isSponsorAllowlistedCalldata(updDefault)).toBe(true);
-
+    // `[DAO-001]` Hardened v0.9.3+ updateReceivingAddress MUST fail closed without callerTagHex + zkProofHex
+    expect(() => encodeUpdateReceivingAddressCalldata(forts3, "0x" + "11".repeat(32), "")).toThrow(
+      /zkProofHex/i
+    );
+    expect(() => encodeUpdateReceivingAddressCalldata(forts3, "", "0xdeadbeef")).toThrow(
+      /callerTagHex/i
+    );
     const updZk = encodeUpdateReceivingAddressCalldata(forts3, "0x" + "11".repeat(32), "0xdeadbeef");
     expect(updZk.slice(0, 10)).toBe("0xa4f0d263");
     expect(isSponsorAllowlistedCalldata(updZk)).toBe(true);
 
-    const bridgeDefault = encodeBridgePool4ToL1Calldata("0x" + "22".repeat(32), "0x" + "33".repeat(32));
-    expect(bridgeDefault.slice(0, 10)).toBe("0x8e1ea9c3");
-    expect(isSponsorAllowlistedCalldata(bridgeDefault)).toBe(true);
+    // `[DAO-001]` Hardened v0.9.3+ bridgePool4ToL1 MUST require 1,952B ML-DSA-65 pubkey matching canonical
+    // `fort:fip103:sponsor-id:v1:` sponsor_id AND 3,309B ML-DSA-65 PoP sig (never fall back to 2-arg legacy!)
+    const spk = new Uint8Array(ML_DSA_65_PUBKEY_LEN).fill(0xaa);
+    const ssig = new Uint8Array(ML_DSA_65_SIG_LEN).fill(0xbb);
+    const canonicalSid = bytesToHex(deriveFip103SponsorId(spk), true);
+    const wrongSid = "0x" + "33".repeat(32);
+
+    expect(() => encodeBridgePool4ToL1Calldata("0x" + "22".repeat(32), canonicalSid, "", "")).toThrow(
+      /sponsorPubkeyHex/i
+    );
+    expect(() =>
+      encodeBridgePool4ToL1Calldata("0x" + "22".repeat(32), canonicalSid, bytesToHex(spk, true), "")
+    ).toThrow(/sponsorPopSigHex/i);
+    expect(() =>
+      encodeBridgePool4ToL1Calldata("0x" + "22".repeat(32), canonicalSid, "0xaa", bytesToHex(ssig, true))
+    ).toThrow(/1952/);
+    expect(() =>
+      encodeBridgePool4ToL1Calldata("0x" + "22".repeat(32), canonicalSid, bytesToHex(spk, true), "0xbb")
+    ).toThrow(/3309/);
+    expect(() =>
+      encodeBridgePool4ToL1Calldata(
+        "0x" + "22".repeat(32),
+        wrongSid,
+        bytesToHex(spk, true),
+        bytesToHex(ssig, true)
+      )
+    ).toThrow(/fort:fip103:sponsor-id:v1:/);
 
     const bridgePop = encodeBridgePool4ToL1Calldata(
       "0x" + "22".repeat(32),
-      "0x" + "33".repeat(32),
-      "0xaa",
-      "0xbb"
+      canonicalSid,
+      bytesToHex(spk, true),
+      bytesToHex(ssig, true)
     );
     expect(bridgePop.slice(0, 10)).toBe("0x261ab15d");
     expect(isSponsorAllowlistedCalldata(bridgePop)).toBe(true);

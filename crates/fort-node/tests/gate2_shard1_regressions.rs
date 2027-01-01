@@ -1147,18 +1147,18 @@ async fn zk_004_pass2_http_and_sync_wire_caps_with_adversarial_json() {
     let (st, text) = raw_http_post(rpc.local_addr(), "/rpc", &decoy_rpc).await;
     assert_eq!(st, 413, "ZK-004: >2 MiB decoy non-PoRep on /rpc must return 413: {text}");
 
-    // 3. >24 MiB PoRep JSON MUST be rejected with 413!
+    // 3. >36 MiB PoRep JSON MUST be rejected with 413 (`ZK-001` raised cap from 24 MiB -> 36 MiB for 44-chunk depth-30 FTSEAL03)!
     let oversized_porep = build_porep_env(fort_node::types::SystemTxAction::ProveCommitSector {
         pc_id: [0x11; 32],
         beacon_1: [0x22; 32],
-        proof_bytes: vec![0xAA; 13 * 1024 * 1024], // ~26+ MiB JSON > MAX_POREP_TX_JSON_BYTES (24 MiB)
+        proof_bytes: vec![0xAA; 19 * 1024 * 1024], // ~38+ MiB JSON > MAX_POREP_TX_JSON_BYTES (36 MiB)
         openings: vec![],
         porep_signature: vec![0u8; 64],
     });
     let oversized_json = serde_json::to_vec(&oversized_porep).unwrap();
-    assert!(oversized_json.len() > 24 * 1024 * 1024);
+    assert!(oversized_json.len() > 36 * 1024 * 1024);
     let (st, text) = raw_http_post(rpc.local_addr(), "/tx", &oversized_json).await;
-    assert_eq!(st, 413, "ZK-004: >24 MiB PoRep JSON must return 413: {text}");
+    assert_eq!(st, 413, "ZK-001/ZK-004: >36 MiB PoRep JSON must return 413: {text}");
 
     rpc.shutdown().await;
     sync_srv.shutdown().await;

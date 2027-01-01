@@ -1236,6 +1236,53 @@ fn handle_completion_claim(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
 }
 
 #[inline(never)]
+fn veto_amounts(gross: u128, vmode: u8, sbps: u16) -> (u128, u128) {
+    let bshare = if vmode == 2 {
+        mul_div_bps(gross, sbps)
+    } else {
+        0
+    };
+    let deduct = gross.saturating_sub(bshare);
+    let burn = match vmode {
+        0 => gross,
+        2 => deduct,
+        _ => 0,
+    };
+    (deduct, burn)
+}
+
+#[inline(never)]
+fn add_veto_amt(bid: &[u8], ep: u64, deduct: u128, burn: u128) -> Res<()> {
+    let bek = be_key(bid, ep);
+    let (pd, pb) = unpack_u128x2(&map_load(SLOT_BUCKET_VETO_AMT, &bek));
+    let nd = pd.checked_add(deduct).ok_or("overflow")?;
+    let nb = pb.checked_add(burn).ok_or("overflow")?;
+    map_store(SLOT_BUCKET_VETO_AMT, &bek, &pack_u128x2(nd, nb));
+    Ok(())
+}
+
+#[inline(never)]
+fn burn_bucket_cap(bid: &[u8], ep: u64, want: u128) -> Res<u128> {
+    if want == 0 {
+        return Ok(0);
+    }
+    if let Some(info) = custody::get_bucket(bid) {
+        if info.epoch == ep {
+            let bal = parse_u128(&info.balance_le)?;
+            let enc = parse_u128(&info.encumbered_balance_le)?;
+            let ab = want.min(bal);
+            if ab > 0 {
+                let fe = ab.min(enc);
+                custody::burn_from_bucket(bid, &ab.to_le_bytes(), &fe.to_le_bytes())
+                    .map_err(|_| "burn failed")?;
+                return Ok(ab);
+            }
+        }
+    }
+    Ok(0)
+}
+
+#[inline(never)]
 fn handle_veto(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
     let tid = read_slice(input, off, 32)?;
     let cpk = read_prefixed(input, off)?;
@@ -1243,15 +1290,19 @@ fn handle_veto(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
     let up = read_slice(input, off, 32)?;
     let dn = read_slice(input, off, 32)?;
     let held = read_prefixed(input, off)?;
+    // `[FRC-001]` When propagating a veto to a downstream router bucket `dn != 0`, require explicit
+    // router linkage commitment `(dn_max_gross: u128, dn_router_sig: prefixed ML-DSA-65 sig)`.
+    let dn_link = if !is_zero32(dn) {
+        let max_gross = read_u128(input, off)?;
+        let rsig = read_prefixed(input, off)?;
+        Some((max_gross, rsig))
+    } else {
+        None
+    };
     require_end(input, *off)?;
 
-    if cpk.len() != PK_LEN {
-        return Err("bad consumer pk len");
-    }
-    // `[FRC-001]` Require full HeldTicket (`pre || cum || payer_sig`) and verify stored owner/ben/epoch + `payer_sig`
-    // BEFORE recording any veto or burning custody!
-    if held.len() != HELD_LEN {
-        return Err("bad HeldTicket len");
+    if cpk.len() != PK_LEN || held.len() != HELD_LEN {
+        return Err("bad veto input");
     }
     let pre = &held[..PRE_LEN];
     let cum = &held[PRE_LEN..PRE_LEN + 16];
@@ -1265,21 +1316,6 @@ fn handle_veto(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
     let _ = verify_ticket_source_binding(&p)?;
     verify_ticket_sig(&load_pk(p.payer)?, &p.tid, cum, psig)?;
 
-    let mut dn_sep = 0u64;
-    if !is_zero32(dn) {
-        if eq_bytes(dn, up) || is_zero32(&map_load(SLOT_BUCKET_OWNER, dn)) {
-            return Err("invalid downstreamBucketId");
-        }
-        if !eq_bytes(&map_load(SLOT_BUCKET_OWNER, dn), p.ben) {
-            return Err("downstream owner != upstream ben");
-        }
-        let dn_info = custody::get_bucket(dn).ok_or("downstream bucket missing")?;
-        let (_, dsep, _, _) = unpack_u64x4(&map_load(SLOT_BUCKET_META, dn));
-        if dn_info.epoch != dsep {
-            return Err("downstream epoch mismatch");
-        }
-        dn_sep = dsep;
-    }
     if !eq_bytes(&hdom(b"fort:frc134:pk:v1:", &[cpk]), p.veto_pk) {
         return Err("veto pk mismatch");
     }
@@ -1289,8 +1325,8 @@ fn handle_veto(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
     if context::block_height() > max_vh {
         return Err("past veto cutoff");
     }
-    if is_flag(SLOT_VETOED, tid) || is_flag(SLOT_SETTLED, tid) {
-        return Err("already vetoed or settled");
+    if is_flag(SLOT_VETOED, tid) || is_flag(SLOT_SETTLED, tid) || is_flag(SLOT_INSOLV_REG, tid) {
+        return Err("already vetoed/settled");
     }
     if p.class >= 3 {
         let (_, lseq, _, _) = unpack_u64x4(&map_load(SLOT_BUCKET_WM, &be_key(up, p.epoch)));
@@ -1298,75 +1334,89 @@ fn handle_veto(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
             return Err("already settled via Tier 2");
         }
     }
+
+    let (deduct, burn) = veto_amounts(p.gross, p.vmode, p.sbps);
+
+    // `[FRC-002]` Reject vault burns during insolvency freeze so `frozen_bal` stays immutable and
+    // Phase 2 pro-rata payouts remain 100% solvent and fair. Also snapshot actual upstream collateral.
+    let up_collateral = if p.class >= 3 {
+        match custody::get_bucket(up) {
+            Some(info) if info.epoch == p.epoch => parse_u128(&info.balance_le)?,
+            _ => 0,
+        }
+    } else {
+        let (_, _, _, vflags) = unpack_u64x4(&map_load(SLOT_VAULT_META, up));
+        if (vflags & FLAG_SLASHED) != 0 && burn > 0 {
+            return Err("vault frozen");
+        }
+        unpack_u128x2(&map_load(SLOT_VAULT_BAL, up)).0
+    };
+
+    let mut dn_sep = 0u64;
+    let mut dn_max_gross = 0u128;
+    if let Some((max_gross, rsig)) = dn_link {
+        if eq_bytes(dn, up) || !eq_bytes(&map_load(SLOT_BUCKET_OWNER, dn), p.ben) {
+            return Err("bad downstream bucket");
+        }
+        let dn_info = custody::get_bucket(dn).ok_or("no downstream bucket")?;
+        let (_, dsep, _, _) = unpack_u64x4(&map_load(SLOT_BUCKET_META, dn));
+        if dn_info.epoch != dsep || max_gross == 0 {
+            return Err("bad downstream params");
+        }
+        // `[FRC-001]` Reject 0-collateral upstream vetoes from burning or poisoning downstream buckets.
+        if up_collateral == 0 || p.gross == 0 {
+            return Err("uncollateralized upstream");
+        }
+        // `[FRC-001]` Require explicit downstream router (`p.ben`) ML-DSA-65 countersignature
+        // committing `(chain_id, genesis, contract, upstream_tid, up, dn, dn_sep, max_gross)`.
+        let dn_d = hdom(
+            b"fort:frc134:sig:dn-link:v1:",
+            &[
+                &cid,
+                &gen,
+                &caddr,
+                tid,
+                up,
+                dn,
+                &dsep.to_le_bytes(),
+                &max_gross.to_le_bytes(),
+            ],
+        );
+        verify_sig(&load_pk(p.ben)?, &dn_d, rsig)?;
+        dn_sep = dsep;
+        dn_max_gross = max_gross;
+    }
+
     // `[FRC-005]` Bind chain, genesis, contract, ticketId, upstreamBucketId, AND downstreamBucketId!
     let d = hdom(b"fort:frc134:sig:veto:v2:", &[&cid, &gen, &caddr, tid, up, dn]);
     verify_sig(cpk, &d, csig)?;
     set_flag(SLOT_VETOED, tid);
 
-    let bshare = if p.vmode == 2 {
-        mul_div_bps(p.gross, p.sbps)
+    add_veto_amt(up, p.epoch, deduct, burn)?;
+    let up_burned = if p.class >= 3 {
+        burn_bucket_cap(up, p.epoch, burn)?
+    } else if burn > 0 && !is_zero32(&map_load(SLOT_VAULT_OWNER, up)) {
+        let (vb, vbond) = unpack_u128x2(&map_load(SLOT_VAULT_BAL, up));
+        let ab = burn.min(vb);
+        if ab > 0 {
+            let rem = vb - ab;
+            map_store(SLOT_VAULT_BAL, up, &pack_u128x2(rem, vbond.min(rem)));
+            custody::burn_custody(&ab.to_le_bytes()).map_err(|_| "burn failed")?;
+        }
+        ab
     } else {
         0
     };
-    let deduct = p.gross.saturating_sub(bshare);
-    let burn = match p.vmode {
-        0 => p.gross,
-        2 => deduct,
-        _ => 0,
-    };
 
-    let bek = be_key(up, p.epoch);
-    let (pd, pb) = unpack_u128x2(&map_load(SLOT_BUCKET_VETO_AMT, &bek));
-    let nd = pd.checked_add(deduct).ok_or("overflow")?;
-    let nb = pb.checked_add(burn).ok_or("overflow")?;
-    map_store(SLOT_BUCKET_VETO_AMT, &bek, &pack_u128x2(nd, nb));
-
-    if burn > 0 {
-        if p.class >= 3 {
-            if let Some(info) = custody::get_bucket(up) {
-                if info.epoch == p.epoch {
-                    let bal = parse_u128(&info.balance_le)?;
-                    let enc = parse_u128(&info.encumbered_balance_le)?;
-                    let ab = burn.min(bal);
-                    if ab > 0 {
-                        let fe = ab.min(enc);
-                        custody::burn_from_bucket(up, &ab.to_le_bytes(), &fe.to_le_bytes())
-                            .map_err(|_| "burn_from_bucket failed")?;
-                    }
-                }
-            }
-        } else if !is_zero32(&map_load(SLOT_VAULT_OWNER, up)) {
-            let (vb, vbond) = unpack_u128x2(&map_load(SLOT_VAULT_BAL, up));
-            let ab = burn.min(vb);
-            if ab > 0 {
-                let rem = vb - ab;
-                map_store(SLOT_VAULT_BAL, up, &pack_u128x2(rem, vbond.min(rem)));
-                custody::burn_custody(&ab.to_le_bytes()).map_err(|_| "burn_custody failed")?;
-            }
-        }
-    }
-
-    // `[FRC-004]` Atomically propagate `veto_mode` to downstream router bucket `dn`.
+    // `[FRC-001]` / `[FRC-004]` Atomically propagate router-countersigned `veto_mode` to downstream
+    // router bucket `dn`, strictly capped to `min(p.gross, dn_max_gross, up_collateral)` (and
+    // downstream burn capped to actual collateralized upstream burn `up_burned`).
     if !is_zero32(dn) {
-        let dbek = be_key(dn, dn_sep);
-        let (dpd, dpb) = unpack_u128x2(&map_load(SLOT_BUCKET_VETO_AMT, &dbek));
-        let dnd = dpd.checked_add(deduct).ok_or("overflow")?;
-        let dnb = dpb.checked_add(burn).ok_or("overflow")?;
-        map_store(SLOT_BUCKET_VETO_AMT, &dbek, &pack_u128x2(dnd, dnb));
-        if burn > 0 {
-            if let Some(dinfo) = custody::get_bucket(dn) {
-                if dinfo.epoch == dn_sep {
-                    let dbal = parse_u128(&dinfo.balance_le)?;
-                    let denc = parse_u128(&dinfo.encumbered_balance_le)?;
-                    let dab = burn.min(dbal);
-                    if dab > 0 {
-                        let dfe = dab.min(denc);
-                        custody::burn_from_bucket(dn, &dab.to_le_bytes(), &dfe.to_le_bytes())
-                            .map_err(|_| "downstream burn_from_bucket failed")?;
-                    }
-                }
-            }
-        }
+        let dn_eff_gross = p.gross.min(dn_max_gross).min(up_collateral);
+        let (dn_deduct, dn_raw_burn) = veto_amounts(dn_eff_gross, p.vmode, p.sbps);
+        let dn_burn = dn_raw_burn.min(up_burned);
+        add_veto_amt(dn, dn_sep, dn_deduct, dn_burn)?;
+        let _ = burn_bucket_cap(dn, dn_sep, dn_burn)?;
     }
 
     emit_ev(b"VETO", &[tid, up, dn]);
@@ -1711,11 +1761,12 @@ fn handle_slash(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
 
 /// `claimInsolvencyProRata(bytes32 vaultId, bytes ticketsOrBen, bytes beneficiarySig, bytes payoutEnvBytes) -> uint128`
 ///
-/// `[FRC-004]` Two-phase pro-rata insolvency distribution on slashed vaults with full `ExplicitAccept`
-/// (`AcceptAck`) enforcement:
-/// - **Phase 1 (`payoutEnvBytes` empty, `now < close_height`):** Creditors register valid,
-///   non-vetoed, unsettled tickets (enforcing `AcceptAck` on `tpol == 1`, or `now >= T_claim_eligible`
-///   on `tpol == 0`), accumulating `total_claims` and per-beneficiary claims.
+/// `[FRC-002]` / `[FRC-004]` Two-phase pro-rata insolvency distribution on slashed vaults with full
+/// `ExplicitAccept` (`AcceptAck`) enforcement:
+/// - **Phase 1 (`payoutEnvBytes` empty, `now < close_height`):** Creditors register all valid,
+///   non-vetoed, unsettled pre-freeze tickets (enforcing `AcceptAck` on `tpol == 1`, and admitting
+///   all valid `tpol == 0` pre-freeze tickets regardless of whether `T_claim_eligible > close_h`),
+///   accumulating `total_claims` and per-beneficiary claims.
 /// - **Phase 2 (`payoutEnvBytes` non-empty, `now >= close_height`):** Registered creditors claim
 ///   their exact proportional pro-rata share `floor(ben_claim * frozen_bal / total_claims)` via
 ///   `custody::emit_sealed_output` (pass `ticketsOrBen = ben_pk_hash[32]` or registered tickets blob).
@@ -1794,18 +1845,11 @@ fn handle_insolvency(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
                 verify_sig(cpk, &hdom(b"fort:frc134:sig:accept:v1:", &[&p.tid]), asig)?;
             } else if has_acc != 0 {
                 return Err("bad has_accept");
-            } else {
-                if p.tpol == 1 {
-                    return Err("ExplicitAccept needs AcceptAck");
-                }
-                let eligible = delivery_base(&p.tid, p.deadline)
-                    .saturating_add(p.sat)
-                    .saturating_add(p.relay)
-                    .saturating_add(p.fin);
-                if now < eligible {
-                    return Err("before T_claim_eligible");
-                }
+            } else if p.tpol == 1 {
+                return Err("ExplicitAccept needs AcceptAck");
             }
+            // `[FRC-002]` Admit all valid pre-freeze AutoRelease (`tpol == 0`) tickets during
+            // Phase 1 registration regardless of whether `T_claim_eligible > close_h`.
             set_flag(SLOT_INSOLV_REG, &p.tid);
             tot = tot.checked_add(p.gross).ok_or("overflow")?;
         }

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CaptureResult, CapturedNetworkRequest } from "posthog-js";
+import indexHtmlSrc from "../../index.html?raw";
 import layoutSrc from "../components/Layout.tsx?raw";
 import commentsFeedSrc from "../components/CommentsFeed.tsx?raw";
 import mcpWalletAuthSrc from "../pages/McpWalletAuthPage.tsx?raw";
@@ -14,9 +15,9 @@ import {
   sanitizeCapturedNetworkRequest,
   sanitizePostHogEvent,
   sanitizeReplayAttribute,
-  type GrexieSupportReplayBridge,
   type PostHogClientLike,
 } from "./posthog";
+import { redactSensitiveText, sanitizeUrlString, scrubPrimitiveSecrets } from "./redact";
 
 function makeMockDoc(values: Record<string, string>): Pick<Document, "querySelector"> {
   return {
@@ -34,19 +35,14 @@ function makeMockDoc(values: Record<string, string>): Pick<Document, "querySelec
   };
 }
 
-function makeMockWindow(): Window & { __grexieSupportReplay?: GrexieSupportReplayBridge } {
-  return {} as Window & { __grexieSupportReplay?: GrexieSupportReplayBridge };
-}
-
-describe("PostHog Web Analytics, Opt-In Replay Readiness & Privacy Screening", () => {
+describe("PostHog Web Analytics, Hardened Privacy Defaults & Token Redaction", () => {
   beforeEach(() => {
     resetPostHogInitForTests();
   });
 
-  it("stays a clean no-op when unset and freezes a no-op support replay bridge", () => {
+  it("stays a clean no-op when unset and never installs window.__grexieSupportReplay", () => {
     const init = vi.fn();
     const client: PostHogClientLike = { init };
-    const win = makeMockWindow();
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
     expect(resolvePostHogConfig({ env: {}, doc: null })).toBeNull();
@@ -55,29 +51,17 @@ describe("PostHog Web Analytics, Opt-In Replay Readiness & Privacy Screening", (
         env: { DEV: false },
         doc: null,
         client,
-        targetWindow: win,
       }),
     ).toBe(false);
     expect(init).not.toHaveBeenCalled();
     expect(warnSpy).not.toHaveBeenCalled();
-
-    const bridge = win.__grexieSupportReplay!;
-    expect(Object.isFrozen(bridge)).toBe(true);
-    expect(bridge.optInSessionReplay()).toEqual({
-      supported: false,
-      active: false,
-      sessionId: null,
-      replayUrl: null,
-    });
-    expect(bridge.isSessionReplayActive()).toBe(false);
-    expect(bridge.getSessionId()).toBeNull();
+    expect((globalThis as Record<string, unknown>).__grexieSupportReplay).toBeUndefined();
 
     expect(
       initPostHog({
         env: { VITE_POSTHOG_PROJECT_TOKEN: "   ", VITE_POSTHOG_HOST: "", DEV: true },
         doc: makeMockDoc({ "posthog-token": "", "posthog-host": "  " }),
         client,
-        targetWindow: makeMockWindow(),
       }),
     ).toBe(false);
     expect(init).not.toHaveBeenCalled();
@@ -86,31 +70,12 @@ describe("PostHog Web Analytics, Opt-In Replay Readiness & Privacy Screening", (
     warnSpy.mockRestore();
   });
 
-  it("configures opt-in replay privacy defaults and exposes frozen __grexieSupportReplay bridge", () => {
-    let active = false;
+  it("[WALLET-003][PRIVACY-001] disables session replay, external script loading, console recording, replay bridge, and remote support.js script", () => {
     const init = vi.fn();
-    const startSessionRecording = vi.fn(() => {
-      active = true;
-    });
-    const stopSessionRecording = vi.fn(() => {
-      active = false;
-    });
-    const sessionRecordingStarted = vi.fn(() => active);
-    const get_session_id = vi.fn(() => "sess-123");
-    const get_session_replay_url = vi.fn(() => "https://ui.example.invalid/replay/sess-123");
-
-    const client: PostHogClientLike = {
-      init,
-      startSessionRecording,
-      stopSessionRecording,
-      sessionRecordingStarted,
-      get_session_id,
-      get_session_replay_url,
-    };
-    const win = makeMockWindow();
+    const client: PostHogClientLike = { init };
     const doc = makeMockDoc({
       "posthog-token": "runtime-token-1",
-      "posthog-host": "https://proxy.example.invalid",
+      "posthog-host": "https://p.grexie.com",
       "posthog-ui-host": "https://ui.example.invalid",
     });
 
@@ -118,17 +83,18 @@ describe("PostHog Web Analytics, Opt-In Replay Readiness & Privacy Screening", (
       env: { DEV: false },
       doc,
       client,
-      targetWindow: win,
     });
 
     expect(started).toBe(true);
     expect(init).toHaveBeenCalledTimes(1);
     const [_tok, cfg] = init.mock.calls[0] as [string, Record<string, unknown>];
     expect(cfg).toMatchObject({
-      api_host: "https://proxy.example.invalid",
+      api_host: "https://p.grexie.com",
       ui_host: "https://ui.example.invalid",
       defaults: "2026-08-30",
       disable_session_recording: true,
+      disable_external_dependency_loading: true,
+      enable_recording_console_log: false,
       disable_surveys: true,
       capture_performance: { web_vitals: true },
       person_profiles: "identified_only",
@@ -143,8 +109,8 @@ describe("PostHog Web Analytics, Opt-In Replay Readiness & Privacy Screening", (
     expect(sr.blockSelector).toContain(".ph-no-capture");
     expect(sr.blockSelector).toContain("[data-pii]");
     expect(sr.blockSelector).toContain("[data-qr]");
-    expect(sr.maskTextSelector).toContain(".ph-mask");
-    expect(sr.maskTextSelector).toContain("[data-pii-text]");
+    expect(sr.maskTextSelector).toBe("*");
+    expect(sr.recordConsoleLogs).toBe(false);
     expect(sr.recordHeaders).toBe(false);
     expect(sr.recordBody).toBe(false);
     expect(sr.recordCrossOriginIframes).toBe(false);
@@ -152,27 +118,44 @@ describe("PostHog Web Analytics, Opt-In Replay Readiness & Privacy Screening", (
     expect(typeof sr.maskTextFn).toBe("function");
     expect(typeof sr.maskAttributeFn).toBe("function");
 
-    const bridge = win.__grexieSupportReplay!;
-    expect(Object.isFrozen(bridge)).toBe(true);
-    expect(bridge.isSessionReplayActive()).toBe(false);
-    expect(bridge.optInSessionReplay()).toEqual({
-      supported: true,
-      active: true,
-      sessionId: "sess-123",
-      replayUrl: "https://ui.example.invalid/replay/sess-123",
-    });
-    expect(startSessionRecording).toHaveBeenCalledWith({
-      sampling: true,
-      linked_flag: true,
-      url_trigger: true,
-      event_trigger: true,
-    });
-    expect(bridge.isSessionReplayActive()).toBe(true);
-    expect(bridge.getSessionId()).toBe("sess-123");
+    // Replay activation bridge MUST be completely removed
+    expect((globalThis as Record<string, unknown>).__grexieSupportReplay).toBeUndefined();
+    // WALLET-003: third-origin remote support.js script MUST NOT be loaded in index.html;
+    // support is linked strictly as a plain external anchor in Layout.tsx.
+    expect(indexHtmlSrc).not.toContain("hello.grexie.com/support.js");
+    expect(layoutSrc).toContain('href="https://hello.grexie.com"');
+    expect(layoutSrc).toContain('rel="noopener noreferrer"');
+  });
 
-    bridge.optOutSessionReplay();
-    expect(stopSessionRecording).toHaveBeenCalledTimes(1);
-    expect(bridge.isSessionReplayActive()).toBe(false);
+  it("[PRIVACY-001] redacts gc_, gma_, gps_, gs_, usr_, rpt_, act_, sh_live_ tokens and ?id=gma_... everywhere", () => {
+    const raw = [
+      "gc_0123456789abcdef0123456789abcdef",
+      "gma_abcdef0123456789abcdef01",
+      "gps_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "gs_0123456789abcdef0123456789abcdef",
+      "usr_0123456789abcdef",
+      "rpt_0123456789abcdef",
+      "act_0123456789abcdef",
+      "sh_live_0123456789abcdef0123456789",
+    ].join(" ");
+    expect(scrubPrimitiveSecrets(raw)).toBe(
+      "[redacted] [redacted] [redacted] [redacted] [redacted] [redacted] [redacted] [redacted]",
+    );
+
+    const authUrl = "https://grants.fortitude.grexie.com/auth/mcp?id=gma_abcdef0123456789abcdef01&tab=auth";
+    expect(sanitizeUrlString(authUrl, true)).toBe(
+      "https://grants.fortitude.grexie.com/auth/mcp?tab=auth",
+    );
+    expect(sanitizeUrlString(authUrl, false)).toBe(
+      "https://grants.fortitude.grexie.com/auth/mcp?id=[redacted]&tab=auth",
+    );
+    expect(
+      redactSensitiveText(
+        "Auth link https://grants.fortitude.grexie.com/auth/mcp?id=gma_abcdef0123456789abcdef01 and relative /auth/mcp?id=gma_9988776655443322 with poll_secret=gps_0123456789abcdef0123456789abcdef01234567",
+      ),
+    ).toBe(
+      "Auth link https://grants.fortitude.grexie.com/auth/mcp?id=[redacted] and relative /auth/mcp?id=[redacted] with poll_secret=[redacted]",
+    );
   });
 
   it("sanitizes CapturedNetworkRequest (including isInitial page URLs) and replay attributes", () => {

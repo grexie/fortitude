@@ -4,8 +4,27 @@ use crate::ast::*;
 use crate::lexer::{tokenize, Token, TokenKind};
 use anyhow::{bail, Result};
 
-/// Maximum recursive nesting depth for types, blocks, statements, and expressions (`[VM-L01]`).
+/// Maximum recursive nesting depth for types, blocks, statements, and expressions (`[VM-L01]`, `FORLICA-001`).
 const MAX_PARSE_DEPTH: usize = 128;
+
+/// Maximum consecutive array dimensions on a single type (`T[][][]...`, `FORLICA-001`).
+const MAX_ARRAY_DIMS: usize = 16;
+
+/// Returns `true` iff `ty` is an elementary primitive value type permitted as the underlying
+/// type of a user-defined value type `type T is <V>;` (`FORLICA-002`).
+fn is_primitive_udvt_underlying(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Bool
+            | Type::Uint(_)
+            | Type::Int(_)
+            | Type::Bytes4
+            | Type::Bytes32
+            | Type::FixedBytes(_)
+            | Type::Tag32
+            | Type::Timer
+    )
+}
 
 pub fn parse(src: &str) -> Result<SourceUnit> {
     let tokens = tokenize(src)?;
@@ -62,6 +81,26 @@ impl Parser {
         let res = f(self);
         self.depth -= 1;
         res
+    }
+
+    fn with_chain_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let saved = self.depth;
+        let res = f(self);
+        self.depth = saved;
+        res
+    }
+
+    fn bump_depth(&mut self) -> Result<()> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            let t = self.peek();
+            bail!(
+                "line {}:{}: maximum nesting depth ({MAX_PARSE_DEPTH}) exceeded",
+                t.line,
+                t.col
+            );
+        }
+        Ok(())
     }
 
     fn peek(&self) -> &Token {
@@ -332,8 +371,11 @@ impl Parser {
         let name = self.expect_ident()?;
         self.expect(&TokenKind::Is)?;
         let underlying = self.parse_type()?;
-        if underlying.contains_noteset() {
-            bail!("`noteset` cannot be used as a user-defined value type");
+        if !is_primitive_udvt_underlying(&underlying) {
+            bail!(
+                "user-defined value type `{name}` underlying type must be a primitive value type (found {:?})",
+                underlying
+            );
         }
         self.expect(&TokenKind::Semi)?;
         Ok(UserDefinedTypeDecl { name, underlying })
@@ -753,7 +795,7 @@ impl Parser {
                 }
                 TokenKind::Ident(s) if s == "override" => {
                     self.bump();
-                    self.skip_override_list()?;
+                    let _ = self.parse_override_list()?;
                 }
                 _ => break,
             }
@@ -863,6 +905,7 @@ impl Parser {
         let mut mutability = Mutability::Payable;
         let mut is_virtual = false;
         let mut is_override = false;
+        let mut override_bases = Vec::new();
         let mut modifiers = Vec::new();
         loop {
             match self.peek_kind() {
@@ -881,7 +924,7 @@ impl Parser {
                 TokenKind::Ident(s) if s == "override" => {
                     self.bump();
                     is_override = true;
-                    self.skip_override_list()?;
+                    override_bases = self.parse_override_list()?;
                 }
                 TokenKind::Ident(s) => {
                     let mod_name = s.clone();
@@ -917,6 +960,7 @@ impl Parser {
                 is_shielded: false,
                 is_virtual,
                 is_override,
+                override_bases,
                 modifiers,
             },
             body,
@@ -936,6 +980,7 @@ impl Parser {
         let mut mutability = Mutability::Mutable;
         let mut is_virtual = false;
         let mut is_override = false;
+        let mut override_bases = Vec::new();
         let mut modifiers = Vec::new();
         loop {
             match self.peek_kind() {
@@ -958,7 +1003,7 @@ impl Parser {
                 TokenKind::Ident(s) if s == "override" => {
                     self.bump();
                     is_override = true;
-                    self.skip_override_list()?;
+                    override_bases = self.parse_override_list()?;
                 }
                 TokenKind::Ident(s) => {
                     let mod_name = s.clone();
@@ -977,21 +1022,27 @@ impl Parser {
             }
         }
         let (returns, return_names, return_storage_refs) = self.parse_optional_returns()?;
-        let mut body = self.parse_block()?;
-        if let Some(in_param) = params.first() {
-            body.insert(
-                0,
-                Stmt::VarDecl {
-                    ty: Type::Bytes,
-                    name: in_param.name.clone(),
-                    init: Some(Expr::Member {
-                        object: Box::new(Expr::Ident("msg".into())),
-                        field: "data".into(),
-                    }),
-                    is_storage_ref: false,
-                },
-            );
-        }
+        let body = if *self.peek_kind() == TokenKind::Semi {
+            self.bump();
+            None
+        } else {
+            let mut b = self.parse_block()?;
+            if let Some(in_param) = params.first() {
+                b.insert(
+                    0,
+                    Stmt::VarDecl {
+                        ty: Type::Bytes,
+                        name: in_param.name.clone(),
+                        init: Some(Expr::Member {
+                            object: Box::new(Expr::Ident("msg".into())),
+                            field: "data".into(),
+                        }),
+                        is_storage_ref: false,
+                    },
+                );
+            }
+            Some(b)
+        };
         Ok(FunctionDecl {
             sig: FunctionSig {
                 name: "fallback".into(),
@@ -1004,17 +1055,19 @@ impl Parser {
                 is_shielded: false,
                 is_virtual,
                 is_override,
+                override_bases,
                 modifiers,
             },
-            body: Some(body),
+            body,
         })
     }
 
-    fn skip_override_list(&mut self) -> Result<()> {
+    fn parse_override_list(&mut self) -> Result<Vec<String>> {
+        let mut bases = Vec::new();
         if *self.peek_kind() == TokenKind::LParen {
             self.bump();
             while *self.peek_kind() != TokenKind::RParen && *self.peek_kind() != TokenKind::Eof {
-                let _ = self.expect_ident()?;
+                bases.push(self.expect_ident()?);
                 if *self.peek_kind() == TokenKind::Comma {
                     self.bump();
                 } else {
@@ -1023,7 +1076,7 @@ impl Parser {
             }
             self.expect(&TokenKind::RParen)?;
         }
-        Ok(())
+        Ok(bases)
     }
 
     fn parse_optional_returns(&mut self) -> Result<(Option<Type>, Vec<String>, Vec<bool>)> {
@@ -1072,6 +1125,7 @@ impl Parser {
         let mut is_shielded = false;
         let mut is_virtual = false;
         let mut is_override = false;
+        let mut override_bases = Vec::new();
         let mut modifiers = Vec::new();
         loop {
             match self.peek_kind() {
@@ -1114,7 +1168,7 @@ impl Parser {
                 TokenKind::Ident(s) if s == "override" => {
                     self.bump();
                     is_override = true;
-                    self.skip_override_list()?;
+                    override_bases = self.parse_override_list()?;
                 }
                 TokenKind::Ident(s) => {
                     let mod_name = s.clone();
@@ -1167,6 +1221,7 @@ impl Parser {
             is_shielded,
             is_virtual,
             is_override,
+            override_bases,
             modifiers,
         })
     }
@@ -1402,25 +1457,38 @@ impl Parser {
             }
             other => bail!("line {}:{}: expected type, found {:?}", t.line, t.col, other),
         };
-        // Dynamic `T[]` or fixed-size `T[N]` array suffixes
-        while *self.peek_kind() == TokenKind::LBracket {
-            self.bump();
-            if *self.peek_kind() == TokenKind::RBracket {
-                self.bump();
-                ty = Type::Array(Box::new(ty));
-            } else {
-                let n = match self.bump().kind {
-                    TokenKind::IntLit(s) => s.parse::<u32>()?,
-                    other => bail!("expected constant array length in T[N], found {:?}", other),
-                };
-                if n == 0 || n > 1024 {
-                    bail!("fixed array length {n} out of supported range 1..=1024");
+        // Dynamic `T[]` or fixed-size `T[N]` array suffixes (bounded by `MAX_ARRAY_DIMS` + `MAX_PARSE_DEPTH`, `FORLICA-001`)
+        self.with_chain_depth(|p| {
+            let mut dims = 0usize;
+            while *p.peek_kind() == TokenKind::LBracket {
+                dims += 1;
+                if dims > MAX_ARRAY_DIMS {
+                    let t = p.peek();
+                    bail!(
+                        "line {}:{}: maximum array dimension depth ({MAX_ARRAY_DIMS}) exceeded",
+                        t.line,
+                        t.col
+                    );
                 }
-                self.expect(&TokenKind::RBracket)?;
-                ty = Type::FixedArray(Box::new(ty), n);
+                p.bump_depth()?;
+                p.bump();
+                if *p.peek_kind() == TokenKind::RBracket {
+                    p.bump();
+                    ty = Type::Array(Box::new(ty));
+                } else {
+                    let n = match p.bump().kind {
+                        TokenKind::IntLit(s) => s.parse::<u32>()?,
+                        other => bail!("expected constant array length in T[N], found {:?}", other),
+                    };
+                    if n == 0 || n > 1024 {
+                        bail!("fixed array length {n} out of supported range 1..=1024");
+                    }
+                    p.expect(&TokenKind::RBracket)?;
+                    ty = Type::FixedArray(Box::new(ty), n);
+                }
             }
-        }
-        Ok(ty)
+            Ok(ty)
+        })
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>> {
@@ -1940,171 +2008,201 @@ impl Parser {
     }
 
     fn parse_or(&mut self) -> Result<Expr> {
-        let mut lhs = self.parse_and()?;
-        while *self.peek_kind() == TokenKind::OrOr {
-            self.bump();
-            let rhs = self.parse_and()?;
-            lhs = Expr::Binary {
-                op: BinaryOp::Or,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
+        self.with_chain_depth(|p| {
+            let mut lhs = p.parse_and()?;
+            while *p.peek_kind() == TokenKind::OrOr {
+                p.bump_depth()?;
+                p.bump();
+                let rhs = p.parse_and()?;
+                lhs = Expr::Binary {
+                    op: BinaryOp::Or,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                };
+            }
+            Ok(lhs)
+        })
     }
 
     fn parse_and(&mut self) -> Result<Expr> {
-        let mut lhs = self.parse_eq()?;
-        while *self.peek_kind() == TokenKind::AndAnd {
-            self.bump();
-            let rhs = self.parse_eq()?;
-            lhs = Expr::Binary {
-                op: BinaryOp::And,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
+        self.with_chain_depth(|p| {
+            let mut lhs = p.parse_eq()?;
+            while *p.peek_kind() == TokenKind::AndAnd {
+                p.bump_depth()?;
+                p.bump();
+                let rhs = p.parse_eq()?;
+                lhs = Expr::Binary {
+                    op: BinaryOp::And,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                };
+            }
+            Ok(lhs)
+        })
     }
 
     fn parse_eq(&mut self) -> Result<Expr> {
-        let mut lhs = self.parse_cmp()?;
-        loop {
-            let op = match self.peek_kind() {
-                TokenKind::EqEq => BinaryOp::Eq,
-                TokenKind::BangEq => BinaryOp::Ne,
-                _ => break,
-            };
-            self.bump();
-            let rhs = self.parse_cmp()?;
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
+        self.with_chain_depth(|p| {
+            let mut lhs = p.parse_cmp()?;
+            loop {
+                let op = match p.peek_kind() {
+                    TokenKind::EqEq => BinaryOp::Eq,
+                    TokenKind::BangEq => BinaryOp::Ne,
+                    _ => break,
+                };
+                p.bump_depth()?;
+                p.bump();
+                let rhs = p.parse_cmp()?;
+                lhs = Expr::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                };
+            }
+            Ok(lhs)
+        })
     }
 
     fn parse_cmp(&mut self) -> Result<Expr> {
-        let mut lhs = self.parse_bitor()?;
-        loop {
-            let op = match self.peek_kind() {
-                TokenKind::Lt => BinaryOp::Lt,
-                TokenKind::LtEq => BinaryOp::Le,
-                TokenKind::Gt => BinaryOp::Gt,
-                TokenKind::GtEq => BinaryOp::Ge,
-                _ => break,
-            };
-            self.bump();
-            let rhs = self.parse_bitor()?;
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
+        self.with_chain_depth(|p| {
+            let mut lhs = p.parse_bitor()?;
+            loop {
+                let op = match p.peek_kind() {
+                    TokenKind::Lt => BinaryOp::Lt,
+                    TokenKind::LtEq => BinaryOp::Le,
+                    TokenKind::Gt => BinaryOp::Gt,
+                    TokenKind::GtEq => BinaryOp::Ge,
+                    _ => break,
+                };
+                p.bump_depth()?;
+                p.bump();
+                let rhs = p.parse_bitor()?;
+                lhs = Expr::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                };
+            }
+            Ok(lhs)
+        })
     }
 
     fn parse_bitor(&mut self) -> Result<Expr> {
-        let mut lhs = self.parse_bitxor()?;
-        while *self.peek_kind() == TokenKind::Pipe {
-            self.bump();
-            let rhs = self.parse_bitxor()?;
-            lhs = Expr::Binary {
-                op: BinaryOp::BitOr,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
+        self.with_chain_depth(|p| {
+            let mut lhs = p.parse_bitxor()?;
+            while *p.peek_kind() == TokenKind::Pipe {
+                p.bump_depth()?;
+                p.bump();
+                let rhs = p.parse_bitxor()?;
+                lhs = Expr::Binary {
+                    op: BinaryOp::BitOr,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                };
+            }
+            Ok(lhs)
+        })
     }
 
     fn parse_bitxor(&mut self) -> Result<Expr> {
-        let mut lhs = self.parse_bitand()?;
-        while *self.peek_kind() == TokenKind::Caret {
-            self.bump();
-            let rhs = self.parse_bitand()?;
-            lhs = Expr::Binary {
-                op: BinaryOp::BitXor,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
+        self.with_chain_depth(|p| {
+            let mut lhs = p.parse_bitand()?;
+            while *p.peek_kind() == TokenKind::Caret {
+                p.bump_depth()?;
+                p.bump();
+                let rhs = p.parse_bitand()?;
+                lhs = Expr::Binary {
+                    op: BinaryOp::BitXor,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                };
+            }
+            Ok(lhs)
+        })
     }
 
     fn parse_bitand(&mut self) -> Result<Expr> {
-        let mut lhs = self.parse_shift()?;
-        while *self.peek_kind() == TokenKind::Amp {
-            self.bump();
-            let rhs = self.parse_shift()?;
-            lhs = Expr::Binary {
-                op: BinaryOp::BitAnd,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
+        self.with_chain_depth(|p| {
+            let mut lhs = p.parse_shift()?;
+            while *p.peek_kind() == TokenKind::Amp {
+                p.bump_depth()?;
+                p.bump();
+                let rhs = p.parse_shift()?;
+                lhs = Expr::Binary {
+                    op: BinaryOp::BitAnd,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                };
+            }
+            Ok(lhs)
+        })
     }
 
     fn parse_shift(&mut self) -> Result<Expr> {
-        let mut lhs = self.parse_add()?;
-        loop {
-            let op = match self.peek_kind() {
-                TokenKind::Shl => BinaryOp::Shl,
-                TokenKind::Shr => BinaryOp::Shr,
-                _ => break,
-            };
-            self.bump();
-            let rhs = self.parse_add()?;
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
+        self.with_chain_depth(|p| {
+            let mut lhs = p.parse_add()?;
+            loop {
+                let op = match p.peek_kind() {
+                    TokenKind::Shl => BinaryOp::Shl,
+                    TokenKind::Shr => BinaryOp::Shr,
+                    _ => break,
+                };
+                p.bump_depth()?;
+                p.bump();
+                let rhs = p.parse_add()?;
+                lhs = Expr::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                };
+            }
+            Ok(lhs)
+        })
     }
 
     fn parse_add(&mut self) -> Result<Expr> {
-        let mut lhs = self.parse_mul()?;
-        loop {
-            let op = match self.peek_kind() {
-                TokenKind::Plus => BinaryOp::Add,
-                TokenKind::Minus => BinaryOp::Sub,
-                _ => break,
-            };
-            self.bump();
-            let rhs = self.parse_mul()?;
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
+        self.with_chain_depth(|p| {
+            let mut lhs = p.parse_mul()?;
+            loop {
+                let op = match p.peek_kind() {
+                    TokenKind::Plus => BinaryOp::Add,
+                    TokenKind::Minus => BinaryOp::Sub,
+                    _ => break,
+                };
+                p.bump_depth()?;
+                p.bump();
+                let rhs = p.parse_mul()?;
+                lhs = Expr::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                };
+            }
+            Ok(lhs)
+        })
     }
 
     fn parse_mul(&mut self) -> Result<Expr> {
-        let mut lhs = self.parse_exp()?;
-        loop {
-            let op = match self.peek_kind() {
-                TokenKind::Star => BinaryOp::Mul,
-                TokenKind::Slash => BinaryOp::Div,
-                TokenKind::Percent => BinaryOp::Mod,
-                _ => break,
-            };
-            self.bump();
-            let rhs = self.parse_exp()?;
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
+        self.with_chain_depth(|p| {
+            let mut lhs = p.parse_exp()?;
+            loop {
+                let op = match p.peek_kind() {
+                    TokenKind::Star => BinaryOp::Mul,
+                    TokenKind::Slash => BinaryOp::Div,
+                    TokenKind::Percent => BinaryOp::Mod,
+                    _ => break,
+                };
+                p.bump_depth()?;
+                p.bump();
+                let rhs = p.parse_exp()?;
+                lhs = Expr::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                };
+            }
+            Ok(lhs)
+        })
     }
 
     /// Right-associative exponentiation `a ** b ** c == a ** (b ** c)` (exact Solidity 0.8.x).
@@ -2171,137 +2269,146 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_primary()?;
-        loop {
-            match self.peek_kind() {
-                TokenKind::Dot => {
-                    self.bump();
-                    let field = self.expect_ident()?;
-                    // Optional Solidity call options `{value: amt, gas: g}` followed by `(args...)`
-                    if *self.peek_kind() == TokenKind::LBrace
-                        && matches!(self.peek_n(1), TokenKind::Ident(k) if k == "value" || k == "gas")
-                        && *self.peek_n(2) == TokenKind::Colon
-                    {
-                        self.bump(); // {
-                        let mut val_expr = None;
-                        let mut gas_expr = None;
-                        while *self.peek_kind() != TokenKind::RBrace && *self.peek_kind() != TokenKind::Eof {
-                            let opt_key = self.expect_ident()?;
-                            self.expect(&TokenKind::Colon)?;
-                            let opt_val = self.parse_expr()?;
-                            if opt_key == "value" {
-                                val_expr = Some(Box::new(opt_val));
-                            } else if opt_key == "gas" {
-                                gas_expr = Some(Box::new(opt_val));
-                            } else {
-                                bail!("unsupported call option `{opt_key}` (only `value` and `gas` are supported)");
-                            }
-                            if *self.peek_kind() == TokenKind::Comma {
-                                self.bump();
-                            } else {
-                                break;
-                            }
-                        }
-                        self.expect(&TokenKind::RBrace)?;
-                        let args = self.parse_arg_list()?;
-                        expr = Expr::MethodCall {
-                            receiver: Box::new(expr),
-                            method: field,
-                            value_opt: val_expr,
-                            gas_opt: gas_expr,
-                            args,
-                        };
-                    } else if *self.peek_kind() == TokenKind::LParen {
-                        let args = self.parse_arg_list()?;
-                        match expr {
-                            Expr::Ident(obj) => {
-                                expr = Expr::Call {
-                                    callee: format!("{obj}.{field}"),
-                                    args,
-                                };
-                            }
-                            other => {
-                                expr = Expr::MethodCall {
-                                    receiver: Box::new(other),
-                                    method: field,
-                                    value_opt: None,
-                                    gas_opt: None,
-                                    args,
-                                };
-                            }
-                        }
-                    } else {
-                        expr = Expr::Member {
-                            object: Box::new(expr),
-                            field,
-                        };
-                    }
-                }
-                TokenKind::LBracket => {
-                    self.bump();
-                    let index = self.parse_expr()?;
-                    self.expect(&TokenKind::RBracket)?;
-                    expr = Expr::Index {
-                        target: Box::new(expr),
-                        index: Box::new(index),
-                    };
-                }
-                TokenKind::LParen => {
-                    let callee = match expr {
-                        Expr::Ident(s) => s,
-                        _ => bail!("only direct or receiver-qualified function calls are supported in Forlica"),
-                    };
-                    // Named struct literal: `Order({maker: a, amount: b})`
-                    if *self.peek_n(1) == TokenKind::LBrace {
-                        self.bump(); // (
-                        self.bump(); // {
-                        let mut fields = Vec::new();
-                        if *self.peek_kind() != TokenKind::RBrace {
-                            loop {
-                                let fname = self.expect_ident()?;
-                                self.expect(&TokenKind::Colon)?;
-                                let fval = self.parse_expr()?;
-                                fields.push((fname, fval));
-                                if *self.peek_kind() == TokenKind::Comma {
-                                    self.bump();
+        self.with_chain_depth(|p| {
+            let mut expr = p.parse_primary()?;
+            loop {
+                match p.peek_kind() {
+                    TokenKind::Dot => {
+                        p.bump_depth()?;
+                        p.bump();
+                        let field = p.expect_ident()?;
+                        // Optional Solidity call options `{value: amt, gas: g}` followed by `(args...)`
+                        if *p.peek_kind() == TokenKind::LBrace
+                            && matches!(p.peek_n(1), TokenKind::Ident(k) if k == "value" || k == "gas")
+                            && *p.peek_n(2) == TokenKind::Colon
+                        {
+                            p.bump(); // {
+                            let mut val_expr = None;
+                            let mut gas_expr = None;
+                            while *p.peek_kind() != TokenKind::RBrace
+                                && *p.peek_kind() != TokenKind::Eof
+                            {
+                                let opt_key = p.expect_ident()?;
+                                p.expect(&TokenKind::Colon)?;
+                                let opt_val = p.parse_expr()?;
+                                if opt_key == "value" {
+                                    val_expr = Some(Box::new(opt_val));
+                                } else if opt_key == "gas" {
+                                    gas_expr = Some(Box::new(opt_val));
+                                } else {
+                                    bail!("unsupported call option `{opt_key}` (only `value` and `gas` are supported)");
+                                }
+                                if *p.peek_kind() == TokenKind::Comma {
+                                    p.bump();
                                 } else {
                                     break;
                                 }
                             }
+                            p.expect(&TokenKind::RBrace)?;
+                            let args = p.parse_arg_list()?;
+                            expr = Expr::MethodCall {
+                                receiver: Box::new(expr),
+                                method: field,
+                                value_opt: val_expr,
+                                gas_opt: gas_expr,
+                                args,
+                            };
+                        } else if *p.peek_kind() == TokenKind::LParen {
+                            let args = p.parse_arg_list()?;
+                            match expr {
+                                Expr::Ident(obj) => {
+                                    expr = Expr::Call {
+                                        callee: format!("{obj}.{field}"),
+                                        args,
+                                    };
+                                }
+                                other => {
+                                    expr = Expr::MethodCall {
+                                        receiver: Box::new(other),
+                                        method: field,
+                                        value_opt: None,
+                                        gas_opt: None,
+                                        args,
+                                    };
+                                }
+                            }
+                        } else {
+                            expr = Expr::Member {
+                                object: Box::new(expr),
+                                field,
+                            };
                         }
-                        self.expect(&TokenKind::RBrace)?;
-                        self.expect(&TokenKind::RParen)?;
-                        expr = Expr::StructLit {
-                            name: callee,
-                            fields,
-                        };
-                    } else {
-                        let args = self.parse_arg_list()?;
-                        expr = Expr::Call { callee, args };
                     }
+                    TokenKind::LBracket => {
+                        p.bump_depth()?;
+                        p.bump();
+                        let index = p.parse_expr()?;
+                        p.expect(&TokenKind::RBracket)?;
+                        expr = Expr::Index {
+                            target: Box::new(expr),
+                            index: Box::new(index),
+                        };
+                    }
+                    TokenKind::LParen => {
+                        p.bump_depth()?;
+                        let callee = match expr {
+                            Expr::Ident(s) => s,
+                            _ => bail!("only direct or receiver-qualified function calls are supported in Forlica"),
+                        };
+                        // Named struct literal: `Order({maker: a, amount: b})`
+                        if *p.peek_n(1) == TokenKind::LBrace {
+                            p.bump(); // (
+                            p.bump(); // {
+                            let mut fields = Vec::new();
+                            if *p.peek_kind() != TokenKind::RBrace {
+                                loop {
+                                    let fname = p.expect_ident()?;
+                                    p.expect(&TokenKind::Colon)?;
+                                    let fval = p.parse_expr()?;
+                                    fields.push((fname, fval));
+                                    if *p.peek_kind() == TokenKind::Comma {
+                                        p.bump();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            p.expect(&TokenKind::RBrace)?;
+                            p.expect(&TokenKind::RParen)?;
+                            expr = Expr::StructLit {
+                                name: callee,
+                                fields,
+                            };
+                        } else {
+                            let args = p.parse_arg_list()?;
+                            expr = Expr::Call { callee, args };
+                        }
+                    }
+                    TokenKind::PlusPlus => {
+                        p.bump_depth()?;
+                        p.bump();
+                        let target = Box::new(expr_to_lvalue(expr)?);
+                        expr = Expr::Update {
+                            target,
+                            inc: true,
+                            prefix: false,
+                        };
+                    }
+                    TokenKind::MinusMinus => {
+                        p.bump_depth()?;
+                        p.bump();
+                        let target = Box::new(expr_to_lvalue(expr)?);
+                        expr = Expr::Update {
+                            target,
+                            inc: false,
+                            prefix: false,
+                        };
+                    }
+                    _ => break,
                 }
-                TokenKind::PlusPlus => {
-                    self.bump();
-                    let target = Box::new(expr_to_lvalue(expr)?);
-                    expr = Expr::Update {
-                        target,
-                        inc: true,
-                        prefix: false,
-                    };
-                }
-                TokenKind::MinusMinus => {
-                    self.bump();
-                    let target = Box::new(expr_to_lvalue(expr)?);
-                    expr = Expr::Update {
-                        target,
-                        inc: false,
-                        prefix: false,
-                    };
-                }
-                _ => break,
             }
-        }
-        Ok(expr)
+            Ok(expr)
+        })
     }
 
     fn parse_primary(&mut self) -> Result<Expr> {

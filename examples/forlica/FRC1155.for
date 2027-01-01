@@ -132,26 +132,34 @@ contract FRC1155 is IFRC1155, IFRC1155Push, IFRC165 {
         emit TransferBatch(msg.sender, from, to, ids, amounts);
     }
 
-    /// @notice Transfers `amount` of `id` from `from` to `to`.
-    ///         When `data.length > 0`, enforces `IFRC1155Receiver(to).onFRC1155Received` callback magic
-    ///         in CEI order. For contract targets with empty `data`, use `transferAndCall`.
+    /// @notice Transfers `amount` of `id` from `from` to `to` and unconditionally invokes
+    ///         `IFRC1155Receiver(to).onFRC1155Received` (CEI order) whenever `to` is a deployed
+    ///         contract, even when `data.length == 0` (`FRC-003`).
     function safeTransferFrom(tag32 from, tag32 to, uint256 id, uint256 amount, bytes memory data) external returns (bool) {
         _transferSingle(from, to, id, amount);
-        if (data.length > 0) {
-            bytes4 magic = IFRC1155Receiver(to).onFRC1155Received(msg.sender, from, id, amount, data);
+        try IFRC1155Receiver(to).onFRC1155Received(msg.sender, from, id, amount, data) returns (bytes4 magic) {
             require(magic == IFRC1155Receiver.onFRC1155Received.selector, "FRC1155: receiver rejected");
+        } catch Error(string memory reason) {
+            require(
+                data.length == 0 && sha3(reason) == sha3("call-contract target has no deployed code"),
+                "FRC1155: receiver rejected"
+            );
         }
         return true;
     }
 
-    /// @notice Atomically transfers a batch of `(ids, amounts)` and emits `TransferBatch`.
-    ///         When `data.length > 0`, enforces `IFRC1155Receiver(to).onFRC1155BatchReceived` callback magic.
-    ///         For contract targets with empty `data`, use `batchTransferAndCall`.
+    /// @notice Atomically transfers a batch of `(ids, amounts)`, emits `TransferBatch`, and
+    ///         unconditionally invokes `IFRC1155Receiver(to).onFRC1155BatchReceived` whenever `to`
+    ///         is a deployed contract, even when `data.length == 0` (`FRC-003`).
     function safeBatchTransferFrom(tag32 from, tag32 to, uint256[] memory ids, uint256[] memory amounts, bytes memory data) external returns (bool) {
         _transferBatch(from, to, ids, amounts);
-        if (data.length > 0) {
-            bytes4 magic = IFRC1155Receiver(to).onFRC1155BatchReceived(msg.sender, from, ids, amounts, data);
+        try IFRC1155Receiver(to).onFRC1155BatchReceived(msg.sender, from, ids, amounts, data) returns (bytes4 magic) {
             require(magic == IFRC1155Receiver.onFRC1155BatchReceived.selector, "FRC1155: batch receiver rejected");
+        } catch Error(string memory reason) {
+            require(
+                data.length == 0 && sha3(reason) == sha3("call-contract target has no deployed code"),
+                "FRC1155: batch receiver rejected"
+            );
         }
         return true;
     }

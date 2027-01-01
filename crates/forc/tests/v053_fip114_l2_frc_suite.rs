@@ -2119,8 +2119,8 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
         let assets_out = u128::from_le_bytes(out_r.try_into().unwrap());
         assert_eq!(assets_out, 5_199, "asymmetric virtual offset MUST return 5199 (<= 1 wei rounding)");
 
-        // `[HIGH-02]` COMPLETE REDEMPTION CLAIM (`shieldedClaimRedemption`) + double-claim rejection!
-        let claim_nf = p2_sponge(DOM_FRC4634_CLAIM_NF, &[ds_d, claim_sk, claim_cm]);
+        // `[HIGH-02]` + `FRC-004` COMPLETE REDEMPTION CLAIM (`shieldedClaimRedemption`) + double-claim rejection!
+        let claim_nf = p2_sponge(DOM_FRC4634_CLAIM_NF, &[ds_d, claim_sk, claim_cm, nf0_r]);
         let enc_cl = b"mlkem768-payout-receipt".to_vec();
         let aux_cl = hash_bytes_to_koala_bytes32(&enc_cl);
         let c_cl = out.circuits.iter().find(|c| c.function_name == "shieldedClaimRedemption").unwrap();
@@ -2230,7 +2230,13 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
         push_l2_proof(&mut pl_r2, &pf_r2);
         assert!(h.call(pl_r2, [0x48; 32]).await.status.is_success());
 
-        // Attempting to claim `(claim_cm, nf0_r2)` MUST revert because `claim_nf` is already spent!
+        // `FRC-004`: Because `claimNf` binds `redeemNf0`, `(claim_cm, nf0_r2)` has its own distinct
+        // nullifier `claim_nf2 != claim_nf`:
+        // 1. Replaying `claim_nf` (from `nf0_r`) against `nf0_r2` MUST fail circuit verification.
+        // 2. Claiming `(claim_cm, nf0_r2)` with its own `claim_nf2` MUST succeed (no griefing DoS),
+        //    and a second claim of `(claim_cm, nf0_r2)` MUST revert!
+        let claim_nf2 = p2_sponge(DOM_FRC4634_CLAIM_NF, &[ds_d, claim_sk, claim_cm, nf0_r2]);
+        assert_ne!(claim_nf2, claim_nf, "FRC-004: distinct redeemNf0 must derive distinct claimNf");
         let pf_cl2 = prove_forlica_circuit(
             c_cl,
             addr,
@@ -2242,7 +2248,7 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
                 ("domainSep", ds_b),
                 ("redeemNf0", d_bytes(&nf0_r2)),
                 ("claimCommitment", d_bytes(&claim_cm)),
-                ("claimNf", d_bytes(&claim_nf)),
+                ("claimNf", d_bytes(&claim_nf2)),
                 ("auxHash", aux_cl),
             ]),
             &HashMap::new(),
@@ -2250,20 +2256,43 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
             [0x76; 32],
         )
         .unwrap();
+        // Cross-redeemNf0 replay of old `claim_nf` with `pf_cl2` MUST revert on invalid proof!
+        let mut pl_cl2_bad = Vec::from(fip4_selector(
+            "shieldedClaimRedemption(bytes32,bytes32,bytes32,bytes32,bytes32,bytes,bytes)",
+        ));
+        pl_cl2_bad.extend_from_slice(&ds_b);
+        pl_cl2_bad.extend_from_slice(&d_bytes(&nf0_r2));
+        pl_cl2_bad.extend_from_slice(&d_bytes(&claim_cm));
+        pl_cl2_bad.extend_from_slice(&d_bytes(&claim_nf));
+        pl_cl2_bad.extend_from_slice(&aux_cl);
+        push_fip4_bytes(&mut pl_cl2_bad, &enc_cl);
+        push_l2_proof(&mut pl_cl2_bad, &pf_cl2);
+        assert!(
+            matches!(h.call(pl_cl2_bad, [0x49; 32]).await.status, VmStatus::Reverted(_)),
+            "FRC-004: replaying claimNf across different redeemNf0 must revert"
+        );
+        // Valid claim with `claim_nf2` succeeds once, then reverts on second attempt!
         let mut pl_cl2 = Vec::from(fip4_selector(
             "shieldedClaimRedemption(bytes32,bytes32,bytes32,bytes32,bytes32,bytes,bytes)",
         ));
         pl_cl2.extend_from_slice(&ds_b);
         pl_cl2.extend_from_slice(&d_bytes(&nf0_r2));
         pl_cl2.extend_from_slice(&d_bytes(&claim_cm));
-        pl_cl2.extend_from_slice(&d_bytes(&claim_nf));
+        pl_cl2.extend_from_slice(&d_bytes(&claim_nf2));
         pl_cl2.extend_from_slice(&aux_cl);
         push_fip4_bytes(&mut pl_cl2, &enc_cl);
         push_l2_proof(&mut pl_cl2, &pf_cl2);
-        assert!(matches!(
-            h.call(pl_cl2, [0x49; 32]).await.status,
-            VmStatus::Reverted(ref s) if s.contains("nullifier already spent")
-        ), "claiming reused claimCommitment MUST revert on spent claimNf");
+        assert!(
+            h.call(pl_cl2.clone(), [0x4a; 32]).await.status.is_success(),
+            "FRC-004: second redemption reusing claimCommitment must remain claimable via distinct claimNf2"
+        );
+        assert!(
+            matches!(
+                h.call(pl_cl2, [0x4b; 32]).await.status,
+                VmStatus::Reverted(ref s) if s.contains("unknown claim") || s.contains("nullifier already spent")
+            ),
+            "FRC-004: second claim of (claim_cm, nf0_r2) must revert"
+        );
     }
 }
 

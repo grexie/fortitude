@@ -426,7 +426,8 @@ contract FRC4634 is IFRC4634, IFRC165 {
     }
 
     /// @notice Completes a redemption by proving knowledge of `claimSecret` matching `claimCommitment`,
-    ///         nullifying `claimNf`, clearing `redeemClaimAssets[poseidon2(claimCommitment, redeemNf0)]`,
+    ///         nullifying `claimNf = poseidon2(DOM_FRC4634_CLAIM_NF, domainSep, claimSecret, claimCommitment, redeemNf0)`,
+    ///         clearing `redeemClaimAssets[poseidon2(claimCommitment, redeemNf0)]`,
     ///         and emitting the encrypted settlement receipt without ever exposing the claimant's wallet address.
     function shieldedClaimRedemption(
         private bytes32 claimSecret,
@@ -441,8 +442,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
     ) external shielded returns (uint128) {
         circuit {
             require(poseidon2(DOM_FRC4634_CLAIM, domainSep, claimSecret, claimNonce) == claimCommitment);
-            require(poseidon2(DOM_FRC4634_CLAIM_NF, domainSep, claimSecret, claimCommitment) == claimNf);
-            bind(redeemNf0);
+            require(poseidon2(DOM_FRC4634_CLAIM_NF, domainSep, claimSecret, claimCommitment, redeemNf0) == claimNf);
             bind(auxHash);
         }
 

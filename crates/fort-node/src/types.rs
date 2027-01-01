@@ -20,10 +20,12 @@ pub const MAX_TX_GAS: u64 = 10_000_000;
 pub const MAX_TX_SERIALIZED_BYTES: usize = 512 * 1024;
 /// Maximum PoRep `FTSEAL03` batch chunks allowed (`ceil(176 / 4) = 44`, `ZK-004`).
 pub const MAX_POREP_BATCH_CHUNKS: usize = 44;
-/// Hard ingress cap on dedicated PoRep (`PreCommitSector` / `ProveCommitSector`) serialized payloads (`16 MiB`, `ZK-004`).
-pub const MAX_POREP_TX_SERIALIZED_BYTES: usize = 16 * 1024 * 1024;
-/// Hard ingress cap on dedicated PoRep (`PreCommitSector` / `ProveCommitSector`) JSON-RPC payloads (`24 MiB`, `ZK-004`).
-pub const MAX_POREP_TX_JSON_BYTES: usize = 24 * 1024 * 1024;
+/// Hard ingress cap on dedicated PoRep (`PreCommitSector` / `ProveCommitSector`) serialized payloads (`24 MiB`, `ZK-001` / `ZK-004`).
+/// Accommodates full 44-chunk depth-30 `FTSEAL03` binary postcard proofs (all 14 DRG+expander parent proofs per sample) with >50% headroom.
+pub const MAX_POREP_TX_SERIALIZED_BYTES: usize = 24 * 1024 * 1024;
+/// Hard ingress cap on dedicated PoRep (`PreCommitSector` / `ProveCommitSector`) JSON-RPC payloads (`36 MiB`, `ZK-001` / `ZK-004`).
+/// Accommodates full 44-chunk depth-30 `FTSEAL03` hex-encoded JSON transactions (~28-29 MiB) with >20% headroom.
+pub const MAX_POREP_TX_JSON_BYTES: usize = 36 * 1024 * 1024;
 /// Hard ingress cap on JSON-encoded `TxEnvelope` size once Protocol V9 (`FIP-114` Level 2) is active
 /// (2 MiB JSON = matching `rpc.rs::max_body_bytes`, while raw binary size remains capped at 512 KiB).
 pub const MAX_TX_JSON_BYTES_V9: usize = 2 * 1024 * 1024;
@@ -734,7 +736,9 @@ impl TxBody {
 
     /// Computes canonical binary SHA3-256 digest of a shielded transaction body **excluding**
     /// `fee_sponsor` so the sponsor can independently sign without circular hashing (`FIP-103` §2, `[A15]`).
-    /// Uses canonical v5 framing (`PQ-004`) unconditionally writing `0`/`1` for `has_mode_b_deposit`.
+    /// Uses canonical v5 framing (`PQ-004`) unconditionally writing `0`/`1` for `has_mode_b_deposit`
+    /// (pre-V17 `v1` note hashing; use [`Self::unsigned_sponsored_body_digest_for_protocol`] when
+    /// `protocol_version` is known).
     pub fn unsigned_sponsored_body_digest(&self) -> Option<[u8; 32]> {
         let TxKind::Shielded(s) = &self.kind else {
             return None;
@@ -761,6 +765,43 @@ impl TxBody {
                 fee_sponsor: None,
             },
         ))
+    }
+
+    /// Protocol-version-aware `unsigned_sponsored_body_digest` (`PQ-004`, `FIP-118`):
+    /// uses V17 `hash_encrypted_notes_for_protocol` (binding `kem_alg`) for `protocol_version >= 17`
+    /// while preserving pre-V17 `v1` digests for `< 17`.
+    pub fn unsigned_sponsored_body_digest_for_protocol(
+        &self,
+        protocol_version: u32,
+    ) -> Option<[u8; 32]> {
+        let TxKind::Shielded(s) = &self.kind else {
+            return None;
+        };
+        let acl_hash = self.access_list_hash();
+        Some(
+            fort_crypto::compute_unsigned_sponsored_body_digest_for_protocol(
+                &fort_crypto::ShieldedTxDigestFields {
+                    chain_id: self.chain_id,
+                    gas_limit: self.gas_limit,
+                    gas_price: self.gas_price,
+                    access_list_hash: &acl_hash,
+                    anchor_root: &s.anchor_root,
+                    nullifiers: &s.nullifiers,
+                    output_commitments: &s.output_commitments,
+                    encrypted_notes: &s.encrypted_notes,
+                    attached_value_commitment: &s.attached_value_commitment,
+                    disclosed_value: s.disclosed_value,
+                    has_mode_b_deposit: s.has_mode_b_deposit,
+                    fee: s.fee,
+                    caller_tag: &s.caller_tag,
+                    target_contract: s.target_contract,
+                    deploy_salt: s.deploy_salt.as_ref(),
+                    payload: &s.payload,
+                    fee_sponsor: None,
+                },
+                protocol_version,
+            ),
+        )
     }
 
     /// Computes canonical binary SHA3-256 signing & identifier digest of this transaction body

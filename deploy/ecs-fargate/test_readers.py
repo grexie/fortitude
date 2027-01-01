@@ -21,7 +21,12 @@ class ReaderTopology(unittest.TestCase):
             self.assertEqual(env["FORT_TRUSTED_PROXY_CIDRS"], ref("TrustedProxyCidrs"))
             attrs = res["Origin"]["Properties"]["LoadBalancerAttributes"]
             self.assertIn(dict(Key="routing.http.xff_header_processing.mode", Value="append"),attrs)
-            self.assertNotIn("Secrets", c)
+            # AWS-004: Only FORT_SYNC_AUTH_TOKEN via Secrets Manager; never plaintext in Environment, never FAUCET/SEED!
+            self.assertNotIn("FORT_SYNC_AUTH_TOKEN", env)
+            self.assertEqual(
+                c.get("Secrets"),
+                [dict(Name="FORT_SYNC_AUTH_TOKEN", ValueFrom=ref("SyncAuthTokenSecretArn"))],
+            )
             self.assertNotIn("--enable-faucet", c["Command"])
             self.assertIn("--require-quorum-readiness", c["Command"])
             self.assertTrue(all("SEED" not in x["Name"] for x in c["Environment"]))
@@ -120,8 +125,12 @@ class ReaderTopology(unittest.TestCase):
         self.assertFalse(any("FAUCET" in s.get("name", "") for s in c.get("secrets", [])))
         # Simulate an internal dedicated faucet-writer task definition to verify revision() isolates readers.
         c['command'] = list(c['command']) + ["--enable-faucet"]
-        c['secrets'] = [dict(name="FAUCET",valueFrom="private")]
+        c['secrets'] = [
+            dict(name="FORT_SYNC_AUTH_TOKEN", valueFrom="arn:aws:secretsmanager:eu-west-2:123456789012:secret:sync-tok"),
+            dict(name="FAUCET", valueFrom="private"),
+        ]
         c['environment'].append(dict(name="FORT_RPC_API_KEYS", value="leaked:plaintext"))
+        c['environment'].append(dict(name="FORT_SYNC_AUTH_TOKEN", value="leaked:sync"))
         image = "example.test/node@sha256:"+"f"*64
         arguments = (task, image, ["192.0.2.15/32"])
         r = revision(*arguments, "reader-2", "readonly")
@@ -132,7 +141,13 @@ class ReaderTopology(unittest.TestCase):
         self.assertEqual(reader_env["FORT_RPC_API_KEY_MAX_INFLIGHT"], "64")
         self.assertEqual(reader_env["FORT_RPC_API_KEY_MAX_WS"], "32")
         self.assertNotIn("FORT_RPC_API_KEYS", reader_env)
+        self.assertNotIn("FORT_SYNC_AUTH_TOKEN", reader_env)
+        self.assertEqual(
+            reader.get("secrets"),
+            [dict(name="FORT_SYNC_AUTH_TOKEN", valueFrom="arn:aws:secretsmanager:eu-west-2:123456789012:secret:sync-tok")],
+        )
         self.assertNotIn("plaintext", json.dumps(r))
+        self.assertNotIn("leaked:sync", json.dumps(r))
         self.assertEqual(reader["healthCheck"]["startPeriod"],300)
         self.assertEqual(reader["logConfiguration"]["options"]["awslogs-stream-prefix"],"reader-2")
         self.assertNotEqual(c["logConfiguration"]["options"]["awslogs-stream-prefix"],"reader-2")

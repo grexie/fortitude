@@ -167,6 +167,17 @@ class CiSecurityTests(unittest.TestCase):
         self.assertIn("trap 'rm -f \"$KEYFILE\"' EXIT", rel_yml)
         self.assertIn("FORTITUDE_RELEASE_SIGNING_KEY secret is missing", rel_yml)
         self.assertIn("./scripts/ci.sh", rel_yml)
+        # AWS-004: All 4 checkout steps must honor inputs.tag on manual workflow_dispatch,
+        # and stale deploy/ci/github-actions-release.yml must be deleted.
+        self.assertEqual(
+            rel_yml.count("ref: ${{ inputs.tag || github.ref }}"),
+            4,
+            "AWS-004: all 4 actions/checkout steps in release.yml must set ref: ${{ inputs.tag || github.ref }}",
+        )
+        self.assertFalse(
+            (FORT_ROOT / "deploy" / "ci" / "github-actions-release.yml").exists(),
+            "AWS-004: stale deploy/ci/github-actions-release.yml must not exist in tree",
+        )
 
         if yaml is not None:
             doc = yaml.safe_load(rel_yml)
@@ -200,7 +211,11 @@ class CiSecurityTests(unittest.TestCase):
         self.assertNotIn("npm@latest", pub_yml)
         self.assertNotIn("npm install -g npm", pub_yml)
         build_pos = pub_yml.index("npm run build")
-        wasm_pos = pub_yml.index("FORT_ZK_WASM_SHA256")
+        wasm_pos = (
+            pub_yml.index("npm run verify:provenance")
+            if "npm run verify:provenance" in pub_yml
+            else pub_yml.index("FORT_ZK_WASM_SHA256")
+        )
         test_pos = pub_yml.index("npm test")
         self.assertGreater(wasm_pos, build_pos)
         self.assertGreater(test_pos, wasm_pos)
@@ -230,13 +245,13 @@ class CiSecurityTests(unittest.TestCase):
         self.assertLess(ci_sh.index("frc134-settlement"), ci_sh.index("cargo test --workspace --all-targets"))
 
         rel = json.loads((FORT_ROOT / "release.json").read_text(encoding="utf-8"))
-        self.assertEqual(rel["version"], "0.9.2")
+        self.assertEqual(rel["version"], "0.9.3")
         self.assertEqual(rel["protocol_version"], 17)
         self.assertEqual(
             rel["fort_zk_wasm_sha256"],
-            "c3e8e5c0ae340cf99ea366555541f94696f9d63b49a30450edbe1288ef3e394b",
+            "4c2f15c523508dffb59af3c3183c78d28ec56125d8eb0b1569d94ee49fc6c0ec",
         )
-        self.assertEqual(rel["fort_zk_wasm_bytes"], 2013730)
+        self.assertEqual(rel["fort_zk_wasm_bytes"], 1999242)
 
         lib_dir = _repo_dir("libfortitude")
         if lib_dir is not None:

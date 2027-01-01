@@ -19,7 +19,7 @@ use fort_state::{
     FUEL_CUSTODY_TRANSFORM_PER_KIB, MAX_REBALANCE_OPS, MAX_SEALED_AEAD_BYTES,
 };
 use solid_core::{consume_host_fuel, WorkerState};
-use wasmtime::component::{ComponentType, Lift, Linker, Lower};
+use wasmtime::component::{ComponentType, Lift, Linker, Lower, WasmList};
 
 pub const INTERFACE: &str = "solid:chain-ctx/custody@0.1.0";
 pub const NOTES_INTERFACE: &str = "solid:chain-ctx/custody-notes@0.1.0";
@@ -64,7 +64,12 @@ fn map_overlay_read_trap(e: anyhow::Error) -> wasmtime::Error {
 
 #[inline]
 fn guard_fixed_slice(raw: &[u8]) -> wasmtime::Result<()> {
-    if raw.len() > 64 {
+    guard_fixed_slice_len(raw.len())
+}
+
+#[inline]
+fn guard_fixed_slice_len(len: usize) -> wasmtime::Result<()> {
+    if len > 64 {
         return Err(wasmtime::Error::new(HostTrapError::new(
             HostTrapCode::SizeLimit,
             "trap:custody-arg-size-limit",
@@ -129,6 +134,22 @@ pub struct WitRebalanceOp {
     pub delta_le: Vec<u8>,
     #[component(name = "new-acceptance-expiry")]
     pub new_acceptance_expiry: Option<u64>,
+}
+
+/// Zero-allocation lazy lift descriptor for `WitRebalanceOp` (`SOLID-001`):
+/// binary-ABI identical to `WitRebalanceOp`, but lifts only `(ptr, len)` descriptors from guest
+/// linear memory without allocating host `Vec<u8>`s until outer count, fuel, and length caps pass.
+#[derive(ComponentType, Lift)]
+#[component(record)]
+struct LazyWitRebalanceOp {
+    #[component(name = "bucket-id")]
+    bucket_id: WasmList<u8>,
+    #[component(name = "is-expand")]
+    is_expand: bool,
+    #[component(name = "delta-le")]
+    delta_le: WasmList<u8>,
+    #[component(name = "new-acceptance-expiry")]
+    new_acceptance_expiry: Option<u64>,
 }
 
 /// Caller-sealed `FIP-115` Mode A note envelope (`PQ-005`).
@@ -878,40 +899,50 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
     )?;
 
     // 15. rebalance-buckets-batch(ops) -> result<_, string>
+    // `SOLID-001`: Use lazy `WasmList<LazyWitRebalanceOp>` so aliased nested lists NEVER eagerly
+    // allocate host RAM during Wasmtime `Lift::lift` before count/size bounds and fuel metering!
     inst.func_wrap(
         "rebalance-buckets-batch",
-        |mut store, (ops,): (Vec<WitRebalanceOp>,)| -> wasmtime::Result<(Result<(), String>,)> {
-            let extra_bytes: usize = ops
-                .len()
-                .saturating_mul(std::mem::size_of::<WitRebalanceOp>())
-                .saturating_add(
-                    ops.iter()
-                        .map(|o| o.bucket_id.len().saturating_add(o.delta_le.len()))
-                        .fold(0usize, usize::saturating_add),
-                );
-            consume_host_fuel(&mut store, copy_fuel(extra_bytes))?;
-            ensure_v11(&store)?;
-            if ops.len() > MAX_REBALANCE_OPS {
+        |mut store, (ops,): (WasmList<LazyWitRebalanceOp>,)| -> wasmtime::Result<(Result<(), String>,)> {
+            let op_count = ops.len();
+            if op_count > MAX_REBALANCE_OPS {
+                let outer_bytes = op_count.saturating_mul(std::mem::size_of::<WitRebalanceOp>());
+                consume_host_fuel(&mut store, copy_fuel(outer_bytes))?;
+                ensure_v11(&store)?;
                 consume_host_fuel(&mut store, FUEL_CUSTODY_REBALANCE_BASE)?;
                 return Err(wasmtime::Error::new(HostTrapError::new(
                     HostTrapCode::SizeLimit,
                     "trap:rebalance-ops-limit",
                 )));
             }
-            for op in &ops {
-                guard_fixed_slice(&op.bucket_id)?;
-                guard_fixed_slice(&op.delta_le)?;
+            let mut lazy_ops = Vec::with_capacity(op_count);
+            for item in ops.iter(&mut store)? {
+                lazy_ops.push(item?);
+            }
+            let extra_bytes: usize = op_count
+                .saturating_mul(std::mem::size_of::<WitRebalanceOp>())
+                .saturating_add(
+                    lazy_ops
+                        .iter()
+                        .map(|o| o.bucket_id.len().saturating_add(o.delta_le.len()))
+                        .fold(0usize, usize::saturating_add),
+                );
+            consume_host_fuel(&mut store, copy_fuel(extra_bytes))?;
+            ensure_v11(&store)?;
+            for op in &lazy_ops {
+                guard_fixed_slice_len(op.bucket_id.len())?;
+                guard_fixed_slice_len(op.delta_le.len())?;
             }
             let fuel = FUEL_CUSTODY_REBALANCE_BASE
-                .saturating_add((ops.len() as u64).saturating_mul(FUEL_CUSTODY_REBALANCE_PER_OP));
+                .saturating_add((op_count as u64).saturating_mul(FUEL_CUSTODY_REBALANCE_PER_OP));
             consume_host_fuel(&mut store, fuel)?;
-            let mut parsed = Vec::with_capacity(ops.len());
-            for op in ops {
-                let bid = match parse_bytes32(&op.bucket_id, "op.bucket-id") {
+            let mut parsed = Vec::with_capacity(op_count);
+            for op in &lazy_ops {
+                let bid = match parse_bytes32(op.bucket_id.as_le_slice(&store), "op.bucket-id") {
                     Ok(v) => v,
                     Err(e) => return Ok((Err(e),)),
                 };
-                let delta = match parse_u128_le(&op.delta_le, "op.delta-le") {
+                let delta = match parse_u128_le(op.delta_le.as_le_slice(&store), "op.delta-le") {
                     Ok(v) => v,
                     Err(e) => return Ok((Err(e),)),
                 };
@@ -1028,6 +1059,18 @@ pub struct WitSealedHiddenOutput {
     pub kem_ciphertext: Vec<u8>,
     #[component(name = "aead-ciphertext")]
     pub aead_ciphertext: Vec<u8>,
+}
+
+/// Zero-allocation lazy lift descriptor for `WitSealedHiddenOutput` (`SOLID-001`).
+#[derive(ComponentType, Lift)]
+#[component(record)]
+struct LazyWitSealedHiddenOutput {
+    #[component(name = "note-commitment")]
+    note_commitment: WasmList<u8>,
+    #[component(name = "kem-ciphertext")]
+    kem_ciphertext: WasmList<u8>,
+    #[component(name = "aead-ciphertext")]
+    aead_ciphertext: WasmList<u8>,
 }
 
 #[derive(Debug, Clone, ComponentType, Lift, Lower)]
@@ -1262,26 +1305,88 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
     )?;
 
     // 3. transform-custody-notes(in-note-cms, consume-attached, out-val-cms, out-user-notes, burn-amount-le, stark-proof) -> result<list<list<u8>>, string>
+    // `SOLID-001`: Use lazy `WasmList` descriptors so aliased nested lists NEVER eagerly allocate
+    // host RAM during Wasmtime `Lift::lift` before count caps, byte caps, and fuel metering!
     inst.func_wrap(
         "transform-custody-notes",
         |mut store,
-         (in_note_cms_raw, consume_attached, out_val_cms_raw, out_user_notes_raw, burn_amount_le, stark_proof): (
-            Vec<Vec<u8>>,
+         (in_note_cms_raw, consume_attached, out_val_cms_raw, out_user_notes_raw, burn_amount_le_raw, stark_proof_raw): (
+            WasmList<WasmList<u8>>,
             bool,
-            Vec<Vec<u8>>,
-            Vec<WitSealedHiddenOutput>,
-            Vec<u8>,
-            Vec<u8>,
+            WasmList<WasmList<u8>>,
+            WasmList<LazyWitSealedHiddenOutput>,
+            WasmList<u8>,
+            WasmList<u8>,
         )|
          -> wasmtime::Result<(Result<Vec<Vec<u8>>, String>,)> {
-            // `SOLID-002`: Meter copy fuel over ALL lifted arguments BEFORE version/size/validation checks!
-            let total_arg_bytes: usize = stark_proof
-                .len()
-                .saturating_add(burn_amount_le.len())
-                .saturating_add(in_note_cms_raw.iter().map(|v| v.len().saturating_add(8)).sum::<usize>())
-                .saturating_add(out_val_cms_raw.iter().map(|v| v.len().saturating_add(8)).sum::<usize>())
+            let in_len = in_note_cms_raw.len();
+            let out_val_len = out_val_cms_raw.len();
+            let out_user_len = out_user_notes_raw.len();
+            let proof_len = stark_proof_raw.len();
+            let burn_len = burn_amount_le_raw.len();
+
+            // Reject excessive outer list cardinalities BEFORE iterating or reading any inner slice!
+            if in_len > 2 || out_val_len > 2 || out_user_len > 2 {
+                let outer_bytes = proof_len
+                    .saturating_add(burn_len)
+                    .saturating_add(in_len.saturating_mul(8))
+                    .saturating_add(out_val_len.saturating_mul(8))
+                    .saturating_add(out_user_len.saturating_mul(32));
+                consume_host_fuel(&mut store, copy_fuel(outer_bytes))?;
+                ensure_v13(&store)?;
+                if in_len > 16 || out_val_len > 16 || out_user_len > 16 {
+                    return Err(wasmtime::Error::new(HostTrapError::new(
+                        HostTrapCode::SizeLimit,
+                        "trap:custody-transform-list-limit",
+                    )));
+                }
+                let proof_kib = (proof_len as u64).div_ceil(1024);
+                let fuel = FUEL_CUSTODY_TRANSFORM_BASE
+                    .saturating_add(proof_kib.saturating_mul(FUEL_CUSTODY_TRANSFORM_PER_KIB));
+                consume_host_fuel(&mut store, fuel)?;
+                if proof_len > MAX_CUSTODY_TRANSFORM_PROOF_BYTES {
+                    return Err(wasmtime::Error::new(HostTrapError::new(
+                        HostTrapCode::SizeLimit,
+                        "trap:custody-transform-proof-limit",
+                    )));
+                }
+                return Ok((Err(
+                    "transform-custody-notes supports at most 2 input notes, 2 output custody notes, and 2 user notes"
+                        .to_string(),
+                ),));
+            }
+
+            let mut lazy_in_cms = Vec::with_capacity(in_len);
+            for item in in_note_cms_raw.iter(&mut store)? {
+                lazy_in_cms.push(item?);
+            }
+            let mut lazy_out_val_cms = Vec::with_capacity(out_val_len);
+            for item in out_val_cms_raw.iter(&mut store)? {
+                lazy_out_val_cms.push(item?);
+            }
+            let mut lazy_out_user_notes = Vec::with_capacity(out_user_len);
+            for item in out_user_notes_raw.iter(&mut store)? {
+                lazy_out_user_notes.push(item?);
+            }
+
+            // `SOLID-001` & `SOLID-002`: Meter copy fuel over ALL argument byte lengths BEFORE
+            // copying a single byte out of guest linear memory!
+            let total_arg_bytes: usize = proof_len
+                .saturating_add(burn_len)
                 .saturating_add(
-                    out_user_notes_raw
+                    lazy_in_cms
+                        .iter()
+                        .map(|v| v.len().saturating_add(8))
+                        .fold(0usize, usize::saturating_add),
+                )
+                .saturating_add(
+                    lazy_out_val_cms
+                        .iter()
+                        .map(|v| v.len().saturating_add(8))
+                        .fold(0usize, usize::saturating_add),
+                )
+                .saturating_add(
+                    lazy_out_user_notes
                         .iter()
                         .map(|u| {
                             u.note_commitment
@@ -1290,38 +1395,52 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                                 .saturating_add(u.aead_ciphertext.len())
                                 .saturating_add(32)
                         })
-                        .sum::<usize>(),
+                        .fold(0usize, usize::saturating_add),
                 );
             consume_host_fuel(&mut store, copy_fuel(total_arg_bytes))?;
             ensure_v13(&store)?;
-            let proof_kib = (stark_proof.len() as u64).div_ceil(1024);
+            let proof_kib = (proof_len as u64).div_ceil(1024);
             let fuel = FUEL_CUSTODY_TRANSFORM_BASE
                 .saturating_add(proof_kib.saturating_mul(FUEL_CUSTODY_TRANSFORM_PER_KIB));
             consume_host_fuel(&mut store, fuel)?;
-            if stark_proof.len() > MAX_CUSTODY_TRANSFORM_PROOF_BYTES {
+            if proof_len > MAX_CUSTODY_TRANSFORM_PROOF_BYTES {
                 return Err(wasmtime::Error::new(HostTrapError::new(
                     HostTrapCode::SizeLimit,
                     "trap:custody-transform-proof-limit",
                 )));
             }
-            if in_note_cms_raw.len() > 2 || out_val_cms_raw.len() > 2 || out_user_notes_raw.len() > 2
-            {
-                return Ok((Err(
-                    "transform-custody-notes supports at most 2 input notes, 2 output custody notes, and 2 user notes"
-                        .to_string(),
-                ),));
+            // Enforce per-field caps BEFORE copying any nested slice onto the host heap.
+            const MAX_KEM_CT_ARG_BYTES: usize = 4_096;
+            const MAX_AEAD_CT_ARG_BYTES: usize = MAX_SEALED_AEAD_BYTES + 64;
+            guard_fixed_slice_len(burn_len)?;
+            for raw in &lazy_in_cms {
+                guard_fixed_slice_len(raw.len())?;
+            }
+            for raw in &lazy_out_val_cms {
+                guard_fixed_slice_len(raw.len())?;
+            }
+            for uo in &lazy_out_user_notes {
+                guard_fixed_slice_len(uo.note_commitment.len())?;
+                if uo.kem_ciphertext.len() > MAX_KEM_CT_ARG_BYTES
+                    || uo.aead_ciphertext.len() > MAX_AEAD_CT_ARG_BYTES
+                {
+                    return Err(wasmtime::Error::new(HostTrapError::new(
+                        HostTrapCode::SizeLimit,
+                        "trap:custody-arg-size-limit",
+                    )));
+                }
             }
 
-            let mut in_cms = Vec::with_capacity(in_note_cms_raw.len());
-            for (i, raw) in in_note_cms_raw.iter().enumerate() {
-                match parse_bytes32(raw, &format!("in-note-cms[{i}]")) {
+            let mut in_cms = Vec::with_capacity(lazy_in_cms.len());
+            for (i, raw) in lazy_in_cms.iter().enumerate() {
+                match parse_bytes32(raw.as_le_slice(&store), &format!("in-note-cms[{i}]")) {
                     Ok(cm) => in_cms.push(cm),
                     Err(e) => return Ok((Err(e),)),
                 }
             }
-            let mut out_val_cms = Vec::with_capacity(out_val_cms_raw.len());
-            for (i, raw) in out_val_cms_raw.iter().enumerate() {
-                match parse_bytes32(raw, &format!("out-val-cms[{i}]")) {
+            let mut out_val_cms = Vec::with_capacity(lazy_out_val_cms.len());
+            for (i, raw) in lazy_out_val_cms.iter().enumerate() {
+                match parse_bytes32(raw.as_le_slice(&store), &format!("out-val-cms[{i}]")) {
                     Ok(vc) => out_val_cms.push(vc),
                     Err(e) => return Ok((Err(e),)),
                 }
@@ -1331,10 +1450,15 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                 .get_extension::<ContractCallState>()
                 .ok_or_else(missing_call_state)?
                 .protocol_version;
-            let mut out_user_notes = Vec::with_capacity(out_user_notes_raw.len());
-            let mut user_cms = Vec::with_capacity(out_user_notes_raw.len());
-            for uo in out_user_notes_raw {
-                match parse_hidden_user_output(uo, protocol_version) {
+            let mut out_user_notes = Vec::with_capacity(lazy_out_user_notes.len());
+            let mut user_cms = Vec::with_capacity(lazy_out_user_notes.len());
+            for uo in &lazy_out_user_notes {
+                let owned = WitSealedHiddenOutput {
+                    note_commitment: uo.note_commitment.as_le_slice(&store).to_vec(),
+                    kem_ciphertext: uo.kem_ciphertext.as_le_slice(&store).to_vec(),
+                    aead_ciphertext: uo.aead_ciphertext.as_le_slice(&store).to_vec(),
+                };
+                match parse_hidden_user_output(owned, protocol_version) {
                     Ok((cm, enc)) => {
                         user_cms.push(cm);
                         out_user_notes.push((cm, enc));
@@ -1342,14 +1466,15 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                     Err(e) => return Ok((Err(e),)),
                 }
             }
-            let burn_amount = if burn_amount_le.is_empty() {
+            let burn_amount = if burn_len == 0 {
                 0u128
             } else {
-                match parse_u128_le(&burn_amount_le, "burn-amount-le") {
+                match parse_u128_le(burn_amount_le_raw.as_le_slice(&store), "burn-amount-le") {
                     Ok(v) => v,
                     Err(e) => return Ok((Err(e),)),
                 }
             };
+            let stark_proof = stark_proof_raw.as_le_slice(&store).to_vec();
 
             let (
                 contract,

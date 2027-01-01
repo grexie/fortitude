@@ -179,10 +179,12 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
                 }
                 // If caller declared explicit read/write sets, schedule concurrently on disjoint keys
                 // (enforced strictly at runtime via `AccessScope::Restricted` — `[C-03]`).
-                // Otherwise conservatively lock the contract's whole storage and DeploymentBarrier
-                // (since unrestricted calls may invoke V12 `clone-contract` / `init-cloned`).
+                // Otherwise conservatively lock the contract's whole storage, `DeploymentBarrier`,
+                // and `AllSponsors` (`MONETARY-001`: unrestricted calls may cross-call
+                // `L1_SPONSOR_REG` / `FortitudeGrantsDAO` or V12 `clone-contract` / `init-cloned`).
                 if tx.body.read_set.is_empty() && tx.body.write_set.is_empty() {
                     writes.insert(ResourceKey::DeploymentBarrier);
+                    writes.insert(ResourceKey::AllSponsors);
                     writes.insert(ResourceKey::ContractWhole(target));
                     writes.insert(ResourceKey::Account(target));
                 } else {
@@ -203,6 +205,8 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
                 if fort_state::treasury::is_monetary_policy_chain(tx.body.chain_id)
                     && fort_state::is_fip116_grants_dao_address(tx.body.chain_id, &to)
                 {
+                    writes.insert(ResourceKey::DeploymentBarrier);
+                    writes.insert(ResourceKey::AllSponsors);
                     for role in 1u8..=4 {
                         let v_addr = fort_state::treasury::vesting_contract_address_for_chain(
                             tx.body.chain_id,
@@ -212,6 +216,10 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
                         writes.insert(ResourceKey::ContractWhole(v_addr));
                     }
                 }
+                if fort_state::is_fip103_sponsor_registry(&to) {
+                    writes.insert(ResourceKey::DeploymentBarrier);
+                    writes.insert(ResourceKey::AllSponsors);
+                }
                 for rk in &tx.body.read_set {
                     if rk.contract != to {
                         reads.insert(ResourceKey::Account(rk.contract));
@@ -220,16 +228,18 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
                 if p.data.is_empty() || p.value > 0 {
                     // Native value transfer or value-bearing call mutates target balance.
                     writes.insert(ResourceKey::Account(to));
-                    // FORLICA-016: `execute_public_tx` runs contract code even on empty calldata
-                    // whenever `to_acct.code_hash.is_some()`, so lock `DeploymentBarrier` +
-                    // `ContractWhole(to)` whenever access sets are unrestricted!
+                    // FORLICA-016 & MONETARY-001: `execute_public_tx` runs contract code even on
+                    // empty calldata whenever `to_acct.code_hash.is_some()`, so lock
+                    // `DeploymentBarrier` + `AllSponsors` + `ContractWhole(to)` when unrestricted!
                     if tx.body.read_set.is_empty() && tx.body.write_set.is_empty() {
                         writes.insert(ResourceKey::DeploymentBarrier);
+                        writes.insert(ResourceKey::AllSponsors);
                         writes.insert(ResourceKey::ContractWhole(to));
                     }
                 } else if tx.body.read_set.is_empty() && tx.body.write_set.is_empty() {
-                    // Unrestricted contract call locks target storage, account & barrier conservatively (`[HIGH-05]`).
+                    // Unrestricted contract call locks target storage, account, barrier & sponsors conservatively (`[HIGH-05]`, `MONETARY-001`).
                     writes.insert(ResourceKey::DeploymentBarrier);
+                    writes.insert(ResourceKey::AllSponsors);
                     writes.insert(ResourceKey::ContractWhole(to));
                     writes.insert(ResourceKey::Account(to));
                 } else {
@@ -878,7 +888,11 @@ pub fn parallel_pre_verify_with_seals_for_protocol(
                                 public_sender: None,
                             };
                         }
-                        let Some(unsigned_digest) = env.body.unsigned_sponsored_body_digest() else {
+                        // `PQ-004`: Verify sponsor authorization against the protocol-version-aware
+                        // `unsigned_sponsored_body_digest_for_protocol` (absorbing `kem_alg` on V17+).
+                        let Some(unsigned_digest) =
+                            env.body.unsigned_sponsored_body_digest_for_protocol(protocol_version)
+                        else {
                             return PreVerifyOutcome {
                                 valid: false,
                                 reason: Some("missing unsigned sponsored body digest".into()),
@@ -1677,6 +1691,54 @@ pub async fn execute_block_staged_with_seals_and_hashes(
     batch_sealed_shielded_count: usize,
     precomputed_tx_hashes: Option<Vec<[u8; 32]>>,
 ) -> Result<(BlockExecutionOutput, StateWriteBatch)> {
+    execute_block_staged_with_committee(
+        chain_id,
+        genesis_hash,
+        block_height,
+        block_timestamp_ms,
+        proposer,
+        txs,
+        provider,
+        vm,
+        fee_market,
+        max_tx_gas,
+        allow_shielded,
+        shielded_only,
+        allow_fee_sponsorship,
+        sponsor_epoch_blocks,
+        fixed_resource_fees,
+        allow_fip115_custody,
+        tip_policy,
+        batch_sealed_shielded_count,
+        precomputed_tx_hashes,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_block_staged_with_committee(
+    chain_id: u64,
+    genesis_hash: [u8; 32],
+    block_height: u64,
+    block_timestamp_ms: u64,
+    proposer: Address,
+    txs: &[TxEnvelope],
+    provider: Arc<dyn StateProvider>,
+    vm: &FortVm,
+    fee_market: &LocalFeeMarket,
+    max_tx_gas: u64,
+    allow_shielded: bool,
+    shielded_only: bool,
+    allow_fee_sponsorship: bool,
+    sponsor_epoch_blocks: u64,
+    fixed_resource_fees: bool,
+    allow_fip115_custody: bool,
+    tip_policy: ProposerTipPolicy<'_>,
+    batch_sealed_shielded_count: usize,
+    precomputed_tx_hashes: Option<Vec<[u8; 32]>>,
+    bootstrap_committee: Option<&[Address]>,
+) -> Result<(BlockExecutionOutput, StateWriteBatch)> {
     // `ZK-005`: Always bind the block's exact `(chain_id, genesis_hash)` into the `FortVm` handle
     // so Mode B `CustodyTransformAir` v2, `verify-stark`, and `FORT103F` PoP NEVER see defaults!
     let bound_vm = vm.clone().with_chain_context(chain_id, genesis_hash);
@@ -2353,13 +2415,15 @@ pub async fn execute_block_staged_with_seals_and_hashes(
 
             // Credit unused prepaid FORT (`DEFERRED-001` Option 1):
             // - Under V17+ hardening (`vm.v17_features()`):
-            //   * Wallet/sponsor-funded outer timers (`!entry.funded_from_custody`) ALWAYS burn
-            //     100% of `entry.prepaid_fort` into `total_base_fee_burned` (`unused_credited_custody = 0`).
-            //   * Nested timers funded from contract custody (`entry.funded_from_custody == true`)
+            //   * Wallet/sponsor-funded outer timers (`!entry.funded_from_custody`) AND all
+            //     pre-V17 entries (`!entry.v17_entry`, whose `entry_commitment()` does not bind
+            //     `funded_from_custody`) ALWAYS burn 100% of `entry.prepaid_fort` into
+            //     `total_base_fee_burned` (`unused_credited_custody = 0`).
+            //   * V17+ nested timers funded from contract custody (`entry.v17_entry && entry.funded_from_custody`)
             //     refund `unused_fort` back into the non-vesting FIP-115 contract's free custody.
             // - Under V15/V16 historical replay (`!vm.v17_features()`): preserve pre-V17 behavior.
             let allow_unused_custody_refund = if vm.v17_features() {
-                entry.funded_from_custody
+                entry.v17_entry && entry.funded_from_custody
             } else {
                 true
             };
@@ -2592,6 +2656,7 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                     snapshot.clone(),
                     vm,
                     fee_market,
+                    bootstrap_committee,
                 )
             })
             .collect();
@@ -2622,6 +2687,7 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                     snapshot.clone(),
                     vm,
                     fee_market,
+                    bootstrap_committee,
                 )
                 .await?;
                 seq_outcomes.push(res);
@@ -2698,6 +2764,7 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                     overlay.snapshot(),
                     vm,
                     fee_market,
+                    bootstrap_committee,
                 )
                 .await?;
             }
@@ -2945,6 +3012,7 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                     overlay.snapshot(),
                     vm,
                     fee_market,
+                    bootstrap_committee,
                 )
                 .await?;
                 total_contract_burned =
@@ -3125,6 +3193,7 @@ async fn execute_single_tx(
     snapshot: StateSnapshot,
     vm: &FortVm,
     fee_market: &LocalFeeMarket,
+    bootstrap_committee: Option<&[Address]>,
 ) -> Result<ExecutedTx> {
     let tx_hash = env.tx_hash();
 
@@ -3234,6 +3303,7 @@ async fn execute_single_tx(
                 sys,
                 pubkey,
                 snapshot,
+                bootstrap_committee,
             )
             .into())
         }
@@ -3299,6 +3369,7 @@ fn execute_system_tx(
     sys: &crate::types::SystemTxBody,
     sender_pubkey: &[u8],
     snapshot: StateSnapshot,
+    bootstrap_committee: Option<&[Address]>,
 ) -> SingleTxOutcome {
     let reject = |status: String| SingleTxOutcome {
         tx_index,
@@ -3400,12 +3471,32 @@ fn execute_system_tx(
     let prover_eng = crate::prover_network::ProverNetworkEngine::new(snap_provider.clone());
 
     let epoch_state = epoch_eng.load_state().unwrap_or_default();
-    let active_committee_addrs: Vec<Address> = snap_provider
-        .get_chain_meta_ext()
-        .ok()
-        .and_then(|m| m.active_committee)
-        .map(|c| c.seats.into_iter().map(|s| s.validator).collect())
-        .unwrap_or_default();
+    let active_committee_addrs: Vec<Address> = {
+        let from_meta: Vec<Address> = snap_provider
+            .get_chain_meta_ext()
+            .ok()
+            .and_then(|m| m.active_committee)
+            .map(|c| c.seats.into_iter().map(|s| s.validator).collect())
+            .unwrap_or_default();
+        if !from_meta.is_empty() {
+            from_meta
+        } else if let Some(boot) = bootstrap_committee.filter(|b| !b.is_empty()) {
+            // `CONSENSUS-003` / `CAN-009`: Align Epoch-0 beacon & committee eligibility with the
+            // active genesis bootstrap committee (minus any excluded equivocators) before the
+            // first `ChainMetaExt.active_committee` snapshot is persisted!
+            let excluded: std::collections::HashSet<Address> = snap_provider
+                .get_chain_meta()
+                .ok()
+                .map(|m| m.excluded_validators.into_iter().collect())
+                .unwrap_or_default();
+            boot.iter()
+                .copied()
+                .filter(|a| !excluded.contains(a))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
     let beacon_committee: Vec<Address> = if !active_committee_addrs.is_empty() {
         active_committee_addrs.clone()
     } else {
@@ -3533,14 +3624,37 @@ fn execute_system_tx(
                         anyhow::anyhow!("STORAGE-001: PreCommitSector requires FTSEAL03 KoalaSdrBatchProof postcard payload: {e}")
                     })?;
                 let beacon_summary = beacon_eng.load_summary()?;
+                // `STORAGE-001`: During active epoch `current_epoch = last_settled_epoch + 1`,
+                // `current_epoch`'s beacon does NOT finalize until end-of-epoch settlement!
+                // Bind V17 `PreCommitSector` to the latest finalized beacon epoch:
+                // - If `current_epoch` itself is already `Finalized`, accept it;
+                // - Otherwise when `last_settled_epoch > 0`, require `beacon_eng.load_epoch(last_settled_epoch)`
+                //   to be `Finalized` with non-zero `beacon_value`;
+                // - On Epoch 1 (`last_settled_epoch == 0`), bind to the non-stalled genesis beacon seed.
+                let last_settled_epoch = current_epoch.saturating_sub(1);
                 let expected_b0 = if v17_hardening {
-                    let b_ep = beacon_eng.load_epoch(current_epoch)?;
-                    anyhow::ensure!(
-                        b_ep.status == crate::beacon::BeaconStatus::Finalized
-                            && b_ep.beacon_value != [0u8; 32],
-                        "STORAGE-001: PreCommitSector requires a finalized epoch {current_epoch} chain beacon"
-                    );
-                    b_ep.beacon_value
+                    let cur_b = beacon_eng.load_epoch(current_epoch)?;
+                    if cur_b.status == crate::beacon::BeaconStatus::Finalized
+                        && cur_b.beacon_value != [0u8; 32]
+                    {
+                        cur_b.beacon_value
+                    } else if last_settled_epoch > 0 {
+                        let settled_b = beacon_eng.load_epoch(last_settled_epoch)?;
+                        anyhow::ensure!(
+                            settled_b.status == crate::beacon::BeaconStatus::Finalized
+                                && settled_b.beacon_value != [0u8; 32],
+                            "STORAGE-001: PreCommitSector requires a finalized beacon at epoch {last_settled_epoch} (got {:?})",
+                            settled_b.status
+                        );
+                        settled_b.beacon_value
+                    } else {
+                        anyhow::ensure!(
+                            !beacon_summary.latest_stalled
+                                && beacon_summary.latest_beacon != [0u8; 32],
+                            "STORAGE-001: PreCommitSector at epoch 1 requires non-stalled genesis chain beacon"
+                        );
+                        beacon_summary.latest_beacon
+                    }
                 } else {
                     anyhow::ensure!(
                         !beacon_summary.latest_stalled && beacon_summary.latest_beacon != [0u8; 32],
@@ -3584,13 +3698,26 @@ fn execute_system_tx(
                     let pre_entry = porep_eng
                         .get_entry(pc_id)?
                         .ok_or_else(|| anyhow::anyhow!("unknown precommit_id"))?;
-                    let challenge_epoch = epoch_for_block_height(pre_entry.challenge_height, bpe);
-                    anyhow::ensure!(
-                        challenge_epoch > pre_entry.record.reg_epoch,
-                        "STORAGE-001: ProveCommitSector challenge_epoch {challenge_epoch} must strictly follow reg_epoch {}",
-                        pre_entry.record.reg_epoch
-                    );
-                    let chal_beacon = beacon_eng.load_epoch(challenge_epoch)?;
+                    // `STORAGE-001`: Unify `ProveCommitSector` challenge epoch strictly onto
+                    // consensus-settled epochs (never raw `height / bpe` which diverges on mid-chain
+                    // upgrades and points at the still-open epoch!).
+                    // A sector precommitted in `reg_epoch` with `min_delay >= bpe` uses the finalized
+                    // beacon from epoch `reg_epoch + (min_delay / bpe - 1)` (at minimum `reg_epoch`,
+                    // which finalizes at the end of `reg_epoch` strictly after `beacon_0`!).
+                    let delay_epochs = (pre_entry.record.min_delay / bpe.max(1)).max(1);
+                    let mut challenge_epoch = pre_entry
+                        .record
+                        .reg_epoch
+                        .saturating_add(delay_epochs.saturating_sub(1));
+                    let mut chal_beacon = beacon_eng.load_epoch(challenge_epoch)?;
+                    // If `PreCommitSector` bound to an already-finalized `reg_epoch` beacon (e.g. direct
+                    // unit-test setup), advance to the immediately following finalized epoch `reg_epoch + 1`.
+                    if chal_beacon.status == crate::beacon::BeaconStatus::Finalized
+                        && chal_beacon.beacon_value == pre_entry.record.beacon_0
+                    {
+                        challenge_epoch = challenge_epoch.saturating_add(1);
+                        chal_beacon = beacon_eng.load_epoch(challenge_epoch)?;
+                    }
                     anyhow::ensure!(
                         chal_beacon.status == crate::beacon::BeaconStatus::Finalized
                             && chal_beacon.beacon_value != [0u8; 32],
@@ -4694,9 +4821,14 @@ async fn execute_shielded_tx(
         let mut batch = StateWriteBatch::default();
         let next_budget = match existing_budget {
             Some(prev) => {
-                // `DAO-002`: Unconditionally REJECT top-level EOA deposits into or takeover of any
-                // contract-funded sponsor budget while `funder_contract.is_some()` (the funding contract
-                // must reclaim/close the slot via `FORT103R`, which clears `funder_contract = None`).
+                // `DAO-002` & `MONETARY-002`:
+                // 1. Unconditionally REJECT top-level EOA deposits into or takeover of any active
+                //    contract-funded sponsor budget (`funder_contract.is_some()`).
+                // 2. For a reclaimed contract-funded sponsor slot (`funder_contract.is_none()` and
+                //    `last_funder_contract.is_some()`), prevent 1-wei EOA squatting/lockout by
+                //    strictly requiring `remaining_budget == 0` AND a valid ML-DSA-65 Proof-of-Possession
+                //    proving cryptographic ownership of `sponsor_id`'s private key!
+                let mut reclaiming_contract_slot = false;
                 if let Some(ref prev_meta) = existing_meta {
                     if prev_meta.funder_contract.is_some() {
                         return Ok(failed_sponsored_or_shielded(
@@ -4704,8 +4836,35 @@ async fn execute_shielded_tx(
                             total_fuel,
                         ));
                     }
+                    if prev_meta.last_funder_contract.is_some() {
+                        if prev.remaining_budget > 0 {
+                            return Ok(failed_sponsored_or_shielded(
+                                "MONETARY-002: cannot transition non-zero contract-funded sponsor slot to EOA".into(),
+                                total_fuel,
+                            ));
+                        }
+                        let Some((ref pk, ref sig)) = parsed.pop else {
+                            return Ok(failed_sponsored_or_shielded(
+                                "MONETARY-002: EOA FORT103F cannot take over reclaimed contract-funded sponsor slot without ML-DSA-65 Proof-of-Possession".into(),
+                                total_fuel,
+                            ));
+                        };
+                        if let Err(e) = fort_crypto::verify_fip103_sponsor_pop(
+                            chain_id,
+                            &genesis_hash,
+                            &parsed.sponsor_id,
+                            pk,
+                            &s.caller_tag,
+                            parsed.max_fee_per_tx,
+                            parsed.max_spend_per_epoch,
+                            parsed.target_contract,
+                            sig,
+                        ) {
+                            return Ok(failed_sponsored_or_shielded(format!("{e}"), total_fuel));
+                        }
+                        reclaiming_contract_slot = true;
+                    }
                 }
-                let reclaiming_contract_slot = false;
                 if reclaiming_contract_slot {
                     let Some(next_rem) = prev.remaining_budget.checked_add(deposit) else {
                         return Ok(failed_sponsored_or_shielded("SponsorBudgetOverflow".into(), total_fuel));

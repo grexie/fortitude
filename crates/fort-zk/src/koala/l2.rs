@@ -9,7 +9,7 @@
 //!   (4 random blinding codewords) + `MerkleTreeHidingMmcs` (`LEAF_SALT = 4`, 124-bit per-leaf salts)
 //!   + portable RFC 8439 `ChaCha12Rng` with `v0.9.0` hardened standalone FRI (`q = 52`/`54`, `log_blowup = 4`,
 //!   `query_pow = 18`, `commit_pow = 16`, `batch_pow = 20`, `ood_pow = 12`: `>= 107.9`-bit proven
-//!   Johnson LDR / `>= 115.0`-bit conjectured soundness under `p3-security`, zero trusted setup, compiles
+//!   Johnson LDR / `~113.69`-bit conjectured soundness under `p3-security` (`PLONKY3-002`), zero trusted setup, compiles
 //!   cleanly to both native and `wasm32`!).
 //! - Cold sub-few-millisecond on-chain verification (`verify_fip114_l2_cold` / `verify_fip114_l2_cold_v2`)
 //!   from a statement-bound `FTL2ST01` or `(chain_id, contract_address)`-bound `FTL2ST02` envelope
@@ -362,15 +362,36 @@ impl Fip114Program {
             Ok(())
         };
 
-        let mut reg_numeric = [false; MAX_L2_REGS];
-        let mut prev_numeric = false;
-        let is_numeric_compatible = |src: DigestSrc, reg_num: &[bool; MAX_L2_REGS], prev_num: bool| -> bool {
+        // `ZK-002` / `ZK-005` / `ZK-009`: Track exact abstract operand provenance across
+        // `Move` and `Prev` through the register file so 1-hop or multi-hop indirection
+        // (`Move(Val(0) -> Reg(0)); AssertNeq(Reg(0), Const(1 << 27))` or via `Prev`) cannot
+        // bypass 26-bit-limb vs raw-31-bit-felt mismatch checks or emit constant tautologies.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum SrcProvenance {
+            Unknown,
+            LimbsVal,
+            PubNumeric,
+            SmallConst(u32),
+            BigConst(u32),
+            NonNumeric,
+        }
+        let mut reg_prov = [SrcProvenance::Unknown; MAX_L2_REGS];
+        let mut prev_prov = SrcProvenance::Unknown;
+        let resolve_prov = |src: DigestSrc,
+                            regs: &[SrcProvenance; MAX_L2_REGS],
+                            prev: SrcProvenance|
+         -> SrcProvenance {
             match src {
-                DigestSrc::Val(_) | DigestSrc::Pub(_) => true,
-                DigestSrc::Const(c) => c < (1u32 << 26),
-                DigestSrc::Reg(r) => reg_num.get(r as usize).copied().unwrap_or(false),
-                DigestSrc::Prev => prev_num,
-                DigestSrc::Witness(_) => false,
+                DigestSrc::Val(_) => SrcProvenance::LimbsVal,
+                DigestSrc::Pub(_) => SrcProvenance::PubNumeric,
+                DigestSrc::Const(c) if c < (1u32 << 26) => SrcProvenance::SmallConst(c),
+                DigestSrc::Const(c) => SrcProvenance::BigConst(c),
+                DigestSrc::Reg(r) => regs
+                    .get(r as usize)
+                    .copied()
+                    .unwrap_or(SrcProvenance::Unknown),
+                DigestSrc::Prev => prev,
+                DigestSrc::Witness(_) => SrcProvenance::NonNumeric,
             }
         };
 
@@ -400,9 +421,9 @@ impl Fip114Program {
                         check_src(src, idx == 0, prev_ok)?;
                     }
                     if let Some(r) = *out_reg {
-                        reg_numeric[r as usize] = false;
+                        reg_prov[r as usize] = SrcProvenance::NonNumeric;
                     }
-                    prev_numeric = false;
+                    prev_prov = SrcProvenance::NonNumeric;
                     let end = cursor + inputs.len() * ROWS_PER_SLOT - 1;
                     last_out_row = Some(end);
                     cursor = end + 1;
@@ -419,9 +440,9 @@ impl Fip114Program {
                     check_opt_reg(*out_reg)?;
                     check_opt_pub(*bind_pub)?;
                     if let Some(r) = *out_reg {
-                        reg_numeric[r as usize] = false;
+                        reg_prov[r as usize] = SrcProvenance::NonNumeric;
                     }
-                    prev_numeric = false;
+                    prev_prov = SrcProvenance::NonNumeric;
                     let end = cursor + ROWS_PER_SLOT - 1;
                     last_out_row = Some(end);
                     cursor = end + 1;
@@ -457,9 +478,9 @@ impl Fip114Program {
                     check_opt_pub(*bind_pub)?;
                     check_opt_pub(*bind_pub_if_active)?;
                     if let Some(r) = *out_reg {
-                        reg_numeric[r as usize] = false;
+                        reg_prov[r as usize] = SrcProvenance::NonNumeric;
                     }
-                    prev_numeric = false;
+                    prev_prov = SrcProvenance::NonNumeric;
                     let end = cursor + (*depth as usize) * ROWS_PER_SLOT;
                     last_out_row = Some(end);
                     cursor = end + 1;
@@ -474,11 +495,11 @@ impl Fip114Program {
                     check_opt_reg(*out_reg)?;
                     check_opt_pub(*bind_pub)?;
                     check_opt_pub(*bind_pub_if_active)?;
-                    let src_num = is_numeric_compatible(*src, &reg_numeric, prev_numeric);
+                    let src_p = resolve_prov(*src, &reg_prov, prev_prov);
                     if let Some(r) = *out_reg {
-                        reg_numeric[r as usize] = src_num;
+                        reg_prov[r as usize] = src_p;
                     }
-                    prev_numeric = src_num;
+                    prev_prov = src_p;
                     last_out_row = Some(cursor);
                     cursor += 1;
                 }
@@ -495,9 +516,9 @@ impl Fip114Program {
                     check_opt_reg(*out_reg)?;
                     check_opt_pub(*bind_pub)?;
                     if let Some(r) = *out_reg {
-                        reg_numeric[r as usize] = false;
+                        reg_prov[r as usize] = SrcProvenance::NonNumeric;
                     }
-                    prev_numeric = false;
+                    prev_prov = SrcProvenance::NonNumeric;
                     last_out_row = Some(cursor + 1);
                     cursor += 2;
                 }
@@ -505,35 +526,59 @@ impl Fip114Program {
                     check_src(*lhs, true, prev_ok)?;
                     check_src(*rhs, true, prev_ok)?;
                     check_pair_consts(*lhs, *rhs)?;
-                    prev_numeric = false;
+                    prev_prov = SrcProvenance::Unknown;
                     last_out_row = None;
                     cursor += 1;
                 }
                 Fip114Op::AssertNeq { lhs, rhs } => {
-                    // `[ZK-009]` + `[ZK-005]`: `DigestSrc::Val(_)` uses 5 base-2^26 limbs
-                    // (`limb0 < 2^26`), whereas non-numeric sources (`Const(lit >= 2^26)`,
-                    // `Reg` moved from `Const >= 2^26` or hash/ALU outputs, `Witness`, etc.)
-                    // store raw 31-bit felts in lane 0. Mixing `Val` with non-numeric sources
-                    // in `AssertNeq` can evaluate vacuously non-zero!
-                    if let (DigestSrc::Val(_), other) | (other, DigestSrc::Val(_)) = (*lhs, *rhs) {
-                        if let DigestSrc::Const(lit) = other {
-                            if lit >= (1u32 << 26) {
-                                return Err(format!(
-                                    "ZK-009: AssertNeq cannot compare 26-bit-limbed Val against raw Const({lit}) >= 2^26 (tautology); encode literal in limbs5 or use U128LinearEq"
-                                ));
-                            }
-                        } else if !is_numeric_compatible(other, &reg_numeric, prev_numeric) {
-                            return Err(format!(
-                                "ZK-005: AssertNeq cannot mix 26-bit-limbed Val with non-numeric operand {other:?}"
-                            ));
-                        }
-                    }
                     let row = cursor.max(128);
                     let prev_at_row = last_out_row.is_some_and(|p| p + 1 == row);
                     check_src(*lhs, true, prev_at_row)?;
                     check_src(*rhs, true, prev_at_row)?;
                     check_pair_consts(*lhs, *rhs)?;
-                    prev_numeric = false;
+                    // `[ZK-009]` + `[ZK-005]` + `[ZK-002]`: Resolve provenance across `Move` and
+                    // `Prev` so `Move(Val(0) -> Reg(0)); AssertNeq(Reg(0), Const(1 << 27))` and
+                    // constant-vs-constant tautologies are unconditionally rejected!
+                    let lp = resolve_prov(*lhs, &reg_prov, prev_prov);
+                    let rp = resolve_prov(*rhs, &reg_prov, prev_prov);
+                    if matches!(
+                        (lp, rp),
+                        (
+                            SrcProvenance::SmallConst(_) | SrcProvenance::BigConst(_),
+                            SrcProvenance::SmallConst(_) | SrcProvenance::BigConst(_)
+                        )
+                    ) {
+                        return Err(format!(
+                            "ZK-002: AssertNeq cannot compare two constant operands ({lhs:?} vs {rhs:?})"
+                        ));
+                    }
+                    if let (SrcProvenance::LimbsVal, other_p, other_src)
+                    | (other_p, SrcProvenance::LimbsVal, other_src) =
+                        if lp == SrcProvenance::LimbsVal {
+                            (lp, rp, *rhs)
+                        } else if rp == SrcProvenance::LimbsVal {
+                            (rp, lp, *lhs)
+                        } else {
+                            (SrcProvenance::Unknown, SrcProvenance::Unknown, *rhs)
+                        }
+                    {
+                        match other_p {
+                            SrcProvenance::BigConst(lit) => {
+                                return Err(format!(
+                                    "ZK-005/ZK-009: AssertNeq cannot compare 26-bit-limbed Val (including via Move/Prev) against raw Const({lit}) >= 2^26 (tautology); encode literal in limbs5 or use U128LinearEq"
+                                ));
+                            }
+                            SrcProvenance::NonNumeric | SrcProvenance::Unknown => {
+                                return Err(format!(
+                                    "ZK-005: AssertNeq cannot mix 26-bit-limbed Val (including via Move/Prev) with non-numeric operand {other_src:?}"
+                                ));
+                            }
+                            SrcProvenance::LimbsVal
+                            | SrcProvenance::PubNumeric
+                            | SrcProvenance::SmallConst(_) => {}
+                        }
+                    }
+                    prev_prov = SrcProvenance::Unknown;
                     last_out_row = None;
                     cursor = row + 1;
                 }
@@ -3216,6 +3261,88 @@ mod tests {
         assert!(
             zk005_indirect.validate().unwrap_err().contains("ZK-005"),
             "ZK-005: indirect Move(Const >= 2^26) -> AssertNeq(Val, Reg) must be rejected"
+        );
+
+        // `[ZK-002]`: 1-hop `Move(Val(0) -> Reg(0)); AssertNeq(Reg(0), Const(1 << 27))` MUST be rejected!
+        let zk002_move_val_reg = Fip114Program {
+            name: "zk002_move_val_reg_big_const".into(),
+            log_rows: 8,
+            num_public_blocks: 1,
+            num_witness_digests: 0,
+            num_merkle_paths: 0,
+            ops: vec![
+                Fip114Op::Move {
+                    src: DigestSrc::Val(0),
+                    out_reg: Some(0),
+                    bind_pub: None,
+                    bind_pub_if_active: None,
+                },
+                Fip114Op::AssertNeq {
+                    lhs: DigestSrc::Reg(0),
+                    rhs: DigestSrc::Const(1u32 << 27),
+                },
+            ],
+        };
+        let err_reg = zk002_move_val_reg.validate().unwrap_err();
+        assert!(
+            err_reg.contains("ZK-009") || err_reg.contains("ZK-005"),
+            "ZK-002: Move(Val(0) -> Reg(0)); AssertNeq(Reg(0), Const(1 << 27)) must fail, got: {err_reg}"
+        );
+
+        // `[ZK-002]`: Multi-hop `Move(Val(0) -> Reg(0)); Move(Const(1 << 27) -> Reg(1)); AssertNeq(Reg(0), Reg(1))`
+        let zk002_two_regs = Fip114Program {
+            name: "zk002_two_regs_tautology".into(),
+            log_rows: 8,
+            num_public_blocks: 1,
+            num_witness_digests: 0,
+            num_merkle_paths: 0,
+            ops: vec![
+                Fip114Op::Move {
+                    src: DigestSrc::Val(0),
+                    out_reg: Some(0),
+                    bind_pub: None,
+                    bind_pub_if_active: None,
+                },
+                Fip114Op::Move {
+                    src: DigestSrc::Const(1u32 << 27),
+                    out_reg: Some(1),
+                    bind_pub: None,
+                    bind_pub_if_active: None,
+                },
+                Fip114Op::AssertNeq {
+                    lhs: DigestSrc::Reg(0),
+                    rhs: DigestSrc::Reg(1),
+                },
+            ],
+        };
+        assert!(
+            zk002_two_regs.validate().is_err(),
+            "ZK-002: two-register Val vs BigConst tautology must be rejected"
+        );
+
+        // `[ZK-002]`: Constant-vs-constant via `Move` MUST be rejected!
+        let zk002_const_const = Fip114Program {
+            name: "zk002_const_const".into(),
+            log_rows: 8,
+            num_public_blocks: 1,
+            num_witness_digests: 0,
+            num_merkle_paths: 0,
+            ops: vec![
+                Fip114Op::Move {
+                    src: DigestSrc::Const(5),
+                    out_reg: Some(0),
+                    bind_pub: None,
+                    bind_pub_if_active: None,
+                },
+                Fip114Op::AssertNeq {
+                    lhs: DigestSrc::Reg(0),
+                    rhs: DigestSrc::Const(7),
+                },
+            ],
+        };
+        assert!(
+            zk002_const_const.validate().unwrap_err().contains("ZK-002"),
+            "ZK-002: constant-vs-constant AssertNeq via Move must be rejected"
         );
     }
 

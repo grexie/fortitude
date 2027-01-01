@@ -146,12 +146,12 @@ Replace classical ECDSA (`secp256k1`) and Ed25519 with NIST post-quantum algorit
 8. **Unforgeable Anonymous `caller_tag`:** `caller_tag == P2Sponge(DOM_CALLER_TAG, spend_key, target_contract, tag_salt)` (contract-scoped when `tag_salt == None`, one-time ephemeral when `tag_salt == Some(r)`).
 9. **Transcript Binding:** `ShieldedPublicInputs::digest()` (`fort:zk:fs:v2:`) is bound as AIR public inputs into the Plonky3 Fiat-Shamir transcript, preventing any third-party proof or transaction malleation.
 
-#### Testnet Token & Prover Artifact Provenance (`v0.8.7`–`v0.8.9`, Chain `4314`)
+#### Testnet Token & Prover Artifact Provenance (`v0.9.3` / Protocol `V17`, Chain `4314`)
 | Component | Source & Compiler | Size / Digest | Role |
 |---|---|---|---|
-| `fort_zk.wasm` (Browser Prover) | `crates/fort-zk` (`libfortitude/wasm/fort_zk.wasm`) | `2,013,730` bytes · SHA-256 `c3e8e5c0ae340cf99ea366555541f94696f9d63b49a30450edbe1288ef3e394b` (`v0.9.0`, V17 `q=54` / `FTL2ST02`) | Client-side Plonky3 KoalaBear + Poseidon2-16 FRI STARK leaf, Mode B0 caller-tag, & `FIP-114` Level 2 browser prover |
-| `tFRC20` Testnet Faucet Contract | `examples/fir1-token` (`fort1t3quaxxvfrmlk9rtvftddn7wv7khzfsdntv76tq7wnvpz77vhdpq2cy7kj`, live Maranaia in `specs/FIXTURES.json`) | `23,243` bytes · `IFRC20` (`0xb03c3088`) | Chain `4314` `tFRC20` testnet faucet contract (ABI-identical to `FRC20.for`) |
-| `FRC20.for` (Forlica) | `examples/forlica/FRC20.for` (`forc >= 0.8.7`, `--storage slots`) | Reference non-custodial unfreezable `FRC-20` + `IFRC20Push` (`0xfd46568b`) | Canonical Forlica `FRC-20` reference contract (`--storage slots` emits `fort:rcpt:v3:` events; no admin `freeze()`) |
+| `fort_zk.wasm` (Browser Prover) | `crates/fort-zk` (`libfortitude/wasm/fort_zk.wasm`) | `1,999,242` bytes · SHA-256 `4c2f15c523508dffb59af3c3183c78d28ec56125d8eb0b1569d94ee49fc6c0ec` (`v0.9.3`, V17 `q=54` / `FTL2ST02`, `overflow-checks=true`) | Client-side Plonky3 KoalaBear + Poseidon2-16 FRI STARK leaf, Mode B0 caller-tag, & `FIP-114` Level 2 browser prover |
+| `tFRC20` Testnet Token Contract | `examples/fir1-token` (`fort16pjddt6qg889d0cfch0mt4vhzn0ztzs0yt0g44wq44960fucq58sjp2lkz`, live Maranaia in `specs/FIXTURES.json`) | `26,139` bytes · `IFRC20` (`0xb03c3088`) | Chain `4314` `tFRC20` testnet token contract (ABI-identical to `FRC20.for`) |
+| `FRC20.for` (Forlica) | `examples/forlica/FRC20.for` (`forc >= 0.9.0`, `--storage slots`) | Reference non-custodial unfreezable `FRC-20` + `IFRC20Push` (`0xfd46568b`) | Canonical Forlica `FRC-20` reference contract (`--storage slots` emits `fort:rcpt:v3:` events; no admin `freeze()`) |
 
 > **Wallet Privacy Note (`[L-04]`):** Wallets that want to hide leaf indices from untrusted RPC nodes should sync note commitments locally and compute `NoteMerklePath` on-device rather than querying `/note-path/<leaf_index>`.
 

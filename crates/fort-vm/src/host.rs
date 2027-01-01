@@ -8,8 +8,8 @@ use fort_crypto::{
     validate_stealth_pk_hash_distinct_from_spend_pk, verify_fip103_sponsor_pop,
     koala_leaf_verifier_id_for_protocol, verify_host_stark_with_l2_and_context_for_protocol,
     verify_signature, Address, EncryptedNote, KemAlg, PqFuelSchedule, ShieldedPaymentAddress,
-    SigAlg, KEM_ALG_ML_KEM_1024, L2_STMT_MAGIC, L2_STMT_MAGIC_V2, ML_KEM_1024_EK_LEN,
-    NATIVE_FORT_ASSET_ID,
+    SigAlg, KEM_ALG_ML_KEM_1024, KEM_ALG_ML_KEM_768, L2_STMT_MAGIC, L2_STMT_MAGIC_V2,
+    ML_KEM_1024_EK_LEN, ML_KEM_768_EK_LEN, NATIVE_FORT_ASSET_ID,
 };
 use fort_state::{AccessScope, StateFuelSchedule, TxOverlay};
 use solid_core::{consume_host_fuel, HostExtension, WorkerState};
@@ -772,7 +772,7 @@ impl HostExtension for FortHostExtension {
                     if value == 0 {
                         return Ok((Err("shielded payout value must be > 0".to_string()),));
                     }
-                    let (tx_hash, contract_addr, seq, can_emit, remaining_budget, is_ro) = {
+                    let (tx_hash, contract_addr, seq, can_emit, remaining_budget, is_ro, protocol_version) = {
                         let st = store
                             .data()
                             .get_extension::<ContractCallState>()
@@ -784,6 +784,7 @@ impl HostExtension for FortHostExtension {
                             st.overlay.can_emit_value(value),
                             st.overlay.payout_budget_remaining(),
                             st.overlay.is_read_only(),
+                            st.protocol_version,
                         )
                     };
                     if is_ro {
@@ -791,55 +792,87 @@ impl HostExtension for FortHostExtension {
                             "static-call: emit-shielded-output forbidden in read-only context".to_string(),
                         ),));
                     }
-                    // Verify payout budget BEFORE running expensive ML-KEM-768 encapsulation (`[VM-L01]`),
+                    // Verify payout budget BEFORE running expensive ML-KEM encapsulation (`[VM-L01]`),
                     // and only advance `emit_seq` on successful emission!
                     if !can_emit {
                         return Ok((Err(format!(
                             "insufficient contract balance for shielded payout: requested {value}, remaining {remaining_budget}"
                         )),));
                     }
-                    // PRIVACY-001 boundary: `emit-shielded-output` is the deterministic consensus-push
-                    // fallback (used strictly by immutable FIP-101 vesting contracts and legacy 1-arg
-                    // push callers); because validators must derive an identical `note_root` during
-                    // deterministic replay, KEM & blinding randomness cannot use node-local CSPRNG here.
-                    // Confidential contract payouts MUST use `custody.emitSealedOutput`
-                    // (`solid:chain-ctx/custody@0.1.0::emit-sealed-output`) where the caller seals the
-                    // 1,813-byte ML-KEM-1024 envelope off-chain with OS CSPRNG entropy (`[S-02]`, `FIP-118`).
-                    let viewing_ek = if recipient_ek.len() == 1 + ML_KEM_1024_EK_LEN {
-                        if recipient_ek[0] != KEM_ALG_ML_KEM_1024 {
-                            return Ok((Err(format!(
-                                "FIP-118: emit-shielded-output kem_alg 0x{:02x} != active ML-KEM-1024 (0x02)",
-                                recipient_ek[0]
-                            )),));
+                    // PRIVACY-001 boundary & `PQ-003`: `emit-shielded-output` is the deterministic
+                    // consensus-push fallback (used strictly by immutable FIP-101 vesting contracts
+                    // and legacy 1-arg push callers); gate KEM selection on
+                    // `KemAlg::active_for_protocol(protocol_version)` so historical `< V16` replay
+                    // uses `ML-KEM-768` (`v1` domains) while `>= V16` strictly enforces `ML-KEM-1024`
+                    // (`v2` domains).
+                    let active_kem = KemAlg::active_for_protocol(protocol_version);
+                    let (viewing_ek, kem_seed, blinding) = match active_kem {
+                        KemAlg::MlKem1024 => {
+                            let ek = if recipient_ek.len() == 1 + ML_KEM_1024_EK_LEN {
+                                if recipient_ek[0] != KEM_ALG_ML_KEM_1024 {
+                                    return Ok((Err(format!(
+                                        "FIP-118: emit-shielded-output kem_alg 0x{:02x} != active ML-KEM-1024 (0x02)",
+                                        recipient_ek[0]
+                                    )),));
+                                }
+                                recipient_ek[1..].to_vec()
+                            } else if recipient_ek.len() == ML_KEM_1024_EK_LEN {
+                                recipient_ek
+                            } else {
+                                return Ok((Err(format!(
+                                    "FIP-118: invalid recipient viewing_ek length {} (expected 1569 tagged 0x02||ek or 1568 ML-KEM-1024 ek)",
+                                    recipient_ek.len()
+                                )),));
+                            };
+                            let mut kem_buf = Vec::with_capacity(89);
+                            kem_buf.extend_from_slice(b"fort:emit:kem:v2:");
+                            kem_buf.push(KEM_ALG_ML_KEM_1024);
+                            kem_buf.extend_from_slice(&tx_hash);
+                            kem_buf.extend_from_slice(contract_addr.as_bytes());
+                            kem_buf.extend_from_slice(&seq.to_le_bytes());
+
+                            let mut blind_buf = Vec::with_capacity(91);
+                            blind_buf.extend_from_slice(b"fort:emit:blind:v2:");
+                            blind_buf.push(KEM_ALG_ML_KEM_1024);
+                            blind_buf.extend_from_slice(&tx_hash);
+                            blind_buf.extend_from_slice(contract_addr.as_bytes());
+                            blind_buf.extend_from_slice(&seq.to_le_bytes());
+                            (ek, sha3_256(&kem_buf), sha3_256(&blind_buf))
                         }
-                        recipient_ek[1..].to_vec()
-                    } else if recipient_ek.len() == ML_KEM_1024_EK_LEN {
-                        recipient_ek
-                    } else {
-                        return Ok((Err(format!(
-                            "FIP-118: invalid recipient viewing_ek length {} (expected 1569 tagged 0x02||ek or 1568 ML-KEM-1024 ek)",
-                            recipient_ek.len()
-                        )),));
+                        KemAlg::MlKem768 => {
+                            let ek = if recipient_ek.len() == 1 + ML_KEM_768_EK_LEN {
+                                if recipient_ek[0] != KEM_ALG_ML_KEM_768 {
+                                    return Ok((Err(format!(
+                                        "FIP-118: emit-shielded-output kem_alg 0x{:02x} != active ML-KEM-768 (0x01) for protocol v{protocol_version}",
+                                        recipient_ek[0]
+                                    )),));
+                                }
+                                recipient_ek[1..].to_vec()
+                            } else if recipient_ek.len() == ML_KEM_768_EK_LEN {
+                                recipient_ek
+                            } else {
+                                return Ok((Err(format!(
+                                    "FIP-118: invalid recipient viewing_ek length {} (expected 1185 tagged 0x01||ek or 1184 ML-KEM-768 ek for protocol v{protocol_version})",
+                                    recipient_ek.len()
+                                )),));
+                            };
+                            let mut kem_buf = Vec::with_capacity(88);
+                            kem_buf.extend_from_slice(b"fort:emit:kem:v1:");
+                            kem_buf.extend_from_slice(&tx_hash);
+                            kem_buf.extend_from_slice(contract_addr.as_bytes());
+                            kem_buf.extend_from_slice(&seq.to_le_bytes());
+
+                            let mut blind_buf = Vec::with_capacity(90);
+                            blind_buf.extend_from_slice(b"fort:emit:blind:v1:");
+                            blind_buf.extend_from_slice(&tx_hash);
+                            blind_buf.extend_from_slice(contract_addr.as_bytes());
+                            blind_buf.extend_from_slice(&seq.to_le_bytes());
+                            (ek, sha3_256(&kem_buf), sha3_256(&blind_buf))
+                        }
                     };
 
-                    let mut kem_buf = Vec::with_capacity(89);
-                    kem_buf.extend_from_slice(b"fort:emit:kem:v2:");
-                    kem_buf.push(KEM_ALG_ML_KEM_1024);
-                    kem_buf.extend_from_slice(&tx_hash);
-                    kem_buf.extend_from_slice(contract_addr.as_bytes());
-                    kem_buf.extend_from_slice(&seq.to_le_bytes());
-                    let kem_seed = sha3_256(&kem_buf);
-
-                    let mut blind_buf = Vec::with_capacity(91);
-                    blind_buf.extend_from_slice(b"fort:emit:blind:v2:");
-                    blind_buf.push(KEM_ALG_ML_KEM_1024);
-                    blind_buf.extend_from_slice(&tx_hash);
-                    blind_buf.extend_from_slice(contract_addr.as_bytes());
-                    blind_buf.extend_from_slice(&seq.to_le_bytes());
-                    let blinding = sha3_256(&blind_buf);
-
                     let recipient = ShieldedPaymentAddress {
-                        kem_alg: KemAlg::MlKem1024,
+                        kem_alg: active_kem,
                         display_id: Address::ZERO,
                         spend_pk,
                         viewing_ek,

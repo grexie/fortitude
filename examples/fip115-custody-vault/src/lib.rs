@@ -168,6 +168,13 @@ fn read_slice<'a>(inp: &'a [u8], off: &mut usize, n: usize) -> Result<&'a [u8], 
     Ok(s)
 }
 
+fn require_end(inp: &[u8], off: usize) -> Result<(), String> {
+    if off != inp.len() {
+        return Err("trailing input".into());
+    }
+    Ok(())
+}
+
 fn read_u64(inp: &[u8], off: &mut usize) -> Result<u64, String> {
     let b = read_slice(inp, off, 8)?;
     Ok(u64::from_le_bytes(b.try_into().unwrap()))
@@ -199,17 +206,25 @@ impl Guest for CustodyVault {
         let mut off = 1usize;
         match op {
             // 0x01: accept-custody() -> returns accepted u128 LE
-            0x01 => custody::accept_custody(),
+            0x01 => {
+                require_end(&input, off)?;
+                custody::accept_custody()
+            }
             // 0x02: ignore attached value (returns Ok WITHOUT calling accept-custody — host MUST revert!)
-            0x02 => Ok(Vec::new()),
+            0x02 => {
+                require_end(&input, off)?;
+                Ok(Vec::new())
+            }
             // 0x03: double accept-custody() -> second call MUST fail!
             0x03 => {
+                require_end(&input, off)?;
                 let _ = custody::accept_custody()?;
                 custody::accept_custody()
             }
             // 0x04: delegate-call child that accepts & reverts, then parent accepts cleanly!
             0x04 => {
                 let impl_addr = read_slice(&input, &mut off, 32)?;
+                require_end(&input, off)?;
                 let child_res = context::delegate_call(impl_addr, &[0x05]);
                 if child_res.is_ok() {
                     return Err("expected child delegate to revert".into());
@@ -218,11 +233,13 @@ impl Guest for CustodyVault {
             }
             // 0x05: helper for 0x04 — calls accept-custody() then explicitly reverts!
             0x05 => {
+                require_end(&input, off)?;
                 let _ = custody::accept_custody()?;
                 Err("intentional child revert after accept".into())
             }
             // 0x06: custody-balances() -> 48 bytes (total || reserved || free)
             0x06 => {
+                require_end(&input, off)?;
                 let (t, r, f) = custody::custody_balances();
                 let mut out = Vec::with_capacity(48);
                 out.extend_from_slice(&t);
@@ -232,12 +249,13 @@ impl Guest for CustodyVault {
             }
             // 0x07: accept-custody() + reserve-bucket(bucket_id, owner_id, beneficiary_id, amount_le, expiry)
             0x07 => {
-                let _ = custody::accept_custody()?;
                 let bid = read_slice(&input, &mut off, 32)?;
                 let oid = read_slice(&input, &mut off, 32)?;
                 let ben = read_slice(&input, &mut off, 32)?;
                 let amt = read_slice(&input, &mut off, 16)?;
                 let exp = read_u64(&input, &mut off)?;
+                require_end(&input, off)?;
+                let _ = custody::accept_custody()?;
                 let ep = custody::reserve_bucket(bid, oid, ben, amt, exp)?;
                 Ok(ep.to_le_bytes().to_vec())
             }
@@ -248,6 +266,7 @@ impl Guest for CustodyVault {
                 let ben = read_slice(&input, &mut off, 32)?;
                 let amt = read_slice(&input, &mut off, 16)?;
                 let exp = read_u64(&input, &mut off)?;
+                require_end(&input, off)?;
                 let ep = custody::reserve_bucket(bid, oid, ben, amt, exp)?;
                 Ok(ep.to_le_bytes().to_vec())
             }
@@ -256,6 +275,7 @@ impl Guest for CustodyVault {
                 let bid = read_slice(&input, &mut off, 32)?;
                 let add = read_slice(&input, &mut off, 16)?;
                 let final_h = read_u64(&input, &mut off)?;
+                require_end(&input, off)?;
                 custody::encumber_bucket(bid, add, final_h)?;
                 Ok(Vec::new())
             }
@@ -263,17 +283,20 @@ impl Guest for CustodyVault {
             0x0A => {
                 let bid = read_slice(&input, &mut off, 32)?;
                 let val = read_slice(&input, &mut off, 16)?;
+                require_end(&input, off)?;
                 custody::release_bucket_to_free(bid, val)?;
                 Ok(Vec::new())
             }
             // 0x0B: expire-encumbrance(bucket_id) -> returns cleared u128 LE
             0x0B => {
                 let bid = read_slice(&input, &mut off, 32)?;
+                require_end(&input, off)?;
                 custody::expire_encumbrance(bid)
             }
             // 0x0C: close-bucket(bucket_id)
             0x0C => {
                 let bid = read_slice(&input, &mut off, 32)?;
+                require_end(&input, off)?;
                 custody::close_bucket(bid)?;
                 Ok(Vec::new())
             }
@@ -284,6 +307,7 @@ impl Guest for CustodyVault {
                 let ben = read_slice(&input, &mut off, 32)?;
                 let amt = read_slice(&input, &mut off, 16)?;
                 let exp = read_u64(&input, &mut off)?;
+                require_end(&input, off)?;
                 let ep = custody::recycle_bucket(bid, oid, ben, amt, exp)?;
                 Ok(ep.to_le_bytes().to_vec())
             }
@@ -293,6 +317,7 @@ impl Guest for CustodyVault {
                 let val = read_slice(&input, &mut off, 16)?;
                 let from_enc = read_slice(&input, &mut off, 16)?;
                 let env = read_sealed_envelope(&input, &mut off)?;
+                require_end(&input, off)?;
                 custody::payout_from_bucket_sealed(bid, val, from_enc, &env)
             }
             // 0x0F: burn-from-bucket(bucket_id, val_le, from_enc_le)
@@ -300,12 +325,14 @@ impl Guest for CustodyVault {
                 let bid = read_slice(&input, &mut off, 32)?;
                 let val = read_slice(&input, &mut off, 16)?;
                 let from_enc = read_slice(&input, &mut off, 16)?;
+                require_end(&input, off)?;
                 custody::burn_from_bucket(bid, val, from_enc)?;
                 Ok(Vec::new())
             }
             // 0x10: burn-custody(val_le)
             0x10 => {
                 let val = read_slice(&input, &mut off, 16)?;
+                require_end(&input, off)?;
                 custody::burn_custody(val)?;
                 Ok(Vec::new())
             }
@@ -313,6 +340,7 @@ impl Guest for CustodyVault {
             0x11 => {
                 let val = read_slice(&input, &mut off, 16)?;
                 let env = read_sealed_envelope(&input, &mut off)?;
+                require_end(&input, off)?;
                 custody::emit_sealed_output(val, &env)
             }
             // 0x12: legacy emit-shielded-output(ek, spk, val_le) — must NEVER spend reserved_total!
@@ -325,9 +353,7 @@ impl Guest for CustodyVault {
                 }
                 let spk = read_slice(&input, &mut off, 32)?;
                 let val = read_slice(&input, &mut off, 16)?;
-                if off != input.len() {
-                    return Err("trailing input".into());
-                }
+                require_end(&input, off)?;
                 context::emit_shielded_output(ek, spk, val, b"legacy")
             }
             // 0x13: rebalance-buckets-batch(count: u8, [bid(32), is_expand(1), delta(16)]...)
@@ -345,12 +371,12 @@ impl Guest for CustodyVault {
                         new_acceptance_expiry: None,
                     });
                 }
+                require_end(&input, off)?;
                 custody::rebalance_buckets_batch(&ops)?;
                 Ok(Vec::new())
             }
             // 0x14: full V11 flow in one tx: accept -> reserve -> payout-from-bucket-sealed -> burn-from-bucket
             0x14 => {
-                let _ = custody::accept_custody()?;
                 let bid = read_slice(&input, &mut off, 32)?;
                 let oid = read_slice(&input, &mut off, 32)?;
                 let ben = read_slice(&input, &mut off, 32)?;
@@ -359,6 +385,8 @@ impl Guest for CustodyVault {
                 let payout_amt = read_slice(&input, &mut off, 16)?;
                 let burn_amt = read_slice(&input, &mut off, 16)?;
                 let env = read_sealed_envelope(&input, &mut off)?;
+                require_end(&input, off)?;
+                let _ = custody::accept_custody()?;
                 let _ = custody::reserve_bucket(bid, oid, ben, reserve_amt, exp)?;
                 let cm = custody::payout_from_bucket_sealed(bid, payout_amt, &[0u8; 16], &env)?;
                 custody::burn_from_bucket(bid, burn_amt, &[0u8; 16])?;
@@ -399,5 +427,85 @@ mod tests {
         let res = CustodyVault::execute(valid).expect("1,569-byte 0x02 ML-KEM-1024 ek must succeed");
         assert_eq!(res.len(), 32);
         assert_eq!(host_mock::LAST_EMITTED_EK_LEN.with(|l| *l.borrow()), 1569);
+    }
+
+    fn dummy_env_bytes() -> Vec<u8> {
+        let mut e = Vec::new();
+        e.extend_from_slice(&[0x11u8; 32]); // spend_pk
+        e.extend_from_slice(&[0x22u8; 32]); // blinding
+        e.extend_from_slice(&4u16.to_le_bytes());
+        e.extend_from_slice(&[0x33u8; 4]); // kem_ct
+        e.extend_from_slice(&4u16.to_le_bytes());
+        e.extend_from_slice(&[0x44u8; 4]); // aead_ct
+        e
+    }
+
+    #[test]
+    fn frc004_all_opcodes_reject_trailing_calldata() {
+        let env = dummy_env_bytes();
+        let mut op12 = vec![0x12u8, 0x02];
+        op12.extend_from_slice(&vec![0xCCu8; 1568]);
+        op12.extend_from_slice(&[0x11u8; 32]);
+        op12.extend_from_slice(&100u128.to_le_bytes());
+
+        let mut op13 = vec![0x13u8, 1];
+        op13.extend_from_slice(&[0xAAu8; 32]);
+        op13.push(1);
+        op13.extend_from_slice(&10u128.to_le_bytes());
+
+        let mut op14 = vec![0x14u8];
+        op14.extend_from_slice(&[0xAAu8; 32]);
+        op14.extend_from_slice(&[0xBBu8; 32]);
+        op14.extend_from_slice(&[0xCCu8; 32]);
+        op14.extend_from_slice(&100u128.to_le_bytes());
+        op14.extend_from_slice(&500u64.to_le_bytes());
+        op14.extend_from_slice(&40u128.to_le_bytes());
+        op14.extend_from_slice(&10u128.to_le_bytes());
+        op14.extend_from_slice(&env);
+
+        let cases: Vec<(u8, Vec<u8>, bool)> = vec![
+            (0x01, vec![0x01], true),
+            (0x02, vec![0x02], true),
+            (0x03, vec![0x03], true),
+            (0x04, [&[0x04][..], &[0xAAu8; 32]].concat(), true),
+            (0x05, vec![0x05], false), // 0x05 intentionally reverts after accept
+            (0x06, vec![0x06], true),
+            (0x07, [&[0x07][..], &[1u8; 32], &[2u8; 32], &[3u8; 32], &10u128.to_le_bytes(), &50u64.to_le_bytes()].concat(), true),
+            (0x08, [&[0x08][..], &[1u8; 32], &[2u8; 32], &[3u8; 32], &10u128.to_le_bytes(), &50u64.to_le_bytes()].concat(), true),
+            (0x09, [&[0x09][..], &[1u8; 32], &10u128.to_le_bytes(), &50u64.to_le_bytes()].concat(), true),
+            (0x0A, [&[0x0A][..], &[1u8; 32], &10u128.to_le_bytes()].concat(), true),
+            (0x0B, [&[0x0B][..], &[1u8; 32]].concat(), true),
+            (0x0C, [&[0x0C][..], &[1u8; 32]].concat(), true),
+            (0x0D, [&[0x0D][..], &[1u8; 32], &[2u8; 32], &[3u8; 32], &10u128.to_le_bytes(), &50u64.to_le_bytes()].concat(), true),
+            (0x0E, [&[0x0E][..], &[1u8; 32], &10u128.to_le_bytes(), &0u128.to_le_bytes(), &env].concat(), true),
+            (0x0F, [&[0x0F][..], &[1u8; 32], &10u128.to_le_bytes(), &0u128.to_le_bytes()].concat(), true),
+            (0x10, [&[0x10][..], &10u128.to_le_bytes()].concat(), true),
+            (0x11, [&[0x11][..], &10u128.to_le_bytes(), &env].concat(), true),
+            (0x12, op12, true),
+            (0x13, op13, true),
+            (0x14, op14, true),
+        ];
+
+        for (op, exact, expect_ok) in cases {
+            if expect_ok {
+                assert!(
+                    CustodyVault::execute(exact.clone()).is_ok(),
+                    "opcode 0x{op:02X} exact calldata must succeed"
+                );
+            } else {
+                let err = CustodyVault::execute(exact.clone()).unwrap_err();
+                assert!(
+                    err.contains("intentional child revert"),
+                    "opcode 0x{op:02X} exact calldata unexpected err: {err}"
+                );
+            }
+            let mut with_trailing = exact;
+            with_trailing.push(0xFF);
+            let err = CustodyVault::execute(with_trailing).unwrap_err();
+            assert!(
+                err.contains("trailing input"),
+                "FRC-004: opcode 0x{op:02X} MUST reject trailing bytes (got: {err})"
+            );
+        }
     }
 }

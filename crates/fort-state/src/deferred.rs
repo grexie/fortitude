@@ -220,6 +220,10 @@ impl DeferredExecution {
             base_slot.saturating_add(MAX_DEFERRED_OVERFLOW_SLOTS),
             self.scheduled_timestamp_ms
         );
+        ensure!(
+            !(!self.v17_entry && self.funded_from_custody),
+            "FIP-117: pre-V17 deferred entry (!v17_entry) cannot carry funded_from_custody=true"
+        );
         Ok(())
     }
 

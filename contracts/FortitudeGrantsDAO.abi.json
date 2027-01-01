@@ -1,5 +1,5 @@
 {
-  "compiler": "forc 0.8.10",
+  "compiler": "forc 0.9.3",
   "contract": "FortitudeGrantsDAO",
   "interface_ids": [
     [
@@ -48,6 +48,20 @@
         {
           "name": "",
           "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "genesisHash",
+      "signature": "genesisHash()",
+      "selector": "0xab35892b",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes32"
         }
       ],
       "mutability": "view"
@@ -218,6 +232,40 @@
     },
     {
       "kind": "function",
+      "name": "initWithGenesis",
+      "signature": "initWithGenesis(u64,bytes32,u64,u64,u16,u16)",
+      "selector": "0x6e62ce5f",
+      "inputs": [
+        {
+          "name": "_chainId",
+          "type": "u64"
+        },
+        {
+          "name": "_genesisHash",
+          "type": "bytes32"
+        },
+        {
+          "name": "_votingPeriodMs",
+          "type": "u64"
+        },
+        {
+          "name": "_timelockMs",
+          "type": "u64"
+        },
+        {
+          "name": "_quorumBps",
+          "type": "u16"
+        },
+        {
+          "name": "_approvalBps",
+          "type": "u16"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
       "name": "totalActiveVotingPower",
       "signature": "totalActiveVotingPower()",
       "selector": "0xcec0545f",
@@ -335,10 +383,10 @@
       "mutability": "mutable"
     },
     {
-      "kind": "function",
+      "kind": "shielded_function",
       "name": "registerParticipant",
-      "signature": "registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)",
-      "selector": "0x851df4ef",
+      "signature": "registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)",
+      "selector": "0xca046b13",
       "inputs": [
         {
           "name": "h",
@@ -362,11 +410,20 @@
         },
         {
           "name": "c",
-          "type": "bytes4"
+          "type": "u32"
+        },
+        {
+          "name": "ct",
+          "type": "bytes32"
+        },
+        {
+          "name": "zkProof",
+          "type": "bytes"
         }
       ],
       "outputs": [],
-      "mutability": "mutable"
+      "mutability": "mutable",
+      "shielded": true
     },
     {
       "kind": "function",
@@ -391,10 +448,10 @@
       "mutability": "mutable"
     },
     {
-      "kind": "function",
+      "kind": "shielded_function",
       "name": "updateReceivingAddress",
-      "signature": "updateReceivingAddress(bytes32,bytes,bytes4)",
-      "selector": "0x6999bdde",
+      "signature": "updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)",
+      "selector": "0xa4f0d263",
       "inputs": [
         {
           "name": "s",
@@ -406,11 +463,20 @@
         },
         {
           "name": "c",
-          "type": "bytes4"
+          "type": "u32"
+        },
+        {
+          "name": "ct",
+          "type": "bytes32"
+        },
+        {
+          "name": "zkProof",
+          "type": "bytes"
         }
       ],
       "outputs": [],
-      "mutability": "mutable"
+      "mutability": "mutable",
+      "shielded": true
     },
     {
       "kind": "function",
@@ -884,14 +950,19 @@
           "type": "bool"
         }
       ],
-      "outputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
       "mutability": "mutable"
     },
     {
       "kind": "function",
       "name": "bridgePool4ToL1",
-      "signature": "bridgePool4ToL1(bytes32,bytes32)",
-      "selector": "0x8e1ea9c3",
+      "signature": "bridgePool4ToL1(bytes32,bytes32,bytes,bytes)",
+      "selector": "0x261ab15d",
       "inputs": [
         {
           "name": "tg",
@@ -900,6 +971,14 @@
         {
           "name": "sid",
           "type": "bytes32"
+        },
+        {
+          "name": "spk",
+          "type": "bytes"
+        },
+        {
+          "name": "ssig",
+          "type": "bytes"
         }
       ],
       "outputs": [],
@@ -1112,6 +1191,65 @@
         }
       ],
       "mutability": "pure"
+    }
+  ],
+  "circuits": [
+    {
+      "function_name": "registerParticipant",
+      "signature": "registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)",
+      "selector": "0xca046b13",
+      "verifier_id": "0x7d3a0803d1dc118a0feb6c7b15af207916afa16bd1ebad886fe24f433e5b0fde",
+      "descriptor_hex": "0x46544c3244533031080801007842e24fd93067ab2297108fcf9ed0f0462764b5026dfc209dff7bf44ef1f923000791544ef4496035096c65ffe9d8518f04a22c3437821137d53f6a50bf6e44fb85c4047545ef3263fa055fc3c6c86363d84f21e8fc7161d6e54730d650da01c1119e430a14617af39d4e44d5374d33ee768f4b109de9025e58ac09b08559062d9edb66827c34280a960d062389c722a88b2f441dbb0e1420c3f631d8b31a60eedbf20514cbfa043f35a77326bb2334ffc2b763ac58176bb1bf2114e8f5e722ade15123865f4d63bc72e83c4a43e420c2971518e9275c11c0665707aaefac64b246d20be2ad0f60cef7bd73f9042c5241550265bb69ce4275a2c112e407ef55f8c8f841862e4e1f16fc1f11de55f4217a92a0789c209a7667eccd1ca29baa3641d31e44b858c5056317363cd829d344fb79eb6f6a811e16ad81a55b8e0fef187dcea5189b50f21cbaf4657947cd1602f65eb95815537a1e43dd5d382aa626176a461e77f8bebc128023ae35c5bfaa1f9900823a30778d23c17ab1209c23392d10451e40f561953d7a53433835a8a069b4745e3fdf38f83420fe4773f02d05733b67170361fec26b0b111a007e317354ced9986dacb1fb52feec6c5d186441615f82456c0fa7dd0b3bbb6f2d311cca2546d1753898bc057ce934880100a12542d3bcef5a746423099b80e6772848b83bc1221e5a3465ae135714542618c3185cd7941b5117c5773a48e0e667b9406525bc46760bf119b9354017ac37ca7ff03b",
+      "log_rows": 8,
+      "proof_weight": 1,
+      "num_public_blocks": 8,
+      "public_bindings": [
+        "digest:s",
+        "contract_address(poseidon2)",
+        "digest:ct",
+        "hashed_dyn:h",
+        "hashed_dyn:u",
+        "digest:d",
+        "hashed_dyn:v",
+        "u64:c"
+      ],
+      "private_params": [
+        {
+          "name": "spendSk",
+          "type": "bytes32"
+        },
+        {
+          "name": "tagSalt",
+          "type": "bytes32"
+        }
+      ]
+    },
+    {
+      "function_name": "updateReceivingAddress",
+      "signature": "updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)",
+      "selector": "0xa4f0d263",
+      "verifier_id": "0x82c3ce8192d01bab75946799283a13e33f0e33dfbbff450e0077cac0bab67db3",
+      "descriptor_hex": "0x46544c324453303108050100e00a8582539fa1016734e5f83ab79b31d16bd4fc28399b53384afb885ab07274f86d8c2feff47318f931c8049b40b550f9fda65f95ef9641ed75ec72d4e76e3b5cf0c478549f566e6de3015968dd336cceb4cf20f2f4ad02a1a9307404dca6674d2c4259eaa15f0c418fd072609175592585bf3761cc4720e649546697915809b349590e31a2a80f831756586a644f48c5b03b77c7c24048ec993e32321d8224a3d4dc78a2e8747d9948fb6a59fa1f7d19531903eba09e15ddeab73d3b6e651060e3ad57acf4d5715ae8d94ffad02211dcb7f621f416a24356221d410a8f653d18d33e28a14b630663fbb658dd38ec39bb87f935a5e7760b8265e10bcd01801c99c03352d474c746e3271369a0004522e8b04d1c8b5d80645c5a5548cea9cf0dffa40e2fe49abf20d586202b702db16adb34853c4a4fac05c573b36cc2e1a53421765762ea9ffa15c2a7bb3105e36d4abb168a6e78a75269574b1f6e2113a13bd6717b7ea31fd7424061fa1b5941e775f480da0627d46130f1da8a68942875072f65052868654a6f3b43b1046e3e5e2543b8c11d510eba7af5e24f60cf6e60306d5a7700585cdf12f03d082fcac5e9132b3d3d08ab870733f50f203d0e6c9179625dd8501b1d3a6706eec1041885822cacd9593b34f83d0e806561029f750c49e52cf62b380dde7acdea147ab5018e00b46e340713d61302f889553207028b31f2d28e27bb4d2070476ade6731ead07b40e9e769a6ba8f1bce274f57df77c336",
+      "log_rows": 8,
+      "proof_weight": 1,
+      "num_public_blocks": 5,
+      "public_bindings": [
+        "digest:s",
+        "contract_address(poseidon2)",
+        "digest:ct",
+        "hashed_dyn:v",
+        "u64:c"
+      ],
+      "private_params": [
+        {
+          "name": "spendSk",
+          "type": "bytes32"
+        },
+        {
+          "name": "tagSalt",
+          "type": "bytes32"
+        }
+      ]
     }
   ]
 }

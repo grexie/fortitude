@@ -581,7 +581,7 @@ pub fn decode_base_shell_chunk(bytes: &[u8]) -> Result<FullStateSnapshot> {
     Ok(shell)
 }
 
-fn encode_deferred_chunk(
+pub fn encode_deferred_chunk(
     chunk_seq: u32,
     entries: &[&crate::DeferredExecution],
 ) -> Result<Vec<u8>> {
@@ -636,7 +636,7 @@ fn encode_deferred_chunk(
     Ok(out)
 }
 
-fn decode_deferred_chunk(
+pub fn decode_deferred_chunk(
     bytes: &[u8],
     expected_seq: u32,
     expected_count: u32,
@@ -733,7 +733,7 @@ fn decode_deferred_chunk(
         );
         let parameters = bytes[off..off + params_len].to_vec();
         off += params_len;
-        out.push(crate::DeferredExecution {
+        let entry = crate::DeferredExecution {
             target_slot,
             seq,
             defer_id,
@@ -747,7 +747,11 @@ fn decode_deferred_chunk(
             scheduled_height,
             funded_from_custody,
             v17_entry,
-        });
+        };
+        entry
+            .validate()
+            .with_context(|| format!("invalid FORTSS02 deferred execution entry at {i}"))?;
+        out.push(entry);
     }
     ensure!(
         off == bytes.len(),

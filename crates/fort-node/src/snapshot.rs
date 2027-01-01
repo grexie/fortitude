@@ -1120,7 +1120,7 @@ impl CachedSnapshotRelay {
                         min_quorum,
                     );
                     match verify_res {
-                        Ok(()) => {
+                        Ok(_verified_committee) => {
                             verified_candidates.push((peer_id, m));
                         }
                         Err(e) => {
@@ -1327,6 +1327,8 @@ pub async fn sync_chunked_snapshot_from_p2p(
             )
         }
     })?;
+    let verified_target_seats =
+        verify_manifest_for_node(node, &manifest, trusted_validators, min_quorum)?;
     ensure!(
         manifest.height > node.latest_height(),
         "remote snapshot height {} does not advance beyond local height {}",
@@ -1402,7 +1404,7 @@ pub async fn sync_chunked_snapshot_from_p2p(
     );
 
     let node_clone = node.clone();
-    let ckpt_clone = manifest.checkpoint.clone();
+    let manifest_clone = manifest.clone();
     let expected_uncomp = manifest.uncompressed_bytes;
     let magic_clone = manifest.magic.clone();
     let cert_opt = manifest.finality_cert.clone();
@@ -1410,7 +1412,21 @@ pub async fn sync_chunked_snapshot_from_p2p(
     tokio::task::spawn_blocking(move || -> Result<()> {
         let snapshot = decode_snapshot_payload(&magic_clone, &compressed, expected_uncomp)?;
         drop(compressed);
-        node_clone.hydrate_from_verified_snapshot(snapshot, ckpt_clone)?;
+        verify_decoded_snapshot_committee_binding(
+            &node_clone,
+            &manifest_clone,
+            &snapshot,
+            verified_target_seats.as_deref(),
+            min_quorum,
+        )?;
+        let verified_addrs: Option<Vec<Address>> = verified_target_seats
+            .as_ref()
+            .map(|seats| seats.iter().map(|s| s.validator).collect());
+        node_clone.hydrate_from_verified_snapshot_with_committee(
+            snapshot,
+            manifest_clone.checkpoint,
+            verified_addrs.as_deref(),
+        )?;
         if !handover_chain.is_empty() {
             node_clone.hydrate_epoch_handover_chain(handover_chain);
         }
@@ -1469,6 +1485,8 @@ pub async fn sync_chunked_snapshot_from_http(
     }
     let (primary_base, manifest) =
         chosen.ok_or_else(|| anyhow!("no HTTP/HTTPS peer served a verified FORTSS01 snapshot manifest"))?;
+    let verified_target_seats =
+        verify_manifest_for_node(node, &manifest, trusted_validators, min_quorum)?;
     ensure!(
         manifest.height > node.latest_height(),
         "remote HTTP snapshot height {} does not advance beyond local height {}",
@@ -1561,7 +1579,7 @@ pub async fn sync_chunked_snapshot_from_http(
         manifest.total_bytes
     );
     let node_clone = node.clone();
-    let ckpt_clone = manifest.checkpoint.clone();
+    let manifest_clone = manifest.clone();
     let expected_uncomp = manifest.uncompressed_bytes;
     let magic_clone = manifest.magic.clone();
     let cert_opt = manifest.finality_cert.clone();
@@ -1569,7 +1587,21 @@ pub async fn sync_chunked_snapshot_from_http(
     tokio::task::spawn_blocking(move || -> Result<()> {
         let snapshot = decode_snapshot_payload(&magic_clone, &compressed, expected_uncomp)?;
         drop(compressed);
-        node_clone.hydrate_from_verified_snapshot(snapshot, ckpt_clone)?;
+        verify_decoded_snapshot_committee_binding(
+            &node_clone,
+            &manifest_clone,
+            &snapshot,
+            verified_target_seats.as_deref(),
+            min_quorum,
+        )?;
+        let verified_addrs: Option<Vec<Address>> = verified_target_seats
+            .as_ref()
+            .map(|seats| seats.iter().map(|s| s.validator).collect());
+        node_clone.hydrate_from_verified_snapshot_with_committee(
+            snapshot,
+            manifest_clone.checkpoint,
+            verified_addrs.as_deref(),
+        )?;
         if !handover_chain.is_empty() {
             node_clone.hydrate_epoch_handover_chain(handover_chain);
         }
@@ -1584,6 +1616,7 @@ pub async fn sync_chunked_snapshot_from_http(
     Ok(manifest)
 }
 
+#[cfg(test)]
 pub(crate) fn verify_epoch_handover_chain_weighted(
     expected_chain_id: u64,
     expected_genesis: [u8; 32],
@@ -1592,6 +1625,34 @@ pub(crate) fn verify_epoch_handover_chain_weighted(
     anchor_validators: Option<&[Address]>,
     anchor_seats: Option<&[crate::committee::WeightedSeat]>,
 ) -> Result<Vec<crate::committee::WeightedSeat>> {
+    verify_epoch_handover_chain_weighted_with_excluded(
+        expected_chain_id,
+        expected_genesis,
+        manifest_height,
+        chain,
+        anchor_validators,
+        anchor_seats,
+        &[],
+    )
+    .map(|(seats, _)| seats)
+}
+
+/// Verifies a contiguous `EpochHandoverLink` chain (`STORAGE-003` & `STORAGE-004`), enforcing:
+/// - Strict contiguous epoch progression (`link.epoch == prev_epoch + 1`),
+/// - Monotonic accumulation & exclusion of `excluded_validators` on every link (never counting
+///   equivocator weight while keeping immutable epoch denominator `D(e)`),
+/// - Exact `> 2/3` weighted supermajority per link,
+/// - Cryptographic binding of each link's `next_committee` into `finality_cert.roots.state_root`.
+/// Returns `(terminal_target_seats, cumulative_excluded_validators)`.
+pub(crate) fn verify_epoch_handover_chain_weighted_with_excluded(
+    expected_chain_id: u64,
+    expected_genesis: [u8; 32],
+    manifest_height: u64,
+    chain: &[EpochHandoverLink],
+    anchor_validators: Option<&[Address]>,
+    anchor_seats: Option<&[crate::committee::WeightedSeat]>,
+    initial_excluded: &[Address],
+) -> Result<(Vec<crate::committee::WeightedSeat>, Vec<Address>)> {
     ensure!(
         !chain.is_empty() && chain.len() <= 4096,
         "STORAGE-004: invalid epoch handover chain length {}",
@@ -1600,6 +1661,8 @@ pub(crate) fn verify_epoch_handover_chain_weighted(
     let mut prev_epoch: Option<u64> = None;
     let mut prev_height: u64 = 0;
     let mut current_seats: Vec<crate::committee::WeightedSeat> = Vec::new();
+    let mut cumulative_excluded: std::collections::HashSet<Address> =
+        initial_excluded.iter().copied().collect();
     let local_anchor_seats = anchor_seats.filter(|s| !s.is_empty());
     let mut saw_local_anchor_seats = local_anchor_seats.is_none();
     for (idx, link) in chain.iter().enumerate() {
@@ -1623,11 +1686,11 @@ pub(crate) fn verify_epoch_handover_chain_weighted(
         );
         if let Some(pe) = prev_epoch {
             ensure!(
-                link.epoch > pe,
-                "STORAGE-004: epoch handover link {} epoch {} did not advance past {}",
+                link.epoch == pe.saturating_add(1),
+                "STORAGE-003: epoch handover link {} non-contiguous epoch progression ({} -> {})",
                 idx,
-                link.epoch,
-                pe
+                pe,
+                link.epoch
             );
             ensure!(
                 link.prev_committee == current_seats,
@@ -1748,9 +1811,19 @@ pub(crate) fn verify_epoch_handover_chain_weighted(
             "STORAGE-004: epoch handover link {} next_committee is not cryptographically bound to finality_cert.roots.state_root",
             idx
         );
-        let roster_addrs: Vec<Address> = link.prev_committee.iter().map(|s| s.validator).collect();
+        // `STORAGE-003`: Accumulate excluded equivocators from this link's committed ChainMeta
+        // and refuse to count any excluded validator's attestation weight while keeping immutable D(e)!
+        for &ex in &link.chain_meta.excluded_validators {
+            cumulative_excluded.insert(ex);
+        }
+        let roster_addrs: Vec<Address> = link
+            .prev_committee
+            .iter()
+            .filter(|s| !cumulative_excluded.contains(&s.validator))
+            .map(|s| s.validator)
+            .collect();
         let min_distinct_signers = if link.prev_committee.iter().all(|s| s.weight == 1) {
-            crate::upgrade::strict_bft_quorum(roster_addrs.len())
+            crate::upgrade::strict_bft_quorum(link.prev_committee.len())
         } else {
             1
         };
@@ -1770,12 +1843,15 @@ pub(crate) fn verify_epoch_handover_chain_weighted(
         let weight_by_val: std::collections::HashMap<Address, u128> = link
             .prev_committee
             .iter()
-            .filter(|s| s.weight > 0)
+            .filter(|s| s.weight > 0 && !cumulative_excluded.contains(&s.validator))
             .map(|s| (s.validator, u128::from(s.weight)))
             .collect();
         let mut seen = std::collections::HashSet::new();
         let mut signed_weight: u128 = 0;
         for att in &link.finality_cert.attestations {
+            if cumulative_excluded.contains(&att.validator) {
+                continue;
+            }
             if seen.insert(att.validator) {
                 if let Some(&w) = weight_by_val.get(&att.validator) {
                     signed_weight = signed_weight.saturating_add(w);
@@ -1795,17 +1871,84 @@ pub(crate) fn verify_epoch_handover_chain_weighted(
         saw_local_anchor_seats,
         "STORAGE-004: epoch handover chain never passed through local anchor committee seats"
     );
-    Ok(current_seats)
+    Ok((current_seats, cumulative_excluded.into_iter().collect()))
+}
+
+/// `STORAGE-003`: Verifies that the decoded snapshot's committed `chain_meta_ext.active_committee`
+/// and `meta.excluded_validators` cryptographically bind to the verified terminal handover
+/// committee (blocking retired-committee long-range snapshot forgery and excluded-equivocator
+/// snapshot signing).
+fn verify_decoded_snapshot_committee_binding(
+    node: &FortNode,
+    manifest: &ChunkedSnapshotManifest,
+    snapshot: &fort_state::FullStateSnapshot,
+    verified_target_seats: Option<&[crate::committee::WeightedSeat]>,
+    min_quorum: usize,
+) -> Result<()> {
+    let snap_excluded: std::collections::HashSet<Address> =
+        snapshot.meta.excluded_validators.iter().copied().collect();
+    ensure!(
+        !snap_excluded.contains(&manifest.checkpoint.validator),
+        "STORAGE-003: snapshot checkpoint signer {} is listed in snapshot.meta.excluded_validators",
+        manifest.checkpoint.validator.to_bech32m()
+    );
+    if let Some(target_seats) = verified_target_seats {
+        // When a handover chain verified `target_seats`, the decoded snapshot MUST commit that
+        // exact active committee (blocking retired-committee long-range forgery!).
+        let snap_comm = snapshot
+            .chain_meta_ext
+            .active_committee
+            .as_ref()
+            .ok_or_else(|| {
+                anyhow!(
+                    "STORAGE-003: rotated snapshot at height {} missing ChainMetaExt.active_committee",
+                    snapshot.meta.height
+                )
+            })?;
+        let committed_seats = crate::committee::SelectedCommittee::seats_from_persisted(snap_comm);
+        ensure!(
+            committed_seats == target_seats,
+            "STORAGE-003: snapshot ChainMetaExt.active_committee does not match verified terminal handover target_seats"
+        );
+        // Re-verify manifest quorum excluding any additional equivocators committed inside the snapshot itself.
+        let mut combined_excluded = node.excluded_validators();
+        for &ex in &snapshot.meta.excluded_validators {
+            if !combined_excluded.contains(&ex) {
+                combined_excluded.push(ex);
+            }
+        }
+        manifest.verify_with_weighted_committee(
+            node.chain_id(),
+            node.genesis_hash(),
+            target_seats,
+            &combined_excluded,
+            min_quorum,
+        )?;
+    } else if let Some(ref snap_comm) = snapshot.chain_meta_ext.active_committee {
+        // No handover chain supplied: reject any non-bootstrap rotated snapshot whose committed
+        // active committee diverges from this node's current local active committee!
+        if !snap_comm.is_bootstrap_committee && !snap_comm.seats.is_empty() {
+            let committed_seats =
+                crate::committee::SelectedCommittee::seats_from_persisted(snap_comm);
+            let local_sel = node.selected_weighted_committee();
+            ensure!(
+                !local_sel.is_bootstrap_committee && local_sel.seats == committed_seats,
+                "STORAGE-003: snapshot commits rotated active_committee without verified contiguous epoch_handover_chain"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Unified manifest verification helper dispatching to weighted active-committee quorum
 /// (honoring `excluded_validators` & V13/V14 weights) whenever weighted BFT is active (`STORAGE-005/010`).
+/// Returns `Ok(Some(verified_target_seats))` when verified via an authenticated `epoch_handover_chain`.
 fn verify_manifest_for_node(
     node: &FortNode,
     manifest: &ChunkedSnapshotManifest,
     trusted_validators: Option<&[Address]>,
     min_quorum: usize,
-) -> Result<()> {
+) -> Result<Option<Vec<crate::committee::WeightedSeat>>> {
     let excluded = node.excluded_validators();
     let params = node.active_protocol_params(manifest.height);
     if !manifest.epoch_handover_chain.is_empty() {
@@ -1815,34 +1958,37 @@ fn verify_manifest_for_node(
         } else {
             None
         };
-        let target_seats = verify_epoch_handover_chain_weighted(
+        let (target_seats, chain_excluded) = verify_epoch_handover_chain_weighted_with_excluded(
             node.chain_id(),
             node.genesis_hash(),
             manifest.height,
             &manifest.epoch_handover_chain,
             trusted_validators,
             anchor_seats,
+            &excluded,
         )?;
-        return manifest.verify_with_weighted_committee(
+        manifest.verify_with_weighted_committee(
             node.chain_id(),
             node.genesis_hash(),
             &target_seats,
-            &excluded,
+            &chain_excluded,
             min_quorum,
-        );
+        )?;
+        return Ok(Some(target_seats));
     }
     if params.enable_weighted_bft_committee() {
         let sel = node.selected_weighted_committee();
         // CONSENSUS-003: Post-handover frozen committees (`!sel.is_bootstrap_committee`) are STILL
         // genuine weighted committees and must NOT fall back to bootstrap `trusted_validators`!
         if (!sel.frozen_fallback || !sel.is_bootstrap_committee) && !sel.seats.is_empty() {
-            return manifest.verify_with_weighted_committee(
+            manifest.verify_with_weighted_committee(
                 node.chain_id(),
                 node.genesis_hash(),
                 &sel.seats,
                 &excluded,
                 min_quorum,
-            );
+            )?;
+            return Ok(None);
         }
         if let Some(tv) = trusted_validators.filter(|v| !v.is_empty()) {
             let equal_seats: Vec<crate::committee::WeightedSeat> = tv
@@ -1853,13 +1999,14 @@ fn verify_manifest_for_node(
                     weight: 1,
                 })
                 .collect();
-            return manifest.verify_with_weighted_committee(
+            manifest.verify_with_weighted_committee(
                 node.chain_id(),
                 node.genesis_hash(),
                 &equal_seats,
                 &excluded,
                 min_quorum,
-            );
+            )?;
+            return Ok(None);
         }
     }
     let filtered_tv: Option<Vec<Address>> = trusted_validators.map(|tv| {
@@ -1873,7 +2020,8 @@ fn verify_manifest_for_node(
         node.genesis_hash(),
         filtered_tv.as_deref(),
         min_quorum,
-    )
+    )?;
+    Ok(None)
 }
 
 /// Verifies a `fort_state::StreamingSnapshotManifest` against the active weighted BFT committee

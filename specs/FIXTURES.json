@@ -1,5 +1,5 @@
 {
-  "version": "0.9.2",
+  "version": "0.9.3",
   "active_network": {
     "chain_id": 4314,
     "genesis_hash": "d3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad",
@@ -41,8 +41,8 @@
     "koala_standard16_seal_verifier_id": "70b539215d8f2910e1af311f2c4dd81d343b5100eba407050bf511123a564496",
     "koala_compact2_seal_verifier_id": "3c3deed7b5d67f83b2e889f14c1f1b38ce64d1aee56fb3eb82fefcfa50ee9b5b",
     "koala_compact2_seal_verifier_id_v16": "c8d55e971a2d8261d1be673ffabdb5719284a767cb93c375b6c1e13cc982c3af",
-    "fort_zk_wasm_sha256": "c3e8e5c0ae340cf99ea366555541f94696f9d63b49a30450edbe1288ef3e394b",
-    "fort_zk_wasm_bytes": 2013730,
+    "fort_zk_wasm_sha256": "4c2f15c523508dffb59af3c3183c78d28ec56125d8eb0b1569d94ee49fc6c0ec",
+    "fort_zk_wasm_bytes": 1999242,
     "v14_genesis_activated_at_height": 1,
     "fip114_level2_active": true,
     "fip114_l2_descriptor_bytes": 556,

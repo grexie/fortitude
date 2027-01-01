@@ -15,7 +15,7 @@ export interface NetworkSpec {
 }
 
 export const MARANAIA_DAO_CONTRACT =
-  "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h";
+  "fort1jtayf3yme06e4d58znjxgk0yk8znkullhpym23xfypd4jnyj78sq6u4ww7";
 
 export const NETWORKS: Record<NetworkId, NetworkSpec> = {
   4314: {
@@ -329,6 +329,8 @@ export interface L1SponsorStatus {
   chain_id: number;
   dao_contract?: string;
   sponsor_id?: string;
+  sponsor_pubkey_hex?: string;
+  sponsor_pop_sig_hex?: string;
   sign_url?: string;
   remaining_budget?: string;
   max_fee_per_tx?: string;

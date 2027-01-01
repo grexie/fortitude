@@ -10,8 +10,8 @@
 use forc::{compile_for, StorageTarget};
 use fort_crypto::{
     fip4_selector, hash_bytes_to_koala_bytes32, koala_leaf_verifier_id_for_protocol,
-    koala_merkle_hash_bytes32_strict, sha3_256, Address, EncryptedNote, ShieldedPublicInputs,
-    ShieldedWallet, SpendWitness, StarkShieldedEngine, NATIVE_FORT_ASSET_ID,
+    koala_merkle_hash_bytes32_strict, sha3_256, Address, EncryptedNote, KemAlg,
+    ShieldedPublicInputs, ShieldedWallet, SpendWitness, StarkShieldedEngine, NATIVE_FORT_ASSET_ID,
 };
 use fort_state::{
     AccessScope, Account, MemoryStateProvider, StateProvider, StateSnapshot, StateWriteBatch,
@@ -522,8 +522,9 @@ async fn fip114_level1_forlica_poseidon2_zk_verify_and_shielded_helpers() {
     assert!(matches!(r.status, VmStatus::Reverted(ref s) if s.contains("non-canonical")));
 
     // 3. zk.verify verifies a REAL blinded FortV05KoalaAir STARK proof inside Wasm!
-    let alice = ShieldedWallet::from_master_seed(&[7u8; 32]).unwrap();
-    let bob = ShieldedWallet::from_master_seed(&[8u8; 32]).unwrap();
+    let active_kem = KemAlg::active_for_protocol(vm.protocol_version());
+    let alice = ShieldedWallet::from_master_seed_with_kem(&[7u8; 32], active_kem).unwrap();
+    let bob = ShieldedWallet::from_master_seed_with_kem(&[8u8; 32], active_kem).unwrap();
     let (in_note, in_enc) =
         EncryptedNote::seal(&alice.payment_address(), 1_000_000, NATIVE_FORT_ASSET_ID, b"in")
             .unwrap();

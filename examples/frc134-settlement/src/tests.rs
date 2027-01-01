@@ -557,7 +557,7 @@ fn frc004_open_bucket_pop_tier1_tier2_deduction_downstream_veto_and_insolvency_p
         "Tier 2 checkpoint covering already Tier-1-settled amount MUST revert with zero payable"
     );
 
-    // 3. Downstream router bucket veto propagation (`dn`):
+    // 3. Downstream router bucket veto propagation (`dn`) with explicit router countersignature (`FRC-001`):
     let up_bid = sha3(b"bucket-up");
     let dn_bid = sha3(b"bucket-dn");
     open_bucket_signed(&up_bid, &alice_kp, &router_kp, 100, 400, 10).unwrap();
@@ -568,6 +568,20 @@ fn frc004_open_bucket_pop_tier1_tier2_deduction_downstream_veto_and_insolvency_p
         b"fort:frc134:sig:veto:v2:",
         &[&CHAIN_ID.to_le_bytes(), &gen, &ca, &up_tid, &up_bid, &dn_bid],
     );
+    let dn_max_gross: u128 = 30;
+    let dn_link_d = hdom(
+        b"fort:frc134:sig:dn-link:v1:",
+        &[
+            &CHAIN_ID.to_le_bytes(),
+            &gen,
+            &ca,
+            &up_tid,
+            &up_bid,
+            &dn_bid,
+            &1u64.to_le_bytes(),
+            &dn_max_gross.to_le_bytes(),
+        ],
+    );
     let mut veto_dn = SEL_VETO_TICKET.to_vec();
     veto_dn.extend_from_slice(&up_tid);
     push_prefixed(&mut veto_dn, &cons_kp.pubkey);
@@ -575,6 +589,8 @@ fn frc004_open_bucket_pop_tier1_tier2_deduction_downstream_veto_and_insolvency_p
     veto_dn.extend_from_slice(&up_bid);
     veto_dn.extend_from_slice(&dn_bid);
     push_prefixed(&mut veto_dn, &up_held);
+    veto_dn.extend_from_slice(&dn_max_gross.to_le_bytes());
+    push_prefixed(&mut veto_dn, &router_kp.sign(&dn_link_d));
     let burned_before = state_snapshot().custody_burned;
     assert_eq!(call_contract(veto_dn, None).unwrap(), vec![1]);
     // Both upstream (30) AND downstream (30) buckets burned atomically = 60!
@@ -818,4 +834,258 @@ fn frc004_probe_tier2_blocks_veto_and_completion_claim() {
         r_cc.is_err(),
         "FRC-004: handle_completion_claim MUST reject ticket seq <= Tier 2 lseq (got {r_cc:?})"
     );
+}
+
+#[test]
+fn frc001_downstream_veto_blocks_uncollateralized_and_uncountersigned_router_burn() {
+    init_contract();
+    let attacker_kp = MockKp::from_seed([0xE1u8; 32]);
+    let router_kp = MockKp::from_seed([0xE2u8; 32]);
+    let prov_kp = MockKp::from_seed([0xE3u8; 32]);
+    let atk_h = register_key(&attacker_kp);
+    let router_h = register_key(&router_kp);
+    let _prov_h = register_key(&prov_kp);
+    let gen = genesis();
+    let ca = caddr();
+
+    // Honest router opens a funded 1,000-FORT downstream bucket `dn`.
+    let dn_bid = sha3(b"honest-router-dn");
+    open_bucket_signed(&dn_bid, &router_kp, &prov_kp, 1_000, 400, 10).unwrap();
+
+    // Attacker creates a 0-FORT ConsumerVault `up_vid` (bond = 0, deposit = 0) and issues a
+    // self-signed 1,000-FORT Burn ticket naming honest `router_h` as beneficiary!
+    let up_vid = sha3(b"attacker-zero-vault");
+    create_vault_signed(&up_vid, &attacker_kp, &attacker_kp, 20, 0, 0).unwrap();
+    let (pre, tid) = make_ticket_preimage(
+        1, &up_vid, 1, 1, &atk_h, &router_h, &atk_h, 1_000, 350, 10, 5, 5, 0, 0, 0,
+    );
+    let held = make_held_ticket(&pre, &tid, 1_000, &attacker_kp);
+    let vd = hdom(
+        b"fort:frc134:sig:veto:v2:",
+        &[&CHAIN_ID.to_le_bytes(), &gen, &ca, &tid, &up_vid, &dn_bid],
+    );
+
+    // 1. Without router linkage fields -> MUST REVERT!
+    let mut veto_no_link = SEL_VETO_TICKET.to_vec();
+    veto_no_link.extend_from_slice(&tid);
+    push_prefixed(&mut veto_no_link, &attacker_kp.pubkey);
+    push_prefixed(&mut veto_no_link, &attacker_kp.sign(&vd));
+    veto_no_link.extend_from_slice(&up_vid);
+    veto_no_link.extend_from_slice(&dn_bid);
+    push_prefixed(&mut veto_no_link, &held);
+    assert!(
+        call_contract(veto_no_link, None).is_err(),
+        "FRC-001: downstream veto without router countersignature MUST revert"
+    );
+
+    // 2. With forged attacker signature masquerading as router -> MUST REVERT!
+    let fake_d = hdom(
+        b"fort:frc134:sig:dn-link:v1:",
+        &[
+            &CHAIN_ID.to_le_bytes(),
+            &gen,
+            &ca,
+            &tid,
+            &up_vid,
+            &dn_bid,
+            &1u64.to_le_bytes(),
+            &1_000u128.to_le_bytes(),
+        ],
+    );
+    let mut veto_forged = SEL_VETO_TICKET.to_vec();
+    veto_forged.extend_from_slice(&tid);
+    push_prefixed(&mut veto_forged, &attacker_kp.pubkey);
+    push_prefixed(&mut veto_forged, &attacker_kp.sign(&vd));
+    veto_forged.extend_from_slice(&up_vid);
+    veto_forged.extend_from_slice(&dn_bid);
+    push_prefixed(&mut veto_forged, &held);
+    veto_forged.extend_from_slice(&1_000u128.to_le_bytes());
+    push_prefixed(&mut veto_forged, &attacker_kp.sign(&fake_d));
+    assert!(
+        call_contract(veto_forged, None).is_err(),
+        "FRC-001: forged downstream linkage signature MUST revert"
+    );
+
+    // 3. Even WITH a real router signature, a 0-FORT uncollateralized upstream vault MUST NOT burn `dn`!
+    let mut veto_zero_coll = SEL_VETO_TICKET.to_vec();
+    veto_zero_coll.extend_from_slice(&tid);
+    push_prefixed(&mut veto_zero_coll, &attacker_kp.pubkey);
+    push_prefixed(&mut veto_zero_coll, &attacker_kp.sign(&vd));
+    veto_zero_coll.extend_from_slice(&up_vid);
+    veto_zero_coll.extend_from_slice(&dn_bid);
+    push_prefixed(&mut veto_zero_coll, &held);
+    veto_zero_coll.extend_from_slice(&1_000u128.to_le_bytes());
+    push_prefixed(&mut veto_zero_coll, &router_kp.sign(&fake_d));
+    let err = call_contract(veto_zero_coll, None).unwrap_err();
+    assert!(
+        err.contains("uncollateralized"),
+        "FRC-001: 0-collateral upstream veto MUST be rejected (got: {err})"
+    );
+
+    // Honest router's 1,000-FORT bucket MUST remain 100% intact (0 burned)!
+    let snap = state_snapshot();
+    assert_eq!(snap.custody_burned, 0);
+    assert_eq!(snap.buckets[&dn_bid].balance, 1_000);
+}
+
+#[test]
+fn frc001_downstream_veto_respects_max_gross_and_upstream_collateral_caps() {
+    init_contract();
+    let alice_kp = MockKp::from_seed([0xF1u8; 32]);
+    let router_kp = MockKp::from_seed([0xF2u8; 32]);
+    let prov_kp = MockKp::from_seed([0xF3u8; 32]);
+    let cons_kp = MockKp::from_seed([0xF4u8; 32]);
+    let alice_h = register_key(&alice_kp);
+    let router_h = register_key(&router_kp);
+    let _prov_h = register_key(&prov_kp);
+    let cons_h = cons_kp.pk_hash();
+    let gen = genesis();
+    let ca = caddr();
+
+    // Case A: max_gross (35) < p.gross (80) <= up_collateral (100) -> upstream burns 80, downstream burns ONLY 35!
+    let up_bid = sha3(b"bucket-up-cap-a");
+    let dn_bid = sha3(b"bucket-dn-cap-a");
+    open_bucket_signed(&up_bid, &alice_kp, &router_kp, 100, 400, 10).unwrap();
+    open_bucket_signed(&dn_bid, &router_kp, &prov_kp, 200, 400, 10).unwrap();
+
+    let (pre_a, tid_a) = make_ticket_preimage(4, &up_bid, 1, 1, &alice_h, &router_h, &cons_h, 80, 350, 10, 5, 5, 0, 0, 0);
+    let held_a = make_held_ticket(&pre_a, &tid_a, 80, &alice_kp);
+    let vd_a = hdom(b"fort:frc134:sig:veto:v2:", &[&CHAIN_ID.to_le_bytes(), &gen, &ca, &tid_a, &up_bid, &dn_bid]);
+    let max_gross_a: u128 = 35;
+    let link_a = hdom(
+        b"fort:frc134:sig:dn-link:v1:",
+        &[&CHAIN_ID.to_le_bytes(), &gen, &ca, &tid_a, &up_bid, &dn_bid, &1u64.to_le_bytes(), &max_gross_a.to_le_bytes()],
+    );
+    let mut pl_a = SEL_VETO_TICKET.to_vec();
+    pl_a.extend_from_slice(&tid_a);
+    push_prefixed(&mut pl_a, &cons_kp.pubkey);
+    push_prefixed(&mut pl_a, &cons_kp.sign(&vd_a));
+    pl_a.extend_from_slice(&up_bid);
+    pl_a.extend_from_slice(&dn_bid);
+    push_prefixed(&mut pl_a, &held_a);
+    pl_a.extend_from_slice(&max_gross_a.to_le_bytes());
+    push_prefixed(&mut pl_a, &router_kp.sign(&link_a));
+    assert_eq!(call_contract(pl_a, None).unwrap(), vec![1]);
+    let snap_a = state_snapshot();
+    assert_eq!(snap_a.buckets[&up_bid].balance, 20, "upstream burns 80");
+    assert_eq!(snap_a.buckets[&dn_bid].balance, 165, "downstream burns ONLY max_gross = 35");
+
+    // Case B: remaining up_collateral (20) < max_gross (60) <= p.gross (70) -> upstream burns 20, downstream burns ONLY 20!
+    let (pre_b, tid_b) = make_ticket_preimage(4, &up_bid, 1, 2, &alice_h, &router_h, &cons_h, 70, 350, 10, 5, 5, 0, 0, 0);
+    let held_b = make_held_ticket(&pre_b, &tid_b, 150, &alice_kp);
+    let vd_b = hdom(b"fort:frc134:sig:veto:v2:", &[&CHAIN_ID.to_le_bytes(), &gen, &ca, &tid_b, &up_bid, &dn_bid]);
+    let max_gross_b: u128 = 60;
+    let link_b = hdom(
+        b"fort:frc134:sig:dn-link:v1:",
+        &[&CHAIN_ID.to_le_bytes(), &gen, &ca, &tid_b, &up_bid, &dn_bid, &1u64.to_le_bytes(), &max_gross_b.to_le_bytes()],
+    );
+    let mut pl_b = SEL_VETO_TICKET.to_vec();
+    pl_b.extend_from_slice(&tid_b);
+    push_prefixed(&mut pl_b, &cons_kp.pubkey);
+    push_prefixed(&mut pl_b, &cons_kp.sign(&vd_b));
+    pl_b.extend_from_slice(&up_bid);
+    pl_b.extend_from_slice(&dn_bid);
+    push_prefixed(&mut pl_b, &held_b);
+    pl_b.extend_from_slice(&max_gross_b.to_le_bytes());
+    push_prefixed(&mut pl_b, &router_kp.sign(&link_b));
+    assert_eq!(call_contract(pl_b, None).unwrap(), vec![1]);
+    let snap_b = state_snapshot();
+    assert_eq!(snap_b.buckets[&up_bid].balance, 0, "upstream burns remaining 20");
+    assert_eq!(snap_b.buckets[&dn_bid].balance, 145, "downstream burn capped to upstream collateral 20 (165 - 20 = 145)");
+}
+
+#[test]
+fn frc002_insolvency_admits_future_eligible_tickets_and_blocks_frozen_vault_burns() {
+    init_contract();
+    let owner_kp = MockKp::from_seed([0x71u8; 32]);
+    let cred1_kp = MockKp::from_seed([0x72u8; 32]);
+    let cred2_kp = MockKp::from_seed([0x73u8; 32]);
+    let cons_kp = MockKp::from_seed([0x74u8; 32]);
+    let owner_h = register_key(&owner_kp);
+    let cred1_h = register_key(&cred1_kp);
+    let cred2_h = register_key(&cred2_kp);
+    let cons_h = cons_kp.pk_hash();
+    let gen = genesis();
+    let ca = caddr();
+
+    // Vault funded with 100 FORT (bond = 20 -> frozen_bal = 80 after slash).
+    let vid = sha3(b"vault-frc002-insolv");
+    set_height(100);
+    create_vault_signed(&vid, &owner_kp, &owner_kp, 20, 20, 100).unwrap();
+
+    // Equivocating tickets at seq = 1:
+    // - t1 (cred1): T_claim_eligible = 200 + 10 + 0 + 5 = 215 <= slash_h (260)
+    // - t2 (cred2): T_claim_eligible = 500 + 10 + 0 + 5 = 515 > close_h (280)! (Pre-freeze long-horizon ticket!)
+    let (t1_pre, t1_tid) = make_ticket_preimage(1, &vid, 1, 1, &owner_h, &cred1_h, &cons_h, 60, 200, 10, 0, 5, 0, 0, 0);
+    let (t2_pre, t2_tid) = make_ticket_preimage(1, &vid, 1, 1, &owner_h, &cred2_h, &cons_h, 60, 500, 10, 0, 5, 0, 0, 0);
+    let t1_held = make_held_ticket(&t1_pre, &t1_tid, 60, &owner_kp);
+    let t2_held = make_held_ticket(&t2_pre, &t2_tid, 60, &owner_kp);
+
+    // Additional pre-freeze ticket at seq = 2 that consumer attempts to burn via vetoTicket AFTER freeze!
+    let (t3_pre, t3_tid) = make_ticket_preimage(1, &vid, 1, 2, &owner_h, &cred1_h, &cons_h, 50, 400, 10, 0, 5, 0, 0, 0);
+    let t3_held = make_held_ticket(&t3_pre, &t3_tid, 110, &owner_kp);
+
+    set_height(260);
+    let mut slash_pl = SEL_SLASH_EQUIVOCATION.to_vec();
+    push_prefixed(&mut slash_pl, &t1_held);
+    push_prefixed(&mut slash_pl, &t2_held);
+    call_contract(slash_pl, None).unwrap(); // slash_h = 260, close_h = 280, frozen_bal = 80
+
+    // 1. Veto burning from frozen vault MUST REVERT, preserving frozen_bal = 80!
+    let vd3 = hdom(
+        b"fort:frc134:sig:veto:v2:",
+        &[&CHAIN_ID.to_le_bytes(), &gen, &ca, &t3_tid, &vid, &[0u8; 32]],
+    );
+    let mut veto_frozen = SEL_VETO_TICKET.to_vec();
+    veto_frozen.extend_from_slice(&t3_tid);
+    push_prefixed(&mut veto_frozen, &cons_kp.pubkey);
+    push_prefixed(&mut veto_frozen, &cons_kp.sign(&vd3));
+    veto_frozen.extend_from_slice(&vid);
+    veto_frozen.extend_from_slice(&[0u8; 32]);
+    push_prefixed(&mut veto_frozen, &t3_held);
+    let err = call_contract(veto_frozen, None).unwrap_err();
+    assert!(
+        err.contains("vault frozen"),
+        "FRC-002: burn veto on frozen vault MUST revert (got: {err})"
+    );
+    assert_eq!(state_snapshot().custody_burned, 20, "only bond (20) burned, frozen estate (80) intact");
+
+    // 2. Phase 1 at height 265 (< close_h 280): BOTH cred1 (eligible 215) AND cred2 (eligible 515 > close_h 280!)
+    //    MUST be admitted cleanly!
+    set_height(265);
+    for (held, cred_kp) in [(&t1_held, &cred1_kp), (&t2_held, &cred2_kp)] {
+        let mut tb = 1u16.to_le_bytes().to_vec();
+        tb.extend_from_slice(held);
+        tb.push(0); // AutoRelease
+        let reg_d = hdom(
+            b"fort:frc134:sig:insolvency-reg:v1:",
+            &[&CHAIN_ID.to_le_bytes(), &gen, &ca, &vid, &1u64.to_le_bytes(), &sha3(&tb), &60u128.to_le_bytes()],
+        );
+        let mut ins = SEL_CLAIM_INSOLVENCY_PRO_RATA.to_vec();
+        ins.extend_from_slice(&vid);
+        push_prefixed(&mut ins, &tb);
+        push_prefixed(&mut ins, &cred_kp.sign(&reg_d));
+        push_prefixed(&mut ins, &[]);
+        let out = call_contract(ins, None).expect("FRC-002: pre-freeze ticket must register in Phase 1");
+        assert_eq!(u128::from_le_bytes(out.try_into().unwrap()), 60);
+    }
+
+    // 3. Phase 2 at height 280: both creditors receive exact fair pro-rata payout floor(60 * 80 / 120) = 40 FORT!
+    set_height(280);
+    let env = dummy_env();
+    let eh = sha3(&env);
+    for (cred_kp, cred_h) in [(&cred1_kp, cred1_h), (&cred2_kp, cred2_h)] {
+        let th2 = sha3(&cred_h);
+        let d2 = hdom(
+            b"fort:frc134:sig:insolvency:v1:",
+            &[&CHAIN_ID.to_le_bytes(), &gen, &ca, &vid, &1u64.to_le_bytes(), &th2, &40u128.to_le_bytes(), &eh],
+        );
+        let mut p2 = SEL_CLAIM_INSOLVENCY_PRO_RATA.to_vec();
+        p2.extend_from_slice(&vid);
+        push_prefixed(&mut p2, &cred_h);
+        push_prefixed(&mut p2, &cred_kp.sign(&d2));
+        push_prefixed(&mut p2, &env);
+        let out = call_contract(p2, None).expect("FRC-002: Phase 2 pro-rata payout must stay solvent");
+        assert_eq!(u128::from_le_bytes(out.try_into().unwrap()), 40);
+    }
 }

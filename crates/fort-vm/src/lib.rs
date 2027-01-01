@@ -211,6 +211,10 @@ const WASM_BINARY_MAGIC: &[u8; 4] = b"\0asm";
 /// Inclusive draft V7 limit for both the submitted artifact and portable component.
 /// Contract state, call data and pre-existing code are outside this check.
 pub const MAX_DEPLOY_CODE_BYTES: usize = 64 * 1024;
+/// Hard per-hostcall Component Model lifting cap (`SOLID-001` defense-in-depth alongside lazy
+/// `WasmList` lifting). Generously above `MAX_STARK_PROOF_BYTES` (512 KiB) while preventing any
+/// hostcall across all interfaces from lifting > 2 MiB of host RAM from guest linear memory.
+pub const MAX_HOSTCALL_LIFT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Inspects a WebAssembly Component's top-level imports via `wasmparser` to detect its
 /// storage interface mode (`"slots"` or `"kv"`), matching `FortVm`'s exact linking rules
@@ -938,7 +942,10 @@ impl FortVm {
         // Build the empty Store FIRST so on `Err(e)` the original `overlay` & `journal` are
         // returned completely UNMODIFIED (`[VM-C02]`).
         let mut store = match self.supervisor.build_chain_store(gas_limit, |_| {}) {
-            Ok(s) => s,
+            Ok(mut s) => {
+                s.set_hostcall_fuel(MAX_HOSTCALL_LIFT_BYTES);
+                s
+            }
             Err(e) => {
                 return Ok((
                     Err(format!("delegate-call store init failed: {e}")),
@@ -1115,7 +1122,10 @@ impl FortVm {
         let snapshot_clone = overlay.snapshot().clone();
         let vm_clone = self.clone();
         let mut store = match self.supervisor.build_chain_store(gas_limit, |_| {}) {
-            Ok(s) => s,
+            Ok(mut s) => {
+                s.set_hostcall_fuel(MAX_HOSTCALL_LIFT_BYTES);
+                s
+            }
             Err(e) => {
                 return Ok((
                     Err(format!("call-contract store init failed: {e}")),
@@ -1333,6 +1343,7 @@ impl FortVm {
                 }
             })
             .context("cloned init store init failed")?;
+        store.set_hostcall_fuel(MAX_HOSTCALL_LIFT_BYTES);
 
         let instance = match cached.instance_pre.instantiate_async(&mut store).await {
             Ok(inst) => inst,
@@ -1514,6 +1525,7 @@ impl FortVm {
                 }
             })
             .context("failed to build isolated chain store")?;
+        store.set_hostcall_fuel(MAX_HOSTCALL_LIFT_BYTES);
 
         let instance = match cached.instance_pre.instantiate_async(&mut store).await {
             Ok(inst) => inst,
@@ -1763,7 +1775,10 @@ impl FortVm {
         let snapshot_clone = overlay.snapshot().clone();
         let vm_clone = self.clone();
         let mut store = match self.supervisor.build_chain_store(gas_limit, |_| {}) {
-            Ok(s) => s,
+            Ok(mut s) => {
+                s.set_hostcall_fuel(MAX_HOSTCALL_LIFT_BYTES);
+                s
+            }
             Err(e) => {
                 return Ok((
                     Err(format!("FIP-117 inline defer store init failed: {e}")),
@@ -2026,6 +2041,7 @@ impl FortVm {
                     }
                 })
                 .context("failed to build deferred guard chain store")?;
+            g_store.set_hostcall_fuel(MAX_HOSTCALL_LIFT_BYTES);
 
             let g_inst = match cached.instance_pre.instantiate_async(&mut g_store).await {
                 Ok(inst) => inst,
@@ -2187,6 +2203,7 @@ impl FortVm {
                 }
             })
             .context("failed to build deferred body chain store")?;
+        b_store.set_hostcall_fuel(MAX_HOSTCALL_LIFT_BYTES);
 
         let b_inst = match cached.instance_pre.instantiate_async(&mut b_store).await {
             Ok(inst) => inst,

@@ -329,6 +329,9 @@ fn is_sensitive_param_key(k: &str) -> bool {
             | "code"
             | "symkey"
             | "bearer"
+            | "poll_secret"
+            | "auth_id"
+            | "sponsor_auth_token"
     )
 }
 
@@ -404,6 +407,9 @@ fn scrub_kv_secrets(input: &str) -> String {
         "token",
         "seed",
         "sig",
+        "poll_secret",
+        "auth_id",
+        "sponsor_auth_token",
     ];
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
@@ -653,6 +659,38 @@ fn scrub_patterns(input: &str) -> String {
                         i = p;
                         continue;
                     }
+                }
+            }
+        }
+
+        // Grants / Fortitude / Solid prefixed tokens: gc_, gma_, gps_, gs_, usr_, rpt_, act_, sh_live_
+        if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() {
+            const PREFIXES: &[&[u8]] = &[
+                b"sh_live_",
+                b"gma_",
+                b"gps_",
+                b"usr_",
+                b"rpt_",
+                b"act_",
+                b"gc_",
+                b"gs_",
+            ];
+            let mut matched_pref_len = 0usize;
+            for pref in PREFIXES {
+                if bytes[i..].starts_with(pref) {
+                    matched_pref_len = pref.len();
+                    break;
+                }
+            }
+            if matched_pref_len > 0 {
+                let mut end = i + matched_pref_len;
+                while end < bytes.len() && is_token_char(bytes[end]) {
+                    end += 1;
+                }
+                if end - (i + matched_pref_len) >= 6 {
+                    out.push_str(REDACTED);
+                    i = end;
+                    continue;
                 }
             }
         }

@@ -2946,6 +2946,14 @@ mod tests {
                 op.col_merkle_proof.siblings = vec![[0xAAu8; 32]; 30];
                 op.replica_merkle_proof.siblings = vec![[0xBBu8; 32]; 30];
                 op.data_merkle_proof.siblings = vec![[0xCCu8; 32]; 30];
+                // `ZK-001`: Include all 14 DRG (6) + expander (8) depth-30 parent Merkle proofs
+                // per sample so measured wire size reflects canonical 32 GiB PoRep proofs!
+                for mp in &mut op.drg_parent_merkle_proofs {
+                    mp.siblings = vec![[0xDDu8; 32]; 30];
+                }
+                for mp in &mut op.expander_parent_merkle_proofs {
+                    mp.siblings = vec![[0xEEu8; 32]; 30];
+                }
             }
             (pi, single_proof.clone())
         };

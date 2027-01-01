@@ -341,6 +341,27 @@ fn parse_nullifier_value(val: &serde_json::Value) -> Option<[u8; 32]> {
     None
 }
 
+fn receipt_committed_shielded(receipt: &serde_json::Value) -> bool {
+    if receipt
+        .get("success")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    match receipt.get("gas_paid") {
+        Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0) > 0,
+        Some(serde_json::Value::String(s)) => s.parse::<u128>().unwrap_or(0) > 0,
+        _ => false,
+    }
+}
+
+fn block_entry_height(blk: &serde_json::Value) -> Option<u64> {
+    blk.get("height")
+        .and_then(|v| v.as_u64())
+        .or_else(|| blk.pointer("/header/height").and_then(|v| v.as_u64()))
+}
+
 fn extract_block_nullifiers(blk: &serde_json::Value, spent: &mut HashSet<[u8; 32]>) {
     if let Some(nfs) = blk.get("nullifiers").and_then(|v| v.as_array()) {
         for nf_val in nfs {
@@ -351,7 +372,16 @@ fn extract_block_nullifiers(blk: &serde_json::Value, spent: &mut HashSet<[u8; 32
         return;
     }
     if let Some(txs) = blk.get("txs").and_then(|v| v.as_array()) {
-        for tx in txs {
+        let receipts = blk.get("receipts").and_then(|v| v.as_array());
+        for (idx, tx) in txs.iter().enumerate() {
+            // `NETWORK-002`: When full-block receipts are present, exclude pre-execution
+            // rejected transactions (`!success && gas_paid == 0`) whose nullifiers were
+            // never committed to state.
+            if let Some(rcpts) = receipts {
+                if !rcpts.get(idx).is_some_and(receipt_committed_shielded) {
+                    continue;
+                }
+            }
             let nfs_opt = tx
                 .pointer("/kind/Shielded/nullifiers")
                 .or_else(|| tx.pointer("/body/kind/Shielded/nullifiers"))
@@ -370,7 +400,7 @@ fn extract_block_nullifiers(blk: &serde_json::Value, spent: &mut HashSet<[u8; 32
 /// Collects spent nullifiers in bulk using batched `GET /blocks?from=...&to=...`
 /// (`fields=nullifiers` up to 1,000 blocks/request when supported, falling back cleanly
 /// to `witnesses=false` 50-block batches with adaptive halving on 413) — zero per-note
-/// `/nullifier/{nf}` RPC probes (`PRIVACY-001`, `QS-4`).
+/// `/nullifier/{nf}` RPC probes (`PRIVACY-001`, `QS-4`, `NETWORK-002`).
 pub async fn collect_spent_nullifiers_bulk(
     rpc: &str,
     from_height: u64,
@@ -398,6 +428,11 @@ pub async fn collect_spent_nullifiers_bulk(
         match http_get_json(&url).await {
             Ok(resp) => {
                 if let Some(blocks) = resp.get("blocks").and_then(|v| v.as_array()) {
+                    // `NETWORK-002`: Never silently skip missing/truncated blocks!
+                    ensure!(
+                        !blocks.is_empty(),
+                        "NETWORK-002: RPC /blocks returned 0 blocks for range {cursor}..={end} (truncated or incomplete nullifier sync)"
+                    );
                     // Older nodes ignore unknown query params and return full block objects; detect and clamp batch size.
                     if use_nullifiers_projection
                         && blocks
@@ -407,14 +442,32 @@ pub async fn collect_spent_nullifiers_bulk(
                         use_nullifiers_projection = false;
                         batch_size = 50;
                     }
+                    let mut expected_h = cursor;
                     for blk in blocks {
+                        let Some(h) = block_entry_height(blk) else {
+                            bail!(
+                                "NETWORK-002: RPC /blocks entry missing height while syncing range {cursor}..={end}"
+                            );
+                        };
+                        ensure!(
+                            h == expected_h,
+                            "NETWORK-002: RPC /blocks height discontinuity: expected block {expected_h}, got {h}"
+                        );
                         extract_block_nullifiers(blk, &mut spent);
+                        expected_h = expected_h.saturating_add(1);
                     }
-                    cursor = end.saturating_add(1);
+                    // Advance only through the contiguous blocks actually received (never skipping a truncated tail!).
+                    cursor = expected_h;
                     continue;
                 }
                 // Fallback if a custom mock does not return a `blocks` array
                 let blk = http_get_json(&format!("{base}/block/{cursor}")).await?;
+                if let Some(h) = block_entry_height(&blk) {
+                    ensure!(
+                        h == cursor,
+                        "NETWORK-002: RPC /block/{cursor} returned mismatched height {h}"
+                    );
+                }
                 extract_block_nullifiers(&blk, &mut spent);
                 cursor = cursor.saturating_add(1);
             }
@@ -431,6 +484,12 @@ pub async fn collect_spent_nullifiers_bulk(
                 }
                 if batch_size == 1 {
                     let blk = http_get_json(&format!("{base}/block/{cursor}")).await?;
+                    if let Some(h) = block_entry_height(&blk) {
+                        ensure!(
+                            h == cursor,
+                            "NETWORK-002: RPC /block/{cursor} returned mismatched height {h}"
+                        );
+                    }
                     extract_block_nullifiers(&blk, &mut spent);
                     cursor = cursor.saturating_add(1);
                     continue;
@@ -528,8 +587,72 @@ pub fn build_randomized_shielded_tx_for_protocol(
     })
 }
 
-/// Loads a 32-byte seed from `--seed-file` (verifying `0600` mode on Unix!), `--seed-stdin`,
-/// or a fallback hex string (`NETWORK-016`), returning zeroized raw bytes.
+/// `PQ-005`: Single-open `O_NOFOLLOW` + `fstat` secret file reader (zero TOCTOU between
+/// symlink/mode checks and reading bytes!).
+pub(crate) fn read_secret_file_bytes(
+    path: &Path,
+    label: &str,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    use std::io::Read;
+    use zeroize::Zeroizing;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        {
+            opts.custom_flags(0x0100); // O_NOFOLLOW
+        }
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        {
+            opts.custom_flags(0o100000); // O_NOFOLLOW on ARM/AArch64 Linux
+        }
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        {
+            opts.custom_flags(0o400000); // O_NOFOLLOW on x86_64/other Linux
+        }
+    }
+    let mut file = opts.open(path).with_context(|| {
+        format!(
+            "PRIVACY-004/PQ-005: failed to open {label} {} without following symlinks",
+            path.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = file.metadata().with_context(|| {
+            format!(
+                "PRIVACY-004/PQ-005: failed to fstat {label} {}",
+                path.display()
+            )
+        })?;
+        ensure!(
+            meta.file_type().is_file(),
+            "PRIVACY-004/PQ-005: {label} {} must be a regular file (symlinks/FIFOs rejected)",
+            path.display()
+        );
+        let mode = meta.permissions().mode() & 0o777;
+        ensure!(
+            mode & 0o077 == 0,
+            "PRIVACY-004/PQ-005: refusing to read {label} {} with permissive mode {:04o}; run `chmod 0600 {}`",
+            path.display(),
+            mode,
+            path.display()
+        );
+    }
+    let mut buf = Zeroizing::new(Vec::new());
+    file.read_to_end(&mut buf)
+        .with_context(|| format!("failed to read {label} {}", path.display()))?;
+    Ok(buf)
+}
+
+/// Loads a 32-byte seed from `--seed-file` (single-open `O_NOFOLLOW` + `fstat` `0600` check!),
+/// `--seed-stdin`, or a fallback hex string (`NETWORK-016` / `PQ-005`), returning zeroized raw bytes.
 pub fn load_seed_bytes_secure(
     seed_file: Option<&Path>,
     seed_stdin: bool,
@@ -547,28 +670,10 @@ pub fn load_seed_bytes_secure(
         bail!("specify at most one seed input source (--seed-file, --seed-stdin, or env/seed-hex)");
     }
     if let Some(path) = seed_file {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let meta = std::fs::symlink_metadata(path)
-                .with_context(|| format!("failed to stat seed file {}", path.display()))?;
-            ensure!(
-                meta.file_type().is_file(),
-                "NETWORK-016: seed file {} must be a regular file (symlinks rejected)",
-                path.display()
-            );
-            let mode = meta.permissions().mode() & 0o777;
-            ensure!(
-                mode & 0o077 == 0,
-                "NETWORK-016: refusing to read seed file {} with permissive mode {:04o}; run `chmod 0600 {}`",
-                path.display(),
-                mode,
-                path.display()
-            );
-        }
+        let raw_bytes = read_secret_file_bytes(path, "seed file")?;
         let raw = Zeroizing::new(
-            std::fs::read_to_string(path)
-                .with_context(|| format!("failed to read seed file {}", path.display()))?,
+            String::from_utf8(raw_bytes.to_vec())
+                .with_context(|| format!("seed file {} must be valid UTF-8", path.display()))?,
         );
         let clean = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
         let bytes = Zeroizing::new(hex::decode(clean).context("invalid hex in --seed-file")?);

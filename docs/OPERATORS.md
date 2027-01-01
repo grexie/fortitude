@@ -1,7 +1,7 @@
-# Fortitude `v0.9.0` Validator, Observer & RPC Operator Runbook
+# Fortitude `v0.9.3` Validator, Observer & RPC Operator Runbook
 
 ## 1. Overview & Minimum Requirements
-Fortitude `v0.9.0` runs multi-operator post-quantum BFT consensus (**Protocol V17**, upgrading in-place via `FIP-1` supermajority signaling atop Maranaia Testnet `Chain 4314` `v0.8.10` genesis `0xd3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad`, `deploy/genesis/maranaia-v0.8.10.json`, initial Protocol `V16`) over an authenticated `ML-KEM-768` + `ML-DSA-65` TCP mesh with `FIP-113` chunked Merkle snapshots (`FORTSS02`/`FORTSS01`), peer-served `FORTAR02`/`FORTAR01` history, `FIP-115` shielded contract custody (`1,813` B `ML-KEM-1024` `forts3:` envelopes), `FIP-117` V17 Option 1 deferred execution, `FIP-104` `v4` certified `/supply`, `FIP-100` fixed resource fees, `FORTDEP1` creator-only `init` + `FORTCLN1` contract cloning, non-voting `--role observer` standby mode, pure-Rust HTTPS `--bootstrap-peers`, and sentry-hardened public P2P DNS seeds. **No AWS account or S3 bucket is required.**
+Fortitude `v0.9.3` runs multi-operator post-quantum BFT consensus (**Protocol V17**, upgrading in-place via `FIP-1` supermajority signaling atop Maranaia Testnet `Chain 4314` `v0.8.10` genesis `0xd3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad`, `deploy/genesis/maranaia-v0.8.10.json`, initial Protocol `V16`) over an authenticated **`ML-KEM-1024` + `ML-DSA-65`** TCP mesh (`fort-crypto/src/pq.rs`) with `FIP-113` chunked Merkle snapshots (`FORTSS02`/`FORTSS01`), peer-served `FORTAR02`/`FORTAR01` history, `FIP-115` shielded contract custody (`1,813` B `ML-KEM-1024` `forts3:` envelopes), `FIP-117` V17 Option 1 deferred execution, `FIP-104` `v4` certified `/supply`, `FIP-100` fixed resource fees, `FORTDEP1` creator-only `init` + `FORTCLN1` contract cloning, non-voting `--role observer` standby mode, pure-Rust HTTPS `--bootstrap-peers`, and sentry-hardened public P2P DNS seeds. **No AWS account or S3 bucket is required.**
 
 > **Historical Maranaia `V16` vs. `V17` (`v0.9.0`) Parity Notes:**
 > - **Genesis Document (`--genesis-file`):** Always pass `--genesis-file /etc/fortitude/genesis/maranaia-v0.8.10.json` (or `FORT_GENESIS_FILE=/etc/fortitude/genesis/maranaia-v0.8.10.json`) for Chain `4314`. Do NOT edit `initial_protocol_version: 16` inside `maranaia-v0.8.10.json` — preserving `V16` at block `0` keeps `genesis_hash = 0xd3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad` identical while `FORT_SIGNAL_UPGRADE=17` activates `V17` cleanly in-place! (For fresh standalone devnets/testnets, pass `--protocol-v17`.)
@@ -13,14 +13,14 @@ Official multi-arch Docker image (`linux/amd64` + `linux/arm64`):
 docker pull ghcr.io/grexie/fortitude:v0.9.0
 ```
 
-- **Public Chain `4314` P2P DNS Seeds (ML-KEM-768 + ML-DSA-65 encrypted TCP):**
+- **Public Chain `4314` P2P DNS Seeds (`ML-KEM-1024` + `ML-DSA-65` encrypted TCP):**
   - `seed1.testnet-maranaia.fortitude.grexie.com:9665`
   - `seed.testnet-maranaia.fortitude.grexie.com:9665`
 - **CPU:** 2+ vCPU (`arm64` Graviton / Apple Silicon or `x86_64` AVX2/AVX-512; 4+ vCPU recommended for multi-tenant RPC)
 - **RAM:** 1 GiB minimum (2-4 GiB recommended for RPC/archive nodes)
 - **Disk:** 20+ GiB SSD for SQLite ledger + `<db>.signer.json` anti-equivocation WAL
 - **Network Ports:**
-  - `9665/tcp`: `ML-KEM-768` + `ML-DSA-65` P2P mesh (publicly reachable on sentry/seed/RPC nodes; keep validator `:9665` private behind sentry nodes!)
+  - `9665/tcp`: `ML-KEM-1024` + `ML-DSA-65` P2P mesh (publicly reachable on sentry/seed/RPC nodes; keep validator `:9665` private behind sentry nodes!)
   - `8545/tcp`: Public JSON-RPC / WebSocket (**RPC nodes only**; strictly disabled on `--role validator` and `--role observer`)
   - `9090/tcp`: Peer HTTP sync (`/sync/*`; bind to `127.0.0.1:9090` or private VPC and require `FORT_SYNC_AUTH_TOKEN` on validators; read-only `/sync/archive/*` on `--role rpc`/`--role observer` with `--serve-history true`)
   - `9100/tcp`: Internal Prometheus `/metrics`, `/healthz`, and `/readyz` (**bind to `127.0.0.1:9100` or private VPC only**; binds immediately before bootstrap loops)
@@ -39,7 +39,7 @@ docker compose -f docker-compose.rpc.yml --profile archive up -d    # Full Block
 *(Do NOT set `FORT_ARCHIVE_S3_BUCKET` unless you own that bucket and want the node to upload blocks.)*
 
 ### Pre-Sync & Standby Validator Mode (`--role observer` / `--observer`)
-Prospective external validators who are not yet in `FORT_TRUSTED_VALIDATORS` can run a non-voting observer / sentry node to pre-sync Block-1 history, verify `ML-KEM-768` peering, and prove uptime before roster admission (public RPC `:8545` stays closed and no BFT votes are signed):
+Prospective external validators who are not yet in `FORT_TRUSTED_VALIDATORS` can run a non-voting observer / sentry node to pre-sync Block-1 history, verify `ML-KEM-1024` peering, and prove uptime before roster admission (public RPC `:8545` stays closed and no BFT votes are signed):
 ```bash
 fort node --role observer --consensus bft --chain-id 4314 \
   --genesis-file /etc/fortitude/genesis/maranaia-v0.8.10.json \

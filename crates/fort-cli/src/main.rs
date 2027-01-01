@@ -714,7 +714,7 @@ enum Commands {
         /// Batch tree size for live daemon folding (`2`, `16`, `256`, or `1024`).
         #[arg(long, default_value_t = 256)]
         batch_size: u32,
-        /// Shielded `forts3:` payout address (preferred, `FIP-118` / `PRIVACY-002` / `PQ-008`) or 64-char hex commitment (anti-front-running).
+        /// Prover ML-DSA-65 `fort1...` payout address or 64-char hex provider ID (`PQ-002`: ClaimProverEscrow requires ML-DSA-65 ownership; do NOT pass a shielded `forts3:` address).
         #[arg(long, default_value = "0101010101010101010101010101010101010101010101010101010101010101")]
         payout_hex: String,
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
@@ -748,8 +748,8 @@ enum Commands {
         rpcs: String,
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
-        /// 64-char hex seed matching the testnet's `FORT_GENESIS_BULK_SEED_HEX`.
-        #[arg(long, default_value = "")]
+        /// 64-char hex seed matching the testnet's `FORT_GENESIS_BULK_SEED_HEX` (prefer `FORT_BULK_SEED_HEX` env).
+        #[arg(long, env = "FORT_BULK_SEED_HEX", default_value = "")]
         bulk_seed_hex: String,
         /// Total bulk-seeded genesis accounts (for deterministic local Merkle tree rebuild with zero HTTP calls).
         #[arg(long, default_value_t = 250_000)]
@@ -799,8 +799,8 @@ enum Commands {
         rpc: String,
         #[arg(long)]
         chain_id: u64,
-        /// 64-char hex seed matching the testnet's `FORT_GENESIS_BULK_SEED_HEX`.
-        #[arg(long)]
+        /// 64-char hex seed matching the testnet's `FORT_GENESIS_BULK_SEED_HEX` (prefer `FORT_BULK_SEED_HEX` env).
+        #[arg(long, env = "FORT_BULK_SEED_HEX")]
         bulk_seed_hex: String,
         /// Starting bulk account index (`0..250_000`).
         #[arg(long)]
@@ -832,8 +832,8 @@ enum Commands {
         rpcs: String,
         #[arg(long)]
         chain_id: u64,
-        /// 64-char hex seed matching the testnet's `FORT_GENESIS_BULK_SEED_HEX`.
-        #[arg(long)]
+        /// 64-char hex seed matching the testnet's `FORT_GENESIS_BULK_SEED_HEX` (prefer `FORT_BULK_SEED_HEX` env).
+        #[arg(long, env = "FORT_BULK_SEED_HEX")]
         bulk_seed_hex: String,
         /// Starting bulk account index (`0..250_000`).
         #[arg(long)]
@@ -1108,28 +1108,7 @@ fn load_secret_json_file<T: serde::de::DeserializeOwned>(
     path: &std::path::Path,
     label: &str,
 ) -> Result<T> {
-    use zeroize::Zeroizing;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = std::fs::symlink_metadata(path)
-            .with_context(|| format!("PRIVACY-004: failed to stat {label} {}", path.display()))?;
-        anyhow::ensure!(
-            meta.file_type().is_file(),
-            "PRIVACY-004: {label} {} must be a regular file (symlinks rejected)",
-            path.display()
-        );
-        let mode = meta.permissions().mode() & 0o777;
-        anyhow::ensure!(
-            mode & 0o077 == 0,
-            "PRIVACY-004: refusing to read {label} {} with permissive mode {mode:04o}; run `chmod 0600 {}`",
-            path.display(),
-            path.display()
-        );
-    }
-    let raw = Zeroizing::new(
-        std::fs::read(path).with_context(|| format!("failed to read {label} {}", path.display()))?,
-    );
+    let raw = privacy_sync::read_secret_file_bytes(path, label)?;
     serde_json::from_slice(&raw)
         .with_context(|| format!("failed to parse {label} JSON from {}", path.display()))
 }
@@ -1656,15 +1635,22 @@ fn parse_prover_payout(payout: &str) -> Result<[u8; 32]> {
         || trimmed.starts_with("forts2:")
         || trimmed.starts_with("forts1:")
     {
-        let addr = ShieldedPaymentAddress::from_shielded_str(trimmed)?;
-        addr.validate_koala_spend_pk()?;
-        return Ok(addr.spend_pk);
+        anyhow::bail!(
+            "PQ-002: refusing shielded payment address `{}` as prover payout: ClaimProverEscrow requires an ML-DSA-65 signature matching the prover's `fort1...` address or 32-byte provider ID (using a shielded `forts3:` spend_pk would permanently strand escrowed prover rewards); pass your `fort1...` address or 64-char hex provider ID instead",
+            &trimmed[..trimmed.len().min(16)]
+        );
+    }
+    if trimmed.starts_with("fort1") {
+        let addr = Address::from_bech32m(trimmed)
+            .context("invalid fort1... ML-DSA-65 prover payout address")?;
+        anyhow::ensure!(addr.0 != [0u8; 32], "prover payout address must be non-zero");
+        return Ok(addr.0);
     }
     let raw = hex::decode(trimmed.trim_start_matches("0x").trim_start_matches("0X"))
-        .context("invalid --payout-hex (expected forts3:... / forts2:... address or 64-char hex)")?;
+        .context("invalid --payout-hex (expected fort1... ML-DSA-65 address or 64-char hex provider ID)")?;
     let arr: [u8; 32] = raw
         .try_into()
-        .map_err(|_| anyhow!("--payout-hex must be 32 bytes (64 hex chars) or a forts3:/forts2: address"))?;
+        .map_err(|_| anyhow!("--payout-hex must be 32 bytes (64 hex chars) or a fort1... ML-DSA-65 address"))?;
     anyhow::ensure!(arr != [0u8; 32], "prover payout commitment must be non-zero");
     Ok(arr)
 }
@@ -1979,15 +1965,6 @@ async fn async_main() -> Result<()> {
             let (genesis_hash, protocol_version) =
                 resolve_tx_genesis_and_protocol(chain_id, genesis_file.as_deref(), &rpc).await?;
             let raw = std::fs::read(&contract)?;
-            let fee = match fee {
-                Some(f) => f,
-                None => fort_node::economics::fixed_base_fee(
-                    fort_node::economics::Operation::ContractDeploy {
-                        code_bytes: raw.len() as u64,
-                    },
-                )
-                .unwrap_or(1_000_000_000_000),
-            };
             // Pre-validate locally via protocol-aware FortVm integer-only gate before paying gas (`LIVE-005`)!
             let vm = prevalidate_vm_for_protocol(protocol_version, chain_id, genesis_hash)?;
             let prepared = vm.prepare_contract(&raw)?;
@@ -2029,6 +2006,31 @@ async fn async_main() -> Result<()> {
                 }
             };
             let use_creator_init = creator_init || init_calldata_bytes.is_some();
+            // `PQ-005`: Compute default deploy fee on the post-`prepare_contract` component
+            // payload length (matching `scheduler.rs` `Operation::ContractDeploy` sizing).
+            let fee = match fee {
+                Some(f) => f,
+                None => {
+                    const MAX_DEPLOY_BYTES: usize = 65_536;
+                    let deploy_raw_len = if use_creator_init {
+                        prepared.component_bytes.len().saturating_add(40)
+                    } else {
+                        prepared.component_bytes.len()
+                    };
+                    let code_bytes = if deploy_raw_len > MAX_DEPLOY_BYTES
+                        && use_creator_init
+                        && deploy_raw_len <= MAX_DEPLOY_BYTES + 40
+                    {
+                        (deploy_raw_len - 40) as u64
+                    } else {
+                        deploy_raw_len as u64
+                    };
+                    fort_node::economics::fixed_base_fee(
+                        fort_node::economics::Operation::ContractDeploy { code_bytes },
+                    )
+                    .unwrap_or(1_000_000_000_000)
+                }
+            };
 
             let deploy_salt: [u8; 32] = match deploy_salt_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(h) => {
@@ -5089,11 +5091,22 @@ async fn async_main() -> Result<()> {
                 let kp: PqKeypair = load_secret_json_file(&key, "sponsor key file")?;
                 let mut tx: TxEnvelope =
                     serde_json::from_str(&std::fs::read_to_string(&tx_file)?)?;
-                let ghash: [u8; 32] = if let Some(gh_hex) = genesis_hash {
+                let (ghash, protocol_version): ([u8; 32], u32) = if let Some(gh_hex) = genesis_hash {
                     let bytes = hex::decode(gh_hex.trim_start_matches("0x"))?;
-                    bytes
+                    let gh: [u8; 32] = bytes
                         .try_into()
-                        .map_err(|_| anyhow!("--genesis-hash must be 32 bytes (64 hex chars)"))?
+                        .map_err(|_| anyhow!("--genesis-hash must be 32 bytes (64 hex chars)"))?;
+                    let pv = if let Some(rpc_url) = rpc.as_deref() {
+                        http_get_json(&format!("{}/status", rpc_url.trim_end_matches('/')))
+                            .await
+                            .ok()
+                            .and_then(|st| st["protocol_version"].as_u64())
+                            .map(|v| v as u32)
+                            .unwrap_or(fort_node::upgrade::PROTOCOL_VERSION_V17_090)
+                    } else {
+                        fort_node::upgrade::PROTOCOL_VERSION_V17_090
+                    };
+                    (gh, pv)
                 } else if let Some(rpc_url) = rpc {
                     let status = http_get_json(&format!(
                         "{}/status",
@@ -5104,9 +5117,14 @@ async fn async_main() -> Result<()> {
                         .as_str()
                         .ok_or_else(|| anyhow!("RPC /status missing genesis_hash"))?;
                     let bytes = hex::decode(gh_str.trim_start_matches("0x"))?;
-                    bytes
+                    let gh: [u8; 32] = bytes
                         .try_into()
-                        .map_err(|_| anyhow!("RPC /status returned malformed genesis_hash"))?
+                        .map_err(|_| anyhow!("RPC /status returned malformed genesis_hash"))?;
+                    let pv = status["protocol_version"]
+                        .as_u64()
+                        .map(|v| v as u32)
+                        .unwrap_or(fort_node::upgrade::PROTOCOL_VERSION_V17_090);
+                    (gh, pv)
                 } else {
                     return Err(anyhow!(
                         "must specify either --genesis-hash or --rpc to bind FIP-103 sponsor digest"
@@ -5125,7 +5143,7 @@ async fn async_main() -> Result<()> {
                     Some(t) => Some(Address::from_bech32m(&t)?),
                     None => None,
                 };
-                let auth = sign_sponsored_tx_envelope(
+                let auth = sign_sponsored_tx_envelope_for_protocol(
                     &mut tx,
                     ghash,
                     profile_bytes,
@@ -5134,6 +5152,7 @@ async fn async_main() -> Result<()> {
                     expiry_height,
                     target_scope,
                     &kp,
+                    protocol_version,
                 )?;
                 let out_json = serde_json::to_string_pretty(&tx)?;
                 if let Some(path) = out {
@@ -6605,6 +6624,7 @@ async fn async_main() -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sign_sponsored_tx_envelope(
     tx: &mut TxEnvelope,
     genesis_hash: [u8; 32],
@@ -6614,6 +6634,31 @@ fn sign_sponsored_tx_envelope(
     expiry_height: u64,
     target_scope: Option<Address>,
     sponsor_kp: &PqKeypair,
+) -> Result<fort_node::FeeSponsorAuth> {
+    sign_sponsored_tx_envelope_for_protocol(
+        tx,
+        genesis_hash,
+        profile,
+        nonce,
+        max_fee,
+        expiry_height,
+        target_scope,
+        sponsor_kp,
+        fort_node::upgrade::PROTOCOL_VERSION_V17_090,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_sponsored_tx_envelope_for_protocol(
+    tx: &mut TxEnvelope,
+    genesis_hash: [u8; 32],
+    profile: [u8; 32],
+    nonce: u64,
+    max_fee: u128,
+    expiry_height: u64,
+    target_scope: Option<Address>,
+    sponsor_kp: &PqKeypair,
+    protocol_version: u32,
 ) -> Result<fort_node::FeeSponsorAuth> {
     if sponsor_kp.alg != SigAlg::MlDsa65 {
         return Err(anyhow!(
@@ -6638,7 +6683,7 @@ fn sign_sponsored_tx_envelope(
     }
     let unsigned_digest = tx
         .body
-        .unsigned_sponsored_body_digest()
+        .unsigned_sponsored_body_digest_for_protocol(protocol_version)
         .ok_or_else(|| anyhow!("failed to compute unsigned FIP-103 sponsored body digest"))?;
     let auth = fort_node::FeeSponsorAuth::sign(
         chain_id,
@@ -6869,7 +6914,10 @@ mod tests {
             auth.sponsor_id,
             fort_node::FeeSponsorAuth::derive_sponsor_id(&kp.pubkey)
         );
-        let unsigned = tx.body.unsigned_sponsored_body_digest().unwrap();
+        let unsigned = tx
+            .body
+            .unsigned_sponsored_body_digest_for_protocol(fort_node::upgrade::PROTOCOL_VERSION_V17_090)
+            .unwrap();
         assert!(auth.verify(4314, genesis_hash, &unsigned));
 
         // Offline FIP-112 five-pillar emission simulation across 5 eras (20 years) must obey 60M FORT cap.
@@ -7123,10 +7171,21 @@ mod tests {
     }
 
     #[test]
-    fn pq008_prover_payout_accepts_forts3_and_deploy_init_calldata_file_flag() {
+    fn pq002_prover_payout_rejects_forts3_and_accepts_fort1_and_deploy_init_calldata_file_flag() {
         let w = ShieldedWallet::generate().unwrap();
         let f3 = w.payment_address().to_forts3().unwrap();
-        assert_eq!(parse_prover_payout(&f3).unwrap(), w.payment_address().spend_pk);
+        // `PQ-002`: Shielded `forts3:` spend_pk CANNOT claim prover escrow via ML-DSA-65 `ClaimProverEscrow`!
+        let err = parse_prover_payout(&f3).unwrap_err();
+        assert!(
+            err.to_string().contains("PQ-002") && err.to_string().contains("fort1"),
+            "expected actionable PQ-002 error rejecting forts3:, got: {err}"
+        );
+        // `fort1...` ML-DSA-65 address and 64-char hex provider ID MUST be accepted!
+        let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let addr = Address::from_pubkey(&kp.pubkey);
+        assert_eq!(parse_prover_payout(&addr.to_bech32m()).unwrap(), addr.0);
+        assert_eq!(parse_prover_payout(&hex::encode(addr.0)).unwrap(), addr.0);
+        assert!(parse_prover_payout(&hex::encode([0u8; 32])).is_err());
         std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn(|| {

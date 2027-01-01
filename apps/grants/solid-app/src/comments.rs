@@ -28,6 +28,9 @@ use wasi::random::random as wasi_random;
 
 const TABLE_COMMENTS: &str = "grants_comments";
 const GENESIS_CACHE_TTL_MS: u64 = 60_000;
+/// `[DAO-006]` Short TTL for `ONCHAIN_MOD#` and `AUTHORITY_ID#` caches (always paired with live
+/// on-chain checks and active invalidation on revocation or bootstrap sunset).
+const ROLE_CACHE_TTL_MS: u64 = 60_000;
 const CANONICAL_MARANAIA_GENESIS_SHORT: &str = "79c5bed52116e841";
 const SCOPE_COMMENTS_WRITE: &str = "comments:write";
 const SCOPE_REACTIONS_WRITE: &str = "reactions:write";
@@ -466,11 +469,37 @@ fn fetch_live_bootstrap_authority_bytes(chain_id: u64) -> Option<[u8; 32]> {
     bootstrap_state_is_live(&bm, &sunset, &ga, now_ms())
 }
 
-fn is_bootstrap_live_on(chain_id: u64) -> bool {
-    fetch_live_bootstrap_authority_bytes(chain_id).is_some()
+fn invalidate_onchain_mod_cache(chain_id: u64, author_id: &str) {
+    let scope = db_scope(chain_id);
+    let _ = db::delete_item(
+        TABLE_COMMENTS,
+        &db::KeyValue {
+            pk: format!("ONCHAIN_MOD#{scope}#{author_id}"),
+            sk: None,
+        },
+    );
 }
 
-fn lookup_dao_tag_by_display_addr(chain_id: u64, addr_bytes: &[u8; 32]) -> Option<String> {
+fn invalidate_authority_cache(chain_id: u64) {
+    let scope = db_scope(chain_id);
+    let _ = db::delete_item(
+        TABLE_COMMENTS,
+        &db::KeyValue {
+            pk: format!("AUTHORITY_ID#{scope}"),
+            sk: None,
+        },
+    );
+}
+
+fn is_bootstrap_live_on(chain_id: u64) -> bool {
+    let live = fetch_live_bootstrap_authority_bytes(chain_id).is_some();
+    if !live {
+        invalidate_authority_cache(chain_id);
+    }
+    live
+}
+
+pub(crate) fn lookup_dao_tag_by_display_addr(chain_id: u64, addr_bytes: &[u8; 32]) -> Option<String> {
     let dao = dao_contract_for_chain(chain_id);
     if dao.is_empty() {
         return None;
@@ -572,20 +601,130 @@ fn is_user_blocked(chain_id: u64, author_id: &str) -> Option<String> {
     )
 }
 
+/// `[DAO-006]` Evaluates cached `ONCHAIN_MOD#` record against `ROLE_CACHE_TTL_MS` and live
+/// on-chain `isModerator(tag32)`. Actively deletes the cache record immediately if the moderator
+/// was revoked on-chain or the record is corrupt.
+fn evaluate_onchain_mod_cache_with<G, L, D, P>(
+    now_ms: u64,
+    get_cached: G,
+    check_live_mod: L,
+    delete_cached: D,
+    refresh_cached: P,
+) -> bool
+where
+    G: FnOnce() -> Option<String>,
+    L: FnOnce(&str) -> bool,
+    D: FnOnce(),
+    P: FnOnce(&str, u64),
+{
+    let Some(raw) = get_cached() else {
+        return false;
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+        delete_cached();
+        return false;
+    };
+    let Some(tag_hex) = doc
+        .get("dao_tag_hex")
+        .and_then(|v| v.as_str())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        delete_cached();
+        return false;
+    };
+    if !check_live_mod(tag_hex) {
+        delete_cached();
+        return false;
+    }
+    let updated_at = doc.get("updated_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+    if updated_at == 0 || now_ms.saturating_sub(updated_at) >= ROLE_CACHE_TTL_MS {
+        refresh_cached(tag_hex, now_ms);
+    }
+    true
+}
+
+/// `[DAO-006]` Evaluates cached `AUTHORITY_ID#` record against `ROLE_CACHE_TTL_MS` and live
+/// on-chain bootstrap checks (`bootstrapMode() && now < bootstrapSunsetMs() && grantAuthority() == tag`).
+/// Actively deletes `AUTHORITY_ID#` immediately when bootstrap sunset passes, permissionless mode
+/// activates, authority rotates/renounces, or the cached entry is corrupt.
+fn evaluate_authority_cache_with<G, L, D, P>(
+    target_author_id: &str,
+    now_ms: u64,
+    get_cached: G,
+    check_live_authority: L,
+    delete_cached: D,
+    refresh_cached: P,
+) -> bool
+where
+    G: FnOnce() -> Option<String>,
+    L: FnOnce(&str) -> bool,
+    D: FnOnce(),
+    P: FnOnce(&str, &str, u64),
+{
+    let Some(raw) = get_cached() else {
+        return false;
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+        delete_cached();
+        return false;
+    };
+    let (Some(stored_aid), Some(stored_tag)) = (
+        doc.get("author_id").and_then(|v| v.as_str()),
+        doc.get("authority_tag_hex")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())),
+    ) else {
+        delete_cached();
+        return false;
+    };
+    if !check_live_authority(stored_tag) {
+        delete_cached();
+        return false;
+    }
+    let updated_at = doc.get("updated_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+    if updated_at == 0 || now_ms.saturating_sub(updated_at) >= ROLE_CACHE_TTL_MS {
+        refresh_cached(stored_aid, stored_tag, now_ms);
+    }
+    stored_aid == target_author_id
+}
+
 fn is_appointed_moderator(chain_id: u64, author_id: &str) -> bool {
     let scope = db_scope(chain_id);
+    let onchain_pk = format!("ONCHAIN_MOD#{scope}#{author_id}");
     let onchain_key = db::KeyValue {
-        pk: format!("ONCHAIN_MOD#{scope}#{author_id}"),
+        pk: onchain_pk.clone(),
         sk: None,
     };
-    if let Ok(Some(it)) = db::get_item(TABLE_COMMENTS, &onchain_key, true) {
-        if let Ok(doc) = serde_json::from_str::<Value>(&it.attributes_json) {
-            if let Some(tag_hex) = doc.get("dao_tag_hex").and_then(|v| v.as_str()) {
-                if is_onchain_moderator_tag(chain_id, tag_hex) {
-                    return true;
-                }
-            }
-        }
+    let is_onchain_mod = evaluate_onchain_mod_cache_with(
+        now_ms(),
+        || {
+            db::get_item(TABLE_COMMENTS, &onchain_key, true)
+                .ok()
+                .flatten()
+                .map(|it| it.attributes_json)
+        },
+        |tag_hex| is_onchain_moderator_tag(chain_id, tag_hex),
+        || {
+            let _ = db::delete_item(TABLE_COMMENTS, &onchain_key);
+        },
+        |tag_hex, ts| {
+            let _ = db::put_item(
+                TABLE_COMMENTS,
+                &db::Item {
+                    pk: onchain_pk.clone(),
+                    sk: None,
+                    attributes_json: json!({
+                        "author_id": author_id,
+                        "dao_tag_hex": tag_hex,
+                        "updated_at_ms": ts,
+                    })
+                    .to_string(),
+                },
+            );
+        },
+    );
+    if is_onchain_mod {
+        return true;
     }
     if !is_bootstrap_live_on(chain_id) {
         return false;
@@ -599,21 +738,41 @@ fn is_appointed_moderator(chain_id: u64, author_id: &str) -> bool {
 
 fn is_bootstrap_authority_author_id(chain_id: u64, author_id: &str) -> bool {
     let scope = db_scope(chain_id);
+    let auth_pk = format!("AUTHORITY_ID#{scope}");
     let key = db::KeyValue {
-        pk: format!("AUTHORITY_ID#{scope}"),
+        pk: auth_pk.clone(),
         sk: None,
     };
-    match db::get_item(TABLE_COMMENTS, &key, true) {
-        Ok(Some(item)) => serde_json::from_str::<Value>(&item.attributes_json)
-            .ok()
-            .and_then(|v| {
-                let stored_aid = v.get("author_id")?.as_str()?;
-                let stored_tag = v.get("authority_tag_hex")?.as_str()?;
-                Some(stored_aid == author_id && is_live_bootstrap_authority_tag(chain_id, stored_tag))
-            })
-            .unwrap_or(false),
-        _ => false,
-    }
+    evaluate_authority_cache_with(
+        author_id,
+        now_ms(),
+        || {
+            db::get_item(TABLE_COMMENTS, &key, true)
+                .ok()
+                .flatten()
+                .map(|it| it.attributes_json)
+        },
+        |stored_tag| is_live_bootstrap_authority_tag(chain_id, stored_tag),
+        || {
+            let _ = db::delete_item(TABLE_COMMENTS, &key);
+        },
+        |stored_aid, stored_tag, ts| {
+            let _ = db::put_item(
+                TABLE_COMMENTS,
+                &db::Item {
+                    pk: auth_pk.clone(),
+                    sk: None,
+                    attributes_json: json!({
+                        "author_id": stored_aid,
+                        "authority_tag_hex": stored_tag,
+                        "db_scope": scope,
+                        "updated_at_ms": ts,
+                    })
+                    .to_string(),
+                },
+            );
+        },
+    )
 }
 
 fn record_user_activity(chain_id: u64, author_id: &str, proposal_id: u64) {
@@ -666,9 +825,17 @@ impl SessionContext {
         if !self.has_scope(SCOPE_MODERATION_WRITE) {
             return false;
         }
-        self.authority_tag_for(chain_id)
-            .map(|tag| is_live_bootstrap_authority_tag(chain_id, tag))
-            .unwrap_or(false)
+        match self.authority_tag_for(chain_id) {
+            Some(tag) => {
+                if is_live_bootstrap_authority_tag(chain_id, tag) {
+                    true
+                } else {
+                    invalidate_authority_cache(chain_id);
+                    false
+                }
+            }
+            None => false,
+        }
     }
 
     fn ensure_authority_id_recorded(&self, chain_id: u64) {
@@ -689,6 +856,8 @@ impl SessionContext {
                         .to_string(),
                     },
                 );
+            } else {
+                invalidate_authority_cache(chain_id);
             }
         }
     }
@@ -707,9 +876,65 @@ impl SessionContext {
             if is_onchain_moderator_tag(chain_id, tag_hex) {
                 return true;
             }
+            invalidate_onchain_mod_cache(chain_id, &self.author_id);
         }
         is_appointed_moderator(chain_id, &self.author_id)
     }
+}
+
+/// `[DAO-003]` Pure verification helper checking that an authenticated Grants wallet session
+/// (`SessionContext`) is bound to the exact requested 32-byte `caller_tag` on `chain_id`.
+fn verify_session_ctx_for_caller_tag(
+    ctx: &SessionContext,
+    scope: &str,
+    chain_id: u64,
+    caller_tag: &[u8; 32],
+) -> Result<String, (u16, Value)> {
+    let expected_hex = hex::encode(caller_tag);
+    let bound_tag = ctx
+        .dao_tags
+        .get(scope)
+        .or_else(|| ctx.dao_tags.get(&chain_id.to_string()))
+        .map(|s| s.trim().trim_start_matches("0x").trim_start_matches("0X"));
+    match bound_tag {
+        Some(tag) if tag.len() == 64 && tag.eq_ignore_ascii_case(&expected_hex) => {
+            Ok(ctx.author_id.clone())
+        }
+        Some(_) => Err((
+            403,
+            json!({
+                "ok": false,
+                "error": "authenticated Grants session is bound to a different caller_tag"
+            }),
+        )),
+        None => Err((
+            403,
+            json!({
+                "ok": false,
+                "error": "authenticated Grants session has no on-chain caller_tag binding for this chain (link your display address and reconnect)"
+            }),
+        )),
+    }
+}
+
+/// `[DAO-003]` Verifies that `Authorization: Bearer gc_...` (or `grants_session` cookie) belongs
+/// to an active Grants wallet session bound to `caller_tag` on `chain_id`.
+pub(crate) fn verify_session_for_caller_tag(
+    auth_header: Option<&str>,
+    chain_id: u64,
+    caller_tag: &[u8; 32],
+) -> Result<String, (u16, Value)> {
+    let Some(ctx) = resolve_session_context(auth_header) else {
+        return Err((
+            401,
+            json!({
+                "ok": false,
+                "error": "authenticated Grants wallet session (`gc_...`) or caller_tag ownership proof required"
+            }),
+        ));
+    };
+    let scope = db_scope(chain_id);
+    verify_session_ctx_for_caller_tag(&ctx, &scope, chain_id, caller_tag)
 }
 
 fn now_ms() -> u64 {
@@ -1365,16 +1590,28 @@ fn verify_challenge_and_mint_session(
     let addr_bytes = derive_fort_address_bytes(&pk_bytes);
     let author_id = derive_author_id(&pepper, &addr_bytes);
 
-    // `[DAO-007]` Only attach on-chain Bootstrap Grant Authority claims when the signed
+    // `[DAO-003]` Always record verified on-chain `dao_tags` (pseudonymous per-contract caller_tag)
+    // so authenticated Grants sessions can authorize paymaster sponsorship for their own `caller_tag`.
+    // `[DAO-007]` Only attach Bootstrap Grant Authority / on-chain moderator claims when the signed
     // challenge explicitly includes `moderation:write`. Default MCP tokens carry zero authority tags.
+    // `[DAO-006]` Actively invalidate stale `ONCHAIN_MOD#` / `AUTHORITY_ID#` cache records when live
+    // on-chain checks indicate revocation or bootstrap sunset.
     let mut authority_tags_map = serde_json::Map::new();
     let mut dao_tags_map = serde_json::Map::new();
-    if scopes.iter().any(|s| s == SCOPE_MODERATION_WRITE) {
-        for cid in [4314u64, 4134u64] {
-            let scope = db_scope(cid);
-            if let Some(dao_tag_hex) = lookup_dao_tag_by_display_addr(cid, &addr_bytes) {
-                dao_tags_map.insert(scope.clone(), json!(dao_tag_hex));
-                if is_onchain_moderator_tag(cid, &dao_tag_hex) {
+    let allow_mod_claims = scopes.iter().any(|s| s == SCOPE_MODERATION_WRITE);
+    for cid in [4314u64, 4134u64] {
+        let scope = db_scope(cid);
+        let dao_tag_opt = lookup_dao_tag_by_display_addr(cid, &addr_bytes);
+        if let Some(ref dao_tag_hex) = dao_tag_opt {
+            dao_tags_map.insert(scope.clone(), json!(dao_tag_hex));
+        }
+        if allow_mod_claims {
+            let is_live_mod = dao_tag_opt
+                .as_deref()
+                .map(|tag| is_onchain_moderator_tag(cid, tag))
+                .unwrap_or(false);
+            if is_live_mod {
+                if let Some(ref dao_tag_hex) = dao_tag_opt {
                     let _ = db::put_item(
                         TABLE_COMMENTS,
                         &db::Item {
@@ -1389,6 +1626,8 @@ fn verify_challenge_and_mint_session(
                         },
                     );
                 }
+            } else {
+                invalidate_onchain_mod_cache(cid, &author_id);
             }
             if let Some(tag_hex) = lookup_bootstrap_authority_tag(cid, &addr_bytes) {
                 authority_tags_map.insert(scope.clone(), json!(tag_hex));
@@ -1406,6 +1645,8 @@ fn verify_challenge_and_mint_session(
                         .to_string(),
                     },
                 );
+            } else if !is_bootstrap_live_on(cid) {
+                invalidate_authority_cache(cid);
             }
         }
     }
@@ -1527,8 +1768,49 @@ pub fn handle_auth_revoke(auth_header: Option<&str>) -> (u16, Value) {
     (200, json!({ "ok": true, "revoked": true }))
 }
 
-/// `[DAO-007]` Starts an ephemeral 10-minute Honeypot wallet authorization flow for MCP agents.
-/// Rate-limited by IP and defaults strictly to least-privilege `["comments:write", "reactions:write"]`.
+/// `[DAO-005]` Validates and constant-time verifies the client-held high-entropy `poll_secret`
+/// (`gps_<64 hex>`) against the stored SHA3-256 `poll_secret_hash` on `MCP_AUTH#{auth_id}`.
+fn verify_mcp_poll_secret(
+    stored_hash_hex: Option<&str>,
+    candidate_secret: &str,
+) -> Result<(), (u16, &'static str)> {
+    let clean = candidate_secret.trim();
+    if !clean.starts_with("gps_")
+        || clean.len() < 40
+        || clean.len() > 128
+        || !clean[4..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err((
+            401,
+            "missing or invalid `poll_secret` (required to poll wallet authorization)",
+        ));
+    }
+    let Some(expected_hex) = stored_hash_hex
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return Err((401, "authorization record missing poll_secret binding"));
+    };
+    let Ok(expected_bytes) = hex::decode(expected_hex) else {
+        return Err((401, "corrupt poll_secret binding"));
+    };
+    if expected_bytes.len() != 32 {
+        return Err((401, "corrupt poll_secret binding"));
+    }
+    let actual = sha3_256(clean.as_bytes());
+    let mut diff = 0u8;
+    for (a, b) in actual.iter().zip(expected_bytes.iter()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return Err((401, "invalid `poll_secret` for this authorization request"));
+    }
+    Ok(())
+}
+
+/// `[DAO-005]` `[DAO-007]` Starts an ephemeral 10-minute Honeypot wallet authorization flow for
+/// MCP agents. Generates a 256-bit client-held `poll_secret` (`gps_...`) stored strictly as
+/// SHA3-256 `poll_secret_hash` and NEVER placed in the browser `authorize_url`.
 pub fn start_mcp_wallet_auth(
     agent_name: Option<&str>,
     requested_scopes: Option<&Value>,
@@ -1541,6 +1823,9 @@ pub fn start_mcp_wallet_auth(
     let scopes = normalize_mcp_scopes(requested_scopes)?;
     let rnd = random_hex(12)?;
     let auth_id = format!("gma_{rnd}");
+    let poll_secret_hex = random_hex(32)?;
+    let poll_secret = format!("gps_{poll_secret_hex}");
+    let poll_secret_hash = hex::encode(sha3_256(poll_secret.as_bytes()));
     let clean_name: String = agent_name
         .unwrap_or("AI Agent")
         .trim()
@@ -1563,6 +1848,7 @@ pub fn start_mcp_wallet_auth(
         sk: None,
         attributes_json: json!({
             "auth_id": auth_id,
+            "poll_secret_hash": poll_secret_hash,
             "agent_name": label,
             "requested_scopes": scopes,
             "status": "pending",
@@ -1574,6 +1860,7 @@ pub fn start_mcp_wallet_auth(
     db::put_item(TABLE_COMMENTS, &item).map_err(|_| "failed to store MCP auth request")?;
     Ok(json!({
         "auth_id": auth_id,
+        "poll_secret": poll_secret,
         "agent_name": label,
         "requested_scopes": scopes,
         "status": "pending",
@@ -1581,12 +1868,12 @@ pub fn start_mcp_wallet_auth(
         "expires_at_ms": exp,
         "next_steps": [
             format!("Open {authorize_url} in your browser, connect Honeypot, review the exact scopes, and sign the free off-chain message (0 gas; your fort1... address is never stored or published)."),
-            format!("Once signed, call `grants_poll_wallet_auth` with `auth_id: \"{auth_id}\"` to receive your 30-day scoped pseudonymous `session_token` (`gc_...`).")
+            format!("Keep `poll_secret` private (NEVER place it in any browser URL). Once signed, call `grants_poll_wallet_auth` with BOTH `auth_id: \"{auth_id}\"` and your `poll_secret` to receive your 30-day scoped pseudonymous `session_token` (`gc_...`).")
         ]
     }))
 }
 
-/// `GET /api/comments/auth/mcp?id=gma_...` (public metadata for the browser approval page — never returns session token)
+/// `GET /api/comments/auth/mcp?id=gma_...` (public metadata for the browser approval page — never returns session token or poll_secret)
 pub fn handle_mcp_auth_status(auth_id: &str) -> (u16, Value) {
     let clean = auth_id.trim();
     if !validate_mcp_auth_id(clean) {
@@ -1655,6 +1942,13 @@ pub fn handle_mcp_auth_approve(body: &[u8]) -> (u16, Value) {
     if doc.get("status").and_then(|v| v.as_str()) != Some("pending") {
         return (409, json!({ "error": "authorization request has already been approved" }));
     }
+    let Some(poll_secret_hash) = doc
+        .get("poll_secret_hash")
+        .and_then(|v| v.as_str())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return (500, json!({ "error": "authorization record missing poll_secret binding" }));
+    };
 
     let default_handle = sanitize_handle(val.get("default_handle").and_then(|v| v.as_str()));
     let (raw_tok, author_id, sess_exp, scopes) =
@@ -1672,6 +1966,7 @@ pub fn handle_mcp_auth_approve(body: &[u8]) -> (u16, Value) {
         sk: None,
         attributes_json: json!({
             "auth_id": auth_id,
+            "poll_secret_hash": poll_secret_hash,
             "agent_name": agent_name,
             "status": "approved",
             "scopes": scopes,
@@ -1700,28 +1995,45 @@ pub fn handle_mcp_auth_approve(body: &[u8]) -> (u16, Value) {
     )
 }
 
-/// Polls an ephemeral MCP wallet authorization request. Once approved, atomically consumes and
-/// deletes the staging record so the plaintext `session_token` is handed off once and never lingers.
-pub fn poll_mcp_wallet_auth(auth_id: &str) -> Result<Value, &'static str> {
+/// `[DAO-005]` Pure testable core for `poll_mcp_wallet_auth`: strictly authenticates `poll_secret`
+/// against `poll_secret_hash` BEFORE returning status or claiming single-use pickup.
+fn poll_mcp_wallet_auth_with<G, D, C>(
+    auth_id: &str,
+    poll_secret: &str,
+    current_ms: u64,
+    get_auth_doc: G,
+    delete_auth_doc: D,
+    claim_pickup: C,
+) -> Result<Value, (u16, &'static str)>
+where
+    G: FnOnce(&str) -> Option<String>,
+    D: FnOnce(&str),
+    C: FnOnce(&str) -> Result<(), (u16, &'static str)>,
+{
     let clean = auth_id.trim();
     if !validate_mcp_auth_id(clean) {
-        return Err("invalid `auth_id` (expected `gma_...`)");
+        return Err((400, "invalid `auth_id` (expected `gma_...`)"));
     }
-    let key = db::KeyValue {
-        pk: format!("MCP_AUTH#{clean}"),
-        sk: None,
+    if poll_secret.trim().is_empty() {
+        return Err((
+            401,
+            "missing or invalid `poll_secret` (required to poll wallet authorization)",
+        ));
+    }
+    let Some(raw) = get_auth_doc(clean) else {
+        return Err((404, "authorization request not found, expired, or already claimed"));
     };
-    let Ok(Some(item)) = db::get_item(TABLE_COMMENTS, &key, true) else {
-        return Err("authorization request not found, expired, or already claimed");
-    };
-    let Ok(doc) = serde_json::from_str::<Value>(&item.attributes_json) else {
-        return Err("corrupt authorization record");
+    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+        return Err((500, "corrupt authorization record"));
     };
     let exp = doc.get("expires_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-    if now_ms() > exp {
-        let _ = db::delete_item(TABLE_COMMENTS, &key);
-        return Err("authorization request expired — call `grants_start_wallet_auth` again");
+    if current_ms > exp {
+        delete_auth_doc(clean);
+        return Err((410, "authorization request expired — call `grants_start_wallet_auth` again"));
     }
+    // `[DAO-005]` Fail closed 401 if `poll_secret` is missing or does not match `poll_secret_hash`.
+    verify_mcp_poll_secret(doc.get("poll_secret_hash").and_then(|v| v.as_str()), poll_secret)?;
+
     let status = doc.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
     if status != "approved" {
         return Ok(json!({
@@ -1731,42 +2043,8 @@ pub fn poll_mcp_wallet_auth(auth_id: &str) -> Result<Value, &'static str> {
             "expires_at_ms": exp,
         }));
     }
-    // `[DAO-006]` Single pickup via linearizable unique-SK CAS (`MCP_PICKUP#{auth_id}`).
-    let pickup_hex = random_hex(16)?;
-    let pickup_pk = format!("MCP_PICKUP#{clean}");
-    let pickup_sk = format!("P#{pickup_hex}");
-    let pickup_attrs = json!({ "claimed_at_ms": now_ms() }).to_string();
-    claim_single_winner_linearizable_with(
-        &pickup_pk,
-        &pickup_sk,
-        &pickup_attrs,
-        |pk, sk, attrs| {
-            db::put_item(
-                TABLE_COMMENTS,
-                &db::Item {
-                    pk: pk.to_string(),
-                    sk: Some(sk.to_string()),
-                    attributes_json: attrs.to_string(),
-                },
-            )
-            .map_err(|_| ())
-        },
-        |pk| {
-            let res = db::query(&db::QueryRequest {
-                table: TABLE_COMMENTS.to_string(),
-                pk: pk.to_string(),
-                sk_prefix: Some("P#".to_string()),
-                limit: Some(2),
-                consistent_read: true,
-            })
-            .map_err(|_| ())?;
-            Ok(res.items.into_iter().filter_map(|it| it.sk).collect())
-        },
-    )
-    .map_err(|_| "authorization token already claimed by another poll")?;
-
-    // Delete staging record after winning linearizable pickup
-    let _ = db::delete_item(TABLE_COMMENTS, &key);
+    claim_pickup(clean)?;
+    delete_auth_doc(clean);
     Ok(json!({
         "auth_id": clean,
         "status": "approved",
@@ -1777,6 +2055,71 @@ pub fn poll_mcp_wallet_auth(auth_id: &str) -> Result<Value, &'static str> {
         "expires_at_ms": doc.get("session_expires_at_ms").and_then(|v| v.as_u64()).unwrap_or(0),
         "usage": "Pass `session_token` as an argument to `grants_post_comment`, `grants_delete_comment`, `grants_toggle_comment_like`, `grants_react_proposal`, `grants_get_proposal_comments`, or `grants_whoami` (or as `Authorization: Bearer <session_token>`)."
     }))
+}
+
+/// Polls an ephemeral MCP wallet authorization request. Requires BOTH `auth_id` (`gma_...`) and
+/// the private client-held `poll_secret` (`gps_...`) returned by `start_mcp_wallet_auth`.
+/// Once approved, atomically consumes and deletes the staging record so the plaintext `session_token`
+/// is handed off once and never lingers.
+pub fn poll_mcp_wallet_auth(auth_id: &str, poll_secret: &str) -> Result<Value, (u16, &'static str)> {
+    let now = now_ms();
+    poll_mcp_wallet_auth_with(
+        auth_id,
+        poll_secret,
+        now,
+        |clean| {
+            let key = db::KeyValue {
+                pk: format!("MCP_AUTH#{clean}"),
+                sk: None,
+            };
+            db::get_item(TABLE_COMMENTS, &key, true)
+                .ok()
+                .flatten()
+                .map(|it| it.attributes_json)
+        },
+        |clean| {
+            let key = db::KeyValue {
+                pk: format!("MCP_AUTH#{clean}"),
+                sk: None,
+            };
+            let _ = db::delete_item(TABLE_COMMENTS, &key);
+        },
+        |clean| {
+            // `[DAO-006]` Single pickup via linearizable unique-SK CAS (`MCP_PICKUP#{auth_id}`).
+            let pickup_hex = random_hex(16).map_err(|e| (503, e))?;
+            let pickup_pk = format!("MCP_PICKUP#{clean}");
+            let pickup_sk = format!("P#{pickup_hex}");
+            let pickup_attrs = json!({ "claimed_at_ms": now_ms() }).to_string();
+            claim_single_winner_linearizable_with(
+                &pickup_pk,
+                &pickup_sk,
+                &pickup_attrs,
+                |pk, sk, attrs| {
+                    db::put_item(
+                        TABLE_COMMENTS,
+                        &db::Item {
+                            pk: pk.to_string(),
+                            sk: Some(sk.to_string()),
+                            attributes_json: attrs.to_string(),
+                        },
+                    )
+                    .map_err(|_| ())
+                },
+                |pk| {
+                    let res = db::query(&db::QueryRequest {
+                        table: TABLE_COMMENTS.to_string(),
+                        pk: pk.to_string(),
+                        sk_prefix: Some("P#".to_string()),
+                        limit: Some(2),
+                        consistent_read: true,
+                    })
+                    .map_err(|_| ())?;
+                    Ok(res.items.into_iter().filter_map(|it| it.sk).collect())
+                },
+            )
+            .map_err(|_| (409, "authorization token already claimed by another poll"))
+        },
+    )
 }
 
 /// Returns compact comment count + community thumbs up/down sentiment for a proposal.
@@ -3010,7 +3353,7 @@ pub fn handle_mod_block_user(body: &[u8], auth_header: Option<&str>) -> (u16, Va
             );
         }
         target_was_moderator = true;
-        // Bootstrap Grant Authority blocking a moderator automatically revokes their mod role too
+        // Bootstrap Grant Authority blocking a moderator automatically revokes their mod role & cache too
         let _ = db::delete_item(
             TABLE_COMMENTS,
             &db::KeyValue {
@@ -3018,6 +3361,7 @@ pub fn handle_mod_block_user(body: &[u8], auth_header: Option<&str>) -> (u16, Va
                 sk: Some(format!("U#{target_author_id}")),
             },
         );
+        invalidate_onchain_mod_cache(chain_id, &target_author_id);
     }
 
     let reason = sanitize_reason(val.get("reason").and_then(|v| v.as_str()));
@@ -3325,6 +3669,7 @@ pub fn handle_mod_revoke_moderator(body: &[u8], auth_header: Option<&str>) -> (u
     if db::delete_item(TABLE_COMMENTS, &key).is_err() {
         return (500, json!({ "error": "failed to revoke moderator privileges" }));
     }
+    invalidate_onchain_mod_cache(chain_id, target_author_id);
     (
         200,
         json!({
@@ -4220,5 +4565,219 @@ mod tests {
             .0,
             409
         );
+    }
+
+    #[test]
+    fn dao005_poll_mcp_wallet_auth_requires_matching_poll_secret() {
+        let auth_id = "gma_0123456789abcdef01234567";
+        let secret = format!("gps_{}", "a1".repeat(32));
+        let wrong_secret = format!("gps_{}", "b2".repeat(32));
+        let secret_hash = hex::encode(sha3_256(secret.as_bytes()));
+        let approved_doc = json!({
+            "auth_id": auth_id,
+            "poll_secret_hash": secret_hash,
+            "agent_name": "Test Agent",
+            "status": "approved",
+            "scopes": ["comments:write", "reactions:write"],
+            "session_token": "gc_0123456789abcdef0123456789abcdef0123456789abcdef",
+            "author_id": "usr_0123456789abcdef",
+            "default_handle": "alice",
+            "session_expires_at_ms": 9_000_000_000u64,
+            "expires_at_ms": 2_000_000u64,
+        })
+        .to_string();
+
+        // 1. Missing poll_secret MUST fail closed with 401 and NEVER claim or delete staging record.
+        let mut deleted = false;
+        let mut claimed = false;
+        let err_missing = poll_mcp_wallet_auth_with(
+            auth_id,
+            "",
+            1_000_000,
+            |_| Some(approved_doc.clone()),
+            |_| deleted = true,
+            |_| {
+                claimed = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_missing.0, 401);
+        assert!(!deleted && !claimed);
+
+        // 2. Wrong poll_secret MUST fail closed with 401 and NEVER claim or delete staging record.
+        let err_wrong = poll_mcp_wallet_auth_with(
+            auth_id,
+            &wrong_secret,
+            1_000_000,
+            |_| Some(approved_doc.clone()),
+            |_| deleted = true,
+            |_| {
+                claimed = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_wrong.0, 401);
+        assert!(!deleted && !claimed);
+
+        // 3. Malformed poll_secret (e.g. passing the auth_id as poll_secret) MUST fail closed 401.
+        let err_malformed = poll_mcp_wallet_auth_with(
+            auth_id,
+            auth_id,
+            1_000_000,
+            |_| Some(approved_doc.clone()),
+            |_| deleted = true,
+            |_| {
+                claimed = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_malformed.0, 401);
+        assert!(!deleted && !claimed);
+
+        // 4. Correct poll_secret succeeds, claims single pickup, and deletes staging record.
+        let ok = poll_mcp_wallet_auth_with(
+            auth_id,
+            &secret,
+            1_000_000,
+            |_| Some(approved_doc.clone()),
+            |_| deleted = true,
+            |_| {
+                claimed = true;
+                Ok(())
+            },
+        )
+        .expect("matching poll_secret must succeed");
+        assert!(deleted && claimed);
+        assert_eq!(
+            ok.get("session_token").and_then(Value::as_str),
+            Some("gc_0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        // Pending authorize_url never includes poll_secret
+        let pending_doc = json!({
+            "auth_id": auth_id,
+            "poll_secret_hash": secret_hash,
+            "status": "pending",
+            "expires_at_ms": 2_000_000u64,
+        })
+        .to_string();
+        let pend = poll_mcp_wallet_auth_with(
+            auth_id,
+            &secret,
+            1_000_000,
+            |_| Some(pending_doc),
+            |_| {},
+            |_| Ok(()),
+        )
+        .expect("pending poll with matching secret");
+        let auth_url = pend.get("authorize_url").and_then(Value::as_str).unwrap();
+        assert!(!auth_url.contains("gps_"));
+        assert!(!auth_url.contains(&secret));
+    }
+
+    #[test]
+    fn dao006_onchain_mod_and_authority_cache_actively_invalidate_on_revocation_and_sunset() {
+        let tag_hex = "ab".repeat(32);
+        let mod_doc = json!({
+            "author_id": "usr_mod_12345678",
+            "dao_tag_hex": tag_hex,
+            "updated_at_ms": 1_000_000u64,
+        })
+        .to_string();
+
+        // 1. Live on-chain mod within TTL stays valid without unnecessary rewrite or delete.
+        let mut deleted = false;
+        let mut refreshed_ts: Option<u64> = None;
+        assert!(evaluate_onchain_mod_cache_with(
+            1_030_000,
+            || Some(mod_doc.clone()),
+            |_| true,
+            || deleted = true,
+            |_, ts| refreshed_ts = Some(ts),
+        ));
+        assert!(!deleted);
+        assert!(refreshed_ts.is_none());
+
+        // 2. Live on-chain mod past ROLE_CACHE_TTL_MS refreshes timestamp.
+        assert!(evaluate_onchain_mod_cache_with(
+            1_000_000 + ROLE_CACHE_TTL_MS,
+            || Some(mod_doc.clone()),
+            |_| true,
+            || deleted = true,
+            |_, ts| refreshed_ts = Some(ts),
+        ));
+        assert!(!deleted);
+        assert_eq!(refreshed_ts, Some(1_000_000 + ROLE_CACHE_TTL_MS));
+
+        // 3. Revoked on-chain moderator MUST immediately return false AND delete ONCHAIN_MOD# cache even within TTL!
+        assert!(!evaluate_onchain_mod_cache_with(
+            1_005_000,
+            || Some(mod_doc.clone()),
+            |_| false,
+            || deleted = true,
+            |_, _| panic!("must not refresh revoked mod"),
+        ));
+        assert!(deleted, "DAO-006: revoked on-chain moderator cache must be actively deleted");
+
+        // 4. AUTHORITY_ID# cache MUST immediately delete on bootstrap sunset / rotation!
+        let auth_doc = json!({
+            "author_id": "usr_root_12345678",
+            "authority_tag_hex": tag_hex,
+            "updated_at_ms": 1_000_000u64,
+        })
+        .to_string();
+        let mut auth_deleted = false;
+        let mut auth_refreshed = false;
+        assert!(evaluate_authority_cache_with(
+            "usr_root_12345678",
+            1_000_000 + ROLE_CACHE_TTL_MS + 1,
+            || Some(auth_doc.clone()),
+            |_| true,
+            || auth_deleted = true,
+            |_, _, _| auth_refreshed = true,
+        ));
+        assert!(!auth_deleted);
+        assert!(auth_refreshed);
+
+        // Once bootstrap sunset passes (check_live_authority returns false), cache is actively deleted!
+        assert!(!evaluate_authority_cache_with(
+            "usr_root_12345678",
+            1_010_000,
+            || Some(auth_doc),
+            |_| false,
+            || auth_deleted = true,
+            |_, _, _| panic!("must not refresh sunset authority"),
+        ));
+        assert!(auth_deleted, "DAO-006: AUTHORITY_ID# cache must be actively deleted on sunset/rotation");
+    }
+
+    #[test]
+    fn dao003_session_caller_tag_binding_enforces_exact_match() {
+        let my_tag = [0x33u8; 32];
+        let victim_tag = [0x44u8; 32];
+        let mut dao_tags = HashMap::new();
+        dao_tags.insert("4314:abc:fort1dao".to_string(), hex::encode(my_tag));
+        let ctx = SessionContext {
+            author_id: "usr_0123456789abcdef".to_string(),
+            default_handle: "alice".to_string(),
+            authority_tags: HashMap::new(),
+            dao_tags,
+            scopes: vec!["comments:write".into(), "reactions:write".into()],
+            flow: "web".to_string(),
+        };
+        assert_eq!(
+            verify_session_ctx_for_caller_tag(&ctx, "4314:abc:fort1dao", 4314, &my_tag).unwrap(),
+            "usr_0123456789abcdef"
+        );
+        let err_victim =
+            verify_session_ctx_for_caller_tag(&ctx, "4314:abc:fort1dao", 4314, &victim_tag)
+                .unwrap_err();
+        assert_eq!(err_victim.0, 403);
+        let err_unbound =
+            verify_session_ctx_for_caller_tag(&ctx, "4134:def:fort1main", 4134, &my_tag)
+                .unwrap_err();
+        assert_eq!(err_unbound.0, 403);
     }
 }

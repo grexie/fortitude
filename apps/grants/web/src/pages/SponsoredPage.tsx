@@ -40,6 +40,24 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [bridgeTarget, setBridgeTarget] = useState<string | null>(null);
+  const [sponsorPubkeyHex, setSponsorPubkeyHex] = useState(
+    () => l1SponsorStatus?.sponsor_pubkey_hex ?? ""
+  );
+  const [sponsorPopSigHex, setSponsorPopSigHex] = useState(
+    () => l1SponsorStatus?.sponsor_pop_sig_hex ?? ""
+  );
+
+  const effectiveSponsorPubkeyHex = (
+    sponsorPubkeyHex.trim() ||
+    l1SponsorStatus?.sponsor_pubkey_hex ||
+    ""
+  ).trim();
+  const effectiveSponsorPopSigHex = (
+    sponsorPopSigHex.trim() ||
+    l1SponsorStatus?.sponsor_pop_sig_hex ||
+    ""
+  ).trim();
 
   const pool4 = snapshot.pools[4];
   const net = NETWORKS[snapshot.chainId];
@@ -61,15 +79,30 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
       setErr("L1 paymaster sponsor_id is not configured on this server.");
       return;
     }
+    if (!effectiveSponsorPubkeyHex || !effectiveSponsorPopSigHex) {
+      setBridgeTarget(target);
+      setErr(
+        "Hardened v0.9.3+ bridgePool4ToL1 requires the paymaster's 1,952-byte ML-DSA-65 public key (sponsorPubkeyHex) and 3,309-byte Proof-of-Possession signature (sponsorPopSigHex)."
+      );
+      return;
+    }
     setBusy(`bridge:${target}`);
     setMsg(null);
     setErr(null);
     try {
       const hash = await onExecuteTx(
         "Bridge Pool 4 Allocation to L1 Paymaster",
-        encodeBridgePool4ToL1Calldata(target, sid)
+        encodeBridgePool4ToL1Calldata(
+          target,
+          sid,
+          effectiveSponsorPubkeyHex,
+          effectiveSponsorPopSigHex
+        )
       );
-      if (hash) setMsg(`Bridged Pool 4 allocation to L1 FIP-103 paymaster! Tx: ${hash}`);
+      if (hash) {
+        setBridgeTarget(null);
+        setMsg(`Bridged Pool 4 allocation to L1 FIP-103 paymaster! Tx: ${hash}`);
+      }
     } catch (e: unknown) {
       console.error("[grants:sponsored] bridgePool4ToL1 failed", formatErrorDetails(e));
       setErr(e instanceof Error ? e.message : "Bridge to L1 failed");
@@ -170,6 +203,75 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
         <div className="rounded-lg border border-[#F5C2C7] bg-[#FEF2F2] px-4 py-2.5 text-[12.5px] font-medium text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2A1216] dark:text-[#FCA5A5]">
           {err}
         </div>
+      )}
+
+      {bridgeTarget && l1SponsorStatus?.sponsor_id && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleBridge(bridgeTarget);
+          }}
+          data-pii="true"
+          className="ph-no-capture fs-card space-y-3 p-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-[13.5px] font-semibold text-[#111113] dark:text-white">
+              ML-DSA-65 Sponsor Proof-of-Possession for <code className="font-mono">{shortHex(bridgeTarget, 12, 8)}</code>
+            </h3>
+            <button
+              type="button"
+              onClick={() => setBridgeTarget(null)}
+              className="fs-btn-secondary py-1 text-[11px]"
+            >
+              Cancel
+            </button>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="fs-label mb-1 block">
+                Sponsor ML-DSA-65 Public Key (1,952 bytes hex)
+              </label>
+              <textarea
+                rows={2}
+                value={sponsorPubkeyHex || l1SponsorStatus.sponsor_pubkey_hex || ""}
+                onChange={(e) => setSponsorPubkeyHex(e.target.value)}
+                placeholder="0x... (3,904 hex chars deriving canonical sponsor_id)"
+                data-pii="true"
+                className="ph-no-capture fs-input font-mono text-[11px]"
+                required
+              />
+            </div>
+            <div>
+              <label className="fs-label mb-1 block">
+                Sponsor ML-DSA-65 PoP Signature (3,309 bytes hex)
+              </label>
+              <textarea
+                rows={2}
+                value={sponsorPopSigHex || l1SponsorStatus.sponsor_pop_sig_hex || ""}
+                onChange={(e) => setSponsorPopSigHex(e.target.value)}
+                placeholder="0x... (6,618 hex chars over fort:fip103:sponsor-admin:pop:v1:)"
+                data-pii="true"
+                className="ph-no-capture fs-input font-mono text-[11px]"
+                required
+              />
+            </div>
+          </div>
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={
+                !walletSession ||
+                !effectiveSponsorPubkeyHex ||
+                !effectiveSponsorPopSigHex ||
+                busy === `bridge:${bridgeTarget}`
+              }
+              className="fs-btn-emerald"
+            >
+              <Fuel className="h-3.5 w-3.5" />
+              {busy === `bridge:${bridgeTarget}` ? "Submitting Bridge Tx…" : "Submit Hardened Bridge to L1"}
+            </button>
+          </div>
+        </form>
       )}
 
       {/* Registry Table */}

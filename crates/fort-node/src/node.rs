@@ -5,8 +5,8 @@ use crate::bft::{
 };
 use crate::fee::LocalFeeMarket;
 use crate::scheduler::{
-    current_consensus_epoch, execute_block_staged_with_policy, execute_block_staged_with_seals,
-    execute_block_staged_with_seals_and_hashes, parallel_pre_verify_full_for_protocol,
+    current_consensus_epoch, execute_block_staged_with_committee,
+    execute_block_staged_with_seals, parallel_pre_verify_full_for_protocol,
     required_shielded_base_fee, required_shielded_base_fee_with_hotspot, BlockExecutionOutput,
     ProposerTipPolicy,
 };
@@ -261,6 +261,8 @@ fn exact_sealed_batch_bytes(sb: &crate::prover_network::SealedBatch) -> usize {
     sb.seal.seal_bytes.len().saturating_add(tx_bytes)
 }
 
+const MAX_COMMITTED_NULLIFIER_HEIGHTS: usize = 16_384;
+
 struct BlockHistory {
     // Volatile. A durable tip alone is not evidence of a recent quorum poll.
     quorum_observation: Option<(std::time::Instant, u64, [u8; 32], StateRoots)>,
@@ -279,6 +281,11 @@ struct BlockHistory {
     block_order: VecDeque<u64>,
     receipts: HashMap<[u8; 32], TxReceipt>,
     receipt_order: VecDeque<[u8; 32]>,
+    /// Lightweight per-height committed-nullifiers cache (`NETWORK-002`) recording ONLY nullifiers
+    /// from executed/committed shielded txs (`receipt.gas_paid > 0`) so `GET /blocks?fields=nullifiers`
+    /// avoids deserializing full blocks + STARK witnesses and never emits rejected-tx nullifiers.
+    committed_nullifiers: HashMap<u64, Arc<Vec<[u8; 32]>>>,
+    committed_nullifiers_order: VecDeque<u64>,
     finality_certs: BTreeMap<u64, FinalityCertificate>,
     latest_finality_cert: Option<FinalityCertificate>,
     latest_bft_qc: Option<QuorumCertificate>,
@@ -485,6 +492,8 @@ impl FortNode {
                 block_order: VecDeque::new(),
                 receipts: HashMap::new(),
                 receipt_order: VecDeque::new(),
+                committed_nullifiers: HashMap::new(),
+                committed_nullifiers_order: VecDeque::new(),
                 finality_certs,
                 latest_finality_cert,
                 latest_bft_qc,
@@ -985,9 +994,10 @@ impl FortNode {
                 !(s.deploy_salt.is_some() && s.target_contract.is_some()),
                 "ZK-001: sealed batch tx[{i}] cannot set both deploy_salt and target_contract"
             );
-            // `ZK-001` & `Grok MONETARY-005`: Enforce sealed-batch shielded tx field invariants
-            // and unique/uncommitted output commitments at admission before STARK verify!
-            fort_crypto::validate_sealed_batch_tx_fields(
+            // `ZK-001`, `PQ-001`, & `Grok MONETARY-005`: Enforce protocol-aware sealed-batch
+            // shielded tx field invariants (including active `FIP-118` single-KEM check) and
+            // unique/uncommitted output commitments at admission before STARK verify!
+            fort_crypto::validate_sealed_batch_tx_fields_for_protocol(
                 &s.nullifiers,
                 &s.output_commitments,
                 &s.encrypted_notes,
@@ -996,6 +1006,7 @@ impl FortNode {
                 s.disclosed_value,
                 s.has_mode_b_deposit,
                 self.vm.pq_fuel(),
+                active_params.protocol_version,
             )
             .map_err(|e| anyhow!("sealed batch tx[{i}] violates ZK-001 invariants: {e}"))?;
             fort_crypto::validate_unique_output_commitments(&s.output_commitments)
@@ -2519,15 +2530,26 @@ impl FortNode {
                     )?);
                 let beacon_eng =
                     crate::beacon::BeaconEngine::new(post_att_overlay.clone(), genesis_hash);
-                let committee_len = post_att_overlay
+                let committee_weights: Vec<(Address, u64)> = post_att_overlay
                     .get_chain_meta_ext()
                     .ok()
                     .and_then(|ext| {
                         ext.active_committee
                             .filter(|c| !c.is_bootstrap_committee && !c.seats.is_empty())
-                            .map(|c| c.seats.len())
+                            .map(|c| {
+                                c.seats
+                                    .into_iter()
+                                    .map(|s| (s.validator, s.weight.max(1)))
+                                    .collect::<Vec<_>>()
+                            })
                     })
-                    .unwrap_or(bootstrap_next_active.len());
+                    .unwrap_or_else(|| {
+                        bootstrap_next_active
+                            .iter()
+                            .map(|&a| (a, 1u64))
+                            .collect()
+                    });
+                let committee_len = committee_weights.len();
                 let min_reveals = if active_params.enable_v17_hardening() {
                     crate::beacon::dynamic_min_beacon_reveals(
                         committee_len,
@@ -2536,8 +2558,17 @@ impl FortNode {
                 } else {
                     epoch_cfg.min_beacon_reveals
                 };
-                let (beacon_rec, beacon_batch) =
-                    beacon_eng.stage_finalize_epoch(current_epoch, min_reveals)?;
+                // `CONSENSUS-003`: Under V17+, weight beacon quorum by FIP-109 committee weight
+                // (`revealed_weight * 3 > total_committee_weight`) in addition to `min_reveals`.
+                let (beacon_rec, beacon_batch) = if active_params.enable_v17_hardening() {
+                    beacon_eng.stage_finalize_epoch_weighted(
+                        current_epoch,
+                        min_reveals,
+                        Some(&committee_weights),
+                    )?
+                } else {
+                    beacon_eng.stage_finalize_epoch(current_epoch, min_reveals)?
+                };
                 if !beacon_batch.storage.is_empty() {
                     for (k, v) in beacon_batch.storage {
                         batch.storage.insert(k, v);
@@ -3710,20 +3741,46 @@ impl FortNode {
         snapshot: FullStateSnapshot,
         checkpoint: StateCheckpoint,
     ) -> Result<()> {
+        self.hydrate_from_verified_snapshot_with_committee(snapshot, checkpoint, None)
+    }
+
+    /// Hydrates this node from a snapshot verified either against the local active/trusted roster
+    /// (`verified_committee == None`) or against the cryptographically proven terminal committee
+    /// of a contiguous `epoch_handover_chain` (`verified_committee == Some(roster)`, `STORAGE-003`),
+    /// allowing cold nodes to hydrate even after >1/3 or 100% committee rotation off genesis!
+    pub fn hydrate_from_verified_snapshot_with_committee(
+        &self,
+        snapshot: FullStateSnapshot,
+        checkpoint: StateCheckpoint,
+        verified_committee: Option<&[Address]>,
+    ) -> Result<()> {
         if crate::sync::is_canonical_network(self.config.chain_id) {
             ensure!(
                 !self.config.trusted_validators.is_empty(),
                 "STORAGE-004: snapshot hydration on canonical chain {} requires pinned trusted_validators",
                 self.config.chain_id
             );
-            let active = self.active_committee();
-            ensure!(
-                active.contains(&checkpoint.validator)
-                    || self.config.trusted_validators.contains(&checkpoint.validator),
-                "STORAGE-004: snapshot checkpoint signer {} is not in active/trusted validator roster",
-                checkpoint.validator.to_bech32m()
-            );
+            if let Some(verified_roster) = verified_committee.filter(|r| !r.is_empty()) {
+                ensure!(
+                    verified_roster.contains(&checkpoint.validator),
+                    "STORAGE-003: snapshot checkpoint signer {} is not in verified handover target committee",
+                    checkpoint.validator.to_bech32m()
+                );
+            } else {
+                let active = self.active_committee();
+                ensure!(
+                    active.contains(&checkpoint.validator)
+                        || self.config.trusted_validators.contains(&checkpoint.validator),
+                    "STORAGE-004: snapshot checkpoint signer {} is not in active/trusted validator roster",
+                    checkpoint.validator.to_bech32m()
+                );
+            }
         }
+        ensure!(
+            !snapshot.meta.excluded_validators.contains(&checkpoint.validator),
+            "STORAGE-003: snapshot checkpoint signer {} is excluded in snapshot metadata",
+            checkpoint.validator.to_bech32m()
+        );
         if !checkpoint.verify(self.config.chain_id, self.config.genesis_hash) {
             bail!("checkpoint signature verification failed");
         }
@@ -4259,7 +4316,7 @@ impl FortNode {
 
         // Stage execution WITHOUT mutating SQLite or RAM, verify ALL roots/receipts/fees FIRST,
         // then commit ledger + ChainMeta + block + receipts in ONE atomic SQLite transaction (`[P0-03]`)!
-        let (exec_out, mut batch) = execute_block_staged_with_seals(
+        let (exec_out, mut batch) = execute_block_staged_with_committee(
             self.config.chain_id,
             self.config.genesis_hash,
             block.header.height,
@@ -4278,6 +4335,8 @@ impl FortNode {
             active_params.allow_fip115_custody,
             tip_policy,
             covered_shielded_count,
+            None,
+            Some(&self.config.trusted_validators),
         )
         .await?;
 
@@ -6318,6 +6377,56 @@ impl FortNode {
         None
     }
 
+    /// `NETWORK-002`: Extracts ONLY nullifiers from executed/committed shielded transactions
+    /// in `block` (`receipt.success || receipt.gas_paid > 0`), filtering out pre-execution
+    /// rejections (`gas_paid == 0 && !success`) whose nullifiers were NOT committed to state!
+    pub(crate) fn extract_committed_nullifiers_from_block(block: &Block) -> Vec<[u8; 32]> {
+        let mut nfs = Vec::new();
+        for (i, tx) in block.txs.iter().enumerate() {
+            if let TxKind::Shielded(s) = &tx.kind {
+                let committed = block
+                    .receipts
+                    .get(i)
+                    .is_some_and(|r| r.success || r.gas_paid > 0);
+                if committed {
+                    nfs.extend_from_slice(&s.nullifiers);
+                }
+            }
+        }
+        nfs
+    }
+
+    /// `NETWORK-002`: Returns committed nullifiers for block `height`, hitting the lightweight
+    /// in-memory per-height index first (avoiding full STARK witness deserialization) and falling
+    /// back to durable block storage on cold cache misses.
+    pub fn get_committed_nullifiers_for_height(&self, height: u64) -> Option<Arc<Vec<[u8; 32]>>> {
+        if height == 0 {
+            return None;
+        }
+        if let Some(cached) = self
+            .history
+            .read()
+            .unwrap()
+            .committed_nullifiers
+            .get(&height)
+            .cloned()
+        {
+            return Some(cached);
+        }
+        let block = self.get_block(height)?;
+        let nfs = Arc::new(Self::extract_committed_nullifiers_from_block(&block));
+        let mut hist = self.history.write().unwrap();
+        if hist.committed_nullifiers.insert(height, nfs.clone()).is_none() {
+            hist.committed_nullifiers_order.push_back(height);
+        }
+        while hist.committed_nullifiers_order.len() > MAX_COMMITTED_NULLIFIER_HEIGHTS {
+            if let Some(old_h) = hist.committed_nullifiers_order.pop_front() {
+                hist.committed_nullifiers.remove(&old_h);
+            }
+        }
+        Some(nfs)
+    }
+
     /// Resolves a block by its 32-byte canonical `BlockHeader::block_hash()`.
     /// Uses O(1) hot cache + finalized/tip checks + bounded reverse lookup on durable storage.
     pub fn get_block_by_hash(&self, block_hash: &[u8; 32]) -> Option<Block> {
@@ -6627,6 +6736,19 @@ impl FortNode {
         // Persist block_hash index AFTER persisting the block row so SQLite UPDATE always hits an existing row (`[RPC-02]`).
         let _ = self.provider.persist_block_hash_index(height, bh);
         let mut hist = self.history.write().unwrap();
+        // `NETWORK-002`: Cache ONLY committed shielded nullifiers (`receipt.gas_paid > 0`) on commit!
+        {
+            const MAX_COMMITTED_NULLIFIER_HEIGHTS: usize = 16_384;
+            let nfs = Arc::new(Self::extract_committed_nullifiers_from_block(&block));
+            if hist.committed_nullifiers.insert(height, nfs).is_none() {
+                hist.committed_nullifiers_order.push_back(height);
+            }
+            while hist.committed_nullifiers_order.len() > MAX_COMMITTED_NULLIFIER_HEIGHTS {
+                if let Some(old_h) = hist.committed_nullifiers_order.pop_front() {
+                    hist.committed_nullifiers.remove(&old_h);
+                }
+            }
+        }
         if self.config.max_retained_blocks > 0 {
             if hist.blocks.insert(height, block.clone()).is_none() {
                 hist.block_order.push_back(height);
@@ -6788,7 +6910,7 @@ impl FortNode {
 
         // Stage execution WITHOUT committing yet so ledger + ChainMeta + block + receipts commit
         // in ONE single crash-safe atomic SQLite transaction (`[P0-03]`)!
-        let (mut exec_out, mut batch) = execute_block_staged_with_policy(
+        let (mut exec_out, mut batch) = execute_block_staged_with_committee(
             self.config.chain_id,
             self.config.genesis_hash,
             height,
@@ -6806,6 +6928,9 @@ impl FortNode {
             active_params.fixed_resource_fees,
             active_params.allow_fip115_custody,
             tip_policy.clone(),
+            0,
+            None,
+            Some(&self.config.trusted_validators),
         )
         .await?;
 
@@ -6835,7 +6960,7 @@ impl FortNode {
                 idx += 1;
                 keep
             });
-            let (rerun_out, rerun_batch) = execute_block_staged_with_policy(
+            let (rerun_out, rerun_batch) = execute_block_staged_with_committee(
                 self.config.chain_id,
                 self.config.genesis_hash,
                 height,
@@ -6853,6 +6978,9 @@ impl FortNode {
                 active_params.fixed_resource_fees,
                 active_params.allow_fip115_custody,
                 tip_policy,
+                0,
+                None,
+                Some(&self.config.trusted_validators),
             )
             .await?;
             exec_out = rerun_out;
@@ -7389,8 +7517,8 @@ impl FortNode {
                         sb_perm_bad = true;
                         break;
                     }
-                    // `ZK-001` & `Grok MONETARY-005`: Auto-evict invalid sealed batches cleanly!
-                    if fort_crypto::validate_sealed_batch_tx_fields(
+                    // `ZK-001`, `PQ-001`, & `Grok MONETARY-005`: Auto-evict invalid sealed batches cleanly!
+                    if fort_crypto::validate_sealed_batch_tx_fields_for_protocol(
                         &s.nullifiers,
                         &s.output_commitments,
                         &s.encrypted_notes,
@@ -7399,6 +7527,7 @@ impl FortNode {
                         s.disclosed_value,
                         s.has_mode_b_deposit,
                         self.vm.pq_fuel(),
+                        active_params.protocol_version,
                     )
                     .is_err()
                         || fort_crypto::validate_unique_output_commitments(&s.output_commitments)
@@ -7619,7 +7748,7 @@ impl FortNode {
             ProposerTipPolicy::LegacyPublicAccount
         };
 
-        let (mut exec_out, mut batch) = execute_block_staged_with_seals_and_hashes(
+        let (mut exec_out, mut batch) = execute_block_staged_with_committee(
             self.config.chain_id,
             self.config.genesis_hash,
             height,
@@ -7643,6 +7772,7 @@ impl FortNode {
             } else {
                 None
             },
+            Some(&self.config.trusted_validators),
         )
         .await?;
 
@@ -7746,7 +7876,7 @@ impl FortNode {
                     mp.rebuild_indexes();
                 }
             }
-            let (rerun_out, rerun_batch) = execute_block_staged_with_seals(
+            let (rerun_out, rerun_batch) = execute_block_staged_with_committee(
                 self.config.chain_id,
                 self.config.genesis_hash,
                 height,
@@ -7765,6 +7895,8 @@ impl FortNode {
                 active_params.allow_fip115_custody,
                 tip_policy,
                 covered_shielded_count,
+                None,
+                Some(&self.config.trusted_validators),
             )
             .await?;
             exec_out = rerun_out;
@@ -8545,7 +8677,7 @@ impl FortNode {
             ProposerTipPolicy::LegacyPublicAccount
         };
 
-        let (exec_out, mut batch) = execute_block_staged_with_seals_and_hashes(
+        let (exec_out, mut batch) = execute_block_staged_with_committee(
             self.config.chain_id,
             self.config.genesis_hash,
             block.header.height,
@@ -8565,6 +8697,7 @@ impl FortNode {
             tip_policy,
             covered_shielded_count,
             Some(validated_tx_hashes),
+            Some(&self.config.trusted_validators),
         )
         .await?;
 
@@ -8906,6 +9039,20 @@ impl FortNode {
             // `latest_height()` never observe `H > latest_height` or `get_block(H) == None`.
             {
                 let mut hist = hist_for_commit.write().unwrap();
+                {
+                    const MAX_COMMITTED_NULLIFIER_HEIGHTS: usize = 16_384;
+                    let nfs = Arc::new(Self::extract_committed_nullifiers_from_block(
+                        &block_for_commit,
+                    ));
+                    if hist.committed_nullifiers.insert(height, nfs).is_none() {
+                        hist.committed_nullifiers_order.push_back(height);
+                    }
+                    while hist.committed_nullifiers_order.len() > MAX_COMMITTED_NULLIFIER_HEIGHTS {
+                        if let Some(old_h) = hist.committed_nullifiers_order.pop_front() {
+                            hist.committed_nullifiers.remove(&old_h);
+                        }
+                    }
+                }
                 if retain_blocks {
                     if hist.blocks.insert(height, block_for_commit.clone()).is_none() {
                         hist.block_order.push_back(height);

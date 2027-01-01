@@ -313,6 +313,10 @@ const IFACE_FRC20_PUSH: [u8; 4] = [0xfd, 0x46, 0x56, 0x8b];
 
 // Default global faucet mint cap multiplier when caller uses the 40-byte `configureFaucet(drip, cooldown)` form.
 const DEFAULT_FAUCET_CAP_DRIPS: u64 = 10_000;
+// `[FRC-003]` Default per-window global drip rate cap preventing ephemeral `tag_salt` pairs from
+// draining 100% of `f:cap` within a single block or cooldown window.
+const DEFAULT_FAUCET_WINDOW_BLOCKS: u64 = 100;
+const DEFAULT_FAUCET_WINDOW_MAX_DRIPS: u64 = 10;
 
 // Canonical SHA3-256 event topics for deterministic KV event logs (`e:<u64_le>`, `e:len`).
 // SHA3-256("Transfer(tag32,tag32,uint256)")
@@ -352,6 +356,13 @@ fn faucet_recipient_key(recipient: &[u8; 32]) -> Vec<u8> {
     let mut k = Vec::with_capacity(36);
     k.extend_from_slice(b"f:r:");
     k.extend_from_slice(recipient);
+    k
+}
+
+fn faucet_window_key(window: u64) -> [u8; 12] {
+    let mut k = [0u8; 12];
+    k[0..4].copy_from_slice(b"f:w:");
+    k[4..12].copy_from_slice(&window.to_le_bytes());
     k
 }
 
@@ -748,11 +759,11 @@ impl Guest for Frc20Token {
             }
 
             // Non-Standard Testnet Faucet Extension:
-            // configureFaucet(uint256 dripAmount, u64 cooldownBlocks [, uint256 globalCap])
+            // configureFaucet(uint256 dripAmount, u64 cooldownBlocks [, uint256 globalCap [, u64 windowBlocks, uint256 windowCap]])
             SEL_CONFIGURE_FAUCET => {
                 require_initialized()?;
-                if args.len() != 40 && args.len() != 72 {
-                    return Err("TestnetFaucet: configureFaucet expects (uint256, u64[, uint256])".to_string());
+                if args.len() != 40 && args.len() != 72 && args.len() != 112 {
+                    return Err("TestnetFaucet: configureFaucet expects (uint256, u64[, uint256[, u64, uint256]])".to_string());
                 }
                 let caller = caller_tag_32()?;
                 let admin = kv::get(b"m:admin").unwrap_or_default();
@@ -762,7 +773,7 @@ impl Guest for Frc20Token {
                 let drip = parse_u256(&args[0..32])?;
                 let cooldown = parse_u64(&args[32..40])?;
                 let minted = read_u256(b"f:minted");
-                let cap = if args.len() == 72 {
+                let cap = if args.len() >= 72 {
                     parse_u256(&args[40..72])?
                 } else if drip.is_zero() {
                     minted
@@ -773,15 +784,37 @@ impl Guest for Frc20Token {
                 if !drip.is_zero() && minted.gt(cap) {
                     return Err("TestnetFaucet: globalCap below already minted total".to_string());
                 }
+                let (window_blocks, window_cap) = if args.len() == 112 {
+                    let wb = parse_u64(&args[72..80])?;
+                    let wc = parse_u256(&args[80..112])?;
+                    if !drip.is_zero() && (wb == 0 || wc.is_zero()) {
+                        return Err("TestnetFaucet: windowBlocks and windowCap must be non-zero".to_string());
+                    }
+                    (wb, wc)
+                } else if drip.is_zero() {
+                    (0, U256::ZERO)
+                } else {
+                    let wb = if cooldown > 0 {
+                        cooldown
+                    } else {
+                        DEFAULT_FAUCET_WINDOW_BLOCKS
+                    };
+                    let default_wc = drip.saturating_mul_u64(DEFAULT_FAUCET_WINDOW_MAX_DRIPS);
+                    let wc = if default_wc.gt(cap) { cap } else { default_wc };
+                    (wb, wc)
+                };
                 write_u256(b"f:amt", drip);
                 write_u64(b"f:cd", cooldown);
                 write_u256(b"f:cap", cap);
-                Ok(alloc::vec![1u8])
+                write_u64(b"f:wlen", window_blocks);
+                write_u256(b"f:wcap", window_cap);
+                Ok(vec_1u8())
             }
 
             // Non-Standard Testnet Faucet Extension: faucetDrip(tag32 to) -> uint256
-            // `[FRC-009]` Enforces cooldown on BOTH `caller_tag` AND `recipient` (blocking ephemeral
-            // `tag_salt` bypasses targeting the same recipient) plus a hard global mint cap `f:cap`.
+            // `[FRC-009]` / `[FRC-003]` Enforces cooldown on BOTH `caller_tag` AND `recipient`,
+            // a per-window global drip rate cap (`f:wlen` / `f:wcap`) so ephemeral `tag_salt`
+            // pairs cannot drain 100% of `f:cap` in a single block, and a lifetime global cap `f:cap`.
             SEL_FAUCET_DRIP => {
                 require_initialized()?;
                 if args.len() != 32 {
@@ -809,6 +842,33 @@ impl Guest for Frc20Token {
                     }
                 }
 
+                // `[FRC-003]` Enforce global per-window rate cap alongside lifetime `f:cap`.
+                let wlen = {
+                    let stored = read_u64(b"f:wlen");
+                    if stored > 0 {
+                        stored
+                    } else if cooldown > 0 {
+                        cooldown
+                    } else {
+                        DEFAULT_FAUCET_WINDOW_BLOCKS
+                    }
+                };
+                let wcap = {
+                    let stored = read_u256(b"f:wcap");
+                    if !stored.is_zero() {
+                        stored
+                    } else {
+                        drip.saturating_mul_u64(DEFAULT_FAUCET_WINDOW_MAX_DRIPS)
+                    }
+                };
+                let wk = faucet_window_key(now_h / wlen);
+                let new_win_minted = read_u256(&wk)
+                    .checked_add(drip)
+                    .ok_or_else(|| "TestnetFaucet: window minted counter overflow".to_string())?;
+                if new_win_minted.gt(wcap) {
+                    return Err("TestnetFaucet: global faucet window rate cap reached".to_string());
+                }
+
                 let cap = read_u256(b"f:cap");
                 let minted = read_u256(b"f:minted");
                 let new_minted = minted
@@ -828,6 +888,7 @@ impl Guest for Frc20Token {
                     .ok_or_else(|| "FRC20: recipient balance overflow".to_string())?;
                 write_u256(b"m:supply", new_supply);
                 write_u256(b"f:minted", new_minted);
+                write_u256(&wk, new_win_minted);
                 write_u256(&bk, new_bal);
                 write_opt_u64(&c_fk, now_h);
                 write_opt_u64(&r_fk, now_h);
@@ -916,5 +977,109 @@ mod tests {
         host_mock::NEXT_CALL_RET.with(|r| *r.borrow_mut() = Ok(vec![0xde, 0xad, 0xbe, 0xef]));
         let err = Frc20Token::execute(pl).unwrap_err();
         assert!(err.contains("rejected"), "expected receiver rejection, got {err}");
+    }
+
+    fn u256_bytes(v: u128) -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[0..16].copy_from_slice(&v.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn frc003_faucet_window_rate_cap_blocks_ephemeral_tag_salt_single_block_drain() {
+        let admin = [0x11u8; 32];
+        init_token(admin, 1_000_000);
+
+        // Configure faucet: drip = 100, cooldown = 20 blocks, lifetime globalCap = 10_000 (100 drips).
+        // Default per-window global rate cap is 10 drips (1_000) per 20-block window.
+        let mut cfg = SEL_CONFIGURE_FAUCET.to_vec();
+        cfg.extend_from_slice(&u256_bytes(100));
+        cfg.extend_from_slice(&20u64.to_le_bytes());
+        cfg.extend_from_slice(&u256_bytes(10_000));
+        assert_eq!(Frc20Token::execute(cfg).unwrap(), vec![1]);
+
+        // Attacker spins up fresh ephemeral `(caller_i, recipient_i)` pairs in the same block (height 100).
+        // First 10 succeed (= 1_000 tokens); 11th MUST fail window rate cap rather than draining 100% of f:cap!
+        for i in 1u8..=10 {
+            let caller = [0xA0u8.wrapping_add(i); 32];
+            let recip = [0xB0u8.wrapping_add(i); 32];
+            host_mock::CALLER.with(|c| *c.borrow_mut() = caller.to_vec());
+            let mut drip = SEL_FAUCET_DRIP.to_vec();
+            drip.extend_from_slice(&recip);
+            let out = Frc20Token::execute(drip).expect("within window rate cap");
+            assert_eq!(parse_u256(&out).unwrap().0, [100, 0, 0, 0]);
+        }
+
+        // 11th ephemeral pair in block 100 MUST revert!
+        let caller11 = [0xE1u8; 32];
+        let recip11 = [0xF1u8; 32];
+        host_mock::CALLER.with(|c| *c.borrow_mut() = caller11.to_vec());
+        let mut drip11 = SEL_FAUCET_DRIP.to_vec();
+        drip11.extend_from_slice(&recip11);
+        let err = Frc20Token::execute(drip11.clone()).unwrap_err();
+        assert!(
+            err.contains("window rate cap"),
+            "FRC-003: 11th ephemeral drip in same block MUST hit window cap (got: {err})"
+        );
+
+        // Still inside the same 20-block window (block 119: 119/20 == 5 == 100/20) -> MUST still revert!
+        host_mock::HEIGHT.with(|h| *h.borrow_mut() = 119);
+        assert!(Frc20Token::execute(drip11.clone()).is_err());
+
+        // Advance to next window (block 120: 120/20 == 6) -> fresh pair succeeds cleanly!
+        host_mock::HEIGHT.with(|h| *h.borrow_mut() = 120);
+        let out = Frc20Token::execute(drip11).expect("new window must allow dripping again");
+        assert_eq!(parse_u256(&out).unwrap().0, [100, 0, 0, 0]);
+
+        // Lifetime supply grew by 1_100, NOT drained to 10_000 in block 100.
+        let sup = parse_u256(&Frc20Token::execute(SEL_TOTAL_SUPPLY.to_vec()).unwrap()).unwrap();
+        assert_eq!(sup.0, [1_001_100, 0, 0, 0]);
+    }
+
+    #[test]
+    fn frc003_faucet_explicit_window_cap_and_validation() {
+        let admin = [0x11u8; 32];
+        init_token(admin, 0);
+
+        // Zero windowBlocks with non-zero drip MUST revert.
+        let mut bad_cfg = SEL_CONFIGURE_FAUCET.to_vec();
+        bad_cfg.extend_from_slice(&u256_bytes(50));
+        bad_cfg.extend_from_slice(&10u64.to_le_bytes());
+        bad_cfg.extend_from_slice(&u256_bytes(1_000));
+        bad_cfg.extend_from_slice(&0u64.to_le_bytes());
+        bad_cfg.extend_from_slice(&u256_bytes(100));
+        assert!(Frc20Token::execute(bad_cfg).is_err());
+
+        // Explicit window: 5 blocks, max 100 (= 2 drips per 5 blocks), lifetime cap 250 (= 5 drips).
+        let mut cfg = SEL_CONFIGURE_FAUCET.to_vec();
+        cfg.extend_from_slice(&u256_bytes(50));
+        cfg.extend_from_slice(&10u64.to_le_bytes());
+        cfg.extend_from_slice(&u256_bytes(250));
+        cfg.extend_from_slice(&5u64.to_le_bytes());
+        cfg.extend_from_slice(&u256_bytes(100));
+        assert_eq!(Frc20Token::execute(cfg).unwrap(), vec![1]);
+
+        let drip_pair = |tag: u8| {
+            host_mock::CALLER.with(|c| *c.borrow_mut() = vec![tag; 32]);
+            let mut pl = SEL_FAUCET_DRIP.to_vec();
+            pl.extend_from_slice(&[tag.wrapping_add(100); 32]);
+            Frc20Token::execute(pl)
+        };
+
+        // Window 20 (height 100): 2 drips pass, 3rd reverts
+        assert!(drip_pair(1).is_ok());
+        assert!(drip_pair(2).is_ok());
+        assert!(drip_pair(3).unwrap_err().contains("window rate cap"));
+
+        // Window 21 (height 105): 2 more drips pass (minted = 200), 3rd reverts
+        host_mock::HEIGHT.with(|h| *h.borrow_mut() = 105);
+        assert!(drip_pair(3).is_ok());
+        assert!(drip_pair(4).is_ok());
+        assert!(drip_pair(5).unwrap_err().contains("window rate cap"));
+
+        // Window 22 (height 110): 1 more drip passes (minted = 250 == f:cap), next hits lifetime global cap!
+        host_mock::HEIGHT.with(|h| *h.borrow_mut() = 110);
+        assert!(drip_pair(5).is_ok());
+        assert!(drip_pair(6).unwrap_err().contains("global faucet mint cap"));
     }
 }
