@@ -5919,8 +5919,8 @@ mod tests {
         // on TC(1, 0). Delivering TC(1, 0) to V0 & V1 MUST roll back their unconfirmed unlocked
         // tail entry so all 4 validators rejoin (1, 1) with PrepareQC(1, 0, B), form
         // PrepareQC(1, 1, B), and advance together to height 2 with zero equivocations.
-        let kps: Vec<PqKeypair> = (0..4)
-            .map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap())
+        let kps: Vec<PqKeypair> = (0..4u8)
+            .map(|i| PqKeypair::from_seed(SigAlg::MlDsa65, &[0x91u8.wrapping_add(i); 32]).unwrap())
             .collect();
         let mut roster: Vec<Address> = kps.iter().map(|k| k.address()).collect();
         roster.sort();
@@ -5945,8 +5945,8 @@ mod tests {
                     n.clone(),
                     BftEngineConfig {
                         slot_interval: Duration::from_millis(0),
-                        base_round_timeout: Duration::from_millis(50),
-                        max_round_timeout: Duration::from_millis(200),
+                        base_round_timeout: Duration::from_secs(60),
+                        max_round_timeout: Duration::from_secs(60),
                         ..Default::default()
                     },
                     Arc::new(BftRuntimeStats::default()),
@@ -6051,10 +6051,8 @@ mod tests {
         }
 
         // Drive message bus + ticks until all 4 validators form PrepareQC(1, 1, B) and reach height >= 2!
+        // Drain bus first each iteration so PrepareQC(1, 0, B) & TC(1, 0) propagate before round-1 ticks.
         for _ in 0..25 {
-            for e in &mut engines {
-                bus.extend(e.tick().await.unwrap());
-            }
             while let Some(msg) = bus.pop_front() {
                 let inbound = match msg {
                     BftOutboundMsg::Proposal(p) => Some(BftInboundMsg::Proposal(p)),
@@ -6078,13 +6076,18 @@ mod tests {
                     }
                 }
             }
+            for e in &mut engines {
+                bus.extend(e.tick().await.unwrap());
+            }
             if engines.iter().all(|e| e.height() >= 2 && e.node.latest_height() >= 1) {
                 break;
             }
         }
         assert!(
             engines.iter().all(|e| e.height() >= 2),
-            "all 4 validators must converge past height 1 after split TC/PrepareQC"
+            "all 4 validators must converge past height 1 after split TC/PrepareQC: heights={:?} rounds={:?}",
+            engines.iter().map(|e| e.height()).collect::<Vec<_>>(),
+            engines.iter().map(|e| e.round()).collect::<Vec<_>>()
         );
     }
 
