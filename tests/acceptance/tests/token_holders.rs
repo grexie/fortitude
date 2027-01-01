@@ -73,8 +73,8 @@ async fn frc20_adds_a_holder_beyond_the_code_and_value_size_limits() {
             disclosed_value: None,
             has_mode_b_deposit: false,
         };
-        let mut data = fip4_selector("transfer(tag32,uint256)").to_vec();
-        data.extend_from_slice(&word(to));
+        let mut data = fip4_selector("transfer(tag40,uint256)").to_vec();
+        data.extend_from_slice(&fort_crypto::derive_tag40(word(to), 4314, contract));
         data.extend_from_slice(&word(1));
         vm.execute_contract(
             prepared.code_hash,
