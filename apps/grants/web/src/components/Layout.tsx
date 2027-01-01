@@ -44,7 +44,6 @@ interface LayoutProps {
 }
 
 const NAV_ITEMS = [
-  { to: "/", label: "Overview", end: true },
   { to: "/proposals", label: "Proposals", end: false },
   { to: "/apply", label: "Apply", end: false },
   { to: "/sponsored", label: "Sponsored", end: false },
