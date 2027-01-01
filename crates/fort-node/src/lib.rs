@@ -106,8 +106,9 @@ pub use metrics::{
     MetricsServerHandle,
 };
 pub use node::{
-    BlockEvent, BlockProducerHandle, FortNode, NodeConfig, SignerStatusSummary,
-    StagedBlockProposal, DEFAULT_MAX_MEMPOOL_BYTES, MAX_EVIDENCE_PER_BLOCK,
+    BlockEvent, BlockProducerHandle, FortNode, GenesisPoolAdminTags, GenesisV18AuthorityConfig,
+    NodeConfig,
+    SignerStatusSummary, StagedBlockProposal, DEFAULT_MAX_MEMPOOL_BYTES, MAX_EVIDENCE_PER_BLOCK,
 };
 pub use p2p::{
     finalize_p2p_handshake, finalize_p2p_rekey, initiate_p2p_handshake, initiate_p2p_rekey,
@@ -126,7 +127,9 @@ pub use scheduler::{
     execute_block_staged_with_sponsorship,
     execute_block_staged_with_sponsorship_epoch, parallel_pre_verify, parallel_pre_verify_full,
     parallel_pre_verify_with_policy, partition_parallel_waves, required_shielded_base_fee,
-    BlockExecutionOutput, PreVerifyOutcome, ProposerTipPolicy,
+    required_shielded_base_fee_for_protocol, required_shielded_base_fee_with_hotspot,
+    required_shielded_base_fee_with_hotspot_for_protocol, BlockExecutionOutput, PreVerifyOutcome,
+    ProposerTipPolicy,
 };
 pub use snapshot::{
     backfill_history_and_certs_from_p2p, sync_chunked_snapshot_from_http,
@@ -154,6 +157,7 @@ pub use upgrade::{
     PROTOCOL_VERSION_V6_042, PROTOCOL_VERSION_V7_DRAFT_SPONSORED, PROTOCOL_VERSION_V8_050_KOALA,
     PROTOCOL_VERSION_V9_FIP114_L2, PROTOCOL_VERSION_V10_BFT, PROTOCOL_VERSION_V10_PROOF_NETWORK,
     PROTOCOL_VERSION_V11_GENESIS_ECON, PROTOCOL_VERSION_V12_CLONE_INIT,
-    PROTOCOL_VERSION_V14_083, PROTOCOL_VERSION_V15_088,
-    PROTOCOL_VERSION_V12_PROOF_NETWORK, PROTOCOL_VERSION_V13_080,
+    PROTOCOL_VERSION_V12_PROOF_NETWORK, PROTOCOL_VERSION_V13_080, PROTOCOL_VERSION_V14_083,
+    PROTOCOL_VERSION_V15_088, PROTOCOL_VERSION_V16_089, PROTOCOL_VERSION_V17_090,
+    PROTOCOL_VERSION_V18_095,
 };

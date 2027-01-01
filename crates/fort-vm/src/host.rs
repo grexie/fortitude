@@ -1,5 +1,8 @@
 use crate::proxy::{
-    is_immutable_vesting_contract, MAX_DELEGATE_DEPTH, MAX_DELEGATE_PAYLOAD_BYTES,
+    bounty_registry_slot, is_immutable_genesis_contract, is_immutable_vesting_contract,
+    max_delegate_payload_bytes, min_genesis_proxy_upgrade_timelock_ms, proxy_upgrade_eta_slot,
+    MAX_DELEGATE_DEPTH, MAX_DELEGATE_PAYLOAD_BYTES, PROXY_ADMIN_SLOT, PROXY_FROZEN_SLOT,
+    PROXY_IMPLEMENTATION_SLOT, PROXY_TIMELOCK_SLOT,
 };
 use crate::{map_nested_vm_err, slots, HostTrapCode, HostTrapError, StorageIoError};
 use fort_crypto::{
@@ -51,6 +54,287 @@ pub const MAX_STARK_PROOF_BYTES: usize = 512 * 1024 + 256;
 pub const MAX_PUBKEY_BYTES: usize = 4_096;
 pub const MAX_SIG_BYTES: usize = 20_000;
 pub const MAX_MEMO_BYTES: usize = 64;
+
+/// Defense-in-depth VM host guard on canonical genesis `FIP-1967` proxies:
+/// - `DaoUpgradeProxy` (`FIP-116`, Protocol V17+)
+/// - `GrexieAuthorityRegistryProxy` (`v0.9.5`, Protocol V18+)
+/// - `FortitudeBugBountyProxy` (`FIP-120`, Protocol V18+)
+///
+/// Even if a future implementation bug attempted to bypass timelock/freeze governance, repoint
+/// `FortitudeBugBountyProxy` away from `GrexieAuthorityRegistryProxy`, or set `FIP1967_IMPL_SLOT`
+/// to an empty/zero/self/immutable address, the host traps and reverts atomically:
+/// - `FIP1967_IMPL_SLOT`:
+///   * forbidden if `FIP1967_FROZEN_SLOT` is non-zero;
+///   * new value MUST be a non-zero 32-byte address != `contract` != any immutable genesis contract
+///     with deployed contract code (`acct.code_hash.is_some()`);
+///   * once initialized (current `FIP1967_IMPL_SLOT` non-zero), upgrading to `newImpl` MUST match
+///     the queued `FIP1967_TIMELOCK_SLOT == newImpl`, AND on `GrexieAuthorityRegistryProxy` /
+///     `FortitudeBugBountyProxy` MUST satisfy `PROXY_UPGRADE_ETA_SLOT != 0 && block_timestamp >= eta`!
+/// - `FIP1967_FROZEN_SLOT`: once set non-zero, cannot be cleared back to zero.
+/// - `FIP1967_ADMIN_SLOT`: once set non-zero, cannot be overwritten to a different value.
+/// - `PROXY_UPGRADE_ETA_SLOT` (`GrexieAuthorityRegistryProxy` & `FortitudeBugBountyProxy`):
+///   * clearing to zero allowed (cancel/post-execute);
+///   * setting non-zero MUST satisfy `eta >= block_timestamp + min_genesis_proxy_upgrade_timelock_ms(chain_id)`
+///     (`30d` Mainnet / `1h` Maranaia) and cannot shorten an existing pending non-zero ETA.
+/// - `BOUNTY_REGISTRY_SLOT` (`FortitudeBugBountyProxy`):
+///   * strictly immutable once set non-zero.
+pub(crate) fn enforce_genesis_proxy_slot_guard(
+    st: &ContractCallState,
+    key: &[u8],
+    new_val: Option<&[u8]>,
+) -> wasmtime::Result<()> {
+    if !st.v17_features {
+        return Ok(());
+    }
+    let contract = st.overlay.contract();
+    let is_dao = fort_state::is_fip116_grants_dao_address(st.chain_id, &contract);
+    let is_registry =
+        st.v18_features && fort_state::is_grexie_authority_registry_address(st.chain_id, &contract);
+    let is_bounty =
+        st.v18_features && fort_state::is_fip120_bug_bounty_address(st.chain_id, &contract);
+    if !is_dao && !is_registry && !is_bounty {
+        return Ok(());
+    }
+    let read_slot_host = |slot: &[u8; 32]| -> wasmtime::Result<Option<Vec<u8>>> {
+        st.overlay
+            .get_extra_storage(&contract, slot)
+            .map_err(|e| wasmtime::Error::new(StorageIoError(e.to_string())))
+    };
+    let is_nonzero = |opt: &Option<Vec<u8>>| -> bool {
+        opt.as_ref().is_some_and(|b| b.iter().any(|&x| x != 0))
+    };
+    let decode_eta_u64 = |raw: &[u8]| -> Option<u64> {
+        let arr: [u8; 32] = raw.try_into().ok()?;
+        if arr[..24].iter().any(|&b| b != 0) {
+            return None;
+        }
+        Some(u64::from_be_bytes(arr[24..32].try_into().unwrap()))
+    };
+    let eta_slot = proxy_upgrade_eta_slot();
+    let reg_slot = bounty_registry_slot();
+
+    if key == PROXY_IMPLEMENTATION_SLOT.as_slice() {
+        if is_nonzero(&read_slot_host(&PROXY_FROZEN_SLOT)?) {
+            return Err(wasmtime::Error::new(HostTrapError::new(
+                HostTrapCode::HostError,
+                "FIP-1967: canonical genesis proxy is permanently frozen",
+            )));
+        }
+        let Some(raw) = new_val else {
+            return Err(wasmtime::Error::new(HostTrapError::new(
+                HostTrapCode::HostError,
+                "FIP-1967: canonical genesis proxy implementation cannot be cleared to zero",
+            )));
+        };
+        let Ok(new_arr) = <[u8; 32]>::try_from(raw) else {
+            return Err(wasmtime::Error::new(HostTrapError::new(
+                HostTrapCode::InvalidWord,
+                "FIP-1967: canonical genesis proxy implementation must be 32 bytes",
+            )));
+        };
+        if new_arr == [0u8; 32] {
+            return Err(wasmtime::Error::new(HostTrapError::new(
+                HostTrapCode::HostError,
+                "FIP-1967: canonical genesis proxy implementation cannot be zero",
+            )));
+        }
+        let target = Address(new_arr);
+        if target == contract || is_immutable_genesis_contract(&target) {
+            return Err(wasmtime::Error::new(HostTrapError::new(
+                HostTrapCode::HostError,
+                "FIP-1967: canonical genesis proxy implementation target is forbidden",
+            )));
+        }
+        let target_acct = st
+            .overlay
+            .get_account_with_overlay(&target)
+            .map_err(|e| wasmtime::Error::new(StorageIoError(e.to_string())))?;
+        if target_acct.code_hash.is_none() {
+            return Err(wasmtime::Error::new(HostTrapError::new(
+                HostTrapCode::HostError,
+                "FIP-1967: canonical genesis proxy implementation target has no deployed code",
+            )));
+        }
+        let cur_impl = read_slot_host(&PROXY_IMPLEMENTATION_SLOT)?;
+        if is_nonzero(&cur_impl) {
+            let timelock = read_slot_host(&PROXY_TIMELOCK_SLOT)?;
+            if timelock.as_deref() != Some(new_arr.as_slice()) {
+                return Err(wasmtime::Error::new(HostTrapError::new(
+                    HostTrapCode::HostError,
+                    "FIP-1967: canonical proxy implementation upgrade requires matching FIP1967_TIMELOCK_SLOT",
+                )));
+            }
+            if is_registry || is_bounty {
+                let cur_eta_raw = read_slot_host(&eta_slot)?;
+                let eta = cur_eta_raw
+                    .as_deref()
+                    .and_then(decode_eta_u64)
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| {
+                        wasmtime::Error::new(HostTrapError::new(
+                            HostTrapCode::HostError,
+                            "FIP-1967: proxy implementation upgrade requires active PROXY_UPGRADE_ETA_SLOT",
+                        ))
+                    })?;
+                if st.ctx.block_timestamp < eta {
+                    return Err(wasmtime::Error::new(HostTrapError::new(
+                        HostTrapCode::HostError,
+                        "FIP-1967: proxy implementation upgrade timelock ETA not yet reached",
+                    )));
+                }
+            }
+        }
+    } else if key == PROXY_FROZEN_SLOT.as_slice() {
+        if is_nonzero(&read_slot_host(&PROXY_FROZEN_SLOT)?)
+            && new_val.is_none_or(|b| b.iter().all(|&x| x == 0))
+        {
+            return Err(wasmtime::Error::new(HostTrapError::new(
+                HostTrapCode::HostError,
+                "FIP-1967: canonical proxy frozen lock is irreversible",
+            )));
+        }
+    } else if key == PROXY_ADMIN_SLOT.as_slice() {
+        let cur_admin = read_slot_host(&PROXY_ADMIN_SLOT)?;
+        if is_nonzero(&cur_admin) && new_val != cur_admin.as_deref() {
+            return Err(wasmtime::Error::new(HostTrapError::new(
+                HostTrapCode::HostError,
+                "FIP-1967: canonical proxy admin slot is immutable once set",
+            )));
+        }
+    } else if (is_registry || is_bounty) && key == PROXY_TIMELOCK_SLOT.as_slice() {
+        if let Some(raw) = new_val {
+            if raw.iter().any(|&x| x != 0) {
+                let cur_tl = read_slot_host(&PROXY_TIMELOCK_SLOT)?;
+                if cur_tl.as_deref() != Some(raw) {
+                    let cur_eta = read_slot_host(&eta_slot)?
+                        .as_deref()
+                        .and_then(decode_eta_u64)
+                        .unwrap_or(0);
+                    if cur_eta != 0 {
+                        return Err(wasmtime::Error::new(HostTrapError::new(
+                            HostTrapCode::HostError,
+                            "FIP-1967: cannot change FIP1967_TIMELOCK_SLOT while PROXY_UPGRADE_ETA_SLOT is armed",
+                        )));
+                    }
+                }
+            }
+        }
+    } else if (is_registry || is_bounty) && key == eta_slot.as_slice() {
+        if let Some(raw) = new_val {
+            if raw.iter().any(|&x| x != 0) {
+                if !is_nonzero(&read_slot_host(&PROXY_TIMELOCK_SLOT)?) {
+                    return Err(wasmtime::Error::new(HostTrapError::new(
+                        HostTrapCode::HostError,
+                        "FIP-1967: cannot arm PROXY_UPGRADE_ETA_SLOT while FIP1967_TIMELOCK_SLOT is zero",
+                    )));
+                }
+                let eta = decode_eta_u64(raw).ok_or_else(|| {
+                    wasmtime::Error::new(HostTrapError::new(
+                        HostTrapCode::InvalidWord,
+                        "FIP-1967: invalid PROXY_UPGRADE_ETA_SLOT encoding",
+                    ))
+                })?;
+                let min_eta = st
+                    .ctx
+                    .block_timestamp
+                    .saturating_add(min_genesis_proxy_upgrade_timelock_ms(st.chain_id));
+                if eta < min_eta {
+                    return Err(wasmtime::Error::new(HostTrapError::new(
+                        HostTrapCode::HostError,
+                        "FIP-1967: upgrade ETA violates minimum consensus timelock",
+                    )));
+                }
+                if let Some(cur_eta) = read_slot_host(&eta_slot)?.as_deref().and_then(decode_eta_u64)
+                {
+                    if cur_eta > 0 && eta < cur_eta {
+                        return Err(wasmtime::Error::new(HostTrapError::new(
+                            HostTrapCode::HostError,
+                            "FIP-1967: cannot shorten active proxy upgrade ETA",
+                        )));
+                    }
+                }
+            }
+        }
+    } else if is_bounty && key == reg_slot.as_slice() {
+        let cur_reg = read_slot_host(&reg_slot)?;
+        if is_nonzero(&cur_reg) && new_val != cur_reg.as_deref() {
+            return Err(wasmtime::Error::new(HostTrapError::new(
+                HostTrapCode::HostError,
+                "FIP-120: FortitudeBugBountyProxy authority registry slot is immutable once set",
+            )));
+        }
+        if !is_nonzero(&cur_reg) {
+            let valid_init = new_val
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .is_some_and(|arr| arr != [0u8; 32]);
+            if !valid_init {
+                return Err(wasmtime::Error::new(HostTrapError::new(
+                    HostTrapCode::HostError,
+                    "FIP-120: FortitudeBugBountyProxy authority registry slot must be non-zero 32-byte address",
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads a V7 FIP-4 `slots` short/long `bytes` value from `contract`'s storage at `slot_key`
+/// using the exact layout of `solid:chain-state/slots@0.1.0::load-bytes`.
+fn read_slots_bytes_from_overlay(
+    overlay: &TxOverlay,
+    contract: &Address,
+    slot_key: &[u8; 32],
+) -> Result<Option<Vec<u8>>, StorageIoError> {
+    use sha3::{Digest, Keccak256};
+
+    let Some(head_vec) = overlay
+        .get_extra_storage(contract, slot_key)
+        .map_err(|e| StorageIoError(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let Ok(head) = <[u8; 32]>::try_from(head_vec) else {
+        return Ok(None);
+    };
+    let len = if head[31] & 1 == 0 && head[31] < 64 {
+        let l = (head[31] / 2) as usize;
+        if head[l..31].iter().any(|&b| b != 0) {
+            return Ok(None);
+        }
+        l
+    } else if head[31] & 1 == 1 && head[..28] == [0u8; 28] {
+        let n = u32::from_be_bytes(head[28..32].try_into().unwrap()) >> 1;
+        if !(32..=65535).contains(&n) {
+            return Ok(None);
+        }
+        n as usize
+    } else {
+        return Ok(None);
+    };
+    if len <= 31 {
+        return Ok(Some(head[..len].to_vec()));
+    }
+    let mut data = Vec::with_capacity(len);
+    let mut at: [u8; 32] = Keccak256::digest(slot_key).into();
+    while data.len() < len {
+        let chunk = match overlay
+            .get_extra_storage(contract, &at)
+            .map_err(|e| StorageIoError(e.to_string()))?
+        {
+            Some(v) => <[u8; 32]>::try_from(v).unwrap_or([0u8; 32]),
+            None => [0u8; 32],
+        };
+        let take = 32.min(len - data.len());
+        data.extend_from_slice(&chunk[..take]);
+        for b in at.iter_mut().rev() {
+            *b = b.wrapping_add(1);
+            if *b != 0 {
+                break;
+            }
+        }
+    }
+    Ok(Some(data))
+}
 
 /// Deterministic per-byte host copy fuel charged for Component-Model `Vec<u8>` arguments
 /// before any non-trapping early return (`[VM-02]`).
@@ -111,6 +395,8 @@ pub struct ContractCallState {
     pub v16_features: bool,
     /// Whether Protocol V17 (`v0.9.0`: audit remediation hardening) is active.
     pub v17_features: bool,
+    /// Whether Protocol V18 (`v0.9.5`: 128 KiB deploy cap, P2-5 Pool 4 isolation, host DAO proxy guard) is active.
+    pub v18_features: bool,
     /// Active protocol version (`0` for unversioned test defaults).
     pub protocol_version: u32,
     /// Consensus chain ID bound into `verify-stark` (`ZK-010`), `chain-id()`, Mode B v2 (`ZK-005`), and `FORT103F` PoP.
@@ -253,6 +539,7 @@ impl HostExtension for FortHostExtension {
                     if st.overlay.is_read_only() {
                         return Err(wasmtime::Error::new(HostTrapError::read_only_write()));
                     }
+                    enforce_genesis_proxy_slot_guard(st, &key, Some(&value))?;
                     st.overlay.set(key, value).map_err(|_| {
                         wasmtime::Error::new(HostTrapError::new(
                             HostTrapCode::UndeclaredStorageAccess,
@@ -289,6 +576,7 @@ impl HostExtension for FortHostExtension {
                     if st.overlay.is_read_only() {
                         return Err(wasmtime::Error::new(HostTrapError::read_only_write()));
                     }
+                    enforce_genesis_proxy_slot_guard(st, &key, None)?;
                     st.overlay.delete(key).map_err(|_| {
                         wasmtime::Error::new(HostTrapError::new(
                             HostTrapCode::UndeclaredStorageAccess,
@@ -842,7 +1130,17 @@ impl HostExtension for FortHostExtension {
                     if value == 0 {
                         return Ok((Err("shielded payout value must be > 0".to_string()),));
                     }
-                    let (tx_hash, contract_addr, seq, can_emit, remaining_budget, is_ro, protocol_version) = {
+                    let (
+                        tx_hash,
+                        contract_addr,
+                        seq,
+                        can_emit,
+                        remaining_budget,
+                        is_ro,
+                        protocol_version,
+                        v18_features,
+                        chain_id,
+                    ) = {
                         let st = store
                             .data()
                             .get_extension::<ContractCallState>()
@@ -855,6 +1153,8 @@ impl HostExtension for FortHostExtension {
                             st.overlay.payout_budget_remaining(),
                             st.overlay.is_read_only(),
                             st.protocol_version,
+                            st.v18_features,
+                            st.chain_id,
                         )
                     };
                     if is_ro {
@@ -869,6 +1169,67 @@ impl HostExtension for FortHostExtension {
                             "insufficient contract balance for shielded payout: requested {value}, remaining {remaining_budget}"
                         )),));
                     }
+                    // Protocol V18 (`v0.9.5` / `GrexieAuthorityRegistry`):
+                    // On Role 0 (`grexie_treasury`) vesting releases on Mainnet (`4134`) / Maranaia (`4314`),
+                    // read live `devTreasuryDestination` (`spend_pk[32] || 0x02 || viewing_ek[1568]` = 1,601 B)
+                    // directly from `GrexieAuthorityRegistryProxy` slot 0, failing closed if missing or invalid!
+                    let (spend_pk, recipient_ek) = if v18_features
+                        && fort_state::treasury::is_monetary_policy_chain(chain_id)
+                        && contract_addr
+                            == fort_state::treasury::vesting_contract_address_for_chain(chain_id, 0)
+                    {
+                        let reg_addr = fort_state::treasury::grexie_authority_registry_address_for_chain(
+                            chain_id,
+                        );
+                        let st = store
+                            .data()
+                            .get_extension::<ContractCallState>()
+                            .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                        if !st.overlay.access_scope().allows_static_call(&reg_addr) {
+                            return Ok((Err(
+                                "GrexieAuthorityRegistry target not declared in restricted AccessScope"
+                                    .to_string(),
+                            ),));
+                        }
+                        let reg_acct = st
+                            .overlay
+                            .get_account_with_overlay(&reg_addr)
+                            .map_err(|e| wasmtime::Error::new(StorageIoError(e.to_string())))?;
+                        if reg_acct.code_hash.is_none() {
+                            (spend_pk, recipient_ek)
+                        } else if let Some(dev_dest) =
+                            read_slots_bytes_from_overlay(&st.overlay, &reg_addr, &[0u8; 32])
+                                .map_err(wasmtime::Error::new)?
+                                .filter(|b| !b.is_empty())
+                        {
+                            if dev_dest.len() != 1601 || dev_dest[32] != KEM_ALG_ML_KEM_1024 {
+                                return Ok((Err(format!(
+                                    "Role 0 release failed closed: invalid devTreasuryDestination length {} (expected 1601 tagged ML-KEM-1024)",
+                                    dev_dest.len()
+                                )),));
+                            }
+                            let mut reg_spk = [0u8; 32];
+                            reg_spk.copy_from_slice(&dev_dest[0..32]);
+                            let mut reg_check = ShieldedPaymentAddress {
+                                kem_alg: KemAlg::MlKem1024,
+                                display_id: Address::ZERO,
+                                spend_pk: reg_spk,
+                                viewing_ek: dev_dest[33..1601].to_vec(),
+                            };
+                            reg_check.display_id =
+                                Address::from_pubkey(&reg_check.canonical_public_payload());
+                            if let Err(e) = reg_check.validate_active_v16_keys() {
+                                return Ok((Err(format!(
+                                    "Role 0 release failed closed: invalid devTreasuryDestination key: {e}"
+                                )),));
+                            }
+                            (reg_spk, dev_dest[32..1601].to_vec())
+                        } else {
+                            (spend_pk, recipient_ek)
+                        }
+                    } else {
+                        (spend_pk, recipient_ek)
+                    };
                     // PRIVACY-001 boundary & `PQ-003`: `emit-shielded-output` is the deterministic
                     // consensus-push fallback (used strictly by immutable FIP-101 vesting contracts
                     // and legacy 1-arg push callers); gate KEM selection on
@@ -1547,7 +1908,7 @@ async fn exec_delegate_call_host(
 ) -> wasmtime::Result<(Result<Vec<u8>, String>,)> {
     let total_bytes = impl_addr_bytes.len().saturating_add(payload.len());
     consume_host_fuel(&mut store, host_copy_fuel(total_bytes))?;
-    let (v8, depth, ctx, vm_handle, caller_storage_mode) = {
+    let (v8, v18, depth, ctx, vm_handle, caller_storage_mode) = {
         let st = store
             .data()
             .get_extension::<ContractCallState>()
@@ -1559,6 +1920,7 @@ async fn exec_delegate_call_host(
             })?;
         (
             st.v8_features,
+            st.v18_features,
             st.delegate_depth,
             st.ctx.clone(),
             st.vm_handle.clone(),
@@ -1571,7 +1933,7 @@ async fn exec_delegate_call_host(
             "delegate-call requires protocol version >= 8 (FIP-1967)",
         )));
     }
-    if impl_addr_bytes.len() > 32 || payload.len() > MAX_DELEGATE_PAYLOAD_BYTES {
+    if impl_addr_bytes.len() > 32 || payload.len() > max_delegate_payload_bytes(v18) {
         return Err(wasmtime::Error::new(HostTrapError::new(
             HostTrapCode::SizeLimit,
             "delegate-call input exceeds host size limits",
@@ -1587,11 +1949,11 @@ async fn exec_delegate_call_host(
             "delegate-call depth limit {MAX_DELEGATE_DEPTH} exceeded"
         )),));
     }
-    if is_immutable_vesting_contract(&ctx.contract_address)
-        || is_immutable_vesting_contract(&impl_addr)
+    if is_immutable_genesis_contract(&ctx.contract_address)
+        || is_immutable_genesis_contract(&impl_addr)
     {
         return Ok((Err(
-            "FIP-101 vesting contracts are permanently immutable and cannot delegate-call"
+            "immutable FIP-101/FIP-119 genesis contracts cannot participate in delegate-call"
                 .to_string(),
         ),));
     }
@@ -1922,7 +2284,7 @@ async fn exec_call_contract_host(
                 Ok(p) => p,
                 Err(e) => return Ok((Err(e),)),
             };
-            let (existing_budget, existing_meta) = {
+            let (existing_budget, existing_meta, v18_active) = {
                 let st = store
                     .data()
                     .get_extension::<ContractCallState>()
@@ -1948,8 +2310,31 @@ async fn exec_call_contract_host(
                             "sponsor budget meta lookup failed: {e}"
                         )))
                     })?;
-                (bud, meta)
+                (bud, meta, st.v18_features)
             };
+            let is_canonical_dao =
+                fort_state::is_fip116_grants_dao_address(chain_id, &ctx.contract_address);
+            // P2-5 Host Pool 4 Isolation: enforce unique sponsorship identity for canonical
+            // `FortitudeGrantsDAO` so `FORT103F` can NEVER reuse an already-existing or
+            // previously-used `sponsor_id` for a different target/grant (or hijack a Block-0
+            // bootstrap sponsor via `bridgePool4ToL1`!). Preserves V15–V17 legacy same-target
+            // closed-renewal replay while rejecting ALL DAO reuse on V18+ and ALL cross-target,
+            // cross-funder, or metadata-less DAO reuse across all versions.
+            if is_canonical_dao && existing_budget.is_some() {
+                let target_mismatch = existing_meta
+                    .as_ref()
+                    .is_none_or(|m| m.target_contract != parsed.target_contract);
+                let funder_mismatch = existing_meta.as_ref().is_none_or(|m| {
+                    m.funder_contract != Some(ctx.contract_address)
+                        && m.last_funder_contract != Some(ctx.contract_address)
+                });
+                if v18_active || target_mismatch || funder_mismatch {
+                    return Ok((Err(
+                        "P2-5: canonical Grants DAO cannot reuse an already-existing or previously-used sponsor_id"
+                            .to_string(),
+                    ),));
+                }
+            }
             let pop_verified = if let Some((ref sponsor_pk, ref pop_sig)) = parsed.pop {
                 consume_host_fuel(&mut store, pf.ml_dsa_65_verify)?;
                 if let Err(e) = verify_fip103_sponsor_pop(
@@ -1976,8 +2361,6 @@ async fn exec_call_contract_host(
                     .zip(existing_meta.as_ref())
                     .is_some_and(|(b, m)| b.remaining_budget == 0 && m.funder_contract.is_none());
                 if existing_budget.is_none() || is_closed_reopen {
-                    let is_canonical_dao =
-                        fort_state::is_fip116_grants_dao_address(chain_id, &ctx.contract_address);
                     if !is_canonical_dao
                         || parsed.target_contract.is_none()
                         || parsed.expires_at_ms <= ctx.block_timestamp
@@ -2066,8 +2449,24 @@ async fn exec_call_contract_host(
                     "FORT101V vesting pull restricted to DAO pool roles 1..=4".to_string(),
                 ),));
             }
+            let v18_active = {
+                let st = store
+                    .data()
+                    .get_extension::<ContractCallState>()
+                    .ok_or_else(|| {
+                        wasmtime::Error::new(HostTrapError::new(
+                            HostTrapCode::HostError,
+                            "missing ContractCallState",
+                        ))
+                    })?;
+                st.v18_features
+            };
+            let is_dao = fort_state::is_fip116_grants_dao_address(chain_id, &ctx.contract_address);
+            let is_bounty_role3 = v18_active
+                && role == 3
+                && fort_state::is_fip120_bug_bounty_address(chain_id, &ctx.contract_address);
             if !fort_state::treasury::is_monetary_policy_chain(chain_id)
-                || !fort_state::is_fip116_grants_dao_address(chain_id, &ctx.contract_address)
+                || (!is_dao && !is_bounty_role3)
             {
                 return Ok((Ok(0u128.to_le_bytes().to_vec()),));
             }
@@ -2081,10 +2480,12 @@ async fn exec_call_contract_host(
                         "missing ContractCallState",
                     ))
                 })?;
-            return match st
-                .overlay
-                .claim_fip101_dao_vesting(chain_id, role, ctx.block_timestamp)
-            {
+            return match st.overlay.claim_fip101_dao_vesting(
+                chain_id,
+                role,
+                ctx.block_timestamp,
+                v18_active,
+            ) {
                 Ok(claimed) => Ok((Ok(claimed.to_le_bytes().to_vec()),)),
                 Err(e) => {
                     if let Some(io) = fort_state::find_fatal_storage_io_error(&e) {
@@ -2094,10 +2495,55 @@ async fn exec_call_contract_host(
                 }
             };
         }
+        if payload.len() == 40 && payload.starts_with(b"FORTCODE") {
+            if forwarded_value != 0 {
+                return Ok((Err(
+                    "FORTCODE code-hash query must not attach value".to_string(),
+                ),));
+            }
+            let v18_active = {
+                let st = store
+                    .data()
+                    .get_extension::<ContractCallState>()
+                    .ok_or_else(|| {
+                        wasmtime::Error::new(HostTrapError::new(
+                            HostTrapCode::HostError,
+                            "missing ContractCallState",
+                        ))
+                    })?;
+                st.v18_features
+            };
+            if !v18_active {
+                return Ok((Err("unknown L1 sponsor registry opcode".to_string()),));
+            }
+            consume_host_fuel(&mut store, fort_state::StateFuelSchedule::default().read_cost(32, 32))?;
+            let mut query_arr = [0u8; 32];
+            query_arr.copy_from_slice(&payload[8..40]);
+            let query_addr = Address(query_arr);
+            let st = store
+                .data()
+                .get_extension::<ContractCallState>()
+                .ok_or_else(|| {
+                    wasmtime::Error::new(HostTrapError::new(
+                        HostTrapCode::HostError,
+                        "missing ContractCallState",
+                    ))
+                })?;
+            if !st.overlay.access_scope().allows_static_call(&query_addr) {
+                return Ok((Err(
+                    "FORTCODE target not declared in restricted AccessScope".to_string(),
+                ),));
+            }
+            let acct = st
+                .overlay
+                .get_account_with_overlay(&query_addr)
+                .map_err(|e| wasmtime::Error::new(StorageIoError(e.to_string())))?;
+            return Ok((Ok(acct.code_hash.unwrap_or([0u8; 32]).to_vec()),));
+        }
         return Ok((Err("unknown L1 sponsor registry opcode".to_string()),));
     }
 
-    let (target_code_hash, target_component, pre_debit_cp) = {
+    let (target_code_hash, target_component, pre_debit_cp, effective_forwarded) = {
         let st = store
             .data_mut()
             .get_extension_mut::<ContractCallState>()
@@ -2139,13 +2585,34 @@ async fn exec_call_contract_host(
             return Ok((Err("call-contract target code bytes missing".to_string()),));
         };
         let cp = st.overlay.checkpoint();
+        let mut eff_fwd = forwarded_value;
         if forwarded_value > 0 {
             if let Err(e) = st.overlay.debit_for_forward(forwarded_value) {
                 st.overlay.rollback(cp);
                 return Ok((Err(e.to_string()),));
             }
+            // Protocol V18 (`FIP-120`): Host-enforced 70/30 split on Role 3 (`security_research`)
+            // direct `TreasuryVesting.wasm::release()` forwards:
+            // - `bounty_share = floor(due * 3 / 10)` credited atomically to `FortitudeBugBountyProxy` custody
+            // - `audits_share = due - bounty_share` forwarded to `FortitudeGrantsDAO.fundPool(3)`.
+            if st.v18_features
+                && fort_state::treasury::is_monetary_policy_chain(chain_id)
+                && ctx.contract_address
+                    == fort_state::treasury::vesting_contract_address_for_chain(chain_id, 3)
+            {
+                let (bounty_share, audits_share) =
+                    fort_state::vesting::split_pool3_release(forwarded_value);
+                if let Err(e) = st
+                    .overlay
+                    .credit_fip120_bounty_from_vesting_release(chain_id, bounty_share)
+                {
+                    st.overlay.rollback(cp);
+                    return Ok((Err(e.to_string()),));
+                }
+                eff_fwd = audits_share;
+            }
         }
-        (code_hash, code, cp)
+        (code_hash, code, cp, eff_fwd)
     };
 
     let dummy_snap = fort_state::StateSnapshot::from_provider(std::sync::Arc::new(
@@ -2181,8 +2648,8 @@ async fn exec_call_contract_host(
         caller_tag: ctx.contract_address.0,
         contract_address: target_addr,
         attached_value_commitment: [0u8; 32],
-        disclosed_value: if forwarded_value > 0 {
-            Some(forwarded_value)
+        disclosed_value: if effective_forwarded > 0 {
+            Some(effective_forwarded)
         } else {
             None
         },
@@ -2199,7 +2666,7 @@ async fn exec_call_contract_host(
             parent_overlay,
             parent_journal,
             depth + 1,
-            forwarded_value,
+            effective_forwarded,
             None,
             false,
             parent_deferred_phase_funding,
@@ -2323,6 +2790,45 @@ async fn exec_static_call_host(
     };
     let target_addr = Address(target_arr);
     if fort_state::is_fip103_sponsor_registry(&target_addr) {
+        if payload.len() == 40 && payload.starts_with(b"FORTCODE") {
+            let v18_active = {
+                let st = store
+                    .data()
+                    .get_extension::<ContractCallState>()
+                    .ok_or_else(|| {
+                        wasmtime::Error::new(HostTrapError::new(
+                            HostTrapCode::HostError,
+                            "missing ContractCallState",
+                        ))
+                    })?;
+                st.v18_features
+            };
+            if v18_active {
+                consume_host_fuel(&mut store, fort_state::StateFuelSchedule::default().read_cost(32, 32))?;
+                let mut query_arr = [0u8; 32];
+                query_arr.copy_from_slice(&payload[8..40]);
+                let query_addr = Address(query_arr);
+                let st = store
+                    .data()
+                    .get_extension::<ContractCallState>()
+                    .ok_or_else(|| {
+                        wasmtime::Error::new(HostTrapError::new(
+                            HostTrapCode::HostError,
+                            "missing ContractCallState",
+                        ))
+                    })?;
+                if !st.overlay.access_scope().allows_static_call(&query_addr) {
+                    return Ok((Err(
+                        "FORTCODE target not declared in restricted AccessScope".to_string(),
+                    ),));
+                }
+                let acct = st
+                    .overlay
+                    .get_account_with_overlay(&query_addr)
+                    .map_err(|e| wasmtime::Error::new(StorageIoError(e.to_string())))?;
+                return Ok((Ok(acct.code_hash.unwrap_or([0u8; 32]).to_vec()),));
+            }
+        }
         return Ok((Err(
             "static-call: L1 sponsor registry mutation forbidden in read-only context".to_string(),
         ),));

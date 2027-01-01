@@ -1230,21 +1230,72 @@ async fn forlica_009_and_frc003_and_dao_contract_regressions() {
     let c_dao = compile_for(DAO_FOR, Some("FortitudeGrantsDAO"), StorageTarget::Slots)
         .expect("FortitudeGrantsDAO.for must compile cleanly");
     assert!(
-        c_dao.component_wasm.len() <= 65_536 && c_dao.solid_bytes.len() <= 65_536,
-        "FortitudeGrantsDAO exceeds 64KiB (wasm={}, solid={})",
+        c_dao.component_wasm.len() <= fort_vm::MAX_DEPLOY_CODE_BYTES_V18
+            && c_dao.solid_bytes.len() <= fort_vm::MAX_DEPLOY_CODE_BYTES_V18,
+        "FortitudeGrantsDAO exceeds 128KiB V18 cap (wasm={}, solid={})",
         c_dao.component_wasm.len(),
         c_dao.solid_bytes.len()
     );
 
-    // 4. DAO-004 (Free Decay Reset + Effective Capped Quorum Denominator):
+    // 4. DAO-004 (Free Decay Reset + Effective Capped Quorum Denominator) on v0.9.5 V18:
+    let vm18 = FortVm::with_v18_defaults().unwrap().with_chain_id(4314);
     let dao_addr = Address([0xD4; 32]);
-    let (d_ch, d_comp) = deploy(&provider, &vm, dao_addr, DAO_FOR, "FortitudeGrantsDAO").await;
+    let (d_ch, d_comp) = deploy(&provider, &vm18, dao_addr, DAO_FOR, "FortitudeGrantsDAO").await;
     let auth = [0xAAu8; 32];
     let voter = [0x11u8; 32];
     let genesis = sha3_256(b"dao004-genesis");
     let day_ms = 86_400_000u64;
+    let week_ms = 7 * day_ms;
     let qtr_ms = 90 * day_ms;
     let t0 = 1_900_000_000_000u64;
+
+    // Deploy GrexieAuthorityRegistryProxy on 4314 so FortitudeGrantsDAO live registry reads succeed
+    {
+        const REG_P: &[u8] = include_bytes!("../../../contracts/GrexieAuthorityRegistryProxy.wasm");
+        const REG_I: &[u8] = include_bytes!("../../../contracts/GrexieAuthorityRegistry.wasm");
+        let reg_addr = fort_state::treasury::grexie_authority_registry_address_for_chain(4314);
+        let reg_impl = fort_state::treasury::grexie_authority_registry_impl_address_for_chain(4314);
+        let prep_p = vm18.prepare_contract_onchain(REG_P).unwrap();
+        let prep_i = vm18.prepare_contract_onchain(REG_I).unwrap();
+        let mut rb = StateWriteBatch::default();
+        rb.code.insert(prep_p.code_hash, prep_p.component_bytes.clone());
+        rb.code.insert(prep_i.code_hash, prep_i.component_bytes.clone());
+        rb.accounts.insert(reg_addr, Account { balance: 0, code_hash: Some(prep_p.code_hash), ..Default::default() });
+        rb.accounts.insert(reg_impl, Account { balance: 0, code_hash: Some(prep_i.code_hash), ..Default::default() });
+        provider.commit_batch(rb).unwrap();
+
+        let reg_op = [0x91u8; 32];
+        let mut lck = fort_crypto::INIT_SELECTOR.to_vec();
+        lck.extend_from_slice(&0u64.to_le_bytes());
+        assert!(vm_exec_ts(&provider, &vm18, reg_impl, prep_i.code_hash, &prep_i.component_bytes, reg_op, 0, t0, None, lck).await.status.is_success());
+
+        let dev_w = fort_crypto::ShieldedWallet::generate().unwrap();
+        let pa = dev_w.payment_address();
+        let mut dev_dest = Vec::with_capacity(1601);
+        dev_dest.extend_from_slice(&pa.spend_pk);
+        dev_dest.push(pa.kem_alg as u8);
+        dev_dest.extend_from_slice(&pa.viewing_ek);
+        let mut entries = Vec::new();
+        entries.extend_from_slice(reg_addr.as_bytes());
+        entries.extend_from_slice(&fort_crypto::derive_tag40(reg_op, 4314, reg_addr));
+        entries.extend_from_slice(dao_addr.as_bytes());
+        entries.extend_from_slice(&fort_crypto::derive_tag40(auth, 4314, dao_addr));
+
+        let mut ri = fip4_selector("initGenesis(u64,bytes,bytes,u8,bytes)").to_vec();
+        ri.extend_from_slice(&4314u64.to_le_bytes());
+        ri.extend_from_slice(&(dev_dest.len() as u16).to_le_bytes());
+        ri.extend_from_slice(&dev_dest);
+        ri.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        ri.extend_from_slice(&entries);
+        ri.push(0);
+        ri.extend_from_slice(&0u16.to_le_bytes());
+
+        let mut ctor = fort_crypto::INIT_SELECTOR.to_vec();
+        ctor.extend_from_slice(reg_impl.as_bytes());
+        ctor.extend_from_slice(&(ri.len() as u16).to_le_bytes());
+        ctor.extend_from_slice(&ri);
+        assert!(vm_exec_ts(&provider, &vm18, reg_addr, prep_p.code_hash, &prep_p.component_bytes, reg_op, 0, t0, None, ctor).await.status.is_success());
+    }
 
     let mut init_dao = fip4_selector("initWithGenesis(u64,bytes32,u64,u64,u16,u16)").to_vec();
     init_dao.extend_from_slice(&4314u64.to_le_bytes());
@@ -1253,40 +1304,63 @@ async fn forlica_009_and_frc003_and_dao_contract_regressions() {
     init_dao.extend_from_slice(&(3 * day_ms).to_le_bytes());
     init_dao.extend_from_slice(&1500u16.to_le_bytes());
     init_dao.extend_from_slice(&5500u16.to_le_bytes());
-    let r_init = vm_exec_ts(&provider, &vm, dao_addr, d_ch, &d_comp, auth, 1, t0, None, init_dao).await;
+    let r_init = vm_exec_ts(&provider, &vm18, dao_addr, d_ch, &d_comp, auth, 1, t0, None, init_dao).await;
     assert!(r_init.status.is_success(), "initWithGenesis failed: {:?}", r_init.status);
 
-    // Give `voter` reputation (`vb=10000, su=10, rb=0` -> raw power 100_000) at t0
-    let voter_tag40 = fort_crypto::derive_tag40(voter, 4314, dao_addr);
-    let mut set_rep = fip4_selector("setReputation(tag40,u16,u64,u16)").to_vec();
-    set_rep.extend_from_slice(&voter_tag40);
-    set_rep.extend_from_slice(&10000u16.to_le_bytes());
-    set_rep.extend_from_slice(&10u64.to_le_bytes());
-    set_rep.extend_from_slice(&0u16.to_le_bytes());
-    let r_sr = vm_exec_ts(&provider, &vm, dao_addr, d_ch, &d_comp, auth, 2, t0, None, set_rep).await;
-    assert!(r_sr.status.is_success(), "setReputation failed: {:?}", r_sr.status);
+    let disc_url = "https://github.com/grexie/fortitude/blob/0123456789abcdef0123456789abcdef01234567/docs/dao004.md";
+    let disc_hash = sha3_256(b"dao004-rep");
+    let schedule_and_exec_rep = |who: [u8; 32], vb: u16, su: u64, h: u64, sched_ts: u64| {
+        let provider = provider.clone();
+        let vm18 = vm18.clone();
+        let d_comp = d_comp.clone();
+        async move {
+            let mut pl = fip4_selector("setReputation(tag40,u16,u64,u16,string,string,string,bytes32)").to_vec();
+            pl.extend_from_slice(&fort_crypto::derive_tag40(who, 4314, dao_addr));
+            pl.extend_from_slice(&vb.to_le_bytes());
+            pl.extend_from_slice(&su.to_le_bytes());
+            pl.extend_from_slice(&0u16.to_le_bytes());
+            push_str(&mut pl, "Bootstrap Voter");
+            push_str(&mut pl, "Initial validator standing for DAO-004 check");
+            push_str(&mut pl, disc_url);
+            pl.extend_from_slice(&disc_hash);
+            let r_s = vm_exec_ts(&provider, &vm18, dao_addr, d_ch, &d_comp, auth, h, sched_ts, None, pl).await;
+            let VmStatus::Success(aid_b) = r_s.status else {
+                panic!("schedule setReputation failed: {:?}", r_s.status);
+            };
+            let aid = u64::from_le_bytes(aid_b.try_into().unwrap());
+            let mut ex = fip4_selector("executeBootstrapAction(u64)").to_vec();
+            ex.extend_from_slice(&aid.to_le_bytes());
+            let r_e = vm_exec_ts(&provider, &vm18, dao_addr, d_ch, &d_comp, auth, h + 1, sched_ts + week_ms, None, ex).await;
+            assert!(r_e.status.is_success(), "executeBootstrapAction({aid}) failed: {:?}", r_e.status);
+        }
+    };
 
-    // Touch voter at t0 + 50 days (< QTR_MS) via `refreshMyActivity()` — MUST NOT reset `_pUpdAt`!
+    // Give `voter` reputation (`vb=10000, su=10, rb=0` -> raw power 100_000) effective at t_rep = t0 + 7d
+    schedule_and_exec_rep(voter, 10000, 10, 2, t0).await;
+    let t_rep = t0 + week_ms;
+    let voter_tag40 = fort_crypto::derive_tag40(voter, 4314, dao_addr);
+
+    // Touch voter at t_rep + 50 days (< QTR_MS) via `refreshMyActivity()` — MUST NOT reset `_pUpdAt`!
     let r_touch = vm_exec_ts(
         &provider,
-        &vm,
+        &vm18,
         dao_addr,
         d_ch,
         &d_comp,
         voter,
-        3,
-        t0 + 50 * day_ms,
+        4,
+        t_rep + 50 * day_ms,
         None,
         fip4_selector("refreshMyActivity()").to_vec(),
     )
     .await;
     assert!(r_touch.status.is_success(), "refreshMyActivity failed: {:?}", r_touch.status);
 
-    // Advance to t0 + 95 days (>= QTR_MS from t0, only 45 days since t0+50d):
+    // Advance to t_rep + 95 days (>= QTR_MS from t_rep, only 45 days since t_rep+50d):
     // Decay MUST have occurred (`effectiveVotingPower(voter) < 100_000`)!
     let mut q_pow = fip4_selector("effectiveVotingPower(tag40)").to_vec();
     q_pow.extend_from_slice(&voter_tag40);
-    let pow_res = vm_exec_ts(&provider, &vm, dao_addr, d_ch, &d_comp, auth, 4, t0 + qtr_ms + 5 * day_ms, None, q_pow).await;
+    let pow_res = vm_exec_ts(&provider, &vm18, dao_addr, d_ch, &d_comp, auth, 5, t_rep + qtr_ms + 5 * day_ms, None, q_pow).await;
     let VmStatus::Success(pow_bytes) = pow_res.status else {
         panic!("effectiveVotingPower failed: {:?}", pow_res.status);
     };
@@ -1300,23 +1374,17 @@ async fn forlica_009_and_frc003_and_dao_contract_regressions() {
     // so `voter` (100k) dominates 4 small voters (10k + 1k + 1k + 1k = 13k).
     // `totalActiveVotingPower()` MUST equal the effective capped sum (< raw sum 113_000), NEVER raw `_totPow`!
     for (idx, b) in [0x22u8, 0x33, 0x44].into_iter().enumerate() {
-        let mut sr = fip4_selector("setReputation(tag40,u16,u64,u16)").to_vec();
-        sr.extend_from_slice(&fort_crypto::derive_tag40([b; 32], 4314, dao_addr));
-        sr.extend_from_slice(&1000u16.to_le_bytes());
-        sr.extend_from_slice(&1u64.to_le_bytes());
-        sr.extend_from_slice(&0u16.to_le_bytes());
-        let r = vm_exec_ts(&provider, &vm, dao_addr, d_ch, &d_comp, auth, 10 + idx as u64, t0 + 1000, None, sr).await;
-        assert!(r.status.is_success(), "setReputation small voter failed: {:?}", r.status);
+        schedule_and_exec_rep([b; 32], 1000, 1, 10 + (idx as u64) * 2, t0).await;
     }
     let tot_res = vm_exec_ts(
         &provider,
-        &vm,
+        &vm18,
         dao_addr,
         d_ch,
         &d_comp,
         auth,
         20,
-        t0 + 2000,
+        t_rep + 2000,
         None,
         fip4_selector("totalActiveVotingPower()").to_vec(),
     )

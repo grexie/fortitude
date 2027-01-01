@@ -39,7 +39,7 @@
         "node",
         "--role", "rpc",
         "--consensus", "bft",
-        "--genesis-file", "/etc/fortitude/genesis/maranaia-v0.9.4.json",
+        "--genesis-file", "/etc/fortitude/genesis/maranaia-v0.9.5.json",
         "--db", "/data/fort-4314.sqlite",
         "--bind", "0.0.0.0:8545",
         "--p2p-bind", "0.0.0.0:9665",
@@ -77,7 +77,7 @@
         { "name": "RUST_LOG", "value": "info" },
         { "name": "FORT_CHAIN_ID", "value": "4314" },
         { "name": "FORT_CONSENSUS", "value": "bft" },
-        { "name": "FORT_GENESIS_FILE", "value": "/etc/fortitude/genesis/maranaia-v0.9.4.json" },
+        { "name": "FORT_GENESIS_FILE", "value": "/etc/fortitude/genesis/maranaia-v0.9.5.json" },
         { "name": "FORT_MIN_QUORUM", "value": "3" },
         { "name": "FORT_TRUSTED_VALIDATORS", "value": "${FORT_TRUSTED_VALIDATORS}" },
         { "name": "FORT_P2P_PEERS", "value": "${FORT_ROOT_P2P_PEERS}" },
@@ -104,7 +104,7 @@
         "options": {
           "awslogs-group": "/ecs/fortitude-testnet-maranaia",
           "awslogs-region": "eu-west-2",
-          "awslogs-stream-prefix": "rpc-v094"
+          "awslogs-stream-prefix": "rpc-v095"
         }
       }
     }

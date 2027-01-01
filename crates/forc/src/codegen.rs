@@ -4407,6 +4407,29 @@ impl<'a> Codegen<'a> {
             LValue::Index { .. } => {
                 let (map_name, is_this, indices) = flatten_lvalue_indices(target)?;
                 if !is_this {
+                    if let Some(Type::Bytes) = locals.get(&map_name).cloned() {
+                        if indices.len() != 1 || op != AssignOp::Assign {
+                            bail!("local bytes assignment only supports single-index `b[i] = val`");
+                        }
+                        let idx_ty =
+                            self.emit_expr(out, &indices[0], locals, Some(&Type::Uint(64)))?;
+                        self.emit_coerce(out, &idx_ty, &Type::Uint(64))?;
+                        let idx_loc = self.alloc_extra_local("bidx", "i64");
+                        let _ = writeln!(out, "    (local.set {idx_loc})");
+                        self.emit_revert_guard(out, ret_ty);
+                        let vty = self.emit_expr(out, value, locals, Some(&Type::Uint(8)))?;
+                        self.emit_coerce(out, &vty, &Type::Uint(8))?;
+                        let val_loc = self.alloc_extra_local("bval", "i64");
+                        let _ = writeln!(out, "    (local.set {val_loc})");
+                        self.emit_revert_guard(out, ret_ty);
+                        let (oob_p, oob_l) = self.intern_str("bytes index out of bounds");
+                        let _ = writeln!(
+                            out,
+                            "    (if (i32.or (i32.eqz (local.get $l_{map_name})) (i64.ge_u (local.get {idx_loc}) (i64.extend_i32_u (i32.load (local.get $l_{map_name})))))\n      (then (call $set_revert (i32.const {oob_p}) (i32.const {oob_l})))\n      (else\n        (i32.store8 (i32.add (i32.add (local.get $l_{map_name}) (i32.const 4)) (i32.wrap_i64 (local.get {idx_loc}))) (i32.and (i32.wrap_i64 (local.get {val_loc})) (i32.const 255)))\n      )\n    )"
+                        );
+                        self.emit_revert_guard(out, ret_ty);
+                        return Ok(());
+                    }
                     if let Some(Type::Array(inner)) = locals.get(&map_name).cloned() {
                     if indices.len() != 1 || op != AssignOp::Assign {
                         bail!("local array assignment only supports single-index `arr[i] = val`");

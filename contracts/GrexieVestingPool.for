@@ -18,13 +18,17 @@ pragma forlica ^0.9.0;
 ///         another pool, contract, or chain can NEVER be misallocated. Neither pool exposes any
 ///         admin withdrawal/sweep function; 100% of prefunded custody is permanently ring-fenced
 ///         for confidential beneficiary claims (`custody.emitSealedOutput`).
+interface IGrexieAuthorityRegistry {
+    function authorityOf(bytes40 contractTag) external view returns (bytes40);
+    function isOperational(bytes40 contractTag, bytes40 caller) external view returns (bool);
+}
+
 contract GrexieVestingPool {
     uint128 private constant MIN_CLAIM_DUST = 1000000000000; // 10^-6 FORT
 
     uint64 public chainId;
     bytes32 public genesisHash;
-    tag40 public admin;
-    tag40 public pendingAdmin;
+    address public authorityRegistry;
     uint128 public poolCap;
     uint64 public cliffMs;
     uint64 public termMs;
@@ -78,45 +82,73 @@ contract GrexieVestingPool {
 
     constructor(
         uint64 _chainId,
-        tag40 _admin,
+        address _authorityRegistry,
         uint128 _poolCap,
         uint64 _cliffMs,
         uint64 _termMs,
         bool _revocable
     ) {
-        _r(_chainId != 0 && _admin != tag40(0) && _poolCap > 0 && _termMs > 0 && _cliffMs <= _termMs);
+        _r(_chainId != 0 && _authorityRegistry != address(0) && _poolCap > 0 && _termMs > 0 && _cliffMs <= _termMs);
         chainId = _chainId;
-        admin = _admin;
+        authorityRegistry = _authorityRegistry;
         poolCap = _poolCap;
         cliffMs = _cliffMs;
         termMs = _termMs;
         revocable = _revocable;
     }
 
+    function _requireAdmin() internal view {
+        address reg = authorityRegistry;
+        _r(reg != address(0));
+        bytes memory rt = staticCall(
+            reg,
+            abi.encodeWithSelector(
+                IGrexieAuthorityRegistry.isOperational.selector,
+                bytes40(tag40.forSelf(this.address)),
+                bytes40(msg.sender)
+            )
+        );
+        _r(rt.length == 1 && abi.decode(rt, (bool)));
+    }
+
+    function admin() public view returns (tag40) {
+        address reg = authorityRegistry;
+        if (reg == address(0)) return tag40(0);
+        bytes memory rt = staticCall(
+            reg,
+            abi.encodeWithSelector(
+                IGrexieAuthorityRegistry.authorityOf.selector,
+                bytes40(tag40.forSelf(this.address))
+            )
+        );
+        if (rt.length != 40) return tag40(0);
+        bytes40 raw = bytes40(rt);
+        if (bytes32(raw) == bytes32(0)) return tag40(0);
+        return tag40(raw);
+    }
+
+    function pendingAdmin() external pure returns (tag40) {
+        return tag40(0);
+    }
+
     /// @notice Stage 3 Block-0 binding of canonical `GenesisDocument::canonical_hash()` so
     ///         ML-DSA-65 wallet-binding PoP signatures cannot replay across chains or resets.
     function initWithGenesis(bytes32 _genesisHash) external {
-        _r(msg.sender == admin && _genesisHash != bytes32(0) && genesisHash == bytes32(0));
+        _requireAdmin();
+        _r(_genesisHash != bytes32(0) && genesisHash == bytes32(0));
         genesisHash = _genesisHash;
     }
 
     // =========================================================================
-    // 1. Admin Management (Grexie Treasury)
+    // 1. Admin Management (Delegated Exclusively to GrexieAuthorityRegistry)
     // =========================================================================
 
-    function transferAdmin(tag40 newAdmin) external {
-        _r(msg.sender == admin && newAdmin != tag40(0));
-        pendingAdmin = newAdmin;
-        emit AdminTransferStarted(admin, newAdmin);
+    function transferAdmin(tag40) external pure {
+        revert("GrexieVestingPool: authority rotation moved to GrexieAuthorityRegistry");
     }
 
-    function acceptAdmin() external {
-        tag40 p = pendingAdmin;
-        _r(p != tag40(0) && msg.sender == p);
-        tag40 prev = admin;
-        admin = p;
-        pendingAdmin = tag40(0);
-        emit AdminTransferred(prev, p);
+    function acceptAdmin() external pure {
+        revert("GrexieVestingPool: authority rotation moved to GrexieAuthorityRegistry");
     }
 
     /// @notice Allocate a new tranche starting at `block.timestamp` to a `fort1...` ML-DSA-65 account address.
@@ -126,7 +158,8 @@ contract GrexieVestingPool {
         uint128 allocation,
         string memory label
     ) external returns (uint64) {
-        _r(msg.sender == admin && genesisHash != bytes32(0) && beneficiaryAddr != address(0));
+        _requireAdmin();
+        _r(genesisHash != bytes32(0) && beneficiaryAddr != address(0));
         return _addOne(0, bytes32(beneficiaryAddr), allocation, label);
     }
 
@@ -137,7 +170,8 @@ contract GrexieVestingPool {
         uint128 allocation,
         string memory label
     ) external returns (uint64) {
-        _r(msg.sender == admin && genesisHash != bytes32(0) && beneficiaryTag != tag40(0));
+        _requireAdmin();
+        _r(genesisHash != bytes32(0) && beneficiaryTag != tag40(0));
         return _addOne(1, bytes32(beneficiaryTag), allocation, label);
     }
 
@@ -148,7 +182,8 @@ contract GrexieVestingPool {
     ///         Every `idKind == 1` row is checksum-verified on-chain via Solid VM `tag40.fromBytes` against `(chainId, this.address)`.
     ///         Reverts atomically if any row is malformed, mismatched to another pool/chain, or exceeds `poolCap`.
     function addBeneficiariesBatch(bytes memory packed) external returns (uint64) {
-        _r(msg.sender == admin && genesisHash != bytes32(0));
+        _requireAdmin();
+        _r(genesisHash != bytes32(0));
         uint64 n = packed.length;
         _r(n > 0);
         uint64 pos = 0;
@@ -227,7 +262,8 @@ contract GrexieVestingPool {
     ///         Already-vested FORT is frozen permanently and remains withdrawable by the advisor;
     ///         strictly unvested FORT is returned to the unallocated pool for reallocation.
     function removeBeneficiary(uint64 id) external returns (uint128) {
-        _r(msg.sender == admin && revocable && id >= 1 && id <= grantCount && !_gRemoved[id]);
+        _requireAdmin();
+        _r(revocable && id >= 1 && id <= grantCount && !_gRemoved[id]);
         uint128 v = vestedOf(id);
         uint128 clm = _gClaimed[id];
         if (v < clm) {
@@ -385,8 +421,8 @@ contract GrexieVestingPool {
         return (
             chainId,
             genesisHash,
-            admin,
-            pendingAdmin,
+            admin(),
+            tag40(0),
             poolCap,
             cliffMs,
             termMs,
@@ -496,10 +532,11 @@ contract GrexieVestingPool {
     // =========================================================================
 
     function _slice(bytes memory src, uint64 start, uint64 len) internal pure returns (bytes memory) {
-        bytes memory out = "";
+        require(start + len <= src.length, "GVP: slice OOB");
+        bytes memory out = new bytes(len);
         uint64 i = 0;
         while (i < len) {
-            out = abi.encodePacked(out, src[start + i]);
+            out[i] = src[start + i];
             i = i + 1;
         }
         return out;

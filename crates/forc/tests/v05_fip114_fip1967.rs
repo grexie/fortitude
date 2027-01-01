@@ -395,8 +395,8 @@ async fn fip1967_forlica_proxy_upgrades_freezes_and_enforces_safety_guards() {
     push_fip4_bytes(&mut bad_vest, &fip4_selector("version()"));
     let r = call_proxy(&provider, &vm, alice_tag, bad_vest).await;
     assert!(
-        matches!(r.status, VmStatus::Reverted(ref s) if s.contains("FIP-101 vesting")),
-        "expected FIP-101 vesting guard, got {:?}",
+        matches!(r.status, VmStatus::Reverted(ref s) if s.contains("FIP-101")),
+        "expected FIP-101/FIP-119 genesis immutability guard, got {:?}",
         r.status
     );
 

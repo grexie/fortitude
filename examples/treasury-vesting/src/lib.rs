@@ -2,7 +2,7 @@
 //! No constructor, admin entry point, or caller-supplied recipient.
 //!
 //! Supported immutable genesis `CONFIG` layouts:
-//! - Role `0` (`grexie_treasury`, 10M FORT, 10-year linear): 1610 bytes
+//! - Role `0` (`grexie_treasury`, 8.0M FORT: 350K genesis + 7.65M 10-year linear): 1610 bytes
 //!   `role(1) || genesis_ms(8) || spend_pk(32) || kem_alg(1 = 0x02) || viewing_ek(1568)` (`FIP-118` ML-KEM-1024)
 //!   -> releases via `context::emit_shielded_output(..., b"FIP-101")`.
 //! - Roles `1..=4` (Fortitude Grants DAO pools: 15M / 6M / 7M / 2M FORT, 20-year linear): 42 bytes

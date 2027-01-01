@@ -20,8 +20,10 @@ pub use host::{
     MAX_STARK_PROOF_BYTES, MAX_STORAGE_KEY_BYTES, MAX_STORAGE_VALUE_BYTES,
 };
 pub use proxy::{
-    is_immutable_vesting_contract, MAX_DELEGATE_DEPTH, MAX_DELEGATE_PAYLOAD_BYTES,
-    PROXY_ADMIN_SLOT, PROXY_FROZEN_SLOT, PROXY_IMPLEMENTATION_SLOT, PROXY_TIMELOCK_SLOT,
+    bounty_registry_slot, is_immutable_genesis_contract, is_immutable_vesting_contract,
+    min_genesis_proxy_upgrade_timelock_ms, proxy_upgrade_eta_slot, MAX_DELEGATE_DEPTH,
+    MAX_DELEGATE_PAYLOAD_BYTES, MAX_DELEGATE_PAYLOAD_BYTES_V18, PROXY_ADMIN_SLOT,
+    PROXY_FROZEN_SLOT, PROXY_IMPLEMENTATION_SLOT, PROXY_TIMELOCK_SLOT,
 };
 
 use anyhow::{bail, Context, Result};
@@ -208,9 +210,24 @@ pub(crate) fn classify_guest_trap(err: &wasmtime::Error, out_of_fuel: bool) -> (
 pub const MAX_CACHED_CONTRACTS: usize = 1024;
 const WASM_BINARY_MAGIC: &[u8; 4] = b"\0asm";
 
-/// Inclusive draft V7 limit for both the submitted artifact and portable component.
+/// Inclusive Protocol V7–V17 historical contract deployment cap (64 KiB = `65_536` bytes).
+pub const MAX_DEPLOY_CODE_BYTES_V17: usize = 64 * 1024;
+/// Inclusive Protocol V18+ contract deployment cap (128 KiB = `131_072` bytes).
+pub const MAX_DEPLOY_CODE_BYTES_V18: usize = 128 * 1024;
+/// Active Protocol V18+ inclusive limit for both the submitted artifact and portable component.
 /// Contract state, call data and pre-existing code are outside this check.
-pub const MAX_DEPLOY_CODE_BYTES: usize = 64 * 1024;
+pub const MAX_DEPLOY_CODE_BYTES: usize = MAX_DEPLOY_CODE_BYTES_V18;
+
+/// Returns the deterministic consensus deployment bytecode cap for `protocol_version`:
+/// - `V18+` (`>= 18`): `131_072` bytes (`128 KiB`)
+/// - `V7..=V17` (`< 18`): `65_536` bytes (`64 KiB`, preserving exact historical replay)
+pub const fn max_deploy_code_bytes_for_protocol(protocol_version: u32) -> usize {
+    if protocol_version >= 18 {
+        MAX_DEPLOY_CODE_BYTES_V18
+    } else {
+        MAX_DEPLOY_CODE_BYTES_V17
+    }
+}
 /// Hard per-hostcall Component Model lifting cap (`SOLID-001` defense-in-depth alongside lazy
 /// `WasmList` lifting). Generously above `MAX_STARK_PROOF_BYTES` (512 KiB) while preventing any
 /// hostcall across all interfaces from lifting > 2 MiB of host RAM from guest linear memory.
@@ -267,15 +284,20 @@ pub fn detect_component_storage_mode(component_bytes: &[u8]) -> Option<&'static 
 }
 
 pub fn check_deploy_code_size(input: &[u8]) -> Result<()> {
-    if input.len() > MAX_DEPLOY_CODE_BYTES {
-        bail!("contract payload exceeds 65536 bytes");
+    check_deploy_code_size_for_protocol(18, input)
+}
+
+pub fn check_deploy_code_size_for_protocol(protocol_version: u32, input: &[u8]) -> Result<()> {
+    let max_bytes = max_deploy_code_bytes_for_protocol(protocol_version);
+    if input.len() > max_bytes {
+        bail!("contract payload exceeds {max_bytes} bytes");
     }
     // A .solid envelope contains its component verbatim. A raw core module can
     // grow when wrapped. Invalid binaries still fail the normal VM preparation.
     if input.starts_with(WASM_BINARY_MAGIC) {
         if let Ok(component) = solid_pkg::ensure_component(input) {
-            if component.len() > MAX_DEPLOY_CODE_BYTES {
-                bail!("wrapped contract component exceeds 65536 bytes");
+            if component.len() > max_bytes {
+                bail!("wrapped contract component exceeds {max_bytes} bytes");
             }
         }
     }
@@ -469,6 +491,7 @@ pub struct FortVm {
     v15_features: bool,
     v16_features: bool,
     v17_features: bool,
+    v18_features: bool,
     protocol_version: u32,
     chain_id: u64,
     genesis_hash: [u8; 32],
@@ -554,6 +577,7 @@ impl FortVm {
             v15_features: false,
             v16_features: false,
             v17_features: false,
+            v18_features: false,
             protocol_version: 0,
             chain_id: 4314,
             genesis_hash: [0u8; 32],
@@ -570,8 +594,14 @@ impl FortVm {
         // static caps (`max_memory_bytes = 16 MiB`, `max_table_elements = 10_000`,
         // `InstanceSection`/`ComponentInstanceSection` multipliers, and `TableFill`/`TableCopy`
         // rejection).
+        let cfg = ChainConfig::default().with_allow_bulk_memory(true);
+        let cfg = if cfg.max_bytecode_bytes < MAX_DEPLOY_CODE_BYTES_V18 {
+            cfg.with_max_bytecode_bytes(MAX_DEPLOY_CODE_BYTES_V18)
+        } else {
+            cfg
+        };
         Self::new(
-            ChainConfig::default().with_allow_bulk_memory(true),
+            cfg,
             StateFuelSchedule::default(),
             PqFuelSchedule::default(),
         )
@@ -618,6 +648,12 @@ impl FortVm {
         Ok(Self::with_defaults()?.for_protocol(17))
     }
 
+    /// Convenience constructor with Protocol V18 (`v0.9.5`: 128 KiB deploy cap, FIP-119 Liquidity
+    /// Pool, P2-5 Pool 4 sponsor isolation, host FIP-1967 DAO upgrade guard) enabled.
+    pub fn with_v18_defaults() -> Result<Self> {
+        Ok(Self::with_defaults()?.for_protocol(18))
+    }
+
     /// Configures the consensus `chain_id` exposed to `verify-stark` (`ZK-010`), `chain-id()`,
     /// Mode B `CustodyTransformAir` v2 (`ZK-005`), and `FORT103F` PoP verification (`MONETARY-008`).
     pub fn with_chain_id(mut self, chain_id: u64) -> Self {
@@ -652,8 +688,17 @@ impl FortVm {
         vm.v15_features = version >= 15;
         vm.v16_features = version >= 16;
         vm.v17_features = version >= 17;
+        vm.v18_features = version >= 18;
         vm.protocol_version = version;
+        if version >= 7 {
+            vm.max_bytecode_bytes = max_deploy_code_bytes_for_protocol(version);
+        }
         vm
+    }
+
+    /// Returns the active contract bytecode deployment size cap for this `FortVm` view.
+    pub fn max_bytecode_bytes(&self) -> usize {
+        self.max_bytecode_bytes
     }
 
     /// Returns `true` when Protocol V15 (`v0.8.8` FIP-117 & security remediations) is active.
@@ -669,6 +714,11 @@ impl FortVm {
     /// Returns `true` when Protocol V17 (`v0.9.0` audit remediation hardening) is active.
     pub fn v17_features(&self) -> bool {
         self.v17_features
+    }
+
+    /// Returns `true` when Protocol V18 (`v0.9.5` 128 KiB deploy cap & P2-5 isolation) is active.
+    pub fn v18_features(&self) -> bool {
+        self.v18_features
     }
 
     /// Returns the consensus protocol version configured on this `FortVm` view (`0` for unversioned default).
@@ -969,6 +1019,7 @@ impl FortVm {
             v15_features: self.v15_features,
             v16_features: self.v16_features,
             v17_features: self.v17_features,
+            v18_features: self.v18_features,
             protocol_version: self.protocol_version,
             chain_id: self.chain_id,
             genesis_hash: self.genesis_hash,
@@ -1151,6 +1202,7 @@ impl FortVm {
             v15_features: self.v15_features,
             v16_features: self.v16_features,
             v17_features: self.v17_features,
+            v18_features: self.v18_features,
             protocol_version: self.protocol_version,
             chain_id: self.chain_id,
             genesis_hash: self.genesis_hash,
@@ -1326,6 +1378,7 @@ impl FortVm {
                     v15_features: self.v15_features,
             v16_features: self.v16_features,
                     v17_features: self.v17_features,
+                    v18_features: self.v18_features,
                     protocol_version: self.protocol_version,
                     chain_id: self.chain_id,
                     genesis_hash: self.genesis_hash,
@@ -1508,6 +1561,7 @@ impl FortVm {
                     v15_features: self.v15_features,
             v16_features: self.v16_features,
                     v17_features: self.v17_features,
+                    v18_features: self.v18_features,
                     protocol_version: self.protocol_version,
                     chain_id: self.chain_id,
                     genesis_hash: self.genesis_hash,
@@ -1803,6 +1857,7 @@ impl FortVm {
             v15_features: self.v15_features,
             v16_features: self.v16_features,
             v17_features: self.v17_features,
+            v18_features: self.v18_features,
             protocol_version: self.protocol_version,
             chain_id: self.chain_id,
             genesis_hash: self.genesis_hash,
@@ -2024,6 +2079,7 @@ impl FortVm {
                         v15_features: self.v15_features,
                         v16_features: self.v16_features,
                         v17_features: self.v17_features,
+                        v18_features: self.v18_features,
                         protocol_version: self.protocol_version,
                         chain_id: self.chain_id,
                         genesis_hash: self.genesis_hash,
@@ -2186,6 +2242,7 @@ impl FortVm {
                     v15_features: self.v15_features,
             v16_features: self.v16_features,
                     v17_features: self.v17_features,
+                    v18_features: self.v18_features,
                     protocol_version: self.protocol_version,
                     chain_id: self.chain_id,
                     genesis_hash: self.genesis_hash,

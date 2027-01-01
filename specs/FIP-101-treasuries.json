@@ -4,7 +4,8 @@
   "pools": {
     "grexie_treasury": {
       "role_index": 0,
-      "allocation_fort": 8500000,
+      "allocation_fort": 8000000,
+      "initial_release_fort": 350000,
       "vesting_years": 10,
       "term_ms": "315360000000",
       "beneficiary_kind": "shielded_wallet",
@@ -13,6 +14,13 @@
       "display_id": "fort10ukha7h8v58fdj3fp4dyjglaqd9v5zq6ncxswyj8rraf8cvks6xs8lpw5d",
       "address_sha3_256": "535ab3f37381e9e7b6e9a9ebf19af5610c66eaae35eea4cc10617d578db6a99a",
       "spend_pk": "4d2252453ed5442f12868062cf6a756f83848c11346af216fb3222301e9ccf06"
+    },
+    "grexie_liquidity_pool": {
+      "allocation_fort": 500000,
+      "immediate_genesis_unlock": true,
+      "public_disclosure_required": true,
+      "immutable": true,
+      "beneficiary_kind": "grexie_liquidity_pool"
     },
     "grexie_advisory_pool": {
       "allocation_fort": 500000,
@@ -54,7 +62,17 @@
       "vesting_years": 20,
       "term_ms": "630720000000",
       "beneficiary_kind": "grants_dao_pool",
-      "dao_pool_id": 3
+      "dao_pool_id": 3,
+      "fip120_host_split": {
+        "dao_audits_split_bps": 7000,
+        "bug_bounty_split_bps": 3000,
+        "dao_audits_allocation_fort": 4900000,
+        "bug_bounty_allocation_fort": 2100000,
+        "genesis_dao_audits_fort": 490000,
+        "genesis_bug_bounty_fort": 210000,
+        "genesis_bug_bounty_pre_mainnet_fort": 105000,
+        "genesis_bug_bounty_post_mainnet_fort": 105000
+      }
     },
     "sponsored_transactions": {
       "role_index": 4,

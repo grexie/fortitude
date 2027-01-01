@@ -486,6 +486,9 @@ enum Commands {
         /// Use Protocol V17 (`0.9.0`) hardened FRI/LogUp/FIP-118/DAO-v090 genesis schedule (`G2.3`).
         #[arg(long, env = "FORT_PROTOCOL_V17", default_value_t = false)]
         protocol_v17: bool,
+        /// Use Protocol V18 (`0.9.5`) 128 KiB deploy cap + FIP-119 Liquidity Pool + Wave 1 hardening genesis schedule.
+        #[arg(long, env = "FORT_PROTOCOL_V18", default_value_t = false)]
+        protocol_v18: bool,
         /// Optional post-quantum `ML-KEM-1024` + `ML-DSA-65` TCP P2P bind address (e.g. `0.0.0.0:9665`).
         #[arg(long, env = "FORT_P2P_BIND")]
         p2p_bind: Option<SocketAddr>,
@@ -1317,12 +1320,14 @@ fn verify_certificate_against_pins(
 
 /// Resolves the canonical protocol schedule, refusing `FORT_PROTOCOL_V14_SEALS_TIER` env overrides
 /// on canonical Mainnet (`4134`) and Maranaia (`4314`) chains (`Grok CONSENSUS-008`).
+#[allow(clippy::too_many_arguments)]
 fn resolve_protocol_schedule(
     chain_id: u64,
     protocol_v14: bool,
     protocol_v15: bool,
     protocol_v16: bool,
     protocol_v17: bool,
+    protocol_v18: bool,
     is_bft: bool,
     dev: bool,
     env_seals_tier: Option<&str>,
@@ -1341,13 +1346,29 @@ fn resolve_protocol_schedule(
     let flags_set = u8::from(protocol_v14)
         + u8::from(protocol_v15)
         + u8::from(protocol_v16)
-        + u8::from(protocol_v17);
+        + u8::from(protocol_v17)
+        + u8::from(protocol_v18);
     if flags_set > 1 && !dev {
         anyhow::bail!(
-            "cannot specify multiple of --protocol-v14, --protocol-v15, --protocol-v16, --protocol-v17 simultaneously; pick one target genesis protocol"
+            "cannot specify multiple of --protocol-v14, --protocol-v15, --protocol-v16, --protocol-v17, --protocol-v18 simultaneously; pick one target genesis protocol"
         );
     }
-    if protocol_v17 {
+    if protocol_v18 {
+        let mut sched = fort_node::ProtocolSchedule::v18_095_genesis();
+        if let Some(raw) = non_empty_tier {
+            let tier = raw
+                .parse::<usize>()
+                .with_context(|| format!("invalid FORT_PROTOCOL_V14_SEALS_TIER='{raw}'"))?;
+            let v14 = fort_node::ProtocolSchedule::v14_with_seals_tier(tier).base;
+            sched.base.max_txs_per_block = v14.max_txs_per_block;
+            sched.base.max_block_gas = v14.max_block_gas;
+            for up in &mut sched.upgrades {
+                up.params.max_txs_per_block = v14.max_txs_per_block;
+                up.params.max_block_gas = v14.max_block_gas;
+            }
+        }
+        Ok(sched)
+    } else if protocol_v17 {
         let mut sched = fort_node::ProtocolSchedule::v17_090_genesis();
         if let Some(raw) = non_empty_tier {
             let tier = raw
@@ -2011,7 +2032,7 @@ async fn async_main() -> Result<()> {
             let fee = match fee {
                 Some(f) => f,
                 None => {
-                    const MAX_DEPLOY_BYTES: usize = 65_536;
+                    const MAX_DEPLOY_BYTES: usize = fort_vm::MAX_DEPLOY_CODE_BYTES;
                     let deploy_raw_len = if use_creator_init {
                         prepared.component_bytes.len().saturating_add(40)
                     } else {
@@ -2393,6 +2414,7 @@ async fn async_main() -> Result<()> {
             mut protocol_v15,
             mut protocol_v16,
             mut protocol_v17,
+            mut protocol_v18,
             p2p_bind,
             p2p_advertise,
             p2p_peers,
@@ -2420,12 +2442,13 @@ async fn async_main() -> Result<()> {
                 protocol_v14 = false;
                 protocol_v15 = false;
                 protocol_v16 = false;
-                protocol_v17 = true;
+                protocol_v17 = false;
+                protocol_v18 = true;
                 bft_produce_empty = false;
                 min_quorum = 1;
                 let eff_tier = fort_node::prover_network::MAX_BATCH_SEALS_PER_BLOCK;
                 tracing::info!(
-                    "Devnet preset (--dev) active: role=full, consensus=bft, protocol=V17 (0.9.0), bft_produce_empty=false, seals_tier={eff_tier}"
+                    "Devnet preset (--dev) active: role=full, consensus=bft, protocol=V18 (0.9.5), bft_produce_empty=false, seals_tier={eff_tier}"
                 );
             }
             if std::env::args().any(|a| {
@@ -2629,7 +2652,9 @@ async fn async_main() -> Result<()> {
                     }
                 }
                 if doc.initial_protocol_version > 0 {
-                    let cli_explicit = if protocol_v17 {
+                    let cli_explicit = if protocol_v18 {
+                        Some(18)
+                    } else if protocol_v17 {
                         Some(17)
                     } else if protocol_v16 {
                         Some(16)
@@ -2648,6 +2673,7 @@ async fn async_main() -> Result<()> {
                         );
                     } else {
                         match doc.initial_protocol_version {
+                            18 => protocol_v18 = true,
                             17 => protocol_v17 = true,
                             16 => protocol_v16 = true,
                             15 => protocol_v15 = true,
@@ -2664,6 +2690,7 @@ async fn async_main() -> Result<()> {
                 protocol_v15,
                 protocol_v16,
                 protocol_v17,
+                protocol_v18,
                 is_bft,
                 dev,
                 env_seals_tier.as_deref(),
@@ -3241,14 +3268,20 @@ async fn async_main() -> Result<()> {
             {
                 const EMBEDDED_TREASURY_VESTING_WASM: &[u8] =
                     include_bytes!("../../../contracts/TreasuryVesting.wasm");
-                const EMBEDDED_GRANTS_DAO_WASM: &[u8] =
-                    include_bytes!("../../../contracts/FortitudeGrantsDAO.wasm");
+                const EMBEDDED_GRANTS_DAO_V0810_WASM: &[u8] =
+                    include_bytes!("../../../contracts/FortitudeGrantsDAO.v0810.wasm");
                 const EMBEDDED_GRANTS_DAO_V090_WASM: &[u8] =
                     include_bytes!("../../../contracts/FortitudeGrantsDAO.v090.wasm");
-                let grants_dao_wasm = if chain_id == fort_node::MAINNET_CHAIN_ID || protocol_v17 {
+                const EMBEDDED_GRANTS_DAO_V095_WASM: &[u8] =
+                    include_bytes!("../../../contracts/FortitudeGrantsDAO.wasm");
+                let grants_dao_wasm = if protocol_v18
+                    || (chain_id == fort_node::MAINNET_CHAIN_ID && !protocol_v17)
+                {
+                    EMBEDDED_GRANTS_DAO_V095_WASM
+                } else if protocol_v17 {
                     EMBEDDED_GRANTS_DAO_V090_WASM
                 } else {
-                    EMBEDDED_GRANTS_DAO_WASM
+                    EMBEDDED_GRANTS_DAO_V0810_WASM
                 };
                 let effective_vesting_input = vesting_genesis_ms.or_else(|| {
                     genesis_doc_opt
@@ -3278,9 +3311,12 @@ async fn async_main() -> Result<()> {
                             )
                         })?,
                 };
-                // MONETARY-006: Wire `install_monetary_policy_genesis_with_bootstrap_sponsor`
-                // directly into `fort-cli` so Mainnet (4134) boots with a protocol-carved Pool 4
-                // gas-bootstrap sponsor (resolving the Mainnet Block-1 gas bootstrap deadlock)!
+                // `[CRITICAL-1]`: Do NOT carve an unspendable ASCII-hash default 100 FORT Mainnet
+                // bootstrap sponsor when `--bootstrap-sponsor-id` is omitted (Role 0 already
+                // releases `350,000 FORT` at Block 0 directly into Grexie's shielded note tree!).
+                // Only install a protocol-carved Pool 4 bootstrap sponsor when the operator
+                // explicitly supplies a real ML-DSA-65-derived `--bootstrap-sponsor-id` (and
+                // P2-5 host Pool 4 isolation ensures it can never be hijacked via `bridgePool4ToL1`).
                 let bootstrap_sponsor_opt: Option<([u8; 32], u128)> = match bootstrap_sponsor_id
                     .as_deref()
                     .map(str::trim)
@@ -3293,24 +3329,21 @@ async fn async_main() -> Result<()> {
                         let sid: [u8; 32] = bytes.try_into().map_err(|_| {
                             anyhow!("--bootstrap-sponsor-id must be 32 bytes (64 hex chars)")
                         })?;
+                        anyhow::ensure!(
+                            sid != [0u8; 32],
+                            "--bootstrap-sponsor-id cannot be all-zero"
+                        );
+                        anyhow::ensure!(
+                            sid != fort_crypto::sha3_256(
+                                b"fort:mainnet:4134:genesis:bootstrap-sponsor:v1"
+                            ),
+                            "CRITICAL-1: refusing deprecated unspendable ASCII-hash bootstrap sponsor ID"
+                        );
                         let amt = bootstrap_sponsor_amount
                             .unwrap_or(100 * fort_state::vesting::FORT);
                         Some((sid, amt))
                     }
-                    None => {
-                        if chain_id == fort_node::MAINNET_CHAIN_ID {
-                            // Deterministic canonical Mainnet Block-0 bootstrap sponsor carved
-                            // strictly out of Pool 4's initial release (100 FORT, non-extractable).
-                            let default_sid = fort_crypto::sha3_256(
-                                b"fort:mainnet:4134:genesis:bootstrap-sponsor:v1",
-                            );
-                            let amt = bootstrap_sponsor_amount
-                                .unwrap_or(100 * fort_state::vesting::FORT);
-                            Some((default_sid, amt))
-                        } else {
-                            None
-                        }
-                    }
+                    None => None,
                 };
                 let expected_alloc_root = genesis_doc_opt
                     .as_ref()
@@ -3347,6 +3380,12 @@ async fn async_main() -> Result<()> {
                     };
                 let dao_impl_addr =
                     fort_state::treasury::dao_implementation_address_for_chain(chain_id);
+                let registry_addr =
+                    fort_state::treasury::grexie_authority_registry_address_for_chain(chain_id);
+                let bug_bounty_addr =
+                    fort_state::treasury::bug_bounty_proxy_address_for_chain(chain_id);
+                let liquidity_pool_addr =
+                    fort_state::treasury::liquidity_pool_address_for_chain(chain_id);
                 let advisory_pool_addr =
                     fort_state::treasury::advisory_pool_address_for_chain(chain_id);
                 let investor_pool_addr =
@@ -3354,8 +3393,11 @@ async fn async_main() -> Result<()> {
                 tracing::info!(
                     chain_id,
                     vesting_genesis_ms = effective_vesting_ms,
+                    authority_registry_contract = %registry_addr.to_bech32m(),
+                    bug_bounty_contract = %bug_bounty_addr.to_bech32m(),
                     dao_contract = %dao_addr.to_bech32m(),
                     dao_impl_contract = %dao_impl_addr.to_bech32m(),
+                    liquidity_pool_contract = %liquidity_pool_addr.to_bech32m(),
                     advisory_pool_contract = %advisory_pool_addr.to_bech32m(),
                     investor_pool_contract = %investor_pool_addr.to_bech32m(),
                     initial_authority_tag = %hex::encode(authority_tag),
@@ -3366,7 +3408,7 @@ async fn async_main() -> Result<()> {
                     pool4_sponsored = %v_addrs[4].to_bech32m(),
                     allocations_root = %hex::encode(alloc_roots.state_root),
                     state_root = %hex::encode(roots.state_root),
-                    "Installed deterministic FIP-101 / FIP-116 5-pool vesting contracts, Grexie Advisory/Investor pools & DaoUpgradeProxy/FortitudeGrantsDAO at genesis"
+                    "Installed deterministic FIP-101 / FIP-116 / FIP-119 / FIP-120 genesis contracts & GrexieAuthorityRegistry at height 0"
                 );
             }
 
@@ -4924,7 +4966,7 @@ async fn async_main() -> Result<()> {
         } => {
             use fort_state::treasury::{
                 Fip101DaoV2BeneficiaryPool, Fip101DaoV2DaoPool, Fip101DaoV2GrexiePool,
-                Fip101DaoV2Manifest, Fip101DaoV2Pools,
+                Fip101DaoV2LiquidityPool, Fip101DaoV2Manifest, Fip101DaoV2Pools,
             };
             const FIP101_TEMPLATE_MANIFEST: &str =
                 include_str!("../../../specs/FIP-101-treasuries.json");
@@ -4975,7 +5017,8 @@ async fn async_main() -> Result<()> {
                 pools: Fip101DaoV2Pools {
                     grexie_treasury: Fip101DaoV2GrexiePool {
                         role_index: 0,
-                        allocation_fort: 8_500_000,
+                        allocation_fort: 8_000_000,
+                        initial_release_fort: 350_000,
                         vesting_years: 10,
                         term_ms: TERM_MS_10Y.to_string(),
                         beneficiary_kind: "shielded_wallet".to_string(),
@@ -4984,6 +5027,13 @@ async fn async_main() -> Result<()> {
                         display_id: addr.display_id.to_bech32m(),
                         spend_pk: hex::encode(addr.spend_pk),
                         address: forts3.clone(),
+                    },
+                    grexie_liquidity_pool: Fip101DaoV2LiquidityPool {
+                        allocation_fort: 500_000,
+                        immediate_genesis_unlock: true,
+                        public_disclosure_required: true,
+                        immutable: true,
+                        beneficiary_kind: "grexie_liquidity_pool".to_string(),
                     },
                     grexie_advisory_pool: Fip101DaoV2BeneficiaryPool {
                         allocation_fort: 500_000,
@@ -5010,6 +5060,7 @@ async fn async_main() -> Result<()> {
                         term_ms: TERM_MS_20Y.to_string(),
                         beneficiary_kind: "grants_dao_pool".to_string(),
                         dao_pool_id: 1,
+                        fip120_host_split: None,
                     },
                     community_adoption: Fip101DaoV2DaoPool {
                         role_index: 2,
@@ -5018,6 +5069,7 @@ async fn async_main() -> Result<()> {
                         term_ms: TERM_MS_20Y.to_string(),
                         beneficiary_kind: "grants_dao_pool".to_string(),
                         dao_pool_id: 2,
+                        fip120_host_split: None,
                     },
                     security_research: Fip101DaoV2DaoPool {
                         role_index: 3,
@@ -5026,6 +5078,16 @@ async fn async_main() -> Result<()> {
                         term_ms: TERM_MS_20Y.to_string(),
                         beneficiary_kind: "grants_dao_pool".to_string(),
                         dao_pool_id: 3,
+                        fip120_host_split: Some(fort_state::Fip120HostSplit {
+                            dao_audits_split_bps: 7000,
+                            bug_bounty_split_bps: 3000,
+                            dao_audits_allocation_fort: 4_900_000,
+                            bug_bounty_allocation_fort: 2_100_000,
+                            genesis_dao_audits_fort: 490_000,
+                            genesis_bug_bounty_fort: 210_000,
+                            genesis_bug_bounty_pre_mainnet_fort: 105_000,
+                            genesis_bug_bounty_post_mainnet_fort: 105_000,
+                        }),
                     },
                     sponsored_transactions: Fip101DaoV2DaoPool {
                         role_index: 4,
@@ -5034,6 +5096,7 @@ async fn async_main() -> Result<()> {
                         term_ms: TERM_MS_20Y.to_string(),
                         beneficiary_kind: "grants_dao_pool".to_string(),
                         dao_pool_id: 4,
+                        fip120_host_split: None,
                     },
                 },
                 legacy_pre_dao_v07_recipients: template.legacy_pre_dao_v07_recipients,
@@ -7134,42 +7197,46 @@ mod tests {
     fn consensus008_rejects_seals_tier_override_on_canonical_4134_and_4314() {
         // Canonical Mainnet (4134) & Maranaia (4314) MUST reject FORT_PROTOCOL_V14_SEALS_TIER env override!
         assert!(
-            resolve_protocol_schedule(fort_node::MAINNET_CHAIN_ID, true, false, false, false, true, false, Some("64"))
+            resolve_protocol_schedule(fort_node::MAINNET_CHAIN_ID, true, false, false, false, false, true, false, Some("64"))
                 .unwrap_err()
                 .to_string()
                 .contains("CONSENSUS-008")
         );
         assert!(
-            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, true, false, false, false, true, false, Some("16"))
+            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, true, false, false, false, false, true, false, Some("16"))
                 .unwrap_err()
                 .to_string()
                 .contains("CONSENSUS-008")
         );
         // Without override, canonical chains resolve cleanly.
         assert!(
-            resolve_protocol_schedule(fort_node::MAINNET_CHAIN_ID, true, false, false, false, true, false, None).is_ok()
+            resolve_protocol_schedule(fort_node::MAINNET_CHAIN_ID, true, false, false, false, false, true, false, None).is_ok()
         );
         assert!(
-            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, true, false, false, false, true, false, None)
+            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, true, false, false, false, false, true, false, None)
                 .is_ok()
         );
         // Non-canonical dev/chaos chain 431404 MAY pass the flag cleanly (clamped by protocol params).
         let dev_sched =
-            resolve_protocol_schedule(431404, true, false, false, false, true, false, Some("64")).unwrap();
+            resolve_protocol_schedule(431404, true, false, false, false, false, true, false, Some("64")).unwrap();
         assert_eq!(dev_sched.base.protocol_version, 14);
         assert!(dev_sched.base.effective_max_batch_seals() >= 1);
         let v15_sched =
-            resolve_protocol_schedule(431404, false, true, false, false, true, true, None).unwrap();
+            resolve_protocol_schedule(431404, false, true, false, false, false, true, true, None).unwrap();
         assert_eq!(v15_sched.base.protocol_version, 15);
         assert!(v15_sched.base.allow_deferred_execution);
         let v16_sched =
-            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, false, false, true, false, true, false, None).unwrap();
+            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, false, false, true, false, false, true, false, None).unwrap();
         assert_eq!(v16_sched.base.protocol_version, 16);
         assert!(v16_sched.base.allow_deferred_execution);
         let v17_sched =
-            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, false, false, false, true, true, false, None).unwrap();
+            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, false, false, false, true, false, true, false, None).unwrap();
         assert_eq!(v17_sched.base.protocol_version, 17);
         assert!(v17_sched.base.allow_deferred_execution);
+        let v18_sched =
+            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, false, false, false, false, true, true, false, None).unwrap();
+        assert_eq!(v18_sched.base.protocol_version, 18);
+        assert_eq!(v18_sched.base.max_deploy_code_bytes(), 131_072);
     }
 
     #[test]

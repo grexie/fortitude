@@ -459,6 +459,546 @@
       "offset": 0,
       "slot": 66,
       "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_bootRetired",
+      "offset": 0,
+      "slot": 67,
+      "ty": "bool"
+    },
+    {
+      "name": "_bootEpoch",
+      "offset": 1,
+      "slot": 67,
+      "ty": "u64"
+    },
+    {
+      "name": "bootstrapActionCount",
+      "offset": 9,
+      "slot": 67,
+      "ty": "u64"
+    },
+    {
+      "name": "_baKind",
+      "offset": 0,
+      "slot": 68,
+      "ty": "mapping(u64=>u8)"
+    },
+    {
+      "name": "_baState",
+      "offset": 0,
+      "slot": 69,
+      "ty": "mapping(u64=>u8)"
+    },
+    {
+      "name": "_baBootEpoch",
+      "offset": 0,
+      "slot": 70,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_baTargetId",
+      "offset": 0,
+      "slot": 71,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_baTag",
+      "offset": 0,
+      "slot": 72,
+      "ty": "mapping(u64=>tag40)"
+    },
+    {
+      "name": "_baAmount",
+      "offset": 0,
+      "slot": 73,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_baParam1",
+      "offset": 0,
+      "slot": 74,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_baParam2",
+      "offset": 0,
+      "slot": 75,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_baExtraHash",
+      "offset": 0,
+      "slot": 76,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_baExtraHash2",
+      "offset": 0,
+      "slot": 77,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_baSpk",
+      "offset": 0,
+      "slot": 78,
+      "ty": "mapping(u64=>bytes)"
+    },
+    {
+      "name": "_baSsig",
+      "offset": 0,
+      "slot": 79,
+      "ty": "mapping(u64=>bytes)"
+    },
+    {
+      "name": "_baTargetName",
+      "offset": 0,
+      "slot": 80,
+      "ty": "mapping(u64=>string)"
+    },
+    {
+      "name": "_baReason",
+      "offset": 0,
+      "slot": 81,
+      "ty": "mapping(u64=>string)"
+    },
+    {
+      "name": "_baUrl",
+      "offset": 0,
+      "slot": 82,
+      "ty": "mapping(u64=>string)"
+    },
+    {
+      "name": "_baRatHash",
+      "offset": 0,
+      "slot": 83,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_baSchedAt",
+      "offset": 0,
+      "slot": 84,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_baExecAfter",
+      "offset": 0,
+      "slot": 85,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_baExpiresAt",
+      "offset": 0,
+      "slot": 86,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_baSnapId",
+      "offset": 0,
+      "slot": 87,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_baVetoW",
+      "offset": 0,
+      "slot": 88,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_baFp",
+      "offset": 0,
+      "slot": 89,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_vetoCooldown",
+      "offset": 0,
+      "slot": 90,
+      "ty": "mapping(bytes32=>u64)"
+    },
+    {
+      "name": "_grantRevBootId",
+      "offset": 0,
+      "slot": 91,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prPendBootAw",
+      "offset": 0,
+      "slot": 92,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_bootRepRedDay",
+      "offset": 0,
+      "slot": 93,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_bootRedBase",
+      "offset": 0,
+      "slot": 94,
+      "ty": "u64"
+    },
+    {
+      "name": "_prCodeHash",
+      "offset": 0,
+      "slot": 95,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_allVoterCount",
+      "offset": 0,
+      "slot": 96,
+      "ty": "u64"
+    },
+    {
+      "name": "_allVoters",
+      "offset": 0,
+      "slot": 97,
+      "ty": "mapping(u64=>tag40)"
+    },
+    {
+      "name": "_allVoterSeen",
+      "offset": 0,
+      "slot": 98,
+      "ty": "mapping(tag40=>bool)"
+    },
+    {
+      "name": "_pHistLen",
+      "offset": 0,
+      "slot": 99,
+      "ty": "mapping(tag40=>u64)"
+    },
+    {
+      "name": "_pHist",
+      "offset": 0,
+      "slot": 100,
+      "ty": "mapping(bytes32=>uint256)"
+    },
+    {
+      "name": "_snapCount",
+      "offset": 0,
+      "slot": 101,
+      "ty": "u64"
+    },
+    {
+      "name": "_snTs",
+      "offset": 0,
+      "slot": 102,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_snStrictLt",
+      "offset": 0,
+      "slot": 103,
+      "ty": "mapping(u64=>bool)"
+    },
+    {
+      "name": "_snTotalVoters",
+      "offset": 0,
+      "slot": 104,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_snCursor",
+      "offset": 0,
+      "slot": 105,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_snDone",
+      "offset": 0,
+      "slot": 106,
+      "ty": "mapping(u64=>bool)"
+    },
+    {
+      "name": "_snAllCnt",
+      "offset": 0,
+      "slot": 107,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_snAllSum",
+      "offset": 0,
+      "slot": 108,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_snAllEff",
+      "offset": 0,
+      "slot": 109,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_snAllCap",
+      "offset": 0,
+      "slot": 110,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_snNgCnt",
+      "offset": 0,
+      "slot": 111,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_snNgSum",
+      "offset": 0,
+      "slot": 112,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_snNgEff",
+      "offset": 0,
+      "slot": 113,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_snNgCap",
+      "offset": 0,
+      "slot": 114,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_snTopW",
+      "offset": 0,
+      "slot": 115,
+      "ty": "mapping(bytes32=>uint256)"
+    },
+    {
+      "name": "_prCrtSnap",
+      "offset": 0,
+      "slot": 116,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prEndSnap",
+      "offset": 0,
+      "slot": 117,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prVoteCnt",
+      "offset": 0,
+      "slot": 118,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prVoteVoter",
+      "offset": 0,
+      "slot": 119,
+      "ty": "mapping(bytes32=>tag40)"
+    },
+    {
+      "name": "_prVoteChoice",
+      "offset": 0,
+      "slot": 120,
+      "ty": "mapping(bytes32=>u8)"
+    },
+    {
+      "name": "_prTallyCur",
+      "offset": 0,
+      "slot": 121,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prTallyDone",
+      "offset": 0,
+      "slot": 122,
+      "ty": "mapping(u64=>bool)"
+    },
+    {
+      "name": "_prTallyY",
+      "offset": 0,
+      "slot": 123,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prTallyN",
+      "offset": 0,
+      "slot": 124,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prTallyA",
+      "offset": 0,
+      "slot": 125,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prVetoSnapP",
+      "offset": 0,
+      "slot": 126,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prVetoSnapCap",
+      "offset": 0,
+      "slot": 127,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prExpired",
+      "offset": 0,
+      "slot": 128,
+      "ty": "mapping(u64=>bool)"
+    },
+    {
+      "name": "_prRenewEnd",
+      "offset": 0,
+      "slot": 129,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prSlotRel",
+      "offset": 0,
+      "slot": 130,
+      "ty": "mapping(u64=>bool)"
+    },
+    {
+      "name": "bondEscrow",
+      "offset": 0,
+      "slot": 131,
+      "ty": "uint128"
+    },
+    {
+      "name": "_msSnapId",
+      "offset": 0,
+      "slot": 132,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_grantActiveDispute",
+      "offset": 0,
+      "slot": 133,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_msTotalBond",
+      "offset": 0,
+      "slot": 134,
+      "ty": "mapping(bytes32=>uint128)"
+    },
+    {
+      "name": "_msBondStatus",
+      "offset": 0,
+      "slot": 135,
+      "ty": "mapping(bytes32=>u8)"
+    },
+    {
+      "name": "_msChallengerBond",
+      "offset": 0,
+      "slot": 136,
+      "ty": "mapping(bytes32=>uint128)"
+    },
+    {
+      "name": "_msChallengerClaimed",
+      "offset": 0,
+      "slot": 137,
+      "ty": "mapping(bytes32=>bool)"
+    },
+    {
+      "name": "_prGrantClosed",
+      "offset": 0,
+      "slot": 138,
+      "ty": "mapping(u64=>bool)"
+    },
+    {
+      "name": "_prFrozenClaimable",
+      "offset": 0,
+      "slot": 139,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_prGrantSlotRel",
+      "offset": 0,
+      "slot": 140,
+      "ty": "mapping(u64=>bool)"
+    },
+    {
+      "name": "aliasRegistry",
+      "offset": 0,
+      "slot": 141,
+      "ty": "address"
+    },
+    {
+      "name": "_pAlias",
+      "offset": 0,
+      "slot": 142,
+      "ty": "mapping(tag40=>bytes32)"
+    },
+    {
+      "name": "_prRepCredited",
+      "offset": 0,
+      "slot": 143,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_appBkt",
+      "offset": 0,
+      "slot": 144,
+      "ty": "mapping(bytes32=>mapping(u64=>uint128))"
+    },
+    {
+      "name": "_appActGrants",
+      "offset": 0,
+      "slot": 145,
+      "ty": "mapping(bytes32=>u8)"
+    },
+    {
+      "name": "_sidToGrant",
+      "offset": 0,
+      "slot": 146,
+      "ty": "mapping(bytes32=>u64)"
+    },
+    {
+      "name": "_modExp",
+      "offset": 0,
+      "slot": 147,
+      "ty": "mapping(tag40=>u64)"
+    },
+    {
+      "name": "authorityRegistry",
+      "offset": 0,
+      "slot": 148,
+      "ty": "address"
+    },
+    {
+      "name": "bugBountyProxy",
+      "offset": 0,
+      "slot": 149,
+      "ty": "address"
+    },
+    {
+      "name": "_baAuthEpoch",
+      "offset": 0,
+      "slot": 150,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prSplitTarget",
+      "offset": 0,
+      "slot": 151,
+      "ty": "mapping(u64=>address)"
+    },
+    {
+      "name": "_prSplitBps",
+      "offset": 0,
+      "slot": 152,
+      "ty": "mapping(u64=>u16)"
+    },
+    {
+      "name": "_prSplitData",
+      "offset": 0,
+      "slot": 153,
+      "ty": "mapping(u64=>bytes)"
+    },
+    {
+      "name": "_claimLock",
+      "offset": 0,
+      "slot": 154,
+      "ty": "bool"
     }
   ]
 }

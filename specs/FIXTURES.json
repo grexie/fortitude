@@ -1,13 +1,21 @@
 {
-  "version": "0.9.4",
+  "version": "0.9.5",
   "active_network": {
     "chain_id": 4314,
-    "genesis_hash": "9052935d74fd616017059ba7fc7b0806faef44e462da5f7f3a28db51668460ec",
+    "genesis_hash": "c75bd28546165c461e1d2d49f44cfd314a4e84cbd72f27852d20c3012bd5f5c7",
+    "allocations_root": "4f415fce0b83400ea5f98136779969e00de39e0bc4a63133177c9ebaf0995dc8",
+    "genesis_file_sha256": "7cdb41e21d4485f9b079a2ff9f309f71a708cc85409fced966609eb116d8d854",
+    "vesting_genesis_ms": 1798794000000,
+    "genesis_nonce": "f85f4ad1c45083b85c72409d0ac90fcc8abb6056ab340e9ce95f42d6ee37b049",
     "network_name": "Maranaia",
     "network_slug": "testnet-maranaia",
-    "initial_protocol_version": 17,
-    "active_protocol_version": 17,
-    "protocol_version": 17,
+    "initial_protocol_version": 18,
+    "active_protocol_version": 18,
+    "protocol_version": 18,
+    "max_deploy_code_bytes_v18": 131072,
+    "max_deploy_code_bytes_v7_to_v17": 65536,
+    "max_delegate_payload_bytes_v18": 524288,
+    "max_delegate_payload_bytes_v8_to_v17": 65536,
     "consensus_mode": "bft",
     "validator_count": 4,
     "quorum_threshold": 3,
@@ -51,7 +59,7 @@
     "max_stark_proof_bytes": 524544,
     "fip114_l2_verify_per_weight_fuel": 15000,
     "fip114_l2_vk_cache_cap": 64,
-    "proof_network_target_protocol_version": 17,
+    "proof_network_target_protocol_version": 18,
     "archive_prefix": "testnet-maranaia",
     "live_tfrc20": {
       "address": "fort16pjddt6qg889d0cfch0mt4vhzn0ztzs0yt0g44wq44960fucq58sjp2lkz",
@@ -144,7 +152,7 @@
       "init_block_height": 1193,
       "init_tx": "1133ef61e62d425dafbd5c7e4820e31f9b23d8b1444b68bfe2db8c0ea0c32796"
     },
-    "note": "Maranaia Testnet (Chain 4314, initial_protocol_version=17 at genesis in v0.9.4). Enforces >100-bit honest LogUp-adjusted composite union-sum FRI soundness across every V17 stage via in-circuit batch_pow_bits + ood_pow_bits + lookup_pow_bits verification (110.92b proven LDR / 114.97b conjectured single-leaf at q=54, log_blowup=4; 100.39b proven / 104.75b conjectured Batch1024 union sum under p3-security), FIP-118 cryptographic agility with single-KEM ML-KEM-1024 shielded notes (forts3:, kem_alg=0x02, 1,568B CT, 1,813B FIP-115 sealed envelopes, KEM-bound v3/v4 AEAD), native contract+chain-checksummed tag40 (ft1... Base36, 40B wire / 32B storage, auto verify-tag40 in Solid VM & Forlica), self-governed Block-0 FIP-1967 DaoUpgradeProxy with Tier 4 upgrades (1h Maranaia / 30d Mainnet timelock) & freeze, zero-inflation Grexie Treasury split (8.5M Role 0 w/ 850K Block-0 auto-release + 500K immutable GrexieAdvisoryPool 4y/0d-Maranaia/30d-Mainnet revocable unvested + 1M immutable GrexieInvestorPool 180d/0d-Maranaia/30d-Mainnet irrevocable), 30M 4-pool 20y DAO (15M/6M/7M/2M) with transparent FORT101V auto-claim, FORT103F PoP / FORT103R reclamation & Mode B0 creator init, FIP-117 Native Deferred Execution, mandatory fort:bft:vote:v3: and genesis-bound DoubleProposal/SystemTx ahead of v1.0.0 Mainnet Genesis (Chain 4134).",
+    "note": "Maranaia Testnet (Chain 4314, v0.9.5 / Protocol V18). Raises MAX_DEPLOY_CODE_BYTES to 128 KiB (131,072 B) and MAX_DELEGATE_PAYLOAD_BYTES_V18 to 512 KiB (524,288 B), adds FORTCODE code-hash pinning and host proxy slot guards. Enforces >100-bit honest LogUp-adjusted composite union-sum FRI soundness (110.92b proven / 114.97b conj single-leaf q=54; 100.39b proven / 104.75b conj Batch1024), FIP-118 single-KEM ML-KEM-1024 shielded notes (forts3:, 1,813B FIP-115 envelopes), native tag40, hardened FIP-116 Grants DAO (27.9M across 15M/6M/4.9M Audits/2M, universal >1/3 public veto, 7d G1 bootstrap timelock via live GrexieAuthorityRegistry, 30d Mainnet / 1h Maranaia Tier 4 upgrades, submitProposalWithSplit smart-contract splits, k==8 GOV_TOP_UP_BOUNTY, bounded 2-cycle disputes w/ 2% bonds, 180d clawback), FIP-120 Bug Bounty System (Pool 3 70/30 atomic host split: 2.1M FortitudeBugBountyProxy [210K genesis = 105K pre-mainnet + 105K post-mainnet, 94.5K/yr, zero DAO control] / 4.9M DAO Audits [490K genesis, 220.5K/yr], BlockTSA Base Mainnet 8453 pre-mainnet timestamping & one-time cutover, Critical 2,500-5,000 FORT & discretionary tips <= 10,000 FORT pre / <= 5,000 FORT post) & GrexieAuthorityRegistryProxy (1-of-3 normal 30d/1h & 2-of-3 emergency 48h/10m native tag40 recovery multisig across all 6 Grexie genesis surfaces), zero-inflation 10-contract / 4-custody-pool 40M genesis (3.85M float unchanged: 2.79M DAO + 210K Bounty + 350K Dev + 500K FIP-119 Liquidity Pool), FORT103F/FORT103R & Mode B0, FIP-117 Native Deferred Execution, and mandatory fort:bft:vote:v3: ahead of v1.0.0 Mainnet Genesis (Chain 4134).",
     "koala_storage_seal_verifier_id": "a8ffff0ff217606f0ca20d7c4fe440a6761667918cef17345f6717f10284ffc8",
     "koala_storage_seal_verifier_id_v16": "b0573a2d35ca24178e6884787dddc943a8344b471452204dbb1ab43aa4262321",
     "koala_sdr_seal_verifier_id": "1995be3b756e97196f6a60515edf3461a4c7a21ae970ff1179ad22ab919976c1",
@@ -152,12 +160,18 @@
     "live_grants_dao": {
       "address": "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h",
       "implementation": "fort1rfxt8h372nyfnrt8r80hx9r2t24qhvtjxmst2f5zzm8l0muzx8wq860xnh",
+      "implementation_size_bytes": 129398,
+      "implementation_code_hash": "9d8d394e5be7689b06d2b5e1c95f0be132b4db63555f38043a998269e1f65006",
+      "implementation_solid_size_bytes": 129597,
+      "implementation_solid_sha3_256": "70ab59e12b5b5ee14ec1afa672d947ac0fd6b849dc33b2d659d1cd544424f93e",
       "proxy_standard": "FIP-1967",
       "authority_tag": "39a81709cb75a268b8fd282e9135b814657c1a797672483130e9ef31e8595e7a",
       "authority_tag40": "ft15ledawwp179ydqloi8l1nprfk57qidevxc26saraespm0die6yt0z32cn04b9l"
     },
     "live_advisory_pool": {
       "address": "fort1gwf3n5e83anvjfshezm6emh8lvye54acydph3plw5q08v8q6gasqzww66g",
+      "size_bytes": 26381,
+      "code_hash": "0b9b7b1b6361832ff0497d22af0299a35163c0c177f8b6fbf8151f67b95999ba",
       "cap_fort": 500000,
       "cliff_ms": 0,
       "cliff_ms_mainnet": 2592000000,
@@ -168,6 +182,8 @@
     },
     "live_investor_pool": {
       "address": "fort12gnftuytx3x4ktqynkrmavq7chvpa3jpe7ceqwc0lssvcyre5d0s5arcxu",
+      "size_bytes": 26381,
+      "code_hash": "0b9b7b1b6361832ff0497d22af0299a35163c0c177f8b6fbf8151f67b95999ba",
       "cap_fort": 1000000,
       "cliff_ms": 0,
       "cliff_ms_mainnet": 2592000000,
@@ -175,6 +191,216 @@
       "revocable_unvested": false,
       "admin_tag_raw": "6d252a3eae68c666ef4e0d242d326b4720c9da6554ca5f5caa881863d151513a",
       "admin_tag40": "ft1al93qwhnh1bds8r2crxpxftq9h9lr4twirbslp6rp8t1z05wi4y338yk7ij8hc"
+    },
+    "live_liquidity_pool": {
+      "chain_id": 4314,
+      "standard": "FIP-119",
+      "address": "fort1dna0l5eg33frxtcvzlmwfxhju9qlwz55rj25a78pd4fseq9mwlmqtxfjgh",
+      "address_hex": "6cfaffd3288c52332f0c17f6e49af2e141f70a941c954ef8e16d530c80bb77f6",
+      "size_bytes": 35400,
+      "code_hash": "eb988468b3f761c4b1d80679e823c2cf080fc22c641125b26f435aa354981f5e",
+      "cap_fort": 500000,
+      "immutable": true,
+      "expires_at_180d": false,
+      "issuer_tag_raw": "2ca6906989cba724f9c85a0ff5cd555d02e2bb12fbc0a957c286632a1b29d82a",
+      "issuer_tag40": "ft14byuwcpn8011ul4hgp8ri52iy5pujfy2z1ls9mkge3t14n8hp5sw28619uaoqf"
+    },
+    "mainnet_liquidity_pool": {
+      "chain_id": 4134,
+      "standard": "FIP-119",
+      "address": "fort1tmu5mxja8grslgllewr44qfrep3jqdjmyzx64q7y4cpvrua24jtq4yvspe",
+      "address_hex": "5ef94d9a5d3a070fa3ffcb875a8123c86320365b208daa83c4ae02c1f3aaac96",
+      "size_bytes": 35400,
+      "code_hash": "eb988468b3f761c4b1d80679e823c2cf080fc22c641125b26f435aa354981f5e",
+      "cap_fort": 500000,
+      "immutable": true,
+      "expires_at_180d": false,
+      "issuer_tag_raw": "32faa023c0b5c879834ccb397402be00e643a4733155231d908b2e1d6559603f",
+      "issuer_tag40": "ft14y2nm15gv4mzs959juyrus1k0bx5zqghc2mvjdn6odrx50a91pcd0qmc7s2ern"
+    },
+    "v095_genesis_contracts": {
+      "GrexieAuthorityRegistryProxy": {
+        "size_bytes": 7165,
+        "code_hash": "ad3dbbccbde3047af0e862e7e1fe9e9803e0b2695572c13d34e1a3d1079515bc",
+        "solid_size_bytes": 7374,
+        "solid_sha3_256": "251187f3e69d103c029211939a50ecfc3f436a76bea2e8ffae7a0cbd74530cfa"
+      },
+      "GrexieAuthorityRegistry": {
+        "size_bytes": 43750,
+        "code_hash": "8f87dcfb5bb3458775bf46404f094bfe8a15ba3e6f71f3e4d4961e588edaffe7",
+        "solid_size_bytes": 43954,
+        "solid_sha3_256": "5be1d909c00dca61a9fa986c7e59d8f5fbee07f9aaff3171c87d54286687e9f5"
+      },
+      "FortitudeBugBountyProxy": {
+        "size_bytes": 7165,
+        "code_hash": "01cfa40c12ec35e64f41ec06f5166e70335bf129682194cab989d60c3a8a32ae",
+        "solid_size_bytes": 7369,
+        "solid_sha3_256": "6658367bd52a6c5e1c342612013a0f893a3c1e329f5f74a83bbb9cff3fdae4a7"
+      },
+      "FortitudeBugBountyPayout": {
+        "size_bytes": 71971,
+        "code_hash": "c8e0660bc4ede90f850ff7746280727c967d8a4b1a6ec4a3f4fe3df50a3ed20f",
+        "solid_size_bytes": 72176,
+        "solid_sha3_256": "a57964315028f79c0db7eb35dc3b9578b04740824db40359a5f39752bc0011a8"
+      },
+      "FortitudeLiquidityPool": {
+        "size_bytes": 35400,
+        "code_hash": "eb988468b3f761c4b1d80679e823c2cf080fc22c641125b26f435aa354981f5e",
+        "solid_size_bytes": 35603,
+        "solid_sha3_256": "b3e7b881c74f4133a46e3e911dea60541bf07c85d729854034445905db768bb1"
+      },
+      "GrexieVestingPool": {
+        "size_bytes": 26381,
+        "code_hash": "0b9b7b1b6361832ff0497d22af0299a35163c0c177f8b6fbf8151f67b95999ba",
+        "solid_size_bytes": 26579,
+        "solid_sha3_256": "26d28f4e56c1c1bd3f1da4a53c68237d9d16ff4d02aaa93f408f1d86b8c9a37a"
+      },
+      "FortitudeGrantsDAO": {
+        "size_bytes": 129398,
+        "code_hash": "9d8d394e5be7689b06d2b5e1c95f0be132b4db63555f38043a998269e1f65006",
+        "solid_size_bytes": 129597,
+        "solid_sha3_256": "70ab59e12b5b5ee14ec1afa672d947ac0fd6b849dc33b2d659d1cd544424f93e"
+      }
+    },
+    "fip120_constants": {
+      "standard": "FIP-120",
+      "pool3_total_fort": 7000000,
+      "pool3_bounty_share_bps": 3000,
+      "pool3_audits_share_bps": 7000,
+      "bounty_lifetime_cap_fort": 2100000,
+      "bounty_genesis_total_fort": 210000,
+      "bounty_genesis_pre_mainnet_fort": 105000,
+      "bounty_genesis_post_mainnet_fort": 105000,
+      "bounty_annual_vesting_fort": 94500,
+      "audits_lifetime_cap_fort": 4900000,
+      "audits_genesis_fort": 490000,
+      "audits_annual_vesting_fort": 220500,
+      "dao_total_governed_fort": 27900000,
+      "dao_genesis_fort": 2790000,
+      "total_genesis_float_fort": 3850000,
+      "max_pre_mainnet_tip_fort": 10000,
+      "max_post_mainnet_tip_fort": 5000,
+      "reward_bands_fort": {
+        "pre_mainnet": {
+          "critical": [2500, 5000],
+          "high": [800, 2000],
+          "medium": [200, 600],
+          "low": [40, 150],
+          "informational": [10, 20]
+        },
+        "post_mainnet": {
+          "critical": [2500, 5000],
+          "high": [800, 2000],
+          "medium": [100, 300],
+          "low": [20, 75],
+          "informational": [0, 0]
+        }
+      },
+      "pre_mainnet_chain_binding": 0,
+      "blocktsa_chain_id": 8453,
+      "blocktsa_format": "blocktsa-merkle-sha512-v1",
+      "portal_origin": "https://bounty.fortitude.grexie.com",
+      "well_known_keys_url": "https://bounty.fortitude.grexie.com/.well-known/bounty-keys",
+      "triage_envelope_format": "fort-bounty-pq-v1",
+      "db_envelope_format": "fort-bounty-db-v1",
+      "published_public_keys": {
+        "backend_signing_mldsa65": {
+          "kid": "sig-v1",
+          "algorithm": "ML-DSA-65",
+          "pubkey_bytes": 1952,
+          "fingerprint_domain": "fort:bounty:mldsa65-fp:v1:",
+          "fingerprint": "757a0abeaf6378a5311fe293c9dd14f0a8c8cc7a3596483ae1fd5cd7ea0591bd",
+          "pubkey_sha3_256": "7aae0c18487fe0b7e88c9c4a09a90ce7811f74738808053853534df620900a0c"
+        },
+        "triage_encryption_pq": {
+          "kid": "pq-v1",
+          "algorithm": "ML-KEM-1024+X25519",
+          "envelope_format": "fort-bounty-pq-v1",
+          "fingerprint": "6f00837d705c6596c29a81e7ebdcdba3c46cea719057cfa8c62b13b3a321fd3b"
+        }
+      },
+      "recovery_multisig_policy": {
+        "signer_count": 3,
+        "normal_quorum": 1,
+        "emergency_quorum": 2,
+        "emergency_scope": "operational_and_dev_treasury_destination_only"
+      },
+      "timelocks_mainnet_ms": {
+        "upgrade_and_reward_table_and_registry_normal": 2592000000,
+        "payout_and_tip_and_backend_key_rotation": 604800000,
+        "emergency_2_of_3_operational_rotation": 172800000,
+        "pending_payout_and_tip_expiry": 2592000000,
+        "pre_mainnet_rollover_sunset": 15552000000
+      },
+      "timelocks_maranaia_ms": {
+        "upgrade_and_reward_table_and_registry_normal": 3600000,
+        "payout_and_tip_and_backend_key_rotation": 600000,
+        "emergency_2_of_3_operational_rotation": 600000,
+        "pending_payout_and_tip_expiry": 2592000000,
+        "pre_mainnet_rollover_sunset": 15552000000
+      },
+      "mainnet_4134": {
+        "grexie_authority_registry_proxy": "fort12wvfpwlpfy7xt8cq4444jwk3y0xj4k5s208mrdm4hyl5a6rj7qqsdjjz5c",
+        "grexie_authority_registry_proxy_hex": "539890bbe1493c659f00ad6b593ad123cd2ada9053cfb1b775b93f4ee872f001",
+        "grexie_authority_registry_impl": "fort1dmhsazg9t3hau5z5tdea0z3r7ewrnkfrg3lz0xw4pv0p2q4skyps4zc4d3",
+        "grexie_authority_registry_impl_hex": "6eef0e89055c6fde50545b73d78a23f65c39d923447e2799d50b1e1502b0b103",
+        "grexie_authority_registry_tag40": "ft1n70919q2snfmds9anlcsc33a8h27b1qd9yt9tbgi0za0wl0z01daygx82nb0qv",
+        "grexie_authority_registry_tag32_hex": "ef0bc75b695131307485651725d75c5f505c29494da62e07763e547c12867434",
+        "recovery_tag40s": [
+          {
+            "seat": 1,
+            "tag40": "ft1lr2zkcpd2uijopm7g6rcy56rq361zjnjyncuugqaqlpexnub6ws1jg1g4xwwsu",
+            "tag32_hex": "e02e63438688c00f6342a46d9650c4060ec055177abc0a3c80a1b5373b212010"
+          },
+          {
+            "seat": 2,
+            "tag40": "ft1c2ohv0lid8x2ze32drkdvgindmd7nap99x1ob9c2gvdt099vqut99a08cbp492",
+            "tag32_hex": "7c70c011292ae83a67945a5eb3961839fdb1b541d0b04662aa336a3743f34e75"
+          },
+          {
+            "seat": 3,
+            "tag40": "ft1jyg50a11h34g7xm2l8wl1lasip1fxg8t8i8yzxsg6kgy33m2g7mgh4sh8v0tlz",
+            "tag32_hex": "cdad75012ba2dd0f7c715534de31272e7ea111632bb3c331a974a8437785cc69"
+          }
+        ],
+        "bug_bounty_proxy": "fort1ja9y5gvgepeukplu5p9s2lwfag47m57u9erugzt69tzsswwcjtjq5a5g96",
+        "bug_bounty_proxy_hex": "974a4a2188c873cb07fca04b057dc9ea2bedd3dc2e47c4097a2ac50839d892e4",
+        "bug_bounty_impl": "fort16eyvwl9lhvmdnl4ztjfj2qa6yjg925yednuhh45t95nlntqd533q5d6dfz",
+        "bug_bounty_impl_hex": "d648c77cbfbb36d9fea25c932503ba24905550996cf97bd68b2d27f9ac0da462",
+        "bug_bounty_tag40": "ft1h0a659928no772m1z9c7wyo37emfcm9wk6v7ccvu5suk8erqw6175hins6cgzy",
+        "bug_bounty_tag32_hex": "af48ce4473ad06239c6b02006091ed5952c7f843c5db0b165bc9f8696e222241"
+      },
+      "maranaia_4314": {
+        "grexie_authority_registry_proxy": "fort19x42eyx3wuur2sk8p5a32h8dzxva76k5nstjylprpz8jlnam8fwsqm2jm8",
+        "grexie_authority_registry_proxy_hex": "29aaac90d177383542c70d3b155ced1199df6ad49c17227c23088f2fcfbb3a5d",
+        "grexie_authority_registry_impl": "fort1cymlyvmhlpv65tmzx3vshz9fzckf6v5whxz83lreyqxqu5lgj4xsyj203n",
+        "grexie_authority_registry_impl_hex": "c137f23377f859aa2f6234590b88a9162c9d328eb98478fc79200c0e53e8954d",
+        "grexie_authority_registry_tag40": "ft18th3315iq8tqro4u1bzxyt9jholc4qrvxt1zvtstivvzdwu4ygzvu1rkah5aee",
+        "grexie_authority_registry_tag32_hex": "5ae2ff79da29912cb11872782f0caa197726b96d83d0976ed0f99e3144a2801d",
+        "recovery_tag40s": [
+          {
+            "seat": 1,
+            "tag40": "ft1mocvoc36zfwnpdri6ozz8sg8a24sta78l8tw1u792vybjmz5ze2ebbdeq5ap2u",
+            "tag32_hex": "e9b50568bfeb061e685796585e738b27c718ed6c4e40b6598160ae2f27f9cd05"
+          },
+          {
+            "seat": 2,
+            "tag40": "ft17pwcz0e44k63ywz6tarok4suo8pt7mvwwdql01rikajhj5qpmtjaa41ftd3dhk",
+            "tag32_hex": "4f8e95777ccc95288bd3764a5c2061411d9c8d22d292fa501c816e1091b9280b"
+          },
+          {
+            "seat": 3,
+            "tag40": "ft17zjlz5har00jrm8bbyvdmxx5bfcytin8dyaejccdnya6haeojshv8azc9v4bsm",
+            "tag32_hex": "52518165bb223429afc12d461246a709dff1e353f0a50d161b52f405b6fd2155"
+          }
+        ],
+        "bug_bounty_proxy": "fort14u9kp22prsuqd2q6vrau5dpfpvd4du896ypn5rccmsuq9dezds5seykwre",
+        "bug_bounty_proxy_hex": "af0b60a9411c3806a81a60fbca34290b1b56f0e5d1033a0f18dc3802b7226c29",
+        "bug_bounty_impl": "fort17l9pk77rs30t2y58swqrnnjrhapkyrag0mr6mq0s908z74fqg60qxz820d",
+        "bug_bounty_impl_hex": "f7ca1b7bc3845eb51287838039ce43bf43620fa87ec7ad81f02bce2f5520469e",
+        "bug_bounty_tag40": "ft1089gjumo4scg6wt80kjdsog6k2kragsfyefj4p784b9y0tn20b450arjrntbnr",
+        "bug_bounty_tag32_hex": "025d8f53ca7740736be7c87d340a80382ad8187e0359595fd365e47c2f5b273d"
+      }
     }
   },
   "v6_chain_4080_vectors": {
@@ -245,7 +471,8 @@
     "IFRC134Settlement_v2": "0xb198c790",
     "IFRC135AliasRegistry": "0xfcee43e3",
     "IFIP4337Account": "0x42b0ce3b",
-    "IFIP1967UUPS": "0x2166221e"
+    "IFIP1967UUPS": "0x2166221e",
+    "IFortitudeLiquidityPool": "0x6f8e3f01"
   },
   "fip4337_v1_vectors": {
     "prf_salt": "fortitude:webauthn:prf:v1",

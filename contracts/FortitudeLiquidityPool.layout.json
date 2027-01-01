@@ -1,0 +1,188 @@
+{
+  "contract": "FortitudeLiquidityPool",
+  "deferred_opcodes": [],
+  "format": "forlica-slots-v1",
+  "protocol": 7,
+  "storage": [
+    {
+      "name": "chainId",
+      "offset": 0,
+      "slot": 0,
+      "ty": "u64"
+    },
+    {
+      "name": "genesisHash",
+      "offset": 0,
+      "slot": 1,
+      "ty": "bytes32"
+    },
+    {
+      "name": "authorityRegistry",
+      "offset": 0,
+      "slot": 2,
+      "ty": "address"
+    },
+    {
+      "name": "poolCap",
+      "offset": 0,
+      "slot": 3,
+      "ty": "uint128"
+    },
+    {
+      "name": "totalDisbursed",
+      "offset": 16,
+      "slot": 3,
+      "ty": "uint128"
+    },
+    {
+      "name": "totalReserved",
+      "offset": 0,
+      "slot": 4,
+      "ty": "uint128"
+    },
+    {
+      "name": "totalReturnedFort",
+      "offset": 16,
+      "slot": 4,
+      "ty": "uint128"
+    },
+    {
+      "name": "totalCancelled",
+      "offset": 0,
+      "slot": 5,
+      "ty": "uint128"
+    },
+    {
+      "name": "issuanceCount",
+      "offset": 16,
+      "slot": 5,
+      "ty": "u64"
+    },
+    {
+      "name": "_entered",
+      "offset": 24,
+      "slot": 5,
+      "ty": "bool"
+    },
+    {
+      "name": "_redeeming",
+      "offset": 25,
+      "slot": 5,
+      "ty": "bool"
+    },
+    {
+      "name": "_iKind",
+      "offset": 0,
+      "slot": 6,
+      "ty": "mapping(u64=>u8)"
+    },
+    {
+      "name": "_iDestKind",
+      "offset": 0,
+      "slot": 7,
+      "ty": "mapping(u64=>u8)"
+    },
+    {
+      "name": "_iDestId",
+      "offset": 0,
+      "slot": 8,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_iAmount",
+      "offset": 0,
+      "slot": 9,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_iClaimed",
+      "offset": 0,
+      "slot": 10,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_iReturnedFort",
+      "offset": 0,
+      "slot": 11,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_iCancelledAmt",
+      "offset": 0,
+      "slot": 12,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_iIssuedAtMs",
+      "offset": 0,
+      "slot": 13,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_iCancelled",
+      "offset": 0,
+      "slot": 14,
+      "ty": "mapping(u64=>bool)"
+    },
+    {
+      "name": "_iVenue",
+      "offset": 0,
+      "slot": 15,
+      "ty": "mapping(u64=>string)"
+    },
+    {
+      "name": "_iRecipientName",
+      "offset": 0,
+      "slot": 16,
+      "ty": "mapping(u64=>string)"
+    },
+    {
+      "name": "_iReason",
+      "offset": 0,
+      "slot": 17,
+      "ty": "mapping(u64=>string)"
+    },
+    {
+      "name": "_iRationaleUrl",
+      "offset": 0,
+      "slot": 18,
+      "ty": "mapping(u64=>string)"
+    },
+    {
+      "name": "_iRationaleHash",
+      "offset": 0,
+      "slot": 19,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_boundTag",
+      "offset": 0,
+      "slot": 20,
+      "ty": "mapping(address=>tag40)"
+    },
+    {
+      "name": "_boundAddr",
+      "offset": 0,
+      "slot": 21,
+      "ty": "mapping(tag40=>address)"
+    },
+    {
+      "name": "_iLpReg",
+      "offset": 0,
+      "slot": 22,
+      "ty": "mapping(bytes32=>bool)"
+    },
+    {
+      "name": "_iLpBal",
+      "offset": 0,
+      "slot": 23,
+      "ty": "mapping(bytes32=>uint256)"
+    },
+    {
+      "name": "_lpTotalTracked",
+      "offset": 0,
+      "slot": 24,
+      "ty": "mapping(address=>uint256)"
+    }
+  ]
+}

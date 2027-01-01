@@ -73,6 +73,14 @@ pub const PROTOCOL_VERSION_V16_089: u32 = 16;
 /// - `STORAGE-001` / `STORAGE-006`: post-challenge epoch beacon & v2 `kem_alg`-bound note hashing
 /// - `PQ-010` / `CONSENSUS-008`: v2 `EncryptedNote::canonical_hash` & scaled `min_beacon_reveals`
 pub const PROTOCOL_VERSION_V17_090: u32 = 17;
+/// Protocol Version 18 (`v0.9.5`, Wave 1 Hardening & FIP-119 Genesis Liquidity Pool):
+/// - Raises inclusive contract deployment bytecode ceiling from `64 KiB` (`65_536` bytes, V7–V17)
+///   to `128 KiB` (`131_072` bytes) while preserving exact `65_536` byte enforcement on V7–V17 replay
+/// - `FIP-119` immutable Block-0 `FortitudeLiquidityPool` (`500,000 FORT`) and `FIP-101`
+///   `8.0M / 350K initial / 500K Liquidity / 500K Advisory / 1M Investor` Grexie treasury split
+/// - `P2-5` host Pool 4 sponsorship isolation (unique DAO `sponsor_id` identity & strict `FORT103R` target match)
+/// - Host-level `FIP-1967` canonical DAO proxy upgrade immutability guard & 8-contract genesis delegate-call block
+pub const PROTOCOL_VERSION_V18_095: u32 = 18;
 /// Hardcoded earliest protocol version permitted once Protocol V13 has been achieved (`v0.8.0`).
 /// Historical pre-V13 blocks still replay under V1–V12, but once a chain reaches Protocol V13
 /// downgrading below V13 is unconditionally prohibited under any circumstances.
@@ -216,16 +224,25 @@ impl ProtocolParams {
                             s.payload.len() > 40,
                             "FORTDEP1 deploy envelope missing bytecode"
                         );
-                        return fort_vm::check_deploy_code_size(&s.payload[40..]);
+                        return fort_vm::check_deploy_code_size_for_protocol(
+                            self.protocol_version,
+                            &s.payload[40..],
+                        );
                     }
                 }
-                fort_vm::check_deploy_code_size(&s.payload)
+                fort_vm::check_deploy_code_size_for_protocol(self.protocol_version, &s.payload)
             }
             crate::TxKind::Public(p) if p.to.is_none() => {
-                fort_vm::check_deploy_code_size(&p.data)
+                fort_vm::check_deploy_code_size_for_protocol(self.protocol_version, &p.data)
             }
             _ => Ok(()),
         }
+    }
+
+    /// Inclusive consensus contract deployment bytecode ceiling for this protocol version:
+    /// `65_536` bytes (`64 KiB`) on V7–V17 historical replay; `131_072` bytes (`128 KiB`) on V18+.
+    pub const fn max_deploy_code_bytes(&self) -> usize {
+        fort_vm::max_deploy_code_bytes_for_protocol(self.protocol_version)
     }
 
     pub fn v1_devnet() -> Self {
@@ -441,6 +458,12 @@ impl ProtocolParams {
     /// `DEFERRED-002`, V17 `FTDESC01`, unified PoRep/PoSt `comm_r`, `STORAGE-001/006`, `PQ-010`).
     pub fn enable_v17_hardening(&self) -> bool {
         self.protocol_version >= PROTOCOL_VERSION_V17_090
+    }
+
+    /// True when V18 (`v0.9.5`) rules are active (`128 KiB` deploy cap, FIP-119 Liquidity Pool,
+    /// P2-5 Pool 4 sponsor isolation, host DAO proxy immutability guard).
+    pub fn enable_v18_features(&self) -> bool {
+        self.protocol_version >= PROTOCOL_VERSION_V18_095
     }
 
     /// Canonical SHA3-256 consensus profile digest bound into `fort:bft:vote:v3:` votes (`FIP-109`, `DOCS-001`).
@@ -719,6 +742,14 @@ impl ProtocolParams {
     pub fn v17_090_hardened() -> Self {
         let mut p = Self::v16_089_hardened();
         p.protocol_version = PROTOCOL_VERSION_V17_090;
+        p
+    }
+
+    /// Fortitude v0.9.5 Protocol V18 parameters raising contract deploy ceiling to `128 KiB`
+    /// (`131_072` bytes) and activating Wave 1 hardening & FIP-119 Genesis Liquidity Pool.
+    pub fn v18_095_hardened() -> Self {
+        let mut p = Self::v17_090_hardened();
+        p.protocol_version = PROTOCOL_VERSION_V18_095;
         p
     }
 }
@@ -1065,6 +1096,14 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.9.5-v18-deploy128k".into(),
+                    activation_height: 600,
+                    params: ProtocolParams::v18_095_hardened(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
@@ -1141,6 +1180,14 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.9.5-v18-deploy128k".into(),
+                    activation_height: 80,
+                    params: ProtocolParams::v18_095_hardened(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
@@ -1188,6 +1235,14 @@ impl ProtocolSchedule {
                     name: "fortitude-v0.9.0-hardening".into(),
                     activation_height: 5,
                     params: ProtocolParams::v17_090_hardened(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
+                UpgradeActivation {
+                    name: "fortitude-v0.9.5-v18-deploy128k".into(),
+                    activation_height: 6,
+                    params: ProtocolParams::v18_095_hardened(),
                     quorum_num: 2,
                     quorum_den: 3,
                     require_signaling: true,
@@ -1244,6 +1299,14 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.9.5-v18-deploy128k".into(),
+                    activation_height: 1,
+                    params: ProtocolParams::v18_095_hardened(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
@@ -1280,6 +1343,14 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.9.5-v18-deploy128k".into(),
+                    activation_height: 1,
+                    params: ProtocolParams::v18_095_hardened(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
@@ -1309,18 +1380,54 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.9.5-v18-deploy128k".into(),
+                    activation_height: 1,
+                    params: ProtocolParams::v18_095_hardened(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
     }
 
-    /// Direct Protocol V17 (`v0.9.0`, Hardened) schedule active from height 1.
+    /// Direct Protocol V17 (`v0.9.0`, Hardened) schedule active from height 1,
+    /// with signaling-gated forward upgrade path to Protocol V18 (`v0.9.5`, `128 KiB` deploy cap).
     pub fn v17_090_genesis() -> Self {
         let params = ProtocolParams::v17_090_hardened();
         Self {
             base: params.clone(),
+            upgrades: vec![
+                UpgradeActivation {
+                    name: "fortitude-v0.9.0-hardening-genesis".into(),
+                    activation_height: 1,
+                    params,
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: false,
+                },
+                UpgradeActivation {
+                    name: "fortitude-v0.9.5-v18-deploy128k".into(),
+                    activation_height: 1,
+                    params: ProtocolParams::v18_095_hardened(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
+            ],
+            local_upgrade_signal: None,
+        }
+    }
+
+    /// Direct Protocol V18 (`v0.9.5`, 128 KiB deploy cap + FIP-119 + Wave 1 hardening) schedule active from height 1.
+    pub fn v18_095_genesis() -> Self {
+        let params = ProtocolParams::v18_095_hardened();
+        Self {
+            base: params.clone(),
             upgrades: vec![UpgradeActivation {
-                name: "fortitude-v0.9.0-hardening-genesis".into(),
+                name: "fortitude-v0.9.5-v18-deploy128k-genesis".into(),
                 activation_height: 1,
                 params,
                 quorum_num: 2,
@@ -1730,12 +1837,16 @@ impl ProtocolSchedule {
 mod deployment_limits {
     use super::ProtocolParams;
     use crate::{ShieldedTxBody, TxKind};
-    use fort_vm::MAX_DEPLOY_CODE_BYTES;
+    use fort_vm::{MAX_DEPLOY_CODE_BYTES_V17, MAX_DEPLOY_CODE_BYTES_V18};
 
     #[test]
     fn deployment_code_cap_is_inclusive_and_versioned() {
         let v6 = ProtocolParams::v6_testnet_042_shielded_tips();
         let v7 = ProtocolParams::v7_draft_sponsored();
+        let v17 = ProtocolParams::v17_090_hardened();
+        let v18 = ProtocolParams::v18_095_hardened();
+        assert_eq!(v17.max_deploy_code_bytes(), MAX_DEPLOY_CODE_BYTES_V17);
+        assert_eq!(v18.max_deploy_code_bytes(), MAX_DEPLOY_CODE_BYTES_V18);
         let mut body = ShieldedTxBody {
             anchor_root: [0; 32],
             nullifiers: vec![],
@@ -1748,27 +1859,48 @@ mod deployment_limits {
             caller_tag: [0; 32],
             target_contract: None,
             deploy_salt: Some([0; 32]),
-            payload: vec![0; MAX_DEPLOY_CODE_BYTES],
+            payload: vec![0; MAX_DEPLOY_CODE_BYTES_V17],
             fee_sponsor: None,
         };
-        // This gate checks size only. The VM still validates the code itself.
+        // V7–V17 enforce exact 65,536-byte cap (historical replay compatibility).
         assert!(v7.check_deployment(&TxKind::Shielded(body.clone())).is_ok());
-        body.payload.push(0);
-        let oversized = TxKind::Shielded(body.clone());
-        assert!(v6.check_deployment(&oversized).is_ok());
-        assert!(v7.check_deployment(&oversized).is_err());
+        assert!(v17.check_deployment(&TxKind::Shielded(body.clone())).is_ok());
+        assert!(v18.check_deployment(&TxKind::Shielded(body.clone())).is_ok());
+        body.payload.push(0); // 65,537 bytes
+        let over_v17 = TxKind::Shielded(body.clone());
+        assert!(v6.check_deployment(&over_v17).is_ok());
+        assert!(v7.check_deployment(&over_v17).is_err());
+        assert!(v17.check_deployment(&over_v17).is_err());
+        assert!(v18.check_deployment(&over_v17).is_ok());
+
+        // V18 enforces exact 131,072-byte (128 KiB) cap.
+        body.payload.resize(MAX_DEPLOY_CODE_BYTES_V18, 0);
+        assert!(v18.check_deployment(&TxKind::Shielded(body.clone())).is_ok());
+        body.payload.push(0); // 131,073 bytes
+        let over_v18 = TxKind::Shielded(body.clone());
+        assert!(v6.check_deployment(&over_v18).is_ok());
+        assert!(v18.check_deployment(&over_v18).is_err());
+
         body.deploy_salt = None;
         body.target_contract = Some(fort_crypto::Address::ZERO);
-        assert!(v7.check_deployment(&TxKind::Shielded(body)).is_ok());
+        assert!(v7.check_deployment(&TxKind::Shielded(body.clone())).is_ok());
+        assert!(v18.check_deployment(&TxKind::Shielded(body)).is_ok());
     }
 
     #[test]
     fn wrapping_a_core_module_can_exceed_the_code_cap() {
-        // Valid core module with a custom section of length 65,524 (unsigned LEB128).
-        let mut input = b"\0asm\x01\0\0\0\0\xf4\xff\x03".to_vec();
-        input.resize(MAX_DEPLOY_CODE_BYTES, 0);
-        let err = fort_vm::check_deploy_code_size(&input).unwrap_err();
-        assert!(err.to_string().contains("wrapped contract"));
+        // V17 (64 KiB): Valid core module with custom section of length 65,524 (LEB128).
+        let mut input_v17 = b"\0asm\x01\0\0\0\0\xf4\xff\x03".to_vec();
+        input_v17.resize(MAX_DEPLOY_CODE_BYTES_V17, 0);
+        let err_v17 = fort_vm::check_deploy_code_size_for_protocol(17, &input_v17).unwrap_err();
+        assert!(err_v17.to_string().contains("wrapped contract"));
+        assert!(fort_vm::check_deploy_code_size_for_protocol(18, &input_v17).is_ok());
+
+        // V18 (128 KiB): Valid core module with custom section of length 131,060 (LEB128: 0xf4 0xff 0x07).
+        let mut input_v18 = b"\0asm\x01\0\0\0\0\xf4\xff\x07".to_vec();
+        input_v18.resize(MAX_DEPLOY_CODE_BYTES_V18, 0);
+        let err_v18 = fort_vm::check_deploy_code_size_for_protocol(18, &input_v18).unwrap_err();
+        assert!(err_v18.to_string().contains("wrapped contract"));
     }
 
     #[test]

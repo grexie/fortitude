@@ -33,7 +33,7 @@ const GENESIS_CACHE_TTL_MS: u64 = 60_000;
 /// `[DAO-006]` Short TTL for `ONCHAIN_MOD#` and `AUTHORITY_ID#` caches (always paired with live
 /// on-chain checks and active invalidation on revocation or bootstrap sunset).
 const ROLE_CACHE_TTL_MS: u64 = 60_000;
-const CANONICAL_MARANAIA_GENESIS_SHORT: &str = "9052935d74fd6160";
+const CANONICAL_MARANAIA_GENESIS_SHORT: &str = "c75bd28546165c46";
 const SCOPE_COMMENTS_WRITE: &str = "comments:write";
 const SCOPE_REACTIONS_WRITE: &str = "reactions:write";
 const SCOPE_MODERATION_WRITE: &str = "moderation:write";
@@ -468,7 +468,10 @@ fn fetch_live_bootstrap_authority_bytes(chain_id: u64) -> Option<[u8; 32]> {
     let dao_bytes = sponsor::decode_fort_address(&dao).ok()?;
     let bm = call_view(chain_id, &dao, &fip4_selector("bootstrapMode()")).ok()?;
     let sunset = call_view(chain_id, &dao, &fip4_selector("bootstrapSunsetMs()")).ok()?;
-    let ga = call_view(chain_id, &dao, &fip4_selector("grantAuthority()")).ok()?;
+    let ga = call_view(chain_id, &dao, &fip4_selector("currentGrantAuthority()"))
+        .ok()
+        .filter(|b| b.len() >= 40)
+        .or_else(|| call_view(chain_id, &dao, &fip4_selector("grantAuthority()")).ok())?;
     let ga40: [u8; 40] = ga.get(..40)?.try_into().ok()?;
     if !tag40::verify_tag40_nonzero(&ga40, chain_id, &dao_bytes) {
         return None;

@@ -18,7 +18,7 @@ async fn five_immutable_fort_vesting_contracts() {
         "/../../contracts/FortitudeGrantsDAO.wasm"
     ))
     .expect("read contracts/FortitudeGrantsDAO.wasm");
-    let vm = FortVm::with_defaults().unwrap().for_protocol(17);
+    let vm = FortVm::with_defaults().unwrap().for_protocol(18);
     let prepared = vm.prepare_contract_onchain(&bytes).unwrap();
     let prep_dao = vm.prepare_contract_onchain(&dao_bytes).unwrap();
     let code = &prepared.component_bytes;
@@ -30,8 +30,8 @@ async fn five_immutable_fort_vesting_contracts() {
     assert!(vesting_genesis_dao_v2(4134, start, code, [0; 32], &grexie, dao_contract).is_err());
     let mut batch =
         vesting_genesis_dao_v2(4134, start, code, hash, &grexie, dao_contract).unwrap();
-    assert_eq!(batch.accounts.len(), 7);
-    assert_eq!(batch.custody_updates.len(), 2);
+    assert_eq!(batch.accounts.len(), 8);
+    assert_eq!(batch.custody_updates.len(), 3);
     assert_eq!(batch.new_notes.len(), 1);
     assert_eq!(
         batch.accounts.values().map(|a| a.balance).sum::<u128>(),
@@ -215,14 +215,17 @@ fn grexie_sale_uses_only_released_initial_inventory() {
     let available = |ledger: GenesisInventory, amount| ledger.remaining_after(4134,GrexieTreasury,10,10,amount);
     let cap = GREXIE_PRIVATE_SALE_CAP;
     assert_eq!(cap, 400_000 * FORT);
-    assert_eq!(CAPS[0]/10 - cap, 450_000 * FORT);
+    assert_eq!(ROLE0_INITIAL_RELEASE_FORT, 350_000 * FORT);
+    assert_eq!(GREXIE_POOLS_TOTAL_CAP, 2_000_000 * FORT);
     assert_eq!(CAPS.iter().sum::<u128>() + GREXIE_POOLS_TOTAL_CAP, 40_000_000 * FORT);
-    assert_eq!(available(first,cap).unwrap(),0);
-    assert!(available(first,cap+1).is_err());
+    let max_initial = cap.min(ROLE0_INITIAL_RELEASE_FORT);
+    assert_eq!(max_initial, 350_000 * FORT);
+    assert_eq!(available(first, max_initial).unwrap(), 0);
+    assert!(available(first, max_initial + 1).is_err());
     assert!(available(GenesisInventory{released:0,..first},1).is_err());
     assert!(available(GenesisInventory{released:first.released+1,..first},0).is_err());
-    assert!(available(GenesisInventory{sold_or_reserved:1,..first},cap).is_err());
-    assert!(available(GenesisInventory{other_committed:450_000*FORT+1,..first},cap).is_err());
+    assert!(available(GenesisInventory{sold_or_reserved:1,..first},max_initial).is_err());
+    assert!(available(GenesisInventory{other_committed:1,..first},max_initial).is_err());
     assert!(available(GenesisInventory{sold_or_reserved:u128::MAX,..first},1).is_err());
     for role in [CommunityAdoption,EcosystemGrants,SecurityResearch] {
         assert!(first.remaining_after(4134,role,10,10,1).is_err());
@@ -231,6 +234,6 @@ fn grexie_sale_uses_only_released_initial_inventory() {
         assert!(first.remaining_after(id,GrexieTreasury,10,10,1).is_err());
     }
     assert!(first.remaining_after(4134,GrexieTreasury,10,9,1).is_err());
-    let mature=GenesisInventory {released:CAPS[0], other_committed:550_000*FORT,..first};
+    let mature=GenesisInventory {released:CAPS[0], other_committed:50_000*FORT,..first};
     assert_eq!(mature.remaining_after(4134,GrexieTreasury,10,10+TERM_MS,0).unwrap(),300_000*FORT);
 }

@@ -93,10 +93,12 @@ pub fn compile_for_with_imports(
             .to_bytes()?;
 
     if target == StorageTarget::Slots
-        && (gen.component_wasm.len() > 65536 || solid_bytes.len() > 65536)
+        && (gen.component_wasm.len() > fort_vm::MAX_DEPLOY_CODE_BYTES_V18
+            || solid_bytes.len() > fort_vm::MAX_DEPLOY_CODE_BYTES_V18)
     {
         anyhow::bail!(
-            "draft V7 deployment exceeds 65,536 bytes (wasm={}, solid={})",
+            "Slots deployment exceeds {} bytes (wasm={}, solid={})",
+            fort_vm::MAX_DEPLOY_CODE_BYTES_V18,
             gen.component_wasm.len(),
             solid_bytes.len()
         );

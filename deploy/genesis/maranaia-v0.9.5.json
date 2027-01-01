@@ -1,0 +1,13 @@
+{
+  "chain_id": 4314,
+  "genesis_nonce": "f85f4ad1c45083b85c72409d0ac90fcc8abb6056ab340e9ce95f42d6ee37b049",
+  "initial_validators": [
+    "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3",
+    "fort12h3t87w2c8rp8e65rcfjdp7c4r422d684wulc9d7ss6r4lwlhy2s7slhwa",
+    "fort1h3wsw3jddwd2wu9n8mld4ynr4em46nuux5cj7avarxz3l0tgy7tqx4amkk",
+    "fort13s4qh7843n59ajpxtl86uujcplmw7u2qzfrky7rtqr6dmf7fvzws06kmzd"
+  ],
+  "initial_protocol_version": 18,
+  "vesting_genesis_ms": 1798794000000,
+  "allocations_root": "4f415fce0b83400ea5f98136779969e00de39e0bc4a63133177c9ebaf0995dc8"
+}

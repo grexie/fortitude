@@ -1,0 +1,260 @@
+{
+  "contract": "GrexieAuthorityRegistry",
+  "deferred_opcodes": [],
+  "format": "forlica-slots-v1",
+  "protocol": 7,
+  "storage": [
+    {
+      "name": "_devTreasuryDest",
+      "offset": 0,
+      "slot": 0,
+      "ty": "bytes"
+    },
+    {
+      "name": "chainId",
+      "offset": 0,
+      "slot": 1,
+      "ty": "u64"
+    },
+    {
+      "name": "genesisHash",
+      "offset": 0,
+      "slot": 2,
+      "ty": "bytes32"
+    },
+    {
+      "name": "initialized",
+      "offset": 0,
+      "slot": 3,
+      "ty": "bool"
+    },
+    {
+      "name": "recoveryThreshold",
+      "offset": 1,
+      "slot": 3,
+      "ty": "u8"
+    },
+    {
+      "name": "recoveryKeyCount",
+      "offset": 2,
+      "slot": 3,
+      "ty": "u8"
+    },
+    {
+      "name": "globalEpoch",
+      "offset": 3,
+      "slot": 3,
+      "ty": "u64"
+    },
+    {
+      "name": "recoverySetEpoch",
+      "offset": 11,
+      "slot": 3,
+      "ty": "u64"
+    },
+    {
+      "name": "proposalNonce",
+      "offset": 19,
+      "slot": 3,
+      "ty": "u64"
+    },
+    {
+      "name": "proposalCount",
+      "offset": 0,
+      "slot": 4,
+      "ty": "u64"
+    },
+    {
+      "name": "activeUpgradeProposalId",
+      "offset": 8,
+      "slot": 4,
+      "ty": "u64"
+    },
+    {
+      "name": "defaultOpRaw",
+      "offset": 0,
+      "slot": 5,
+      "ty": "bytes32"
+    },
+    {
+      "name": "_recKeys",
+      "offset": 0,
+      "slot": 6,
+      "ty": "mapping(u8=>bytes)"
+    },
+    {
+      "name": "_opRaw",
+      "offset": 0,
+      "slot": 7,
+      "ty": "mapping(address=>bytes32)"
+    },
+    {
+      "name": "_opEpoch",
+      "offset": 0,
+      "slot": 8,
+      "ty": "mapping(address=>u64)"
+    },
+    {
+      "name": "_opHasEntry",
+      "offset": 0,
+      "slot": 9,
+      "ty": "mapping(address=>bool)"
+    },
+    {
+      "name": "_recCallerRaw",
+      "offset": 0,
+      "slot": 10,
+      "ty": "mapping(address=>bytes32)"
+    },
+    {
+      "name": "_pKind",
+      "offset": 0,
+      "slot": 11,
+      "ty": "mapping(u64=>u8)"
+    },
+    {
+      "name": "_pState",
+      "offset": 0,
+      "slot": 12,
+      "ty": "mapping(u64=>u8)"
+    },
+    {
+      "name": "_pTarget",
+      "offset": 0,
+      "slot": 13,
+      "ty": "mapping(u64=>address)"
+    },
+    {
+      "name": "_pNewRaw",
+      "offset": 0,
+      "slot": 14,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_pNewBytes",
+      "offset": 0,
+      "slot": 15,
+      "ty": "mapping(u64=>bytes)"
+    },
+    {
+      "name": "_pNewThreshold",
+      "offset": 0,
+      "slot": 16,
+      "ty": "mapping(u64=>u8)"
+    },
+    {
+      "name": "_pCodeHash",
+      "offset": 0,
+      "slot": 17,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_pProposedAt",
+      "offset": 0,
+      "slot": 18,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_pExecuteAfter",
+      "offset": 0,
+      "slot": 19,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_pEmergency",
+      "offset": 0,
+      "slot": 20,
+      "ty": "mapping(u64=>bool)"
+    },
+    {
+      "name": "_pRecEpoch",
+      "offset": 0,
+      "slot": 21,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_pReason",
+      "offset": 0,
+      "slot": 22,
+      "ty": "mapping(u64=>string)"
+    },
+    {
+      "name": "_usedRecoveryCancel",
+      "offset": 0,
+      "slot": 23,
+      "ty": "mapping(bytes32=>bool)"
+    },
+    {
+      "name": "recoveryTagsInitialized",
+      "offset": 0,
+      "slot": 24,
+      "ty": "bool"
+    },
+    {
+      "name": "recoveryTagThreshold",
+      "offset": 1,
+      "slot": 24,
+      "ty": "u8"
+    },
+    {
+      "name": "recoveryEmergencyThreshold",
+      "offset": 2,
+      "slot": 24,
+      "ty": "u8"
+    },
+    {
+      "name": "recoveryTagCount",
+      "offset": 3,
+      "slot": 24,
+      "ty": "u8"
+    },
+    {
+      "name": "_recTags",
+      "offset": 0,
+      "slot": 25,
+      "ty": "mapping(u8=>bytes32)"
+    },
+    {
+      "name": "_pApprovalMask",
+      "offset": 0,
+      "slot": 26,
+      "ty": "mapping(u64=>uint256)"
+    },
+    {
+      "name": "_pApprovalCount",
+      "offset": 0,
+      "slot": 27,
+      "ty": "mapping(u64=>u8)"
+    },
+    {
+      "name": "_pRequiredApprovals",
+      "offset": 0,
+      "slot": 28,
+      "ty": "mapping(u64=>u8)"
+    },
+    {
+      "name": "_pNewEmThreshold",
+      "offset": 0,
+      "slot": 29,
+      "ty": "mapping(u64=>u8)"
+    },
+    {
+      "name": "_authTagCancel",
+      "offset": 0,
+      "slot": 30,
+      "ty": "mapping(bytes32=>bool)"
+    },
+    {
+      "name": "_pCancelMask",
+      "offset": 0,
+      "slot": 31,
+      "ty": "mapping(u64=>uint256)"
+    },
+    {
+      "name": "_pCancelCount",
+      "offset": 0,
+      "slot": 32,
+      "ty": "mapping(u64=>u8)"
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-"""Render an isolated Fortitude v0.8.7 (Chain 4314 default; 4080 optional) RPC origin stack. Never calls AWS or edits DNS."""
+"""Render an isolated Fortitude v0.9.5 (Chain 4314 default; 4080 optional) RPC origin stack. Never calls AWS or edits DNS."""
 import json
 from itertools import combinations
 
@@ -67,7 +67,7 @@ def template():
         env = {"FORT_IMAGE_DIGEST": {"Fn::Select": [1, {"Fn::Split": ["@", ref("Image")]}]},
                "FORT_TRUSTED_PROXY_CIDRS": ref("TrustedProxyCidrs"),
                "FORT_BOOTSTRAP_PEERS": ref("Peers"), "FORT_TRUSTED_VALIDATORS": ref("Roster"),
-               "FORT_GENESIS_FILE": "/etc/fortitude/genesis/maranaia-v0.9.4.json",
+               "FORT_GENESIS_FILE": "/etc/fortitude/genesis/maranaia-v0.9.5.json",
                "FORT_ARCHIVE_S3_BUCKET": ref("ArchiveBucket"), "FORT_ARCHIVE_S3_PREFIX": ref("ArchivePrefix"),
                "FORT_RPC_API_KEY_HASHES": ref("RpcApiKeyHashes"),
                "FORT_RPC_API_KEY_RPS": ref("RpcApiKeyRps"),
@@ -78,7 +78,7 @@ def template():
                          ReadonlyRootFilesystem=True,
                          LinuxParameters=dict(Capabilities=dict(Drop=["ALL"])),
                          Command=["node", "--role", "rpc", "--consensus", "bft",
-                                  "--genesis-file", "/etc/fortitude/genesis/maranaia-v0.9.4.json",
+                                  "--genesis-file", "/etc/fortitude/genesis/maranaia-v0.9.5.json",
                                   "--db", "/data/fort.sqlite",
                                   "--chain-id", ref("ChainId"), "--min-quorum", "3", "--require-quorum-readiness",
                                   "--max-inflight", "128", "--max-per-client", "8",

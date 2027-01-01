@@ -11,7 +11,7 @@
     {
       "kind": "constructor",
       "name": "init",
-      "signature": "init(u64,tag40,uint128,u64,u64,bool)",
+      "signature": "init(u64,address,uint128,u64,u64,bool)",
       "selector": "0x00000000",
       "inputs": [
         {
@@ -19,8 +19,8 @@
           "type": "u64"
         },
         {
-          "name": "_admin",
-          "type": "tag40"
+          "name": "_authorityRegistry",
+          "type": "address"
         },
         {
           "name": "_poolCap",
@@ -72,28 +72,14 @@
     },
     {
       "kind": "function",
-      "name": "admin",
-      "signature": "admin()",
-      "selector": "0xeb8325fb",
+      "name": "authorityRegistry",
+      "signature": "authorityRegistry()",
+      "selector": "0xbe1d26f0",
       "inputs": [],
       "outputs": [
         {
           "name": "",
-          "type": "tag40"
-        }
-      ],
-      "mutability": "view"
-    },
-    {
-      "kind": "function",
-      "name": "pendingAdmin",
-      "signature": "pendingAdmin()",
-      "selector": "0xd035871f",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "tag40"
+          "type": "address"
         }
       ],
       "mutability": "view"
@@ -198,6 +184,34 @@
     },
     {
       "kind": "function",
+      "name": "admin",
+      "signature": "admin()",
+      "selector": "0xeb8325fb",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "tag40"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "pendingAdmin",
+      "signature": "pendingAdmin()",
+      "selector": "0xd035871f",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "tag40"
+        }
+      ],
+      "mutability": "pure"
+    },
+    {
+      "kind": "function",
       "name": "initWithGenesis",
       "signature": "initWithGenesis(bytes32)",
       "selector": "0x8ea7fa72",
@@ -217,12 +231,12 @@
       "selector": "0x25e34ebb",
       "inputs": [
         {
-          "name": "newAdmin",
+          "name": "_arg0",
           "type": "tag40"
         }
       ],
       "outputs": [],
-      "mutability": "mutable"
+      "mutability": "pure"
     },
     {
       "kind": "function",
@@ -231,7 +245,7 @@
       "selector": "0xe162ada1",
       "inputs": [],
       "outputs": [],
-      "mutability": "mutable"
+      "mutability": "pure"
     },
     {
       "kind": "function",

@@ -1,8 +1,32 @@
 import React, { useState } from "react";
 import { Check, Copy } from "lucide-react";
-import { DAO_POOLS, PROPOSAL_STATUS, type PoolId } from "../api/types";
+import {
+  DAO_POOLS,
+  PROPOSAL_STATUS,
+  type GovernanceProposalKindHint,
+  type PoolId,
+  type ProposalPoolId,
+} from "../api/types";
 
-export const PoolBadge: React.FC<{ poolId: PoolId }> = ({ poolId }) => {
+export const PoolBadge: React.FC<{
+  poolId: ProposalPoolId;
+  govKindHint?: GovernanceProposalKindHint;
+}> = ({ poolId, govKindHint }) => {
+  if (poolId === 0) {
+    if (govKindHint === "upgrade") {
+      return <span className="fs-pill-purple">DAO Upgrade (k=5)</span>;
+    }
+    if (govKindHint === "freeze") {
+      return <span className="fs-pill-red">DAO Freeze (k=6)</span>;
+    }
+    if (govKindHint === "milestone_dispute") {
+      return <span className="fs-pill-amber">Milestone Dispute (k=3)</span>;
+    }
+    if (govKindHint === "bounty_top_up") {
+      return <span className="fs-pill-amber">Bug Bounty Top-Up (k=8)</span>;
+    }
+    return <span className="fs-pill-purple">DAO Governance</span>;
+  }
   const pool = DAO_POOLS.find((p) => p.id === poolId) ?? DAO_POOLS[0];
   const colorMap: Record<PoolId, string> = {
     1: "fs-pill-certified",
@@ -17,16 +41,25 @@ export const PoolBadge: React.FC<{ poolId: PoolId }> = ({ poolId }) => {
   );
 };
 
-export const StatusPill: React.FC<{ status: number; poolId?: PoolId }> = ({
-  status,
-  poolId,
-}) => {
+export const StatusPill: React.FC<{
+  status: number;
+  poolId?: ProposalPoolId;
+  isExpired?: boolean;
+}> = ({ status, poolId, isExpired }) => {
+  if (isExpired && (status === 1 || status === 2)) {
+    return <span className="fs-pill-red">Expired</span>;
+  }
   const meta =
     PROPOSAL_STATUS[status as keyof typeof PROPOSAL_STATUS] ?? {
       label: `Status ${status}`,
       tone: "slate",
     };
-  const label = status === 3 && poolId === 4 ? "Awarded" : meta.label;
+  const label =
+    status === 3 && poolId === 4
+      ? "Awarded"
+      : status === 4 && poolId === 0
+        ? "Executed"
+        : meta.label;
   const cls: Record<string, string> = {
     blue: "fs-pill-certified",
     amber: "fs-pill-amber",

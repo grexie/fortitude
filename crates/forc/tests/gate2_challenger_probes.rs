@@ -22,8 +22,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 const DAO_SRC: &str = include_str!("../../../contracts/FortitudeGrantsDAO.for");
+const DAO_V095_WASM: &[u8] = include_bytes!("../../../contracts/FortitudeGrantsDAO.wasm");
+const DAO_V095_SOLID: &[u8] = include_bytes!("../../../contracts/FortitudeGrantsDAO.solid");
 const DAO_V090_WASM: &[u8] = include_bytes!("../../../contracts/FortitudeGrantsDAO.v090.wasm");
-const DAO_V090_SOLID: &[u8] = include_bytes!("../../../contracts/FortitudeGrantsDAO.v090.solid");
 
 fn u256_le(v: u128) -> [u8; 32] {
     let mut b = [0u8; 32];
@@ -610,20 +611,26 @@ fn gate2_forlica_006_nested_early_return_impure_and_mutated_binding_rejected() {
 
 #[tokio::test]
 async fn gate2_dao_v090_artifact_parity_init_with_genesis_claim_and_touch_decay() {
-    // 1. Verify checked-in FortitudeGrantsDAO.v090.wasm & .v090.solid match FortitudeGrantsDAO.for!
+    // 1. Verify checked-in FortitudeGrantsDAO.wasm & .solid match FortitudeGrantsDAO.for (v0.9.5 V18 <= 128 KiB)!
     let compiled = compile_for(DAO_SRC, Some("FortitudeGrantsDAO"), StorageTarget::Slots)
         .expect("compile FortitudeGrantsDAO.for");
+    assert!(
+        compiled.component_wasm.len() <= fort_vm::MAX_DEPLOY_CODE_BYTES_V18
+            && compiled.solid_bytes.len() <= fort_vm::MAX_DEPLOY_CODE_BYTES_V18,
+        "FortitudeGrantsDAO v0.9.5 exceeds 128 KiB V18 cap"
+    );
     assert_eq!(
         sha3_256(&compiled.component_wasm),
-        sha3_256(DAO_V090_WASM),
-        "FortitudeGrantsDAO.v090.wasm MUST match fresh compilation of FortitudeGrantsDAO.for"
+        sha3_256(DAO_V095_WASM),
+        "FortitudeGrantsDAO.wasm MUST match fresh compilation of FortitudeGrantsDAO.for"
     );
     assert_eq!(
         sha3_256(&compiled.solid_bytes),
-        sha3_256(DAO_V090_SOLID),
-        "FortitudeGrantsDAO.v090.solid MUST match fresh compilation of FortitudeGrantsDAO.for"
+        sha3_256(DAO_V095_SOLID),
+        "FortitudeGrantsDAO.solid MUST match fresh compilation of FortitudeGrantsDAO.for"
     );
 
+    // 1b. Historical V17 v0.9.0/v0.9.4 artifact parity & behavioral checks:
     let vm = FortVm::with_v17_defaults().unwrap();
     let provider = Arc::new(MemoryStateProvider::new());
     let dao_addr = Address([0xD0; 32]);

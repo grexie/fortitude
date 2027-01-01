@@ -15,6 +15,7 @@ import {
 import { formatFortMetric, shortHex } from "../codec/fip4";
 import { HONEYPOT_ORIGIN, type HoneypotSession } from "../wallet/honeypot";
 import {
+  BUG_BOUNTY_PORTAL_URL,
   NETWORKS,
   type DaoStateSnapshot,
   type NetworkId,
@@ -143,6 +144,14 @@ export const Layout: React.FC<LayoutProps> = ({
                   )}
                 </NavLink>
               ))}
+              <a
+                href={BUG_BOUNTY_PORTAL_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="whitespace-nowrap text-[14px] font-medium text-[#52525B] transition-colors hover:text-[#111113] dark:text-[#A1A1AA] dark:hover:text-white"
+              >
+                Bug Bounty
+              </a>
               <a
                 href={net.explorerUrl}
                 className="whitespace-nowrap text-[14px] font-medium text-[#52525B] transition-colors hover:text-[#111113] dark:text-[#A1A1AA] dark:hover:text-white"
@@ -283,6 +292,14 @@ export const Layout: React.FC<LayoutProps> = ({
                 </Link>
               ))}
               <a
+                href={BUG_BOUNTY_PORTAL_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="rounded-lg border border-[#E5E5E0] px-3 py-2 font-medium text-[#111113] hover:bg-[#F7F7F5] dark:border-[#262932] dark:text-[#E4E4E7] dark:hover:bg-[#191C22]"
+              >
+                Bug Bounty
+              </a>
+              <a
                 href={net.explorerUrl}
                 className="rounded-lg border border-[#E5E5E0] px-3 py-2 font-medium text-[#111113] hover:bg-[#F7F7F5] dark:border-[#262932] dark:text-[#E4E4E7] dark:hover:bg-[#191C22]"
               >
@@ -334,8 +351,17 @@ export const Layout: React.FC<LayoutProps> = ({
                 Expected March &ndash; April 2027
               </p>
               <p className="mx-auto mt-2.5 max-w-lg text-[14px] leading-relaxed text-[#52525B] dark:text-[#9CA3AF]">
-                The Fortitude Mainnet Grants DAO (30M FORT 20-year ecosystem treasury under FIP-116)
-                will open at Mainnet Genesis. Email{" "}
+                The Fortitude Mainnet Grants DAO (27.9M FORT 20-year ecosystem treasury under
+                FIP-116 / FIP-120, plus 2.1M FORT Bug Bounty at{" "}
+                <a
+                  href={BUG_BOUNTY_PORTAL_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-medium text-[#111113] underline underline-offset-4 hover:text-[#4E2A9E] dark:text-white dark:hover:text-[#C4B5FD]"
+                >
+                  bounty.fortitude.grexie.com
+                </a>
+                ) will open at Mainnet Genesis. Email{" "}
                 <a
                   href="mailto:hello@grexie.com"
                   data-pii="true"
@@ -385,8 +411,8 @@ export const Layout: React.FC<LayoutProps> = ({
                 </span>
               </div>
               <p className="mt-2.5 text-[13px] leading-relaxed text-[#52525B] dark:text-[#9CA3AF]">
-                Non-custodial governance portal for the on-chain 30M FORT 20-year ecosystem grants
-                treasury (FIP-116).
+                Non-custodial governance portal for the on-chain 27.9M FORT 20-year ecosystem grants
+                treasury (FIP-116 / FIP-120).
               </p>
             </div>
 
@@ -411,6 +437,7 @@ export const Layout: React.FC<LayoutProps> = ({
                 <li><a href="https://fortitude.grexie.com" className="hover:text-[#111113] dark:hover:text-white">Fortitude Protocol</a></li>
                 <li><a href="https://fortitude.grexie.com/specs/" className="hover:text-[#111113] dark:hover:text-white">Standards and Docs</a></li>
                 <li><a href={net.explorerUrl} className="hover:text-[#111113] dark:hover:text-white">Fortscan Explorer</a></li>
+                <li><a href={BUG_BOUNTY_PORTAL_URL} target="_blank" rel="noopener noreferrer" className="hover:text-[#111113] dark:hover:text-white">Security Bounties</a></li>
                 <li><a href="https://vesting.fortitude.grexie.com" className="hover:text-[#111113] dark:hover:text-white">Treasury Vesting</a></li>
                 <li><a href={HONEYPOT_ORIGIN} className="hover:text-[#111113] dark:hover:text-white">Honeypot Wallet</a></li>
               </ul>
@@ -432,7 +459,7 @@ export const Layout: React.FC<LayoutProps> = ({
           </div>
 
           <div className="mt-8 flex flex-wrap items-center justify-between gap-2 border-t border-[#E5E5E0] pt-5 text-[12.5px] text-[#71717A] dark:border-[#262932]">
-            <span>Fortitude Grants (FIP-100, FIP-101, FIP-103, FIP-116)</span>
+            <span>Fortitude Grants (FIP-100, FIP-101, FIP-103, FIP-116, FIP-119, FIP-120)</span>
             <span className="font-mono text-[11.5px]">
               {net.name} (Chain {chainId}, Protocol V{snapshot.protocolVersion})
             </span>

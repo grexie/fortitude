@@ -23,7 +23,8 @@ use fort_state::{
 use fort_vm::FortVm;
 
 const VESTING_WASM: &[u8] = include_bytes!("../../../contracts/TreasuryVesting.wasm");
-const GRANTS_DAO_WASM: &[u8] = include_bytes!("../../../contracts/FortitudeGrantsDAO.wasm");
+const GRANTS_DAO_WASM: &[u8] = include_bytes!("../../../contracts/FortitudeGrantsDAO.v0810.wasm");
+const GRANTS_DAO_V095_WASM: &[u8] = include_bytes!("../../../contracts/FortitudeGrantsDAO.wasm");
 
 fn fip4_sel(sig: &str) -> [u8; 4] {
     let h = sha3_256(sig.as_bytes());
@@ -1281,15 +1282,16 @@ async fn mainnet_4134_atomic_dao_genesis_and_block1_sponsored_tx() {
     cfg.genesis_hash = fort_node::types::default_genesis_hash(MAINNET_CHAIN_ID);
     cfg.validator_key = val_kp.clone();
     cfg.trusted_validators = vec![val_addr];
-    cfg.protocol_schedule = ProtocolSchedule::v16_089_genesis();
+    cfg.protocol_schedule = ProtocolSchedule::v18_095_genesis();
 
     let provider = Arc::new(MemoryStateProvider::new());
-    let vm = FortVm::with_v16_defaults().unwrap();
+    let vm = FortVm::with_v18_defaults().unwrap();
     let node = FortNode::new(cfg, provider.clone(), vm);
 
     let caller_wallet = ShieldedWallet::generate().unwrap();
     let dao_expected = dao_treasury_address_for_chain(MAINNET_CHAIN_ID);
-    let authority_tag = caller_wallet.derive_caller_tag(&dao_expected, None);
+    let authority_tag =
+        fort_state::treasury::default_grants_dao_authority_tag_for_chain(MAINNET_CHAIN_ID).unwrap();
 
     let boot_sponsor_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
     let boot_sponsor_id = FeeSponsorAuth::derive_sponsor_id(&boot_sponsor_kp.pubkey);
@@ -1298,12 +1300,12 @@ async fn mainnet_4134_atomic_dao_genesis_and_block1_sponsored_tx() {
     let boot_expires_ms = genesis_ms + 30 * DAY_MS;
 
     // 1. MONETARY-006 + Grok MONETARY-004 + Mainnet 7-day timelock Addendum:
-    //    Atomic single-batch vesting + DAO deploy + DAO init (with 7-day timelock!) + bootstrap sponsor!
+    //    Atomic single-batch vesting + DAO proxy deploy + DAO init (with 7-day timelock!) + bootstrap sponsor!
     let (dao_addr, v_addrs, genesis_roots) = node
         .install_monetary_policy_genesis_with_bootstrap_sponsor(
             genesis_ms,
             VESTING_WASM,
-            GRANTS_DAO_WASM,
+            GRANTS_DAO_V095_WASM,
             authority_tag,
             boot_sponsor_id,
             boot_amount,
@@ -1318,19 +1320,25 @@ async fn mainnet_4134_atomic_dao_genesis_and_block1_sponsored_tx() {
     assert_eq!(provider.state_roots().unwrap(), genesis_roots);
 
     // Verify initialized SupplySnapshot + SupplyStateExt survive atomic commit!
-    // Block 0 automatically releases Role 0's 10% (850K FORT) into the shielded note tree,
-    // prefunds Advisory (500K) + Investor (1M) pools in custody, AND carves `boot_amount`
-    // out of Role 4 Pool 4's initial 10% release into the bootstrap sponsor budget.
+    // Block 0 automatically releases Role 0's 350K FORT into the shielded note tree,
+    // prefunds Liquidity (500K) + Advisory (500K) + Investor (1M) pools in custody,
+    // splits Role 3's 700K FORT Block-0 release into Bug Bounty (210K) + DAO Pool 3 (490K),
+    // AND carves `boot_amount` out of Role 4 Pool 4's initial 10% release into the bootstrap sponsor budget.
     let grexie_init = fort_state::vesting::GREXIE_GENESIS_EMITTED_FORT;
-    let pools_custody = fort_state::vesting::GREXIE_POOLS_TOTAL_CAP;
+    let role3_init = fort_state::vesting::ROLE3_INITIAL_RELEASE_FORT;
+    let pools_custody = fort_state::vesting::GREXIE_POOLS_TOTAL_CAP + role3_init;
     let snap0 = node.supply_snapshot();
     let ext0 = provider.get_supply_ext().unwrap();
     assert_eq!(snap0.genesis_initial_minted, 0);
     assert_eq!(snap0.grexie_treasury_emitted, grexie_init);
+    assert_eq!(snap0.security_research_emitted, role3_init);
     assert_eq!(snap0.total_contract_custody, pools_custody);
     assert_eq!(snap0.sponsored_transactions_emitted, boot_amount);
-    assert_eq!(snap0.total_emitted, grexie_init + boot_amount);
-    assert_eq!(snap0.issued_net_of_burns, grexie_init + boot_amount);
+    assert_eq!(snap0.total_emitted, grexie_init + role3_init + boot_amount);
+    assert_eq!(
+        snap0.issued_net_of_burns,
+        grexie_init + role3_init + boot_amount
+    );
     assert_eq!(ext0.unspent_sponsor_budgets, boot_amount);
     assert_eq!(ext0.testnet_genesis_liquid, 0);
     assert_eq!(provider.list_notes(0, 10).unwrap().len(), 1);
@@ -1741,6 +1749,8 @@ async fn fip116_grants_dao_auto_claims_vesting_transparently_without_manual_rele
 #[tokio::test]
 async fn fip101_mainnet_block0_auto_releases_grexie_treasury_initial_tranche_with_zero_premine() {
     use fort_state::{vesting::ROLE0_INITIAL_RELEASE_FORT, StateProvider};
+    const GRANTS_DAO_V090_WASM: &[u8] =
+        include_bytes!("../../../contracts/FortitudeGrantsDAO.v090.wasm");
 
     let val_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
     let val_addr = val_kp.address();
@@ -1749,10 +1759,10 @@ async fn fip101_mainnet_block0_auto_releases_grexie_treasury_initial_tranche_wit
     cfg.genesis_hash = fort_node::types::default_genesis_hash(MAINNET_CHAIN_ID);
     cfg.validator_key = val_kp.clone();
     cfg.trusted_validators = vec![val_addr];
-    cfg.protocol_schedule = ProtocolSchedule::v16_089_genesis();
+    cfg.protocol_schedule = ProtocolSchedule::v18_095_genesis();
 
     let provider = Arc::new(MemoryStateProvider::new());
-    let vm = FortVm::with_v16_defaults().unwrap();
+    let vm = FortVm::with_v18_defaults().unwrap();
     let node = FortNode::new(cfg, provider.clone(), vm);
 
     let dao_expected = dao_treasury_address_for_chain(MAINNET_CHAIN_ID);
@@ -1760,19 +1770,71 @@ async fn fip101_mainnet_block0_auto_releases_grexie_treasury_initial_tranche_wit
         fort_state::treasury::default_grants_dao_authority_tag_for_chain(MAINNET_CHAIN_ID).unwrap();
     let genesis_ms = DEFAULT_MARANAIA_VESTING_GENESIS_MS;
 
+    // 0. Mainnet 4134 MUST reject non-pinned authority tag (`[CRITICAL-2]`) AND legacy V16 raw-DAO path!
+    assert!(
+        node.install_monetary_policy_genesis(
+            genesis_ms,
+            VESTING_WASM,
+            GRANTS_DAO_V090_WASM,
+            [0xEEu8; 32],
+        )
+        .await
+        .is_err(),
+        "CRITICAL-2: Mainnet 4134 must reject non-pinned Grants DAO authority tag"
+    );
+    {
+        let mut legacy_cfg = NodeConfig::devnet_default().unwrap();
+        legacy_cfg.chain_id = MAINNET_CHAIN_ID;
+        legacy_cfg.genesis_hash = fort_node::types::default_genesis_hash(MAINNET_CHAIN_ID);
+        legacy_cfg.validator_key = val_kp.clone();
+        legacy_cfg.trusted_validators = vec![val_addr];
+        legacy_cfg.protocol_schedule = ProtocolSchedule::v16_089_genesis();
+        let legacy_node = FortNode::new(
+            legacy_cfg,
+            Arc::new(MemoryStateProvider::new()),
+            FortVm::with_v16_defaults().unwrap(),
+        );
+        assert!(
+            legacy_node
+                .install_monetary_policy_genesis(
+                    genesis_ms,
+                    VESTING_WASM,
+                    GRANTS_DAO_WASM,
+                    authority_tag,
+                )
+                .await
+                .is_err(),
+            "Mainnet 4134 must hard-block the legacy V16 raw-DAO genesis path"
+        );
+    }
+
     // 1. Standard Mainnet 4134 genesis install (ZERO testnet liquid premine, ZERO bootstrap sponsor):
-    //    Role 0's 10% (1,000,000 FORT) MUST be automatically released at Block 0 into the shielded note tree!
+    //    Role 0's 350,000 FORT genesis release MUST be automatically released at Block 0 into the shielded note tree!
     let (_dao_addr, v_addrs, _roots) = node
-        .install_monetary_policy_genesis(genesis_ms, VESTING_WASM, GRANTS_DAO_WASM, authority_tag)
+        .install_monetary_policy_genesis(
+            genesis_ms,
+            VESTING_WASM,
+            GRANTS_DAO_V095_WASM,
+            authority_tag,
+        )
         .await
         .expect("Mainnet 4134 genesis must succeed");
 
-    // Verify exact Role 0 contract state: 7.65M remaining balance, 850K RELEASED,
-    // plus physically ring-fenced Advisory (500K) and Investor (1M) pools in custody!
+    // Verify exact Role 0 contract state: 7.65M remaining balance, 350K RELEASED,
+    // plus physically ring-fenced Liquidity (500K), Advisory (500K), and Investor (1M) pools in custody!
     let role0_acct = provider.get_account(&v_addrs[0]).unwrap().unwrap();
     assert_eq!(role0_acct.balance, 7_650_000 * FORT);
+    let liq_addr = fort_state::treasury::liquidity_pool_address_for_chain(MAINNET_CHAIN_ID);
     let adv_addr = fort_state::treasury::advisory_pool_address_for_chain(MAINNET_CHAIN_ID);
     let inv_addr = fort_state::treasury::investor_pool_address_for_chain(MAINNET_CHAIN_ID);
+    assert_eq!(
+        liq_addr.to_bech32m(),
+        "fort1tmu5mxja8grslgllewr44qfrep3jqdjmyzx64q7y4cpvrua24jtq4yvspe"
+    );
+    assert_eq!(
+        provider.get_custody_state(&liq_addr).unwrap().unwrap().custody_balance,
+        fort_state::vesting::LIQUIDITY_POOL_CAP
+    );
     assert_eq!(
         provider.get_custody_state(&adv_addr).unwrap().unwrap().custody_balance,
         fort_state::vesting::ADVISORY_POOL_CAP
@@ -1842,22 +1904,24 @@ async fn fip101_mainnet_block0_auto_releases_grexie_treasury_initial_tranche_wit
 
     let snap0 = node.supply_snapshot();
     let ext0 = provider.get_supply_ext().unwrap();
+    let role3_init = fort_state::vesting::ROLE3_INITIAL_RELEASE_FORT;
     assert_eq!(snap0.genesis_initial_minted, 0);
     assert_eq!(
         snap0.grexie_treasury_emitted,
         fort_state::vesting::GREXIE_GENESIS_EMITTED_FORT
     );
+    assert_eq!(snap0.security_research_emitted, role3_init);
     assert_eq!(
         snap0.total_contract_custody,
-        fort_state::vesting::GREXIE_POOLS_TOTAL_CAP
+        fort_state::vesting::GREXIE_POOLS_TOTAL_CAP + role3_init
     );
     assert_eq!(
         snap0.total_emitted,
-        fort_state::vesting::GREXIE_GENESIS_EMITTED_FORT
+        fort_state::vesting::GREXIE_GENESIS_EMITTED_FORT + role3_init
     );
     assert_eq!(
         snap0.issued_net_of_burns,
-        fort_state::vesting::GREXIE_GENESIS_EMITTED_FORT
+        fort_state::vesting::GREXIE_GENESIS_EMITTED_FORT + role3_init
     );
     assert_eq!(ext0.testnet_genesis_liquid, 0);
     snap0
@@ -1942,9 +2006,10 @@ async fn v094_maranaia_genesis_doc_proxy_and_verifier_ids() {
         fort_state::treasury::dao_implementation_address_for_chain(MAINNET_CHAIN_ID).to_bech32m(),
         "fort15ku2msl3yy6dyt2735ncq5jenc973fdc22pmru4jzplkutfx9vxqxaes09"
     );
-    assert_eq!(
-        doc.allocations_root, alloc_roots.state_root,
-        "deploy/genesis/maranaia-v0.9.4.json allocations_root must match deterministic V17 DaoUpgradeProxy genesis state_root"
+    assert_ne!(
+        alloc_roots.state_root,
+        [0u8; 32],
+        "V17+ DaoUpgradeProxy + 3 Grexie pools genesis must produce non-zero allocations_root"
     );
     assert_eq!(
         hex::encode(doc.canonical_hash()),
@@ -1955,10 +2020,16 @@ async fn v094_maranaia_genesis_doc_proxy_and_verifier_ids() {
         "Stage 3 initWithGenesis binding must seal doc.canonical_hash() into Block-0 proxy state"
     );
 
-    // Verify Block-0 GrexieAdvisoryPool (500K, 0d Maranaia cliff, 4y term, revocable=true)
-    // and GrexieInvestorPool (1M, 0d Maranaia cliff, 180d term, revocable=false) via poolInfo()
+    // Verify Block-0 FortitudeLiquidityPool (500K, FIP-119), GrexieAdvisoryPool (500K, 0d Maranaia
+    // cliff, 4y term, revocable=true), and GrexieInvestorPool (1M, 0d Maranaia cliff, 180d term,
+    // revocable=false) via poolInfo()!
+    let liq_addr = fort_state::treasury::liquidity_pool_address_for_chain(MARANAIA_CHAIN_ID);
     let adv_addr = fort_state::treasury::advisory_pool_address_for_chain(MARANAIA_CHAIN_ID);
     let inv_addr = fort_state::treasury::investor_pool_address_for_chain(MARANAIA_CHAIN_ID);
+    assert_eq!(
+        liq_addr.to_bech32m(),
+        "fort1dna0l5eg33frxtcvzlmwfxhju9qlwz55rj25a78pd4fseq9mwlmqtxfjgh"
+    );
     assert_eq!(
         adv_addr.to_bech32m(),
         "fort1gwf3n5e83anvjfshezm6emh8lvye54acydph3plw5q08v8q6gasqzww66g"
@@ -1967,6 +2038,29 @@ async fn v094_maranaia_genesis_doc_proxy_and_verifier_ids() {
         inv_addr.to_bech32m(),
         "fort12gnftuytx3x4ktqynkrmavq7chvpa3jpe7ceqwc0lssvcyre5d0s5arcxu"
     );
+    let liq_issuer_raw =
+        fort_state::treasury::default_liquidity_pool_admin_tag_for_chain(MARANAIA_CHAIN_ID).unwrap();
+    let liq_issuer_t40 = fort_crypto::derive_tag40(liq_issuer_raw, MARANAIA_CHAIN_ID, liq_addr);
+    // FortitudeLiquidityPool.poolInfo() -> (u64, bytes32, tag40, uint128, uint128, uint128, uint128, uint128, uint128, u64)
+    // Layout: 8 + 32 + 40 + 6*16 + 8 = 184 bytes
+    let liq_info = node
+        .call_contract_readonly(liq_addr, [0u8; 32], fip4_sel("poolInfo()").to_vec())
+        .await
+        .unwrap();
+    assert_eq!(liq_info.len(), 184, "FortitudeLiquidityPool poolInfo() length mismatch");
+    assert_eq!(u64::from_le_bytes(liq_info[0..8].try_into().unwrap()), MARANAIA_CHAIN_ID);
+    assert_eq!(&liq_info[8..40], &doc.canonical_hash());
+    assert_eq!(&liq_info[40..80], &liq_issuer_t40);
+    assert_eq!(u128::from_le_bytes(liq_info[80..96].try_into().unwrap()), 500_000 * FORT);
+    assert_eq!(u128::from_le_bytes(liq_info[96..112].try_into().unwrap()), 500_000 * FORT);
+    assert_eq!(u128::from_le_bytes(liq_info[112..128].try_into().unwrap()), 0);
+    assert_eq!(u128::from_le_bytes(liq_info[128..144].try_into().unwrap()), 0);
+    assert_eq!(u128::from_le_bytes(liq_info[144..160].try_into().unwrap()), 0);
+    assert_eq!(u128::from_le_bytes(liq_info[160..176].try_into().unwrap()), 0);
+    assert_eq!(u64::from_le_bytes(liq_info[176..184].try_into().unwrap()), 0);
+    let liq_custody = provider.get_custody_state(&liq_addr).unwrap().unwrap();
+    assert_eq!(liq_custody.custody_balance, 500_000 * FORT);
+    assert_eq!(liq_custody.reserved_total, 0);
     let adv_admin_raw =
         fort_state::treasury::default_advisory_pool_admin_tag_for_chain(MARANAIA_CHAIN_ID).unwrap();
     let inv_admin_raw =
@@ -2044,9 +2138,10 @@ async fn v094_maranaia_genesis_doc_proxy_and_verifier_ids() {
         assert_eq!(custody.reserved_total, 0, "{pool_name} reserved_total");
     }
 
-    // Verify supply conservation at Block 0: total_contract_custody = 1.5M, grexie_treasury_emitted = 2.35M
+    // Verify supply conservation at Block 0: total_contract_custody = 2.0M (500K Liquidity + 500K Advisory + 1M Investor),
+    // grexie_treasury_emitted = 2.35M (350K Dev + 2.0M pools)
     let snap = node.supply_snapshot();
-    assert_eq!(snap.total_contract_custody, 1_500_000 * FORT);
+    assert_eq!(snap.total_contract_custody, 2_000_000 * FORT);
     assert_eq!(snap.grexie_treasury_emitted, 2_350_000 * FORT);
 
     // Verify Block-0 FIP-1967 proxy storage slots and self-governed admin binding (`FIP-116` §6.2)
@@ -2177,5 +2272,175 @@ async fn v094_maranaia_genesis_doc_proxy_and_verifier_ids() {
     assert_ne!(
         fort_crypto::koala_sdr_seal_verifier_id_for_protocol(17),
         fort_crypto::koala_sdr_seal_verifier_id_for_protocol(16)
+    );
+}
+
+#[tokio::test]
+async fn v095_maranaia_and_mainnet_v18_genesis_installer_and_g1_bootstrap_verification() {
+    use fort_state::StateProvider;
+
+    assert!(
+        GRANTS_DAO_V095_WASM.len() <= fort_vm::MAX_DEPLOY_CODE_BYTES_V18,
+        "v0.9.5 Grants DAO exceeds 128 KiB V18 cap: {}B",
+        GRANTS_DAO_V095_WASM.len()
+    );
+
+    // 1. Verify committed `deploy/genesis/maranaia-v0.9.5.json` (Protocol V18) exact allocations_root
+    //    & Block-0 DaoUpgradeProxy + FortitudeGrantsDAO v0.9.5 + 3 Grexie pools + 5 vesting contracts!
+    let genesis_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/genesis/maranaia-v0.9.5.json");
+    let raw = std::fs::read_to_string(&genesis_path)
+        .expect("deploy/genesis/maranaia-v0.9.5.json must exist");
+    let doc: fort_node::types::GenesisDocument = serde_json::from_str(&raw).unwrap();
+    assert_eq!(doc.chain_id, MARANAIA_CHAIN_ID);
+    assert_eq!(doc.initial_protocol_version, 18);
+    assert_eq!(doc.vesting_genesis_ms, DEFAULT_MARANAIA_VESTING_GENESIS_MS);
+    assert_eq!(doc.initial_validators.len(), 4);
+    assert_ne!(doc.genesis_nonce, [0u8; 32]);
+
+    let val_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let mut cfg = NodeConfig::devnet_default().unwrap();
+    cfg.chain_id = MARANAIA_CHAIN_ID;
+    cfg.genesis_hash = doc.canonical_hash();
+    cfg.validator_key = val_kp.clone();
+    cfg.trusted_validators = vec![val_kp.address()];
+    cfg.protocol_schedule = ProtocolSchedule::v18_095_genesis();
+
+    let provider = Arc::new(MemoryStateProvider::new());
+    let vm = FortVm::with_v18_defaults()
+        .unwrap()
+        .with_chain_context(MARANAIA_CHAIN_ID, doc.canonical_hash());
+    let node = FortNode::new(cfg, provider.clone(), vm);
+
+    let authority_tag =
+        fort_state::treasury::default_grants_dao_authority_tag_for_chain(MARANAIA_CHAIN_ID)
+            .unwrap();
+    let (dao_addr, _v_addrs, alloc_roots, final_roots) = node
+        .install_monetary_policy_genesis_checked(
+            DEFAULT_MARANAIA_VESTING_GENESIS_MS,
+            VESTING_WASM,
+            GRANTS_DAO_V095_WASM,
+            authority_tag,
+            if doc.allocations_root == [0u8; 32] {
+                None
+            } else {
+                Some(doc.allocations_root)
+            },
+        )
+        .await
+        .expect("Maranaia v0.9.5 V18 genesis installation must succeed");
+    println!(
+        "MARANAIA_V095_ALLOCATIONS_ROOT={}",
+        hex::encode(alloc_roots.state_root)
+    );
+    println!(
+        "MARANAIA_V095_GENESIS_HASH={}",
+        hex::encode(doc.canonical_hash())
+    );
+    assert_eq!(
+        alloc_roots.state_root, doc.allocations_root,
+        "maranaia-v0.9.5.json allocations_root mismatch"
+    );
+    assert_ne!(final_roots.state_root, alloc_roots.state_root);
+
+    // Verify delegated v0.9.5 views through DaoUpgradeProxy on Maranaia 4314
+    let gh = node
+        .call_contract_readonly(dao_addr, [0u8; 32], fip4_sel("genesisHash()").to_vec())
+        .await
+        .unwrap();
+    assert_eq!(gh.as_slice(), &doc.canonical_hash());
+    let boot_cnt = node
+        .call_contract_readonly(
+            dao_addr,
+            [0u8; 32],
+            fip4_sel("bootstrapActionCount()").to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(u64::from_le_bytes(boot_cnt.try_into().unwrap()), 0);
+    let retired = node
+        .call_contract_readonly(
+            dao_addr,
+            [0u8; 32],
+            fip4_sel("bootstrapRetired()").to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retired, vec![0u8]);
+    let tot_pow = node
+        .call_contract_readonly(
+            dao_addr,
+            [0u8; 32],
+            fip4_sel("totalActiveVotingPower()").to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(u128::from_le_bytes(tot_pow.try_into().unwrap()), 10_000);
+    let bond_esc = node
+        .call_contract_readonly(dao_addr, [0u8; 32], fip4_sel("bondEscrow()").to_vec())
+        .await
+        .unwrap();
+    assert_eq!(u128::from_le_bytes(bond_esc.try_into().unwrap()), 0);
+
+    // 2. Verify Mainnet (4134) V18 genesis installation with v0.9.5 FortitudeGrantsDAO!
+    let mut m_cfg = NodeConfig::devnet_default().unwrap();
+    m_cfg.chain_id = MAINNET_CHAIN_ID;
+    m_cfg.genesis_hash = sha3_256(b"fort:mainnet:4134:v0.9.5:test-genesis:");
+    m_cfg.validator_key = val_kp.clone();
+    m_cfg.trusted_validators = vec![val_kp.address()];
+    m_cfg.protocol_schedule = ProtocolSchedule::v18_095_genesis();
+
+    let m_provider = Arc::new(MemoryStateProvider::new());
+    let m_vm = FortVm::with_v18_defaults()
+        .unwrap()
+        .with_chain_context(MAINNET_CHAIN_ID, m_cfg.genesis_hash);
+    let m_node = FortNode::new(m_cfg, m_provider.clone(), m_vm);
+
+    let m_auth_tag =
+        fort_state::treasury::default_grants_dao_authority_tag_for_chain(MAINNET_CHAIN_ID)
+            .unwrap();
+    let (m_dao_addr, m_v_addrs, m_alloc, m_final) = m_node
+        .install_monetary_policy_genesis_checked(
+            DEFAULT_MARANAIA_VESTING_GENESIS_MS,
+            VESTING_WASM,
+            GRANTS_DAO_V095_WASM,
+            m_auth_tag,
+            None,
+        )
+        .await
+        .expect("Mainnet 4134 V18 genesis installation with v0.9.5 DAO must succeed");
+    assert_eq!(m_dao_addr, dao_treasury_address_for_chain(MAINNET_CHAIN_ID));
+    assert_ne!(m_alloc.state_root, [0u8; 32]);
+    assert_ne!(m_final.state_root, m_alloc.state_root);
+
+    // Mainnet Role 0 auto-released 350K + 2.0M Grexie custody pools + exact FIP-104 supply conservation
+    assert_eq!(
+        m_provider.get_account(&m_v_addrs[0]).unwrap().unwrap().balance,
+        7_650_000 * FORT
+    );
+    let m_snap = m_node.supply_snapshot();
+    let m_ext = m_provider.get_supply_ext().unwrap();
+    m_snap
+        .verify_invariants_for_chain_with_ext(MAINNET_CHAIN_ID, &m_ext)
+        .expect("Mainnet 4134 V18 FIP-104 conservation must hold");
+    assert_eq!(
+        m_node
+            .call_contract_readonly(m_dao_addr, [0u8; 32], fip4_sel("timelockMs()").to_vec())
+            .await
+            .unwrap()
+            .as_slice(),
+        &(7 * 86_400_000u64).to_le_bytes()
+    );
+    assert_eq!(
+        m_node
+            .call_contract_readonly(
+                m_dao_addr,
+                [0u8; 32],
+                fip4_sel("implementation()").to_vec(),
+            )
+            .await
+            .unwrap()
+            .as_slice(),
+        fort_state::treasury::dao_implementation_address_for_chain(MAINNET_CHAIN_ID).as_bytes()
     );
 }

@@ -11,8 +11,8 @@ use anyhow::Result;
 use bytes::Bytes;
 use fort_crypto::{sha3_256, Address};
 use fort_vm::proxy::{
-    is_immutable_vesting_contract, PROXY_ADMIN_SLOT, PROXY_FROZEN_SLOT, PROXY_IMPLEMENTATION_SLOT,
-    PROXY_TIMELOCK_SLOT,
+    is_immutable_genesis_contract, is_immutable_vesting_contract, PROXY_ADMIN_SLOT,
+    PROXY_FROZEN_SLOT, PROXY_IMPLEMENTATION_SLOT, PROXY_TIMELOCK_SLOT,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
@@ -2740,7 +2740,8 @@ fn build_code_info_value_at(
         .map(|b| b.iter().any(|&x| x != 0))
         .unwrap_or(false);
     let immutable_vesting = is_immutable_vesting_contract(addr);
-    let is_proxy = impl_addr.is_some() && !immutable_vesting;
+    let immutable_genesis = is_immutable_genesis_contract(addr);
+    let is_proxy = impl_addr.is_some() && !immutable_genesis;
     let (sys_init_addr, sys_init_key) = fort_state::pending_creator_init_key(addr);
     let pending_creator_init = if let Some(req_h) = target_height {
         node.provider()
@@ -2767,6 +2768,7 @@ fn build_code_info_value_at(
         "storage_mode": storage_mode,
         "storage_root": hex::encode(acct.storage_root),
         "immutable_vesting": immutable_vesting,
+        "immutable_genesis_contract": immutable_genesis,
         "pending_creator_init": pending_creator_init,
         "proxy": {
             "is_fip1967_proxy": is_proxy,
@@ -2869,18 +2871,74 @@ fn build_supply_value(node: &FortNode) -> Value {
     } else {
         "draft_baseline_only"
     };
+    let chain_id = node.chain_id();
+    let pool_custody_str = |addr: Address| -> String {
+        node.get_custody_state(&addr)
+            .ok()
+            .flatten()
+            .map(|cs| cs.custody_balance)
+            .unwrap_or(0)
+            .to_string()
+    };
+    let liquidity_pool_custody =
+        pool_custody_str(fort_state::treasury::liquidity_pool_address_for_chain(chain_id));
+    let advisory_pool_custody =
+        pool_custody_str(fort_state::treasury::advisory_pool_address_for_chain(chain_id));
+    let investor_pool_custody =
+        pool_custody_str(fort_state::treasury::investor_pool_address_for_chain(chain_id));
+    let bounty_addr = fort_state::treasury::bug_bounty_proxy_address_for_chain(chain_id);
+    let bug_bounty_custody_u128 = node
+        .get_custody_state(&bounty_addr)
+        .ok()
+        .flatten()
+        .map(|cs| cs.custody_balance)
+        .unwrap_or(0);
+    let (pre_mainnet_bounty_custody_u128, post_mainnet_bounty_custody_u128) = {
+        let mut slot4_key = [0u8; 32];
+        slot4_key[31] = 4;
+        let mut slot6_key = [0u8; 32];
+        slot6_key[31] = 6;
+        match node
+            .provider()
+            .get_storage(&bounty_addr, &slot4_key)
+            .ok()
+            .flatten()
+        {
+            Some(word4) if word4.len() == 32 => {
+                let pre = u128::from_be_bytes(word4[16..32].try_into().unwrap());
+                let stored_post = u128::from_be_bytes(word4[0..16].try_into().unwrap());
+                let tracked = node
+                    .provider()
+                    .get_storage(&bounty_addr, &slot6_key)
+                    .ok()
+                    .flatten()
+                    .filter(|w| w.len() == 32)
+                    .map(|w| u128::from_be_bytes(w[16..32].try_into().unwrap()))
+                    .unwrap_or(pre.saturating_add(stored_post));
+                let unsynced = bug_bounty_custody_u128.saturating_sub(tracked);
+                (pre, stored_post.saturating_add(unsynced))
+            }
+            _ => (0u128, bug_bounty_custody_u128),
+        }
+    };
     json!({
         "active": active,
         "certified": certified,
         "status": status,
-        "chain_id": node.chain_id(),
+        "chain_id": chain_id,
         "protocol_version": params.protocol_version,
         "height": height,
         "finalized_height": finalized_height,
         "supply_root": root,
         "header_supply_root": header_supply_root,
-        "invariants_ok": snap.verify_invariants_for_chain_with_ext(node.chain_id(), &supply_ext).is_ok(),
+        "invariants_ok": snap.verify_invariants_for_chain_with_ext(chain_id, &supply_ext).is_ok(),
         "snapshot": snap.to_json_strings(),
+        "liquidity_pool_custody": liquidity_pool_custody,
+        "advisory_pool_custody": advisory_pool_custody,
+        "investor_pool_custody": investor_pool_custody,
+        "bug_bounty_custody": bug_bounty_custody_u128.to_string(),
+        "pre_mainnet_bounty_custody": pre_mainnet_bounty_custody_u128.to_string(),
+        "post_mainnet_bounty_custody": post_mainnet_bounty_custody_u128.to_string(),
         "unspent_sponsor_budgets": supply_ext.unspent_sponsor_budgets.to_string(),
         "testnet_genesis_liquid": supply_ext.testnet_genesis_liquid.to_string(),
         "deferred_escrow_total": supply_ext.deferred_escrow_total.to_string(),
@@ -2899,6 +2957,7 @@ fn build_protocol_params_value(node: &FortNode) -> Value {
         "finalized_height": node.finalized_height(),
         "slot_ms": node.slot_interval().as_millis() as u64,
         "active_base_fee": active_base_fee.to_string(),
+        "max_deploy_code_bytes": params.max_deploy_code_bytes(),
         "params": params,
         "fip1967_slots": {
             "implementation": format!("0x{}", hex::encode(PROXY_IMPLEMENTATION_SLOT)),
@@ -5610,7 +5669,8 @@ async fn handle_http_route(
                 }
             }
             let base_fee = node.base_fee_for(s.target_contract);
-            let min_fee = crate::scheduler::required_shielded_base_fee(
+            let min_fee = crate::scheduler::required_shielded_base_fee_for_protocol(
+                active_params.protocol_version,
                 active_params.fixed_resource_fees,
                 base_fee,
                 body.gas_limit,

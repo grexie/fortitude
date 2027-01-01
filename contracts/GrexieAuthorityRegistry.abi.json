@@ -1,0 +1,886 @@
+{
+  "compiler": "forc 0.9.4",
+  "contract": "GrexieAuthorityRegistry",
+  "interface_ids": [
+    [
+      "IFRC165",
+      "0x80ada41b"
+    ]
+  ],
+  "entries": [
+    {
+      "kind": "constructor",
+      "name": "init",
+      "signature": "init(u64)",
+      "selector": "0x00000000",
+      "inputs": [
+        {
+          "name": "_lockMode",
+          "type": "u64"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "chainId",
+      "signature": "chainId()",
+      "selector": "0x0101332c",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "genesisHash",
+      "signature": "genesisHash()",
+      "selector": "0xab35892b",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "initialized",
+      "signature": "initialized()",
+      "selector": "0x0fdc638e",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "recoveryThreshold",
+      "signature": "recoveryThreshold()",
+      "selector": "0x26aeb830",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u8"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "recoveryKeyCount",
+      "signature": "recoveryKeyCount()",
+      "selector": "0x30723fa1",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u8"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "globalEpoch",
+      "signature": "globalEpoch()",
+      "selector": "0x0e389c7f",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "recoverySetEpoch",
+      "signature": "recoverySetEpoch()",
+      "selector": "0xc68c3f19",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "proposalNonce",
+      "signature": "proposalNonce()",
+      "selector": "0x35ace3ce",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "proposalCount",
+      "signature": "proposalCount()",
+      "selector": "0x02bd1509",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "activeUpgradeProposalId",
+      "signature": "activeUpgradeProposalId()",
+      "selector": "0x1b20fcc3",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "defaultOpRaw",
+      "signature": "defaultOpRaw()",
+      "selector": "0xb012ed11",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "recoveryTagsInitialized",
+      "signature": "recoveryTagsInitialized()",
+      "selector": "0x52753fc6",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "recoveryTagThreshold",
+      "signature": "recoveryTagThreshold()",
+      "selector": "0x3d624118",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u8"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "recoveryEmergencyThreshold",
+      "signature": "recoveryEmergencyThreshold()",
+      "selector": "0x4be08ae1",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u8"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "recoveryTagCount",
+      "signature": "recoveryTagCount()",
+      "selector": "0x0d6290f4",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u8"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "proxiableUUID",
+      "signature": "proxiableUUID()",
+      "selector": "0x9b4a4562",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "implementation",
+      "signature": "implementation()",
+      "selector": "0xf5d97006",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "initGenesis",
+      "signature": "initGenesis(u64,bytes,bytes,u8,bytes)",
+      "selector": "0x4af09924",
+      "inputs": [
+        {
+          "name": "_chainId",
+          "type": "u64"
+        },
+        {
+          "name": "_devDest",
+          "type": "bytes"
+        },
+        {
+          "name": "_packedEntries",
+          "type": "bytes"
+        },
+        {
+          "name": "_recoveryThreshold",
+          "type": "u8"
+        },
+        {
+          "name": "_packedRecoveryKeys",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "initRecoveryTags",
+      "signature": "initRecoveryTags(u8,u8,bytes)",
+      "selector": "0x259116a7",
+      "inputs": [
+        {
+          "name": "_normalThreshold",
+          "type": "u8"
+        },
+        {
+          "name": "_emergencyThreshold",
+          "type": "u8"
+        },
+        {
+          "name": "_packedRecoveryTag40s",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "initWithGenesis",
+      "signature": "initWithGenesis(bytes32)",
+      "selector": "0x8ea7fa72",
+      "inputs": [
+        {
+          "name": "_genesisHash",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "authorityOf",
+      "signature": "authorityOf(bytes40)",
+      "selector": "0x65c4e4f2",
+      "inputs": [
+        {
+          "name": "contractTag",
+          "type": "bytes40"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes40"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "isOperational",
+      "signature": "isOperational(bytes40,bytes40)",
+      "selector": "0x3431d834",
+      "inputs": [
+        {
+          "name": "contractTag",
+          "type": "bytes40"
+        },
+        {
+          "name": "caller",
+          "type": "bytes40"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "isRecovery",
+      "signature": "isRecovery(bytes40,bytes40)",
+      "selector": "0xb024a0b7",
+      "inputs": [
+        {
+          "name": "contractTag",
+          "type": "bytes40"
+        },
+        {
+          "name": "caller",
+          "type": "bytes40"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "recoveryTagConfig",
+      "signature": "recoveryTagConfig()",
+      "selector": "0xdfb5139c",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(u8,u8,u8)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "recoveryTagAt",
+      "signature": "recoveryTagAt(u8)",
+      "selector": "0xef3b15dd",
+      "inputs": [
+        {
+          "name": "idx",
+          "type": "u8"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes40"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "proposalApprovalStatus",
+      "signature": "proposalApprovalStatus(u64)",
+      "selector": "0x5f03a513",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(u8,u8,u8,uint256)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "authorityEpochOf",
+      "signature": "authorityEpochOf(bytes40)",
+      "selector": "0xb7de8fd3",
+      "inputs": [
+        {
+          "name": "contractTag",
+          "type": "bytes40"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "devTreasuryDestination",
+      "signature": "devTreasuryDestination()",
+      "selector": "0x3883cab8",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "verifyRecoverySignatures",
+      "signature": "verifyRecoverySignatures(bytes32,bytes,bytes,bool)",
+      "selector": "0xcb189632",
+      "inputs": [
+        {
+          "name": "digest",
+          "type": "bytes32"
+        },
+        {
+          "name": "signerIndices",
+          "type": "bytes"
+        },
+        {
+          "name": "packedSigs",
+          "type": "bytes"
+        },
+        {
+          "name": "requireFullQuorum",
+          "type": "bool"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "recoveryConfig",
+      "signature": "recoveryConfig()",
+      "selector": "0x679d8095",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(u8,u8,u64,u64)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "recoveryKeyAt",
+      "signature": "recoveryKeyAt(u8)",
+      "selector": "0x5db4abed",
+      "inputs": [
+        {
+          "name": "idx",
+          "type": "u8"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "getProposal",
+      "signature": "getProposal(u64)",
+      "selector": "0xc94720e8",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(u8,u8,address,bytes32,u8,bytes32,u64,u64,bool,string)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "proposeAuthorityChange",
+      "signature": "proposeAuthorityChange(u8,address,bytes40,bytes,u8,string,bytes,bytes)",
+      "selector": "0x4208b6d1",
+      "inputs": [
+        {
+          "name": "kind",
+          "type": "u8"
+        },
+        {
+          "name": "targetContract",
+          "type": "address"
+        },
+        {
+          "name": "newTag",
+          "type": "bytes40"
+        },
+        {
+          "name": "newBytes",
+          "type": "bytes"
+        },
+        {
+          "name": "newThreshold",
+          "type": "u8"
+        },
+        {
+          "name": "reason",
+          "type": "string"
+        },
+        {
+          "name": "signerIndices",
+          "type": "bytes"
+        },
+        {
+          "name": "packedSigs",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "proposeEmergencyRotation",
+      "signature": "proposeEmergencyRotation(u8,address,bytes40,bytes,string,bytes,bytes)",
+      "selector": "0xcc67783b",
+      "inputs": [
+        {
+          "name": "kind",
+          "type": "u8"
+        },
+        {
+          "name": "targetContract",
+          "type": "address"
+        },
+        {
+          "name": "newTag",
+          "type": "bytes40"
+        },
+        {
+          "name": "newDevDest",
+          "type": "bytes"
+        },
+        {
+          "name": "reason",
+          "type": "string"
+        },
+        {
+          "name": "signerIndices",
+          "type": "bytes"
+        },
+        {
+          "name": "packedSigs",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "executeAuthorityChange",
+      "signature": "executeAuthorityChange(u64)",
+      "selector": "0xfe674eb2",
+      "inputs": [
+        {
+          "name": "proposalId",
+          "type": "u64"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "cancelAuthorityChange",
+      "signature": "cancelAuthorityChange(u64,string,bytes,bytes)",
+      "selector": "0x59873ca8",
+      "inputs": [
+        {
+          "name": "proposalId",
+          "type": "u64"
+        },
+        {
+          "name": "reason",
+          "type": "string"
+        },
+        {
+          "name": "signerIndices",
+          "type": "bytes"
+        },
+        {
+          "name": "packedSigs",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "verifyAndRecordRecoveryCancel",
+      "signature": "verifyAndRecordRecoveryCancel(bytes32,bytes,bytes)",
+      "selector": "0xa27719e2",
+      "inputs": [
+        {
+          "name": "actionDigest",
+          "type": "bytes32"
+        },
+        {
+          "name": "signerIndices",
+          "type": "bytes"
+        },
+        {
+          "name": "packedSigs",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "proposeAuthorityChangeByTag",
+      "signature": "proposeAuthorityChangeByTag(u8,address,bytes40,bytes,u8,u8,string)",
+      "selector": "0xf72598da",
+      "inputs": [
+        {
+          "name": "kind",
+          "type": "u8"
+        },
+        {
+          "name": "targetContract",
+          "type": "address"
+        },
+        {
+          "name": "newTag",
+          "type": "bytes40"
+        },
+        {
+          "name": "newBytes",
+          "type": "bytes"
+        },
+        {
+          "name": "newNormalThreshold",
+          "type": "u8"
+        },
+        {
+          "name": "newEmergencyThreshold",
+          "type": "u8"
+        },
+        {
+          "name": "reason",
+          "type": "string"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "proposeEmergencyRotationByTag",
+      "signature": "proposeEmergencyRotationByTag(u8,address,bytes40,bytes,string)",
+      "selector": "0xc7703737",
+      "inputs": [
+        {
+          "name": "kind",
+          "type": "u8"
+        },
+        {
+          "name": "targetContract",
+          "type": "address"
+        },
+        {
+          "name": "newTag",
+          "type": "bytes40"
+        },
+        {
+          "name": "newDevDest",
+          "type": "bytes"
+        },
+        {
+          "name": "reason",
+          "type": "string"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "approveAuthorityChangeByTag",
+      "signature": "approveAuthorityChangeByTag(u64)",
+      "selector": "0x319a770c",
+      "inputs": [
+        {
+          "name": "proposalId",
+          "type": "u64"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "cancelAuthorityChangeByTag",
+      "signature": "cancelAuthorityChangeByTag(u64,string)",
+      "selector": "0x66f01b25",
+      "inputs": [
+        {
+          "name": "proposalId",
+          "type": "u64"
+        },
+        {
+          "name": "reason",
+          "type": "string"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "authorizeExternalCancelByTag",
+      "signature": "authorizeExternalCancelByTag(address,bytes32)",
+      "selector": "0xa3f19161",
+      "inputs": [
+        {
+          "name": "consumerContract",
+          "type": "address"
+        },
+        {
+          "name": "actionDigest",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "consumeExternalCancelByTag",
+      "signature": "consumeExternalCancelByTag(bytes32)",
+      "selector": "0x485f4921",
+      "inputs": [
+        {
+          "name": "actionDigest",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "supportsInterface",
+      "signature": "supportsInterface(bytes4)",
+      "selector": "0x80ada41b",
+      "inputs": [
+        {
+          "name": "interfaceId",
+          "type": "bytes4"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
+    }
+  ]
+}

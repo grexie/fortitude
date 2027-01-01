@@ -1,0 +1,112 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    font-size: 14px;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer components {
+  .fs-container {
+    @apply mx-auto w-full max-w-[1120px] px-4 sm:px-6;
+  }
+
+  .fs-card {
+    @apply rounded-xl border border-[#E5E5E0] bg-white dark:border-[#262932] dark:bg-[#15171C];
+  }
+
+  .fs-card-header {
+    @apply flex items-center justify-between gap-2 border-b border-[#E5E5E0] px-4 py-3 dark:border-[#262932];
+  }
+
+  .fs-label {
+    @apply text-[11px] font-semibold uppercase tracking-[0.04em] text-[#71717A] dark:text-[#9CA3AF];
+  }
+
+  .fs-link {
+    @apply text-[#4E2A9E] hover:text-[#3B1E7A] hover:underline dark:text-[#C4B5FD] dark:hover:text-[#DDD6FE];
+  }
+
+  .fs-pill-shielded {
+    @apply inline-flex items-center gap-1 rounded border border-[#CFE7D9] bg-[#EEF7F2] px-2 py-0.5 text-[11px] font-medium text-[#157347] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#6EE7B7];
+  }
+
+  .fs-pill-amber {
+    @apply inline-flex items-center gap-1 rounded border border-[#F5D08A] bg-[#FFFBEB] px-2 py-0.5 text-[11px] font-medium text-[#92400E] dark:border-[#4D3B18] dark:bg-[#231B0B] dark:text-[#FBBF24];
+  }
+
+  .fs-pill-red {
+    @apply inline-flex items-center gap-1 rounded border border-[#FECACA] bg-[#FEF2F2] px-2 py-0.5 text-[11px] font-medium text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2A1216] dark:text-[#FCA5A5];
+  }
+
+  .fs-pill-purple {
+    @apply inline-flex items-center gap-1 rounded border border-[#D8CCF3] bg-[#F5F2FC] px-2 py-0.5 text-[11px] font-medium text-[#4E2A9E] dark:border-[#362759] dark:bg-[#1E1730] dark:text-[#C4B5FD];
+  }
+
+  .fs-pill-muted {
+    @apply inline-flex items-center gap-1 rounded border border-[#E5E5E0] bg-[#F7F7F5] px-2 py-0.5 text-[11px] font-medium text-[#52525B] dark:border-[#2A2E38] dark:bg-[#1C1F26] dark:text-[#A1A1AA];
+  }
+
+  .fs-input {
+    @apply w-full rounded-lg border border-[#D4D4CE] bg-white px-3 py-2 text-[13px] text-[#111113] placeholder:text-[#A1A1AA] transition-colors hover:border-[#B8B8B0] focus:border-[#111113] focus:outline-none focus:ring-2 focus:ring-[#111113]/10 dark:border-[#2E323D] dark:bg-[#0E0F12] dark:text-[#F4F4F5] dark:placeholder:text-[#71717A] dark:hover:border-[#3F4554] dark:focus:border-[#A1A1AA] dark:focus:ring-white/10;
+  }
+
+  select.fs-input {
+    appearance: none;
+    -webkit-appearance: none;
+    -moz-appearance: none;
+    @apply h-[36px] cursor-pointer pr-9 leading-tight;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2352525B' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 0.7rem center;
+    background-size: 14px 14px;
+  }
+
+  .dark select.fs-input {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23A1A1AA' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  }
+
+  .fs-btn-primary {
+    @apply inline-flex h-[36px] items-center justify-center gap-1.5 rounded-lg bg-[#111113] px-3.5 text-[12.5px] font-semibold text-white transition-colors hover:bg-[#27272A] disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#F4F4F5] dark:text-[#111113] dark:hover:bg-[#E4E4E7];
+  }
+
+  .fs-btn-secondary {
+    @apply inline-flex h-[36px] items-center justify-center gap-1.5 rounded-lg border border-[#D4D4CE] bg-white px-3 text-[12.5px] font-medium text-[#111113] transition-colors hover:bg-[#F7F7F5] disabled:cursor-not-allowed disabled:opacity-40 dark:border-[#2E323D] dark:bg-[#181A20] dark:text-[#E4E4E7] dark:hover:bg-[#22252E];
+  }
+
+  .fs-btn-emerald {
+    @apply inline-flex h-[36px] items-center justify-center gap-1.5 rounded-lg bg-[#157347] px-3.5 text-[12.5px] font-semibold text-white transition-colors hover:bg-[#115E3A] disabled:cursor-not-allowed disabled:opacity-45;
+  }
+
+  .fs-btn-danger {
+    @apply inline-flex h-[36px] items-center justify-center gap-1.5 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 text-[12.5px] font-medium text-[#991B1B] transition-colors hover:bg-[#FEE2E2] disabled:cursor-not-allowed disabled:opacity-45 dark:border-[#4C1D24] dark:bg-[#2A1216] dark:text-[#FCA5A5];
+  }
+
+  .fs-table {
+    @apply w-full text-left text-[13px];
+  }
+
+  .fs-table thead {
+    @apply border-b border-[#E5E5E0] bg-[#F7F7F5] text-[11.5px] font-semibold uppercase tracking-[0.03em] text-[#71717A] dark:border-[#262932] dark:bg-[#191C22] dark:text-[#9CA3AF];
+  }
+
+  .fs-table th {
+    @apply whitespace-nowrap px-4 py-2.5 font-semibold;
+  }
+
+  .fs-table tbody {
+    @apply divide-y divide-[#ECECE7] dark:divide-[#20232B];
+  }
+
+  .fs-table td {
+    @apply px-4 py-3 align-middle;
+  }
+}

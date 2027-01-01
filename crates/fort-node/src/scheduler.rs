@@ -89,6 +89,15 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
         {
             writes.insert(ResourceKey::DeploymentBarrier);
             writes.insert(ResourceKey::AllSponsors);
+            let reg_addr = fort_state::treasury::grexie_authority_registry_address_for_chain(
+                tx.body.chain_id,
+            );
+            let bty_addr =
+                fort_state::treasury::bug_bounty_proxy_address_for_chain(tx.body.chain_id);
+            reads.insert(ResourceKey::Account(reg_addr));
+            reads.insert(ResourceKey::ContractWholeRead(reg_addr));
+            writes.insert(ResourceKey::Account(bty_addr));
+            writes.insert(ResourceKey::ContractWhole(bty_addr));
             for role in 1u8..=4 {
                 let v_addr = fort_state::treasury::vesting_contract_address_for_chain(
                     tx.body.chain_id,
@@ -97,6 +106,30 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
                 writes.insert(ResourceKey::Account(v_addr));
                 writes.insert(ResourceKey::ContractWhole(v_addr));
             }
+        }
+        if fort_state::treasury::is_monetary_policy_chain(tx.body.chain_id)
+            && fort_state::is_fip120_bug_bounty_address(tx.body.chain_id, &wk.contract)
+        {
+            let reg_addr = fort_state::treasury::grexie_authority_registry_address_for_chain(
+                tx.body.chain_id,
+            );
+            let dao_addr = fort_state::treasury::dao_treasury_address_for_chain(tx.body.chain_id);
+            let v3_addr =
+                fort_state::treasury::vesting_contract_address_for_chain(tx.body.chain_id, 3);
+            writes.insert(ResourceKey::DeploymentBarrier);
+            reads.insert(ResourceKey::Account(reg_addr));
+            reads.insert(ResourceKey::ContractWholeRead(reg_addr));
+            writes.insert(ResourceKey::Account(v3_addr));
+            writes.insert(ResourceKey::ContractWhole(v3_addr));
+            writes.insert(ResourceKey::Account(dao_addr));
+            writes.insert(ResourceKey::ContractWhole(dao_addr));
+        }
+        if fort_state::treasury::is_monetary_policy_chain(tx.body.chain_id)
+            && fort_state::is_grexie_authority_registry_address(tx.body.chain_id, &wk.contract)
+        {
+            writes.insert(ResourceKey::DeploymentBarrier);
+            writes.insert(ResourceKey::Account(wk.contract));
+            writes.insert(ResourceKey::ContractWhole(wk.contract));
         }
     }
 
@@ -121,18 +154,54 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
                 // `FIP-101` / `FIP-116`: Canonical `FortitudeGrantsDAO` auto-claims outstanding
                 // vesting from Pools 1..=4, and can bridge into `L1_SPONSOR_REG`, so serialize against
                 // direct `TreasuryVesting` calls and sponsored transactions (`MONETARY-001`).
-                if fort_state::treasury::is_monetary_policy_chain(tx.body.chain_id)
-                    && fort_state::is_fip116_grants_dao_address(tx.body.chain_id, &target)
-                {
-                    writes.insert(ResourceKey::DeploymentBarrier);
-                    writes.insert(ResourceKey::AllSponsors);
-                    for role in 1u8..=4 {
-                        let v_addr = fort_state::treasury::vesting_contract_address_for_chain(
-                            tx.body.chain_id,
-                            role,
-                        );
-                        writes.insert(ResourceKey::Account(v_addr));
-                        writes.insert(ResourceKey::ContractWhole(v_addr));
+                if fort_state::treasury::is_monetary_policy_chain(tx.body.chain_id) {
+                    let cid = tx.body.chain_id;
+                    let reg_addr =
+                        fort_state::treasury::grexie_authority_registry_address_for_chain(cid);
+                    let bty_addr = fort_state::treasury::bug_bounty_proxy_address_for_chain(cid);
+                    let dao_addr = fort_state::treasury::dao_treasury_address_for_chain(cid);
+                    let v0_addr = fort_state::treasury::vesting_contract_address_for_chain(cid, 0);
+                    let v3_addr = fort_state::treasury::vesting_contract_address_for_chain(cid, 3);
+                    let liq_addr = fort_state::treasury::liquidity_pool_address_for_chain(cid);
+                    let adv_addr = fort_state::treasury::advisory_pool_address_for_chain(cid);
+                    let inv_addr = fort_state::treasury::investor_pool_address_for_chain(cid);
+                    if target == dao_addr {
+                        writes.insert(ResourceKey::DeploymentBarrier);
+                        writes.insert(ResourceKey::AllSponsors);
+                        reads.insert(ResourceKey::Account(reg_addr));
+                        reads.insert(ResourceKey::ContractWholeRead(reg_addr));
+                        writes.insert(ResourceKey::Account(bty_addr));
+                        writes.insert(ResourceKey::ContractWhole(bty_addr));
+                        for role in 1u8..=4 {
+                            let v_addr =
+                                fort_state::treasury::vesting_contract_address_for_chain(cid, role);
+                            writes.insert(ResourceKey::Account(v_addr));
+                            writes.insert(ResourceKey::ContractWhole(v_addr));
+                        }
+                    } else if target == bty_addr {
+                        writes.insert(ResourceKey::DeploymentBarrier);
+                        reads.insert(ResourceKey::Account(reg_addr));
+                        reads.insert(ResourceKey::ContractWholeRead(reg_addr));
+                        writes.insert(ResourceKey::Account(v3_addr));
+                        writes.insert(ResourceKey::ContractWhole(v3_addr));
+                        writes.insert(ResourceKey::Account(dao_addr));
+                        writes.insert(ResourceKey::ContractWhole(dao_addr));
+                    } else if target == reg_addr {
+                        writes.insert(ResourceKey::DeploymentBarrier);
+                        writes.insert(ResourceKey::Account(reg_addr));
+                        writes.insert(ResourceKey::ContractWhole(reg_addr));
+                    } else if target == v3_addr {
+                        writes.insert(ResourceKey::Account(bty_addr));
+                        writes.insert(ResourceKey::ContractWhole(bty_addr));
+                        writes.insert(ResourceKey::Account(dao_addr));
+                        writes.insert(ResourceKey::ContractWhole(dao_addr));
+                    } else if target == v0_addr
+                        || target == liq_addr
+                        || target == adv_addr
+                        || target == inv_addr
+                    {
+                        reads.insert(ResourceKey::Account(reg_addr));
+                        reads.insert(ResourceKey::ContractWholeRead(reg_addr));
                     }
                 }
                 if fort_state::is_fip103_sponsor_registry(&target) {
@@ -202,18 +271,54 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
                 // `execute_public_tx` executes contract code whenever `to_acct.code_hash.is_some()`
                 // even with empty calldata, so all `to: Some(_)` public txs wait behind `DeploymentBarrier` (`[VM-01]`).
                 reads.insert(ResourceKey::DeploymentBarrier);
-                if fort_state::treasury::is_monetary_policy_chain(tx.body.chain_id)
-                    && fort_state::is_fip116_grants_dao_address(tx.body.chain_id, &to)
-                {
-                    writes.insert(ResourceKey::DeploymentBarrier);
-                    writes.insert(ResourceKey::AllSponsors);
-                    for role in 1u8..=4 {
-                        let v_addr = fort_state::treasury::vesting_contract_address_for_chain(
-                            tx.body.chain_id,
-                            role,
-                        );
-                        writes.insert(ResourceKey::Account(v_addr));
-                        writes.insert(ResourceKey::ContractWhole(v_addr));
+                if fort_state::treasury::is_monetary_policy_chain(tx.body.chain_id) {
+                    let cid = tx.body.chain_id;
+                    let reg_addr =
+                        fort_state::treasury::grexie_authority_registry_address_for_chain(cid);
+                    let bty_addr = fort_state::treasury::bug_bounty_proxy_address_for_chain(cid);
+                    let dao_addr = fort_state::treasury::dao_treasury_address_for_chain(cid);
+                    let v0_addr = fort_state::treasury::vesting_contract_address_for_chain(cid, 0);
+                    let v3_addr = fort_state::treasury::vesting_contract_address_for_chain(cid, 3);
+                    let liq_addr = fort_state::treasury::liquidity_pool_address_for_chain(cid);
+                    let adv_addr = fort_state::treasury::advisory_pool_address_for_chain(cid);
+                    let inv_addr = fort_state::treasury::investor_pool_address_for_chain(cid);
+                    if to == dao_addr {
+                        writes.insert(ResourceKey::DeploymentBarrier);
+                        writes.insert(ResourceKey::AllSponsors);
+                        reads.insert(ResourceKey::Account(reg_addr));
+                        reads.insert(ResourceKey::ContractWholeRead(reg_addr));
+                        writes.insert(ResourceKey::Account(bty_addr));
+                        writes.insert(ResourceKey::ContractWhole(bty_addr));
+                        for role in 1u8..=4 {
+                            let v_addr =
+                                fort_state::treasury::vesting_contract_address_for_chain(cid, role);
+                            writes.insert(ResourceKey::Account(v_addr));
+                            writes.insert(ResourceKey::ContractWhole(v_addr));
+                        }
+                    } else if to == bty_addr {
+                        writes.insert(ResourceKey::DeploymentBarrier);
+                        reads.insert(ResourceKey::Account(reg_addr));
+                        reads.insert(ResourceKey::ContractWholeRead(reg_addr));
+                        writes.insert(ResourceKey::Account(v3_addr));
+                        writes.insert(ResourceKey::ContractWhole(v3_addr));
+                        writes.insert(ResourceKey::Account(dao_addr));
+                        writes.insert(ResourceKey::ContractWhole(dao_addr));
+                    } else if to == reg_addr {
+                        writes.insert(ResourceKey::DeploymentBarrier);
+                        writes.insert(ResourceKey::Account(reg_addr));
+                        writes.insert(ResourceKey::ContractWhole(reg_addr));
+                    } else if to == v3_addr {
+                        writes.insert(ResourceKey::Account(bty_addr));
+                        writes.insert(ResourceKey::ContractWhole(bty_addr));
+                        writes.insert(ResourceKey::Account(dao_addr));
+                        writes.insert(ResourceKey::ContractWhole(dao_addr));
+                    } else if to == v0_addr
+                        || to == liq_addr
+                        || to == adv_addr
+                        || to == inv_addr
+                    {
+                        reads.insert(ResourceKey::Account(reg_addr));
+                        reads.insert(ResourceKey::ContractWholeRead(reg_addr));
                     }
                 }
                 if fort_state::is_fip103_sponsor_registry(&to) {
@@ -517,7 +622,27 @@ pub fn required_shielded_base_fee(
     pq_fuel: u64,
     s: &crate::types::ShieldedTxBody,
 ) -> Result<u128> {
-    required_shielded_base_fee_with_hotspot(
+    required_shielded_base_fee_with_hotspot_for_protocol(
+        crate::upgrade::PROTOCOL_VERSION_V18_095,
+        fixed_resource_fees,
+        local_base_fee,
+        10_000,
+        gas_limit,
+        pq_fuel,
+        s,
+    )
+}
+
+pub fn required_shielded_base_fee_for_protocol(
+    protocol_version: u32,
+    fixed_resource_fees: bool,
+    local_base_fee: u128,
+    gas_limit: u64,
+    pq_fuel: u64,
+    s: &crate::types::ShieldedTxBody,
+) -> Result<u128> {
+    required_shielded_base_fee_with_hotspot_for_protocol(
+        protocol_version,
         fixed_resource_fees,
         local_base_fee,
         10_000,
@@ -535,15 +660,35 @@ pub fn required_shielded_base_fee_with_hotspot(
     pq_fuel: u64,
     s: &crate::types::ShieldedTxBody,
 ) -> Result<u128> {
+    required_shielded_base_fee_with_hotspot_for_protocol(
+        crate::upgrade::PROTOCOL_VERSION_V18_095,
+        fixed_resource_fees,
+        local_base_fee,
+        hotspot_multiplier_bps,
+        gas_limit,
+        pq_fuel,
+        s,
+    )
+}
+
+pub fn required_shielded_base_fee_with_hotspot_for_protocol(
+    protocol_version: u32,
+    fixed_resource_fees: bool,
+    local_base_fee: u128,
+    hotspot_multiplier_bps: u128,
+    gas_limit: u64,
+    pq_fuel: u64,
+    s: &crate::types::ShieldedTxBody,
+) -> Result<u128> {
     if fixed_resource_fees {
         let op = if s.target_contract.is_none() && s.deploy_salt.is_none() {
             crate::economics::Operation::ShieldedTransfer
         } else if s.deploy_salt.is_some() {
             let raw_len = s.payload.len();
-            const MAX_DEPLOY_BYTES: usize = 65_536;
-            let code_bytes = if raw_len > MAX_DEPLOY_BYTES
+            let max_deploy_bytes = fort_vm::max_deploy_code_bytes_for_protocol(protocol_version);
+            let code_bytes = if raw_len > max_deploy_bytes
                 && s.payload.starts_with(b"FORTDEP1")
-                && raw_len <= MAX_DEPLOY_BYTES + 40
+                && raw_len <= max_deploy_bytes + 40
             {
                 (raw_len - 40) as u64
             } else {
@@ -555,7 +700,7 @@ pub fn required_shielded_base_fee_with_hotspot(
                 fuel_limit: gas_limit,
             }
         };
-        let base = crate::economics::fixed_base_fee(op)?;
+        let base = crate::economics::fixed_base_fee_for_protocol(protocol_version, op)?;
         let mult = hotspot_multiplier_bps.max(10_000);
         if mult == 10_000 {
             Ok(base)
@@ -4225,7 +4370,8 @@ async fn execute_shielded_tx(
             .saturating_add(pq_fuel)
             .saturating_add((s.payload.len() as u64).saturating_mul(20));
         // Enforce upfront shielded base-fee coverage BEFORE compiling bytecode (`[C-04]`).
-        let min_fee_needed = match required_shielded_base_fee_with_hotspot(
+        let min_fee_needed = match required_shielded_base_fee_with_hotspot_for_protocol(
+            vm.protocol_version(),
             fixed_resource_fees,
             base_fee,
             hotspot_bps,

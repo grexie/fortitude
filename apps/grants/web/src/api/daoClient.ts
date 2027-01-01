@@ -1,5 +1,5 @@
 /**
- * Fortitude Grants DAO RPC Client & FIP-4 Transaction Calldata Builders.
+ * Fortitude Grants DAO RPC Client & FIP-4 Transaction Calldata Builders (`v0.9.5` / Protocol `V18`).
  *
  * Reads live state directly from Fortitude RPC (`/rpc` proxied by the Solid server to
  * Maranaia Chain 4314 or Mainnet Chain 4134) via `POST /call`, `GET /status`, and `GET /supply`.
@@ -8,10 +8,13 @@
 
 import { formatErrorDetails } from "../analytics/consoleSanitizer";
 import {
+  type BootstrapDisclosureInput,
   Fip4Reader,
   ML_DSA_65_PUBKEY_LEN,
   ML_DSA_65_SIG_LEN,
+  SEALED_ENVELOPE_BYTES,
   bytesToHex,
+  computeSplitPayout,
   concatBytes,
   decodeFortAddress,
   deriveFip103SponsorId,
@@ -23,30 +26,44 @@ import {
   encodeString,
   encodeTag40Base36,
   encodeTag40Bytes,
+  encodeU128Le,
   encodeU16Le,
   encodeU32Le,
   encodeU64Le,
   encodeU8,
-  encodeU128Le,
   extractRawTag32Hex,
-  normalizeTag40Str,
-  SEALED_ENVELOPE_BYTES,
   fip4Selector,
   hexToBytes,
+  normalizeTag40Str,
   parseAndValidateForts3,
   sha3Hex,
+  splitPool3Release,
+  validateBootstrapDisclosure,
   verifyTag40NonZero,
 } from "../codec/fip4";
 import {
+  AUTHORITY_REGISTRY_ADDRESS,
+  type BootstrapActionKind,
+  type BootstrapActionRecord,
+  type BootstrapActionState,
+  BUG_BOUNTY_PROXY_ADDRESS,
+  type CustodyAccounting,
   DAO_POOLS,
+  type DaoProxyStatus,
   type DaoStateSnapshot,
+  type GovernanceProposalKindHint,
   type GrantProposal,
+  type GrantStatusInfo,
   GREXIE_VESTING_ADDRESS,
+  type MilestoneBondState,
   NETWORKS,
   type NetworkId,
   type ParticipantRecord,
   type PoolAccounting,
   type PoolId,
+  type ProposalContractSplit,
+  type ProposalPoolId,
+  type ProposalTallyInfo,
   type SponsoredContractEntry,
 } from "./types";
 
@@ -55,16 +72,34 @@ const VESTING_CLAIMABLE_SELECTOR = hexToBytes("0x30792662");
 const FORT_UNIT_WEI = 10n ** 18n;
 const FIP101_TERM_MS_10Y = 315_360_000_000n;
 const FIP101_TERM_MS_20Y = 630_720_000_000n;
+/** Role 0 initial Block-0 release (`350,000 FORT`, FIP-101/FIP-119 v0.9.5). */
+const FIP101_ROLE0_INITIAL_WEI = 350_000n * FORT_UNIT_WEI;
 const FIP101_CAPS_WEI: Record<0 | 1 | 2 | 3 | 4, bigint> = {
-  0: 8_500_000n * FORT_UNIT_WEI,
+  0: 8_000_000n * FORT_UNIT_WEI,
   1: 15_000_000n * FORT_UNIT_WEI,
   2: 6_000_000n * FORT_UNIT_WEI,
   3: 7_000_000n * FORT_UNIT_WEI,
   4: 2_000_000n * FORT_UNIT_WEI,
 };
 
+const ZERO_BYTES32_HEX = `0x${"00".repeat(32)}`;
+/** Canonical L1 precompile address forbidden as a proposal contract split target. */
+const L1_PRECOMPILE_HEX =
+  "0x06e1b3bcad723b6dc1ac0fdd62184577f3996f9c8144bb19e163c2ea8317b627";
+
+const POOL_ANNUAL_CAP_WEI: Record<1 | 2 | 3, bigint> = {
+  1: 1_000_000n * FORT_UNIT_WEI,
+  2: 540_000n * FORT_UNIT_WEI,
+  3: 441_000n * FORT_UNIT_WEI,
+};
+
 /**
- * Exact FIP-101 / FIP-116 integer vesting formula matching `fort-state/src/vesting.rs` byte-for-byte.
+ * Exact FIP-101 / FIP-116 / FIP-119 / FIP-120 integer vesting formula matching
+ * `fort-state/src/vesting.rs` byte-for-byte.
+ * - Role 0 (`grexie_treasury`): `8,000,000 FORT` total (`350,000` Block-0 + `7,650,000` 10y linear).
+ * - Roles 1..=4: `10%` Block-0 + `90%` 20y linear (for Role 3 combined 7M; use
+ *   `computeDaoPoolVested(3, ...)` for the 70% DAO audits share and
+ *   `computeBugBountyVested(...)` for the 30% Bug Bounty share).
  */
 export function computeFip101Vested(
   role: 0 | 1 | 2 | 3 | 4,
@@ -78,8 +113,23 @@ export function computeFip101Vested(
   const term = role === 0 ? FIP101_TERM_MS_10Y : FIP101_TERM_MS_20Y;
   const elapsedRaw = BigInt(blockMs - genesisMs);
   const elapsed = elapsedRaw > term ? term : elapsedRaw;
-  const initial = cap / 10n;
+  const initial = role === 0 ? FIP101_ROLE0_INITIAL_WEI : cap / 10n;
   return initial + ((cap - initial) * elapsed) / term;
+}
+
+/** Cumulative Grants DAO vested amount for Pool `1..=4` (applying Pool 3's 70% DAO audits split). */
+export function computeDaoPoolVested(
+  poolId: PoolId,
+  genesisMs: number,
+  blockMs: number
+): bigint {
+  const raw = computeFip101Vested(poolId, genesisMs, blockMs);
+  return poolId === 3 ? splitPool3Release(raw).auditsShare : raw;
+}
+
+/** Cumulative Bug Bounty Program vested amount (30% of Role 3: 210K genesis -> 2.1M over 20y). */
+export function computeBugBountyVested(genesisMs: number, blockMs: number): bigint {
+  return splitPool3Release(computeFip101Vested(3, genesisMs, blockMs)).bountyShare;
 }
 
 /**
@@ -103,7 +153,11 @@ export async function fetchBlockHeaderTimestamp(
     }
     return null;
   } catch (e: unknown) {
-    console.error("[grants:rpc] fetchBlockHeaderTimestamp failed", { chainId, height, ...formatErrorDetails(e) });
+    console.error("[grants:rpc] fetchBlockHeaderTimestamp failed", {
+      chainId,
+      height,
+      ...formatErrorDetails(e),
+    });
     return null;
   }
 }
@@ -137,12 +191,12 @@ export function advanceSnapshotVestingOnBlock(
   for (const pid of [1, 2, 3, 4] as PoolId[]) {
     const cur = prev.pools[pid];
     if (!cur) continue;
-    const cumulative = computeFip101Vested(pid, genesisMs, ts);
+    const cumulative = computeDaoPoolVested(pid, genesisMs, ts);
     const released =
       cur.vestingReleased !== undefined
         ? cur.vestingReleased
         : (() => {
-            const prevCum = computeFip101Vested(pid, genesisMs, prev.blockTimestampMs);
+            const prevCum = computeDaoPoolVested(pid, genesisMs, prev.blockTimestampMs);
             return prevCum > cur.unclaimedVesting ? prevCum - cur.unclaimedVesting : 0n;
           })();
     const unclaimedVesting = cumulative > released ? cumulative - released : 0n;
@@ -172,6 +226,24 @@ export function advanceSnapshotVestingOnBlock(
     grexieUnclaimedVesting = gCum > gRel ? gCum - gRel : 0n;
   }
 
+  let bugBountyUnclaimedVesting = prev.bugBountyUnclaimedVesting;
+  let bugBountyVestingReleased = prev.bugBountyVestingReleased;
+  let bugBountyTotalVested = prev.bugBountyTotalVested;
+  if (bugBountyUnclaimedVesting !== undefined || bugBountyTotalVested !== undefined) {
+    const bCum = computeBugBountyVested(genesisMs, ts);
+    const bRel =
+      bugBountyVestingReleased !== undefined
+        ? bugBountyVestingReleased
+        : (() => {
+            const prevBCum = computeBugBountyVested(genesisMs, prev.blockTimestampMs);
+            const prevUncl = bugBountyUnclaimedVesting ?? 0n;
+            return prevBCum > prevUncl ? prevBCum - prevUncl : 0n;
+          })();
+    bugBountyVestingReleased = bRel;
+    bugBountyUnclaimedVesting = bCum > bRel ? bCum - bRel : 0n;
+    bugBountyTotalVested = bCum;
+  }
+
   return {
     ...prev,
     blockHeight: height,
@@ -180,6 +252,9 @@ export function advanceSnapshotVestingOnBlock(
     pools: nextPools,
     grexieUnclaimedVesting,
     grexieVestingReleased,
+    bugBountyUnclaimedVesting,
+    bugBountyVestingReleased,
+    bugBountyTotalVested,
   };
 }
 
@@ -269,11 +344,19 @@ export async function callContractView(
     } catch (e) {
       lastErr = e;
       if (e instanceof Error && e.message.startsWith("RPC /call failed (HTTP 4")) {
-        console.error("[grants:rpc] callContractView failed", { chainId, attempt, ...formatErrorDetails(e) });
+        console.error("[grants:rpc] callContractView failed", {
+          chainId,
+          attempt,
+          ...formatErrorDetails(e),
+        });
         throw e;
       }
       if (attempt === 2) {
-        console.error("[grants:rpc] callContractView failed", { chainId, attempt, ...formatErrorDetails(e) });
+        console.error("[grants:rpc] callContractView failed", {
+          chainId,
+          attempt,
+          ...formatErrorDetails(e),
+        });
       }
     }
   }
@@ -292,7 +375,6 @@ export function isGrantAuthorityCaller(
   const tc = callerTag.trim();
   const tg = grantAuthority.trim();
   if (!tc || !tg) return false;
-  // When both are ft1... tag40 strings, enforce exact canonical tag40 match (binds chain + contract!)
   if (/^ft1/i.test(tc) && /^ft1/i.test(tg)) {
     const na = normalizeTag40Str(tc);
     const nb = normalizeTag40Str(tg);
@@ -322,6 +404,74 @@ export async function lookupCallerTagByDisplayAddr(
 }
 
 /**
+ * Queries `getMilestoneBondState(grantId, milestoneIdx, challenger)` for a specific milestone
+ * and challenger tag40 (G4).
+ */
+export async function fetchMilestoneBondState(
+  chainId: NetworkId,
+  daoContract: string,
+  grantId: number,
+  milestoneIdx: number,
+  challengerTag40?: string | null
+): Promise<MilestoneBondState | null> {
+  if (!daoContract || grantId < 1 || milestoneIdx < 0 || milestoneIdx > 255) return null;
+  try {
+    const tagBytes = challengerTag40
+      ? encodeTag40Bytes(challengerTag40, chainId, daoContract)
+      : new Uint8Array(40);
+    const out = await callContractView(
+      chainId,
+      daoContract,
+      concatBytes(
+        fip4Selector("getMilestoneBondState(u64,u8,tag40)"),
+        encodeU64Le(grantId),
+        encodeU8(milestoneIdx),
+        tagBytes
+      )
+    );
+    if (out.length < 34) return null;
+    const r = new Fip4Reader(out);
+    return {
+      grantId,
+      milestoneIdx,
+      status: r.readU8() as 0 | 1 | 2,
+      totalBond: r.readU128(),
+      challengerBond: r.readU128(),
+      claimed: r.readBool(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Queries `getApplicantAllocation180d(tag40)` returning rolling 180-day allocation and active grant count (P2-3).
+ */
+export async function fetchApplicantAllocation180d(
+  chainId: NetworkId,
+  daoContract: string,
+  tag40: string
+): Promise<{ allocated180d: bigint; activeGrants: number } | null> {
+  if (!daoContract || !tag40) return null;
+  try {
+    const tagBytes = encodeTag40Bytes(tag40, chainId, daoContract);
+    const out = await callContractView(
+      chainId,
+      daoContract,
+      concatBytes(fip4Selector("getApplicantAllocation180d(tag40)"), tagBytes)
+    );
+    if (out.length < 17) return null;
+    const r = new Fip4Reader(out);
+    return {
+      allocated180d: r.readU128(),
+      activeGrants: r.readU8(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * `[DAO-003]` Exchanges the authenticated same-origin `grants_session` cookie bound to
  * `callerTag` (`ft1...` tag40 or 32B raw hex) for a short-lived single-purpose `gs_...`
  * sponsor auth token for Honeypot.
@@ -347,13 +497,16 @@ export async function fetchSponsorAuthToken(
       ? data.sponsor_auth_token
       : null;
   } catch (e: unknown) {
-    console.error("[grants:rpc] fetchSponsorAuthToken failed", { chainId, ...formatErrorDetails(e) });
+    console.error("[grants:rpc] fetchSponsorAuthToken failed", {
+      chainId,
+      ...formatErrorDetails(e),
+    });
     return null;
   }
 }
 
 // ============================================================================
-// Exact FIP-4 Write Calldata Builders (Matches FortitudeGrantsDAO.for v0.9.4)
+// Exact FIP-4 Write Calldata Builders (Matches FortitudeGrantsDAO.for v0.9.5)
 // ============================================================================
 
 function requireNonZeroTag32(tagInput: string | undefined, label: string): Uint8Array {
@@ -385,7 +538,7 @@ function requireNonZeroTag40(
 function requireNonEmptyProofBytes(proofHex: string | undefined, label: string): Uint8Array {
   const trimmed = (proofHex ?? "").trim();
   if (!trimmed) {
-    throw new Error(`${label} is required for hardened v0.9.3+ FortitudeGrantsDAO calls`);
+    throw new Error(`${label} is required for hardened FortitudeGrantsDAO calls`);
   }
   const bytes = hexToBytes(trimmed);
   if (bytes.length === 0) {
@@ -394,11 +547,31 @@ function requireNonEmptyProofBytes(proofHex: string | undefined, label: string):
   return bytes;
 }
 
+function encodeDisclosureFields(disclosure: BootstrapDisclosureInput): Uint8Array {
+  const res = validateBootstrapDisclosure(disclosure);
+  if (!res.ok) {
+    throw new Error(res.error);
+  }
+  return concatBytes(
+    encodeString(disclosure.targetName.trim()),
+    encodeString(disclosure.reason.trim()),
+    encodeString(disclosure.rationaleUrl.trim()),
+    res.rationaleHashBytes
+  );
+}
+
+function requireReasonText(reason: string): string {
+  const trimmed = reason.trim();
+  if (!trimmed || trimmed.length > 512) {
+    throw new Error("Reason must be 1–512 characters");
+  }
+  return trimmed;
+}
+
 /**
- * `[DAO-001]` `[DAO-009]` Always encodes hardened v0.9.3+
+ * `[DAO-001]` `[DAO-009]` Always encodes hardened
  * `registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)` with `bytes32(0)`
  * for `fortDisplayAddr` and a mandatory L2 STARK PoP (`callerTagHex`, `zkProofHex`).
- * Fails closed if proofs are omitted (zero legacy v0.8.10 selector fallback).
  */
 export function encodeRegisterParticipantCalldata(args: {
   handle: string;
@@ -449,6 +622,25 @@ export function encodeLinkDisplayAddressCalldata(args: {
   );
 }
 
+export function encodeLinkAliasCalldata(args: {
+  shortAddr: string;
+  mlDsaPkHex?: string;
+  mlDsaSigHex?: string;
+}): string {
+  const shortBytes = encodeBytes32(args.shortAddr);
+  const pkBytes = args.mlDsaPkHex?.trim() ? hexToBytes(args.mlDsaPkHex) : new Uint8Array(0);
+  const sigBytes = args.mlDsaSigHex?.trim() ? hexToBytes(args.mlDsaSigHex) : new Uint8Array(0);
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("linkAlias(bytes32,bytes,bytes)"),
+      shortBytes,
+      encodeBytes(pkBytes),
+      encodeBytes(sigBytes)
+    ),
+    true
+  );
+}
+
 export function encodeSyncDecayedReputationCalldata(
   accountTag40: string,
   chainId?: NetworkId,
@@ -461,6 +653,10 @@ export function encodeSyncDecayedReputationCalldata(
     ),
     true
   );
+}
+
+export function encodeRefreshMyActivityCalldata(): string {
+  return bytesToHex(fip4Selector("refreshMyActivity()"), true);
 }
 
 export function encodeTransferGrantAuthorityCalldata(
@@ -477,19 +673,315 @@ export function encodeTransferGrantAuthorityCalldata(
   );
 }
 
+export function encodeAcceptGrantAuthorityCalldata(actionId: number): string {
+  return bytesToHex(
+    concatBytes(fip4Selector("acceptGrantAuthority(u64)"), encodeU64Le(actionId)),
+    true
+  );
+}
+
+// --- v0.9.5 G1 Bounded Bootstrap Scheduling (Mandatory 7-Day Timelock + 4-Field Disclosure) ---
+
+export function encodeAuthorityAwardGrantCalldata(
+  proposalId: number,
+  disclosure: BootstrapDisclosureInput
+): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("authorityAwardGrant(u64,string,string,string,bytes32)"),
+      encodeU64Le(proposalId),
+      encodeDisclosureFields(disclosure)
+    ),
+    true
+  );
+}
+
+export function encodeRevokeGrantCalldata(
+  proposalId: number,
+  fraudSlash: boolean,
+  disclosure: BootstrapDisclosureInput
+): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("revokeGrant(u64,bool,string,string,string,bytes32)"),
+      encodeU64Le(proposalId),
+      encodeBool(fraudSlash),
+      encodeDisclosureFields(disclosure)
+    ),
+    true
+  );
+}
+
+export function encodeSetReputationCalldata(args: {
+  accountTagHex: string;
+  validatorBps: number;
+  storageUnits: number;
+  reviewerBps: number;
+  disclosure: BootstrapDisclosureInput;
+  chainId?: NetworkId;
+  daoContract?: string;
+}): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("setReputation(tag40,u16,u64,u16,string,string,string,bytes32)"),
+      requireNonZeroTag40(args.accountTagHex, "participant tag40", args.chainId, args.daoContract),
+      encodeU16Le(args.validatorBps),
+      encodeU64Le(args.storageUnits),
+      encodeU16Le(args.reviewerBps),
+      encodeDisclosureFields(args.disclosure)
+    ),
+    true
+  );
+}
+
 export function encodeSlashValidatorStandingCalldata(
   accountTag40: string,
+  disclosure: BootstrapDisclosureInput,
   chainId?: NetworkId,
   daoContract?: string
 ): string {
   return bytesToHex(
     concatBytes(
-      fip4Selector("slashValidatorStanding(tag40)"),
-      requireNonZeroTag40(accountTag40, "accountTag40", chainId, daoContract)
+      fip4Selector("slashValidatorStanding(tag40,string,string,string,bytes32)"),
+      requireNonZeroTag40(accountTag40, "accountTag40", chainId, daoContract),
+      encodeDisclosureFields(disclosure)
     ),
     true
   );
 }
+
+export function encodeSetPoolQuarterlyCapCalldata(
+  poolId: PoolId,
+  capWei: bigint,
+  disclosure: BootstrapDisclosureInput
+): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("setPoolQuarterlyCap(u8,uint128,string,string,string,bytes32)"),
+      encodeU8(poolId),
+      encodeU128Le(capWei),
+      encodeDisclosureFields(disclosure)
+    ),
+    true
+  );
+}
+
+export function encodeSetGovernanceParamsCalldata(args: {
+  votingPeriodMs: bigint | number;
+  timelockMs: bigint | number;
+  quorumBps: number;
+  approvalBps: number;
+  disclosure: BootstrapDisclosureInput;
+}): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("setGovernanceParams(u64,u64,u16,u16,string,string,string,bytes32)"),
+      encodeU64Le(args.votingPeriodMs),
+      encodeU64Le(args.timelockMs),
+      encodeU16Le(args.quorumBps),
+      encodeU16Le(args.approvalBps),
+      encodeDisclosureFields(args.disclosure)
+    ),
+    true
+  );
+}
+
+export function encodeScheduleSetModeratorCalldata(
+  accountTag40: string,
+  disclosure: BootstrapDisclosureInput,
+  chainId?: NetworkId,
+  daoContract?: string
+): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("scheduleSetModerator(tag40,string,string,string,bytes32)"),
+      requireNonZeroTag40(accountTag40, "moderator tag40", chainId, daoContract),
+      encodeDisclosureFields(disclosure)
+    ),
+    true
+  );
+}
+
+export function encodeScheduleUnblacklistCalldata(args: {
+  accountTag40?: string;
+  displayAddress?: string;
+  disclosure: BootstrapDisclosureInput;
+  chainId?: NetworkId;
+  daoContract?: string;
+}): string {
+  const tagBytes = args.accountTag40?.trim()
+    ? encodeTag40Bytes(args.accountTag40.trim(), args.chainId, args.daoContract)
+    : new Uint8Array(40);
+  const dispBytes = args.displayAddress?.trim()
+    ? encodeBytes32(args.displayAddress.trim())
+    : new Uint8Array(32);
+  const hasTag = tagBytes.slice(0, 32).some((b) => b !== 0);
+  const hasDisp = dispBytes.some((b) => b !== 0);
+  if (!hasTag && !hasDisp) {
+    throw new Error("Provide either a non-zero participant tag40 or fort1... display address");
+  }
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("scheduleUnblacklist(tag40,bytes32,string,string,string,bytes32)"),
+      tagBytes,
+      dispBytes,
+      encodeDisclosureFields(args.disclosure)
+    ),
+    true
+  );
+}
+
+export function encodeScheduleTransferGrantAuthorityCalldata(
+  newAuthorityTag40: string,
+  disclosure: BootstrapDisclosureInput,
+  chainId?: NetworkId,
+  daoContract?: string
+): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("scheduleTransferGrantAuthority(tag40,string,string,string,bytes32)"),
+      requireNonZeroTag40(newAuthorityTag40, "newAuthorityTag40", chainId, daoContract),
+      encodeDisclosureFields(disclosure)
+    ),
+    true
+  );
+}
+
+export function encodeScheduleBridgePool4ToL1Calldata(args: {
+  targetContract: string;
+  sponsorIdHex: string;
+  sponsorPubkeyHex: string;
+  sponsorPopSigHex: string;
+  disclosure: BootstrapDisclosureInput;
+}): string {
+  const targetBytes = args.targetContract.trim().toLowerCase().startsWith("fort1")
+    ? decodeFortAddress(args.targetContract)
+    : encodeBytes32(args.targetContract);
+  const sponsorIdBytes = encodeBytes32(args.sponsorIdHex);
+  const spkBytes = hexToBytes(args.sponsorPubkeyHex);
+  if (spkBytes.length !== ML_DSA_65_PUBKEY_LEN) {
+    throw new Error(`sponsorPubkeyHex must be ${ML_DSA_65_PUBKEY_LEN} bytes`);
+  }
+  const ssigBytes = hexToBytes(args.sponsorPopSigHex);
+  if (ssigBytes.length !== ML_DSA_65_SIG_LEN) {
+    throw new Error(`sponsorPopSigHex must be ${ML_DSA_65_SIG_LEN} bytes`);
+  }
+  const derivedSponsorId = deriveFip103SponsorId(spkBytes);
+  if (bytesToHex(derivedSponsorId) !== bytesToHex(sponsorIdBytes)) {
+    throw new Error("sponsorPubkeyHex does not match canonical FIP-103 sponsor_id");
+  }
+  return bytesToHex(
+    concatBytes(
+      fip4Selector(
+        "scheduleBridgePool4ToL1(bytes32,bytes32,bytes,bytes,string,string,string,bytes32)"
+      ),
+      targetBytes,
+      sponsorIdBytes,
+      encodeBytes(spkBytes),
+      encodeBytes(ssigBytes),
+      encodeDisclosureFields(args.disclosure)
+    ),
+    true
+  );
+}
+
+export function encodeRecordSponsoredUsageCalldata(
+  targetContract: string,
+  amountWei: bigint,
+  disclosure: BootstrapDisclosureInput
+): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("recordSponsoredUsage(bytes32,uint128,string,string,string,bytes32)"),
+      encodeBytes32(targetContract),
+      encodeU128Le(amountWei),
+      encodeDisclosureFields(disclosure)
+    ),
+    true
+  );
+}
+
+export function encodeScheduleSetAliasRegistryCalldata(
+  registryAddress: string,
+  disclosure: BootstrapDisclosureInput
+): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("scheduleSetAliasRegistry(address,string,string,string,bytes32)"),
+      encodeBytes32(registryAddress),
+      encodeDisclosureFields(disclosure)
+    ),
+    true
+  );
+}
+
+// --- v0.9.5 G1 Bootstrap Action Lifecycle ---
+
+export function encodeAdvanceBootstrapSnapshotCalldata(actionId: number, maxSteps = 128): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("advanceBootstrapSnapshot(u64,u64)"),
+      encodeU64Le(actionId),
+      encodeU64Le(maxSteps)
+    ),
+    true
+  );
+}
+
+export function encodeExecuteBootstrapActionCalldata(actionId: number): string {
+  return bytesToHex(
+    concatBytes(fip4Selector("executeBootstrapAction(u64)"), encodeU64Le(actionId)),
+    true
+  );
+}
+
+export function encodeCancelBootstrapActionCalldata(actionId: number): string {
+  return bytesToHex(
+    concatBytes(fip4Selector("cancelBootstrapAction(u64)"), encodeU64Le(actionId)),
+    true
+  );
+}
+
+export function encodeAuthorityVetoBootstrapActionCalldata(
+  actionId: number,
+  reason: string
+): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("authorityVetoBootstrapAction(u64,string)"),
+      encodeU64Le(actionId),
+      encodeString(requireReasonText(reason))
+    ),
+    true
+  );
+}
+
+export function encodeExpireBootstrapActionCalldata(actionId: number): string {
+  return bytesToHex(
+    concatBytes(fip4Selector("expireBootstrapAction(u64)"), encodeU64Le(actionId)),
+    true
+  );
+}
+
+export function encodePublicVetoBootstrapActionCalldata(actionId: number): string {
+  return bytesToHex(
+    concatBytes(fip4Selector("publicVetoBootstrapAction(u64)"), encodeU64Le(actionId)),
+    true
+  );
+}
+
+export function encodeAuthorityVetoProposalCalldata(proposalId: number, reason: string): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("authorityVetoProposal(u64,string)"),
+      encodeU64Le(proposalId),
+      encodeString(requireReasonText(reason))
+    ),
+    true
+  );
+}
+
+// --- Governance, Paged Snapshot/Tally (G2), Expiry (G3), Milestone Disputes & Bonds (G4 / P2-4) ---
 
 export function encodeProposeGovActionCalldata(args: {
   kind: number;
@@ -500,8 +992,8 @@ export function encodeProposeGovActionCalldata(args: {
   chainId?: NetworkId;
   daoContract?: string;
 }): string {
-  // For Tier 4 upgrade (k=5) / freeze (k=6), callers may supply a fort1... implementation address
-  // which is derived into its contract+chain-bound tag40 for the DAO proxy.
+  // For Tier 4 upgrade (k=5), freeze (k=6), or alias registry (k=7), callers may supply a fort1...
+  // contract address which is derived into its contract+chain-bound tag40 for the DAO proxy.
   const targetTrimmed = args.targetTag40OrAddr.trim();
   const targetBytes =
     targetTrimmed.toLowerCase().startsWith("fort1") &&
@@ -522,12 +1014,47 @@ export function encodeProposeGovActionCalldata(args: {
   );
 }
 
-export function encodeRenounceGrantAuthorityCalldata(): string {
-  return bytesToHex(fip4Selector("renounceGrantAuthority()"), true);
+/**
+ * Encodes `proposeBountyTopUp(u8,uint128,u8)` (`0x7496cfb5`, `k == 8`, `FIP-120`) to propose a
+ * voluntary one-way top-up from Pool 1, 2, or 3 into `FortitudeBugBountyProxy`
+ * (`bucket = 0` Pre-Mainnet or `1` Post-Mainnet).
+ */
+export function encodeProposeBountyTopUpCalldata(args: {
+  poolId: 1 | 2 | 3;
+  amountWei: bigint;
+  bucket: 0 | 1;
+}): string {
+  if (args.poolId !== 1 && args.poolId !== 2 && args.poolId !== 3) {
+    throw new Error("Bounty top-up source pool must be Pool 1, Pool 2, or Pool 3");
+  }
+  if (args.bucket !== 0 && args.bucket !== 1) {
+    throw new Error("Bug bounty bucket must be 0 (Pre-Mainnet) or 1 (Post-Mainnet)");
+  }
+  if (args.amountWei <= 0n || args.amountWei > POOL_ANNUAL_CAP_WEI[args.poolId]) {
+    throw new Error(
+      `Top-up amount must be > 0 and <= Pool ${args.poolId} annual cap (${Number(POOL_ANNUAL_CAP_WEI[args.poolId] / FORT_UNIT_WEI).toLocaleString()} FORT)`
+    );
+  }
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("proposeBountyTopUp(u8,uint128,u8)"),
+      encodeU8(args.poolId),
+      encodeU128Le(args.amountWei),
+      encodeU8(args.bucket)
+    ),
+    true
+  );
 }
 
-export function encodeExecuteGovernanceParamsCalldata(): string {
-  return bytesToHex(fip4Selector("executeGovernanceParams()"), true);
+export function encodeGovUpdateReputationCalldata(proposalId: number): string {
+  return bytesToHex(
+    concatBytes(fip4Selector("govUpdateReputation(u64)"), encodeU64Le(proposalId)),
+    true
+  );
+}
+
+export function encodeRenounceGrantAuthorityCalldata(): string {
+  return bytesToHex(fip4Selector("renounceGrantAuthority()"), true);
 }
 
 export function encodeVoteRevokeGrantCalldata(proposalId: number, fraudSlash: boolean): string {
@@ -541,11 +1068,110 @@ export function encodeVoteRevokeGrantCalldata(proposalId: number, fraudSlash: bo
   );
 }
 
+export function encodeAdvanceProposalSnapshotCalldata(
+  proposalId: number,
+  maxSteps = 128
+): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("advanceProposalSnapshot(u64,u64)"),
+      encodeU64Le(proposalId),
+      encodeU64Le(maxSteps)
+    ),
+    true
+  );
+}
+
+export function encodeAdvanceProposalTallyCalldata(proposalId: number, maxSteps = 128): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("advanceProposalTally(u64,u64)"),
+      encodeU64Le(proposalId),
+      encodeU64Le(maxSteps)
+    ),
+    true
+  );
+}
+
+export function encodeExpireProposalCalldata(proposalId: number): string {
+  return bytesToHex(
+    concatBytes(fip4Selector("expireProposal(u64)"), encodeU64Le(proposalId)),
+    true
+  );
+}
+
+export function encodeAdvanceMilestoneSnapshotCalldata(grantId: number, maxSteps = 128): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("advanceMilestoneSnapshot(u64,u64)"),
+      encodeU64Le(grantId),
+      encodeU64Le(maxSteps)
+    ),
+    true
+  );
+}
+
+export function encodeFinalizeMilestoneCalldata(grantId: number): string {
+  return bytesToHex(
+    concatBytes(fip4Selector("finalizeMilestone(u64)"), encodeU64Le(grantId)),
+    true
+  );
+}
+
+export function encodeReclaimExpiredGrantCalldata(grantId: number): string {
+  return bytesToHex(
+    concatBytes(fip4Selector("reclaimExpiredGrant(u64)"), encodeU64Le(grantId)),
+    true
+  );
+}
+
 /**
- * `[DAO-001]` Always encodes hardened v0.9.3+ `bridgePool4ToL1(bytes32,bytes32,bytes,bytes)`
+ * Encodes `claimChallengeBondRefund(u64,u8,bytes)` (`G4` / `FIP-115` / `FIP-118`) with a
+ * 1,813-byte zero placeholder at byte offset 15 (`selector[4] || grantId[8] || msIdx[1] || u16_len[2]`)
+ * paired with a Honeypot `fip115_sealed` `payout_slots` descriptor.
+ */
+export function encodeClaimChallengeBondRefundCalldata(
+  grantId: number,
+  milestoneIdx: number,
+  refundWei: bigint
+): {
+  dataHex: string;
+  payoutSlots: [
+    {
+      byte_offset: number;
+      encoding: "fip115_sealed";
+      amount_base_units: string;
+      memo: string;
+    },
+  ];
+} {
+  if (refundWei <= 0n || refundWei >= 1n << 128n) {
+    throw new Error("Refund amount must be a positive uint128 value");
+  }
+  const placeholderEnvelope = new Uint8Array(SEALED_ENVELOPE_BYTES);
+  const payload = concatBytes(
+    fip4Selector("claimChallengeBondRefund(u64,u8,bytes)"),
+    encodeU64Le(grantId),
+    encodeU8(milestoneIdx),
+    encodeBytes(placeholderEnvelope)
+  );
+  return {
+    dataHex: bytesToHex(payload, true),
+    payoutSlots: [
+      {
+        byte_offset: 4 + 8 + 1 + 2,
+        encoding: "fip115_sealed",
+        amount_base_units: refundWei.toString(),
+        memo: `FIP-116 Bond Refund Grant #${grantId} MS #${milestoneIdx + 1}`,
+      },
+    ],
+  };
+}
+
+/**
+ * `[DAO-001]` Always encodes hardened `bridgePool4ToL1(bytes32,bytes32,bytes,bytes)`
  * requiring full 1,952-byte ML-DSA-65 `sponsorPubkeyHex` (matching canonical
  * `"fort:fip103:sponsor-id:v1:"` derivation of `sponsorIdHex`) and 3,309-byte `sponsorPopSigHex`.
- * Fails closed if proofs are omitted or mismatched (zero legacy v0.8.10 2-arg fallback).
  */
 export function encodeBridgePool4ToL1Calldata(
   targetContract: string,
@@ -559,12 +1185,12 @@ export function encodeBridgePool4ToL1Calldata(
   const sponsorIdBytes = encodeBytes32(sponsorIdHex);
   if (!sponsorPubkeyHex || !sponsorPubkeyHex.trim()) {
     throw new Error(
-      "ML-DSA-65 sponsorPubkeyHex (1,952 bytes) is required for hardened v0.9.3+ bridgePool4ToL1"
+      "ML-DSA-65 sponsorPubkeyHex (1,952 bytes) is required for hardened bridgePool4ToL1"
     );
   }
   if (!sponsorPopSigHex || !sponsorPopSigHex.trim()) {
     throw new Error(
-      "ML-DSA-65 sponsorPopSigHex (3,309 bytes) is required for hardened v0.9.3+ bridgePool4ToL1"
+      "ML-DSA-65 sponsorPopSigHex (3,309 bytes) is required for hardened bridgePool4ToL1"
     );
   }
   const spkBytes = hexToBytes(sponsorPubkeyHex);
@@ -598,9 +1224,8 @@ export function encodeBridgePool4ToL1Calldata(
 }
 
 /**
- * `[DAO-001]` Always encodes hardened v0.9.3+
+ * `[DAO-001]` Always encodes hardened
  * `updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)` with mandatory L2 STARK PoP.
- * Fails closed if `callerTagHex` or `zkProofHex` is missing.
  */
 export function encodeUpdateReceivingAddressCalldata(
   forts3Address: string,
@@ -667,6 +1292,88 @@ export function encodeSubmitProposalCalldata(args: {
   return bytesToHex(payload, true);
 }
 
+export function encodeSubmitProposalWithSplitCalldata(args: {
+  poolId: PoolId;
+  title: string;
+  specUri: string;
+  specHashHex?: string;
+  requestedAmountWei: bigint;
+  upfrontBps: number;
+  cliffDurationMs: bigint;
+  vestingDurationMs: bigint;
+  milestoneCount: number;
+  contractRecipient: string;
+  contractShareBps: number;
+  contractCalldataHex?: string;
+  daoContract?: string;
+}): string {
+  if (args.poolId === 4) {
+    throw new Error("Smart-contract payout splits are not supported for Pool 4 sponsorship grants");
+  }
+  const shareBps = Math.trunc(args.contractShareBps);
+  if (!Number.isFinite(shareBps) || shareBps < 1 || shareBps > 10_000) {
+    throw new Error("Contract split percentage must be between 0.01% (1 bps) and 100% (10,000 bps)");
+  }
+  const targetTrimmed = args.contractRecipient.trim();
+  if (!targetTrimmed) {
+    throw new Error("Enter a smart contract recipient address (fort1...) for the split delivery");
+  }
+  const targetBytes = encodeBytes32(targetTrimmed);
+  const targetHex = bytesToHex(targetBytes, true).toLowerCase();
+  if (targetHex === ZERO_BYTES32_HEX) {
+    throw new Error("Smart contract split recipient cannot be the zero address");
+  }
+  if (targetHex === L1_PRECOMPILE_HEX) {
+    throw new Error("Smart contract split recipient cannot be the L1 precompile");
+  }
+  if (args.daoContract) {
+    const daoHex = bytesToHex(encodeBytes32(args.daoContract), true).toLowerCase();
+    if (targetHex === daoHex) {
+      throw new Error("Smart contract split recipient cannot be FortitudeGrantsDAO itself");
+    }
+  }
+  const calldataClean = (args.contractCalldataHex ?? "").trim();
+  const splitData = calldataClean && calldataClean !== "0x" ? hexToBytes(calldataClean) : new Uint8Array(0);
+  if (splitData.length > 256) {
+    throw new Error("Contract split calldata cannot exceed 256 bytes");
+  }
+  if (
+    splitData.length >= 4 &&
+    splitData[0] === 0 &&
+    splitData[1] === 0 &&
+    splitData[2] === 0 &&
+    splitData[3] === 0
+  ) {
+    throw new Error("Contract split calldata cannot target the zero (init) selector 0x00000000");
+  }
+
+  const specHash = args.specHashHex
+    ? encodeBytes32(args.specHashHex)
+    : encodeBytes32(sha3Hex(`${args.title}\n${args.specUri}`));
+
+  const payload = concatBytes(
+    fip4Selector(
+      "submitProposalWithSplit(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128,address,u16,bytes)"
+    ),
+    encodeU8(args.poolId),
+    encodeString(args.title.trim()),
+    encodeString(args.specUri.trim()),
+    specHash,
+    encodeU128Le(args.requestedAmountWei),
+    encodeU16Le(args.upfrontBps),
+    encodeU64Le(args.cliffDurationMs),
+    encodeU64Le(args.vestingDurationMs),
+    encodeU8(args.milestoneCount),
+    new Uint8Array(32),
+    encodeU128Le(0n),
+    encodeU128Le(0n),
+    targetBytes,
+    encodeU16Le(shareBps),
+    encodeBytes(splitData)
+  );
+  return bytesToHex(payload, true);
+}
+
 export function encodeCastVoteCalldata(proposalId: number, choice: 1 | 2 | 3): string {
   return bytesToHex(
     concatBytes(fip4Selector("castVote(u64,u8)"), encodeU64Le(proposalId), encodeU8(choice)),
@@ -679,26 +1386,35 @@ export function encodeSimpleProposalActionCalldata(
     | "queueProposal(u64)"
     | "vetoProposal(u64)"
     | "finalizeAndAward(u64)"
-    | "authorityAwardGrant(u64)"
+    | "expireProposal(u64)"
     | "approveMilestone(u64)"
-    | "challengeMilestone(u64)",
+    | "challengeMilestone(u64)"
+    | "finalizeMilestone(u64)"
+    | "reclaimExpiredGrant(u64)",
   proposalId: number
 ): string {
   return bytesToHex(concatBytes(fip4Selector(sig), encodeU64Le(proposalId)), true);
 }
 
 /**
- * Encodes `claimGrantVested(u64,uint128,bytes)` (`PRIVACY-001` / `FIP-115` / `FIP-118`) with a
- * 1,813-byte zero placeholder at byte offset 30 (`selector[4] || id[8] || amount[16] || u16_len(1813)[2]`)
- * paired with a Honeypot `fip115_sealed` `payout_slots` descriptor so Honeypot seals a fresh
- * OS-CSPRNG ML-KEM-1024 shielded output note directly to the connected wallet before signing.
+ * Encodes `claimGrantVested(u64,uint128,bytes)` (`PRIVACY-001` / `FIP-115` / `FIP-118` / `FIP-120`).
+ *
+ * - When `walletPart > 0` (standard 0% split or partial `< 100%` contract split): embeds a 1,813B
+ *   zero placeholder at byte offset 30 paired with a Honeypot `fip115_sealed` `payout_slots` entry
+ *   sized strictly to `walletPart` (NOT total `amountWei`).
+ * - When `walletPart === 0` (`contractShareBps === 10000`, 100% smart contract delivery): passes
+ *   empty `sealedEnvelope` (`0x0000` length prefix) and `payoutSlots: undefined`, matching
+ *   `FortitudeGrantsDAO.for::_disburseGrant`.
  */
 export function encodeClaimGrantVestedCalldata(
   proposalId: number,
-  amountWei: bigint
+  amountWei: bigint,
+  contractShareBps = 0
 ): {
   dataHex: string;
-  payoutSlots: [
+  walletPart: bigint;
+  contractPart: bigint;
+  payoutSlots?: [
     {
       byte_offset: number;
       encoding: "fip115_sealed";
@@ -710,6 +1426,21 @@ export function encodeClaimGrantVestedCalldata(
   if (amountWei <= 0n || amountWei >= 1n << 128n) {
     throw new Error("Claim amount must be a positive uint128 value");
   }
+  const { walletPart, contractPart } = computeSplitPayout(amountWei, contractShareBps);
+  if (walletPart === 0n) {
+    const payload = concatBytes(
+      fip4Selector("claimGrantVested(u64,uint128,bytes)"),
+      encodeU64Le(proposalId),
+      encodeU128Le(amountWei),
+      encodeBytes(new Uint8Array(0))
+    );
+    return {
+      dataHex: bytesToHex(payload, true),
+      walletPart,
+      contractPart,
+      payoutSlots: undefined,
+    };
+  }
   const placeholderEnvelope = new Uint8Array(SEALED_ENVELOPE_BYTES);
   const payload = concatBytes(
     fip4Selector("claimGrantVested(u64,uint128,bytes)"),
@@ -719,46 +1450,21 @@ export function encodeClaimGrantVestedCalldata(
   );
   return {
     dataHex: bytesToHex(payload, true),
+    walletPart,
+    contractPart,
     payoutSlots: [
       {
         byte_offset: 4 + 8 + 16 + 2,
         encoding: "fip115_sealed",
-        amount_base_units: amountWei.toString(),
+        amount_base_units: walletPart.toString(),
         memo: `FIP-116 Grant #${proposalId}`,
       },
     ],
   };
 }
 
-export function encodeSetReputationCalldata(args: {
-  accountTagHex: string;
-  validatorBps: number;
-  storageUnits: number;
-  reviewerBps: number;
-  chainId?: NetworkId;
-  daoContract?: string;
-}): string {
-  return bytesToHex(
-    concatBytes(
-      fip4Selector("setReputation(tag40,u16,u64,u16)"),
-      requireNonZeroTag40(args.accountTagHex, "participant tag40", args.chainId, args.daoContract),
-      encodeU16Le(args.validatorBps),
-      encodeU64Le(args.storageUnits),
-      encodeU16Le(args.reviewerBps)
-    ),
-    true
-  );
-}
-
 export function encodeFundPoolCalldata(poolId: PoolId): string {
   return bytesToHex(concatBytes(fip4Selector("fundPool(u8)"), encodeU8(poolId)), true);
-}
-
-export function encodeRevokeGrantCalldata(proposalId: number, fraudSlash: boolean): string {
-  return bytesToHex(
-    concatBytes(fip4Selector("revokeGrant(u64,bool)"), encodeU64Le(proposalId), encodeBool(fraudSlash)),
-    true
-  );
 }
 
 export function encodeReclaimSponsorshipCalldata(targetContract: string): string {
@@ -825,6 +1531,83 @@ export function encodeSetDisplayAddrProposalBlacklistCalldata(
 // Live Chain + Contract Reader (Strict Live Data — No Dummy Preview Fixtures)
 // ============================================================================
 
+function bytes32HexToFortAddress(hex: string): string {
+  if (!hex || hex.toLowerCase() === ZERO_BYTES32_HEX) return "";
+  try {
+    return encodeFortAddress(hexToBytes(hex));
+  } catch {
+    return "";
+  }
+}
+
+export async function fetchBootstrapActionsRange(
+  chainId: NetworkId,
+  daoContract: string,
+  startId: number,
+  endId: number
+): Promise<BootstrapActionRecord[]> {
+  const outList: BootstrapActionRecord[] = [];
+  if (!daoContract || endId < 1 || startId > endId) return outList;
+  const lo = Math.max(1, startId);
+  for (let aid = endId; aid >= lo; aid--) {
+    try {
+      const [actOut, discOut] = await Promise.all([
+        callContractView(
+          chainId,
+          daoContract,
+          concatBytes(fip4Selector("getBootstrapAction(u64)"), encodeU64Le(aid))
+        ),
+        callContractView(
+          chainId,
+          daoContract,
+          concatBytes(fip4Selector("getBootstrapActionDisclosure(u64)"), encodeU64Le(aid))
+        ),
+      ]);
+      const ar = new Fip4Reader(actOut);
+      const kind = ar.readU8() as BootstrapActionKind;
+      const state = ar.readU8() as BootstrapActionState;
+      if (kind < 1 || state < 1) continue;
+      const targetId = Number(ar.readU64());
+      const targetTag = ar.readTag40Base36();
+      const amount = ar.readU128();
+      const scheduledAt = Number(ar.readU64());
+      const executeAfter = Number(ar.readU64());
+      const expiresAt = Number(ar.readU64());
+      const vetoWeight = ar.readU64();
+      const snapshotPower = ar.readU64();
+      const alive = ar.readBool();
+
+      const dr = new Fip4Reader(discOut);
+      const targetName = dr.readString();
+      const reason = dr.readString();
+      const rationaleUrl = dr.readString();
+      const rationaleHash = dr.readBytes32Hex();
+
+      outList.push({
+        id: aid,
+        kind,
+        state,
+        targetId,
+        targetTag,
+        amount,
+        scheduledAt,
+        executeAfter,
+        expiresAt,
+        vetoWeight,
+        snapshotPower,
+        alive,
+        targetName,
+        reason,
+        rationaleUrl,
+        rationaleHash,
+      });
+    } catch {
+      // Isolate individual bootstrap action read failures
+    }
+  }
+  return outList;
+}
+
 export async function fetchDaoSnapshot(
   chainId: NetworkId,
   daoContract: string
@@ -832,7 +1615,7 @@ export async function fetchDaoSnapshot(
   const net = NETWORKS[chainId];
   let blockHeight = 0;
   let blockTimestampMs = Date.now();
-  let protocolVersion = 17;
+  let protocolVersion = 18;
   let activeValidators = 4;
   let totalValidators = 4;
   let quorumThreshold = 3;
@@ -908,7 +1691,6 @@ export async function fetchDaoSnapshot(
       }
     }
   } catch (e: unknown) {
-    // Offline or RPC unreachable: fall through gracefully
     console.error("[grants:rpc] fetchDaoStatus failed", { chainId, ...formatErrorDetails(e) });
   }
 
@@ -928,9 +1710,12 @@ export async function fetchDaoSnapshot(
 
   try {
     const [
+      curAuthOut,
       authOut,
       bootOut,
       sunsetOut,
+      bootRetOut,
+      bootCntOut,
       vpOut,
       tlOut,
       qOut,
@@ -938,10 +1723,23 @@ export async function fetchDaoSnapshot(
       totPowOut,
       partCntOut,
       propCntOut,
+      custodyOut,
+      bondOut,
+      aliasRegOut,
+      bountyProxyOut,
+      authRegOut,
+      implOut,
+      pendImplOut,
+      frozenOut,
     ] = await Promise.all([
+      callContractView(chainId, daoContract, fip4Selector("currentGrantAuthority()")).catch(
+        () => null
+      ),
       callContractView(chainId, daoContract, fip4Selector("grantAuthority()")),
       callContractView(chainId, daoContract, fip4Selector("bootstrapMode()")),
       callContractView(chainId, daoContract, fip4Selector("bootstrapSunsetMs()")).catch(() => null),
+      callContractView(chainId, daoContract, fip4Selector("bootstrapRetired()")).catch(() => null),
+      callContractView(chainId, daoContract, fip4Selector("bootstrapActionCount()")).catch(() => null),
       callContractView(chainId, daoContract, fip4Selector("votingPeriodMs()")),
       callContractView(chainId, daoContract, fip4Selector("timelockMs()")),
       callContractView(chainId, daoContract, fip4Selector("quorumBps()")),
@@ -949,14 +1747,41 @@ export async function fetchDaoSnapshot(
       callContractView(chainId, daoContract, fip4Selector("totalActiveVotingPower()")),
       callContractView(chainId, daoContract, fip4Selector("participantCount()")),
       callContractView(chainId, daoContract, fip4Selector("proposalCount()")),
+      callContractView(chainId, daoContract, fip4Selector("getCustodyAccounting()")).catch(() => null),
+      callContractView(chainId, daoContract, fip4Selector("bondEscrow()")).catch(() => null),
+      callContractView(chainId, daoContract, fip4Selector("aliasRegistry()")).catch(() => null),
+      callContractView(chainId, daoContract, fip4Selector("bugBountyProxy()")).catch(() => null),
+      callContractView(chainId, daoContract, fip4Selector("authorityRegistry()")).catch(() => null),
+      callContractView(chainId, daoContract, fip4Selector("implementation()")).catch(() => null),
+      callContractView(chainId, daoContract, fip4Selector("pendingImplementation()")).catch(
+        () => null
+      ),
+      callContractView(chainId, daoContract, fip4Selector("isFrozen()")).catch(() => null),
     ]);
 
-    const grantAuthority = new Fip4Reader(authOut).readTag40Base36();
+    const grantAuthority =
+      curAuthOut && curAuthOut.length >= 40
+        ? new Fip4Reader(curAuthOut).readTag40Base36()
+        : new Fip4Reader(authOut).readTag40Base36();
+    const bugBountyProxy =
+      (bountyProxyOut && bountyProxyOut.length >= 32
+        ? bytes32HexToFortAddress(new Fip4Reader(bountyProxyOut).readBytes32Hex())
+        : "") || BUG_BOUNTY_PROXY_ADDRESS[chainId];
+    const authorityRegistry =
+      (authRegOut && authRegOut.length >= 32
+        ? bytes32HexToFortAddress(new Fip4Reader(authRegOut).readBytes32Hex())
+        : "") || AUTHORITY_REGISTRY_ADDRESS[chainId];
     const bootstrapMode = new Fip4Reader(bootOut).readBool();
     const bootstrapSunsetMs =
       sunsetOut && sunsetOut.length >= 8
         ? Number(new Fip4Reader(sunsetOut).readU64())
         : undefined;
+    const bootstrapRetired =
+      bootRetOut && bootRetOut.length >= 1 ? new Fip4Reader(bootRetOut).readBool() : undefined;
+    const bootstrapActionCount =
+      bootCntOut && bootCntOut.length >= 8
+        ? Number(new Fip4Reader(bootCntOut).readU64())
+        : 0;
     const votingPeriodMs = Number(new Fip4Reader(vpOut).readU64());
     const timelockMs = Number(new Fip4Reader(tlOut).readU64());
     const quorumBps = new Fip4Reader(qOut).readU16();
@@ -965,12 +1790,51 @@ export async function fetchDaoSnapshot(
     const participantCount = Number(new Fip4Reader(partCntOut).readU64());
     const proposalCount = Number(new Fip4Reader(propCntOut).readU64());
 
+    let custodyAccounting: CustodyAccounting | undefined = undefined;
+    if (custodyOut && custodyOut.length >= 64) {
+      const cr = new Fip4Reader(custodyOut);
+      custodyAccounting = {
+        totalCustody: cr.readU128(),
+        poolsAvailableSum: cr.readU128(),
+        grantEscrow: cr.readU128(),
+        bondEscrow: cr.readU128(),
+      };
+    }
+    const bondEscrow =
+      bondOut && bondOut.length >= 16
+        ? new Fip4Reader(bondOut).readU128()
+        : custodyAccounting?.bondEscrow;
+    const aliasRegistry =
+      aliasRegOut && aliasRegOut.length >= 32
+        ? bytes32HexToFortAddress(new Fip4Reader(aliasRegOut).readBytes32Hex())
+        : "";
+    let proxyStatus: DaoProxyStatus | undefined = undefined;
+    if (implOut && implOut.length >= 32) {
+      const implementationHex = new Fip4Reader(implOut).readBytes32Hex();
+      const pendingImplementationHex =
+        pendImplOut && pendImplOut.length >= 32
+          ? new Fip4Reader(pendImplOut).readBytes32Hex()
+          : ZERO_BYTES32_HEX;
+      const isFrozen =
+        frozenOut && frozenOut.length >= 1 ? new Fip4Reader(frozenOut).readBool() : false;
+      proxyStatus = {
+        implementation: bytes32HexToFortAddress(implementationHex),
+        implementationHex,
+        pendingImplementation: bytes32HexToFortAddress(pendingImplementationHex),
+        pendingImplementationHex,
+        isFrozen,
+      };
+    }
+
     // Fetch all 4 ring-fenced pool accounting records + live unclaimed FIP-101 vesting
-    // (auto-claimed transparently by FortitudeGrantsDAO whenever proposals are processed).
+    // (applying Pool 3's 70% DAO Audits / 30% Bug Bounty host split per FIP-120)
     const vestingGenesisMs = net.vestingGenesisMs;
     const pools = {} as Record<PoolId, PoolAccounting>;
     let grexieUnclaimedVesting = 0n;
     let grexieVestingReleased: bigint | undefined = undefined;
+    let bugBountyUnclaimedVesting = 0n;
+    let bugBountyVestingReleased: bigint | undefined = undefined;
+    let bugBountyTotalVested: bigint | undefined = undefined;
     await Promise.all([
       ...([1, 2, 3, 4] as PoolId[]).map(async (pid) => {
         const poolMeta = DAO_POOLS.find((p) => p.id === pid);
@@ -994,14 +1858,25 @@ export async function fetchDaoSnapshot(
         const claimed = r.readU128();
         const quarterlyCap = r.readU128();
         const quarterSpent = r.readU128();
-        const unclaimedVesting =
+        const rawUnclaimedVesting =
           claimableOut.length >= 16 ? new Fip4Reader(claimableOut).readU128() : 0n;
+        let unclaimedVesting = rawUnclaimedVesting;
+        if (pid === 3) {
+          const split = splitPool3Release(rawUnclaimedVesting);
+          unclaimedVesting = split.auditsShare;
+          bugBountyUnclaimedVesting = split.bountyShare;
+          if (vestingGenesisMs && blockTimestampMs >= vestingGenesisMs) {
+            const bCum = computeBugBountyVested(vestingGenesisMs, blockTimestampMs);
+            bugBountyTotalVested = bCum;
+            bugBountyVestingReleased = bCum > split.bountyShare ? bCum - split.bountyShare : 0n;
+          }
+        }
         const available = inContractAvailable + unclaimedVesting;
         const totalVested = available + allocated + claimed;
         const vestingReleased =
           vestingGenesisMs && blockTimestampMs >= vestingGenesisMs
             ? (() => {
-                const cum = computeFip101Vested(pid, vestingGenesisMs, blockTimestampMs);
+                const cum = computeDaoPoolVested(pid, vestingGenesisMs, blockTimestampMs);
                 return cum > unclaimedVesting ? cum - unclaimedVesting : 0n;
               })()
             : undefined;
@@ -1027,7 +1902,8 @@ export async function fetchDaoSnapshot(
             grexieUnclaimedVesting = new Fip4Reader(out).readU128();
             if (vestingGenesisMs && blockTimestampMs >= vestingGenesisMs) {
               const cum = computeFip101Vested(0, vestingGenesisMs, blockTimestampMs);
-              grexieVestingReleased = cum > grexieUnclaimedVesting ? cum - grexieUnclaimedVesting : 0n;
+              grexieVestingReleased =
+                cum > grexieUnclaimedVesting ? cum - grexieUnclaimedVesting : 0n;
             }
           }
         } catch {
@@ -1036,7 +1912,7 @@ export async function fetchDaoSnapshot(
       })(),
     ]);
 
-    // `[DAO-004]` Fetch participants with per-item error isolation so one failing record never aborts sync
+    // `[DAO-004]` Fetch participants with per-item error isolation
     const partLimit = Math.min(participantCount, 64);
     const participants: ParticipantRecord[] = [];
     const handleByTag = new Map<string, string>();
@@ -1076,14 +1952,26 @@ export async function fetchDaoSnapshot(
       }
     }
 
-    // `[DAO-004]` Fetch latest 50 proposals with per-proposal error isolation; older pages load via fetchProposalsPage()
-    const { proposals, sponsoredContracts } = await fetchProposalsRange(
-      chainId,
-      daoContract,
-      Math.max(1, proposalCount - 49),
-      proposalCount,
-      handleByTag
-    );
+    // Fetch latest 50 proposals (including poolId == 0 upgrades/freezes/disputes/bounty top-ups) & latest 30 bootstrap actions
+    const [{ proposals, sponsoredContracts }, bootstrapActions] = await Promise.all([
+      fetchProposalsRange(
+        chainId,
+        daoContract,
+        Math.max(1, proposalCount - 49),
+        proposalCount,
+        handleByTag,
+        proxyStatus,
+        bugBountyProxy
+      ),
+      bootstrapActionCount > 0
+        ? fetchBootstrapActionsRange(
+            chainId,
+            daoContract,
+            Math.max(1, bootstrapActionCount - 29),
+            bootstrapActionCount
+          )
+        : Promise.resolve([]),
+    ]);
 
     return {
       isLive: true,
@@ -1098,7 +1986,10 @@ export async function fetchDaoSnapshot(
       daoContract,
       grantAuthority,
       bootstrapMode,
+      bootstrapRetired,
       bootstrapSunsetMs,
+      bootstrapActionCount,
+      bootstrapActions,
       votingPeriodMs,
       timelockMs,
       quorumBps,
@@ -1113,7 +2004,16 @@ export async function fetchDaoSnapshot(
       vestingGenesisMs,
       grexieUnclaimedVesting,
       grexieVestingReleased,
+      bugBountyProxy,
+      authorityRegistry,
+      bugBountyUnclaimedVesting,
+      bugBountyVestingReleased,
+      bugBountyTotalVested,
       supplySnapshot,
+      custodyAccounting,
+      bondEscrow,
+      aliasRegistry,
+      proxyStatus,
     };
   } catch {
     return buildEmptySnapshot(
@@ -1135,7 +2035,7 @@ export function buildEmptySnapshot(
   chainId: NetworkId,
   blockHeight = 0,
   nowMs = Date.now(),
-  protocolVersion = 17,
+  protocolVersion = 18,
   activeValidators = 0,
   totalValidators = 0,
   quorumThreshold = 0,
@@ -1168,6 +2068,9 @@ export function buildEmptySnapshot(
     daoContract: configuredContract,
     grantAuthority: "",
     bootstrapMode: false,
+    bootstrapRetired: false,
+    bootstrapActionCount: 0,
+    bootstrapActions: [],
     votingPeriodMs: 0,
     timelockMs: 0,
     quorumBps: 0,
@@ -1189,56 +2092,202 @@ export function buildEmptySnapshot(
 }
 
 /**
- * `[DAO-004]` Fetches an inclusive descending range `[startPid..=endPid]` of proposals with
- * per-proposal error isolation so a single malformed or slow proposal cannot blank the directory.
+ * `[DAO-004]` Fetches an inclusive descending range `[startPid..=endPid]` of proposals
+ * (Pools 1..=4 grant proposals AND Pool 0 governance/upgrade/freeze/dispute proposals) with
+ * per-proposal error isolation and full `v0.9.5` tally/status/upgrade/bond views.
  */
 export async function fetchProposalsRange(
   chainId: NetworkId,
   daoContract: string,
   startPid: number,
   endPid: number,
-  handleByTag?: Map<string, string>
+  handleByTag?: Map<string, string>,
+  proxyStatus?: DaoProxyStatus,
+  bugBountyProxyAddress?: string
 ): Promise<{ proposals: GrantProposal[]; sponsoredContracts: SponsoredContractEntry[] }> {
+  const effectiveBountyProxy = (
+    bugBountyProxyAddress ||
+    BUG_BOUNTY_PROXY_ADDRESS[chainId] ||
+    ""
+  ).toLowerCase();
   const proposals: GrantProposal[] = [];
   const sponsoredContracts: SponsoredContractEntry[] = [];
   const seenSponsored = new Set<string>();
+  const disputeParentByDisputeId = new Map<number, number>();
   if (!daoContract || endPid < 1 || startPid > endPid) {
     return { proposals, sponsoredContracts };
   }
   const lo = Math.max(1, startPid);
   for (let pid = endPid; pid >= lo; pid--) {
     try {
-      const [pOut, vOut, vtOut] = await Promise.all([
+      const idLe = encodeU64Le(pid);
+      const [pOut, vOut, vtOut, tallyOut, gsOut] = await Promise.all([
+        callContractView(chainId, daoContract, concatBytes(fip4Selector("getProposal(u64)"), idLe)),
         callContractView(
           chainId,
           daoContract,
-          concatBytes(fip4Selector("getProposal(u64)"), encodeU64Le(pid))
+          concatBytes(fip4Selector("getProposalVesting(u64)"), idLe)
         ),
         callContractView(
           chainId,
           daoContract,
-          concatBytes(fip4Selector("getProposalVesting(u64)"), encodeU64Le(pid))
+          concatBytes(fip4Selector("getProposalVotes(u64)"), idLe)
         ),
         callContractView(
           chainId,
           daoContract,
-          concatBytes(fip4Selector("getProposalVotes(u64)"), encodeU64Le(pid))
-        ),
+          concatBytes(fip4Selector("getProposalTally(u64)"), idLe)
+        ).catch(() => null),
+        callContractView(
+          chainId,
+          daoContract,
+          concatBytes(fip4Selector("getGrantStatus(u64)"), idLe)
+        ).catch(() => null),
       ]);
       const pr = new Fip4Reader(pOut);
       const vr = new Fip4Reader(vOut);
       const vtr = new Fip4Reader(vtOut);
 
-      const poolId = pr.readU8() as PoolId;
+      const poolId = pr.readU8() as ProposalPoolId;
       const status = pr.readU8();
-      if (poolId < 1 || poolId > 4 || status === 0) continue;
+      if (poolId > 4 || status === 0) continue;
       const applicant = pr.readTag40Base36();
       const recipient = pr.readTag40Base36();
-      const title = pr.readString();
+      const rawTitle = pr.readString();
       const specUri = pr.readString();
       const specHash = pr.readBytes32Hex();
       const requestedAmount = pr.readU128();
       const claimedAmount = pr.readU128();
+
+      let tally: ProposalTallyInfo | undefined = undefined;
+      if (tallyOut && tallyOut.length >= 58) {
+        const tr = new Fip4Reader(tallyOut);
+        tally = {
+          snapDone: tr.readBool(),
+          tallyDone: tr.readBool(),
+          allEffPower: tr.readU64(),
+          nonGrexieEffPower: tr.readU64(),
+          allCap: tr.readU64(),
+          yesWeight: tr.readU64(),
+          noWeight: tr.readU64(),
+          abstainWeight: tr.readU64(),
+          voteCount: Number(tr.readU64()),
+        };
+      }
+
+      let grantStatus: GrantStatusInfo | undefined = undefined;
+      if (gsOut && gsOut.length >= 51) {
+        const gr = new Fip4Reader(gsOut);
+        grantStatus = {
+          isExpired: gr.readBool(),
+          renewedVetoEndsAt: Number(gr.readU64()),
+          grantClosed: gr.readBool(),
+          frozenClaimable: gr.readU128(),
+          clawbackDeadline: Number(gr.readU64()),
+          activeDisputeId: Number(gr.readU64()),
+          pendingRevokeBootId: Number(gr.readU64()),
+          revokeFrozen: gr.readBool(),
+        };
+        if (grantStatus.activeDisputeId > 0) {
+          disputeParentByDisputeId.set(grantStatus.activeDisputeId, pid);
+        }
+      }
+
+      let pendingUpgradeCodeHash: string | undefined = undefined;
+      let govKindHint: GovernanceProposalKindHint | undefined = undefined;
+      let govTargetAddress: string | undefined = undefined;
+      let requiredChallengeBond: bigint | undefined = undefined;
+      let contractSplit: ProposalContractSplit | undefined = undefined;
+
+      if (poolId === 0) {
+        const targetRawHex = extractRawTag32Hex(applicant);
+        if (targetRawHex) {
+          govTargetAddress = bytes32HexToFortAddress(targetRawHex);
+        }
+        const chOut = await callContractView(
+          chainId,
+          daoContract,
+          concatBytes(fip4Selector("pendingUpgradeCodeHash(u64)"), idLe)
+        ).catch(() => null);
+        if (chOut && chOut.length >= 32) {
+          const chHex = new Fip4Reader(chOut).readBytes32Hex();
+          if (chHex.toLowerCase() !== ZERO_BYTES32_HEX) {
+            pendingUpgradeCodeHash = chHex;
+          }
+        }
+        const implHex = proxyStatus?.implementationHex?.toLowerCase();
+        const pendHex = proxyStatus?.pendingImplementationHex?.toLowerCase();
+        const tgtLow = targetRawHex?.toLowerCase();
+        const isBountyTarget = Boolean(
+          govTargetAddress &&
+            effectiveBountyProxy &&
+            govTargetAddress.toLowerCase() === effectiveBountyProxy
+        );
+        if (isBountyTarget || requestedAmount > 0n) {
+          govKindHint = "bounty_top_up";
+        } else if (tgtLow && implHex && implHex !== ZERO_BYTES32_HEX && tgtLow === implHex) {
+          govKindHint = "freeze";
+        } else if (
+          pendingUpgradeCodeHash ||
+          (tgtLow && pendHex && pendHex !== ZERO_BYTES32_HEX && tgtLow === pendHex)
+        ) {
+          govKindHint = "upgrade";
+        } else {
+          govKindHint = "governance";
+        }
+      } else if (poolId !== 4) {
+        const [bondOut, splitOut] = await Promise.all([
+          status === 3
+            ? callContractView(
+                chainId,
+                daoContract,
+                concatBytes(fip4Selector("requiredChallengeBond(u64)"), idLe)
+              ).catch(() => null)
+            : Promise.resolve(null),
+          callContractView(
+            chainId,
+            daoContract,
+            concatBytes(fip4Selector("getProposalContractSplit(u64)"), idLe)
+          ).catch(() => null),
+        ]);
+        if (bondOut && bondOut.length >= 16) {
+          requiredChallengeBond = new Fip4Reader(bondOut).readU128();
+        }
+        if (splitOut && splitOut.length >= 36) {
+          try {
+            const sr = new Fip4Reader(splitOut);
+            const targetHex = sr.readBytes32Hex();
+            const shareBps = sr.readU16();
+            const calldataBytes = sr.readBytes();
+            if (shareBps > 0 && targetHex.toLowerCase() !== ZERO_BYTES32_HEX) {
+              contractSplit = {
+                targetContract: bytes32HexToFortAddress(targetHex) || targetHex,
+                shareBps,
+                calldataHex: bytesToHex(calldataBytes, true),
+              };
+            }
+          } catch {
+            // Ignore malformed split response on older nodes
+          }
+        }
+      }
+
+      const fallbackTitle =
+        poolId === 0
+          ? govKindHint === "bounty_top_up"
+            ? `Bug Bounty Top-Up Proposal #${pid}`
+            : govKindHint === "freeze"
+              ? `DAO Implementation Freeze Proposal #${pid}`
+              : govKindHint === "upgrade"
+                ? `DAO Proxy Upgrade Proposal #${pid}`
+                : `DAO Governance Proposal #${pid}`
+          : `Grant Proposal #${pid}`;
+
+      const rawYes = vtr.readU128();
+      const rawNo = vtr.readU128();
+      const rawAbstain = vtr.readU128();
+      const rawVeto = vtr.readU128();
+      const rawVoterCount = vtr.readU32();
 
       const prop: GrantProposal = {
         id: pid,
@@ -1247,7 +2296,7 @@ export async function fetchProposalsRange(
         applicant,
         recipient,
         applicantHandle: handleByTag?.get(applicant.toLowerCase()),
-        title,
+        title: rawTitle || fallbackTitle,
         specUri,
         specHash,
         requestedAmount,
@@ -1262,11 +2311,19 @@ export async function fetchProposalsRange(
         timelockEta: Number(vr.readU64()),
         vestingStartAt: Number(vr.readU64()),
         claimableNow: vr.readU128(),
-        yesWeight: vtr.readU128(),
-        noWeight: vtr.readU128(),
-        abstainWeight: vtr.readU128(),
-        vetoWeight: vtr.readU128(),
-        voterCount: vtr.readU32(),
+        yesWeight: tally?.tallyDone ? tally.yesWeight : rawYes,
+        noWeight: tally?.tallyDone ? tally.noWeight : rawNo,
+        abstainWeight: tally?.tallyDone ? tally.abstainWeight : rawAbstain,
+        vetoWeight: rawVeto,
+        voterCount: rawVoterCount,
+        contractSplit,
+        tally,
+        grantStatus,
+        isExpired: grantStatus?.isExpired ?? false,
+        requiredChallengeBond,
+        pendingUpgradeCodeHash,
+        govKindHint,
+        govTargetAddress,
       };
 
       if (poolId === 4) {
@@ -1274,7 +2331,7 @@ export async function fetchProposalsRange(
           const spOut = await callContractView(
             chainId,
             daoContract,
-            concatBytes(fip4Selector("getProposalSponsorship(u64)"), encodeU64Le(pid))
+            concatBytes(fip4Selector("getProposalSponsorship(u64)"), idLe)
           );
           const sr = new Fip4Reader(spOut);
           const scHex = sr.readBytes32Hex();
@@ -1294,7 +2351,7 @@ export async function fetchProposalsRange(
               targetContract: prop.sponsoredContract,
               active: scr.readBool(),
               proposalId: Number(scr.readU64()),
-              projectTitle: title,
+              projectTitle: prop.title,
               approvedAllocation: scr.readU128(),
               spentAmount: scr.readU128(),
               maxFeePerTx: scr.readU128(),
@@ -1312,6 +2369,19 @@ export async function fetchProposalsRange(
       // Isolate individual proposal RPC failures
     }
   }
+
+  // Cross-link Cycle 2 milestone dispute proposals (k == 3) discovered from parent grants
+  for (const prop of proposals) {
+    const parentGrantId = disputeParentByDisputeId.get(prop.id);
+    if (parentGrantId !== undefined && prop.poolId === 0) {
+      prop.govKindHint = "milestone_dispute";
+      prop.disputeParentGrantId = parentGrantId;
+      if (prop.title === `DAO Governance Proposal #${prop.id}`) {
+        prop.title = `Milestone Dispute for Grant #${parentGrantId} (Proposal #${prop.id})`;
+      }
+    }
+  }
+
   return { proposals, sponsoredContracts };
 }
 
@@ -1323,8 +2393,7 @@ export interface TxReceiptResult {
 
 /**
  * Polls `/rpc/receipt/<txHash>` briefly after wallet broadcast so on-chain contract
- * reverts (e.g. ABI mismatch or guard failure) surface immediately in the UI instead of
- * silently showing a green "submitted" banner.
+ * reverts surface immediately in the UI instead of silently showing a green "submitted" banner.
  */
 export async function waitForTxReceipt(
   chainId: NetworkId,
@@ -1346,7 +2415,12 @@ export async function waitForTxReceipt(
         if (typeof data.success === "boolean") {
           return {
             success: data.success,
-            status: typeof data.status === "string" ? data.status : data.success ? "Success" : "Reverted",
+            status:
+              typeof data.status === "string"
+                ? data.status
+                : data.success
+                  ? "Success"
+                  : "Reverted",
             blockHeight: typeof data.block_height === "number" ? data.block_height : undefined,
           };
         }

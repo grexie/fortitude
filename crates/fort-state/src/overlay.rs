@@ -1515,24 +1515,23 @@ impl TxOverlay {
         Ok(())
     }
 
-    /// Protocol-enforced transparent vesting pull (`FIP-101` / `FIP-116`):
-    /// Allows ONLY the canonical `FortitudeGrantsDAO` contract on monetary-policy chains
-    /// (`Mainnet 4134` / `Maranaia 4314`) to claim any outstanding linearly-vested balance from
-    /// its own Pool `1..=4` `FIP-101` vesting contract directly into its `FIP-115` Mode A custody.
-    ///
-    /// Guarantees:
-    /// - Strictly rejects Role `0` (`grexie_treasury`), arbitrary third-party callers, read-only
-    ///   frames, and isolated cloned-init frames.
-    /// - Reads and updates the exact `(v_addr, vesting::RELEASED)` counter shared with
-    ///   `TreasuryVesting.wasm`, making manual `release()` and automatic DAO pull 100% mutually
-    ///   consistent with zero possibility of double-claiming.
-    /// - Returns `Ok(0)` cleanly when no genesis `CONFIG` is installed at `v_addr`, when `due == 0`,
-    ///   or when `due < MIN_RELEASE_DUST` prior to final cap settlement.
+    /// Protocol-enforced transparent vesting pull (`FIP-101` / `FIP-116` / `FIP-120`):
+    /// - Allows the canonical `FortitudeGrantsDAO` contract on monetary-policy chains (`4134` / `4314`)
+    ///   to claim outstanding linearly-vested balance from Pool `1..=4`.
+    /// - Under Protocol V18+ (`v18_features == true`), ALSO allows canonical `FortitudeBugBountyProxy`
+    ///   to claim Role `3` (`security_research`) directly without touching DAO code!
+    /// - Under Protocol V18+, EVERY Role `3` release splits **70% / 30%** at the host:
+    ///   * `bounty_share = floor(due * 3 / 10)` -> credited atomically to `FortitudeBugBountyProxy` custody!
+    ///   * `audits_share = due - bounty_share` -> credited atomically to `FortitudeGrantsDAO` custody!
+    ///   * When called by `FortitudeBugBountyProxy`, `audits_share` is accumulated in
+    ///     `(v_addr_3, POOL3_DAO_PENDING_CREDIT)` and drained on the DAO's next `_pullV(3)` call so
+    ///     `poolAvailable[3]` matches host custody to the exact base unit.
     pub fn claim_fip101_dao_vesting(
         &mut self,
         chain_id: u64,
         role: u8,
         block_timestamp_ms: u64,
+        v18_features: bool,
     ) -> Result<u128> {
         const MIN_RELEASE_DUST: u128 = 1_000_000_000_000;
         ensure!(
@@ -1551,15 +1550,31 @@ impl TxOverlay {
             crate::treasury::is_monetary_policy_chain(chain_id),
             "FIP-101 DAO vesting claim requires monetary-policy chain 4134 or 4314"
         );
+        let is_dao_caller =
+            crate::treasury::is_fip116_grants_dao_address(chain_id, &self.contract);
+        let is_bounty_caller = v18_features
+            && role == 3
+            && crate::treasury::is_fip120_bug_bounty_address(chain_id, &self.contract);
         ensure!(
-            crate::treasury::is_fip116_grants_dao_address(chain_id, &self.contract),
-            "FIP-101 DAO vesting claim restricted to canonical FIP-116 FortitudeGrantsDAO"
+            is_dao_caller || is_bounty_caller,
+            "FIP-101 DAO vesting claim restricted to canonical FIP-116 FortitudeGrantsDAO (or FIP-120 BugBounty for Role 3 on V18+)"
         );
+        let dao_addr = crate::treasury::dao_treasury_address_for_chain(chain_id);
+        let bounty_addr = crate::treasury::bug_bounty_proxy_address_for_chain(chain_id);
         let v_addr = crate::treasury::vesting_contract_address_for_chain(chain_id, role);
         ensure!(
             self.access_scope.allows_call(&v_addr),
             "call-contract target not declared in restricted AccessScope"
         );
+        let split_role3 = v18_features && role == 3;
+        if split_role3 {
+            ensure!(
+                self.access_scope.allows_call(&bounty_addr)
+                    && self.access_scope.allows_call(&dao_addr),
+                "FIP-120 Pool 3 split target not declared in restricted AccessScope"
+            );
+        }
+
         let config_opt = self
             .get_extra_storage(&v_addr, crate::vesting::CONFIG)
             .map_err(|e| anyhow::Error::new(FatalStorageIoError(e.to_string())))?;
@@ -1570,10 +1585,9 @@ impl TxOverlay {
             config.len() == 42
                 && config[0] == role
                 && config[41] == role
-                && config[9..41] == self.contract.0,
+                && config[9..41] == dao_addr.0,
             "invalid FIP-101 DAO vesting configuration"
         );
-        let genesis_ms = u64::from_le_bytes(config[1..9].try_into().unwrap());
         let released_bytes = self
             .get_extra_storage(&v_addr, crate::vesting::RELEASED)
             .map_err(|e| anyhow::Error::new(FatalStorageIoError(e.to_string())))?
@@ -1582,17 +1596,45 @@ impl TxOverlay {
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid FIP-101 vesting released counter"))?;
         let paid = u128::from_le_bytes(paid_arr);
+        let genesis_ms = u64::from_le_bytes(config[1..9].try_into().unwrap());
         let cap = *crate::vesting::CAPS
             .get(usize::from(role))
             .ok_or_else(|| anyhow::anyhow!("invalid FIP-101 treasury role"))?;
         let vested = crate::vesting::vested(role, genesis_ms, block_timestamp_ms)
             .ok_or_else(|| anyhow::anyhow!("invalid FIP-101 treasury schedule"))?;
-        let due = vested
+        let raw_due = vested
             .checked_sub(paid)
             .ok_or_else(|| anyhow::anyhow!("inconsistent vesting timestamp or counter"))?;
-        if due == 0 || (due < MIN_RELEASE_DUST && vested < cap) {
+        let due = if raw_due == 0 || (raw_due < MIN_RELEASE_DUST && vested < cap) {
+            0u128
+        } else {
+            raw_due
+        };
+
+        let pending_dao_credit: u128 = if split_role3 {
+            match self
+                .get_extra_storage(&v_addr, crate::vesting::POOL3_DAO_PENDING_CREDIT)
+                .map_err(|e| anyhow::Error::new(FatalStorageIoError(e.to_string())))?
+            {
+                Some(raw) if raw.len() == 16 => u128::from_le_bytes(raw.try_into().unwrap()),
+                Some(_) => anyhow::bail!("invalid FIP-120 POOL3_DAO_PENDING_CREDIT counter"),
+                None => 0,
+            }
+        } else {
+            0
+        };
+
+        if due == 0 {
+            if split_role3 && is_dao_caller && pending_dao_credit > 0 {
+                self.storage_writes.insert(
+                    (v_addr, crate::vesting::POOL3_DAO_PENDING_CREDIT.to_vec()),
+                    None,
+                );
+                return Ok(pending_dao_credit);
+            }
             return Ok(0);
         }
+
         let v_acct = self
             .get_account_with_overlay(&v_addr)
             .map_err(|e| anyhow::Error::new(FatalStorageIoError(e.to_string())))?;
@@ -1613,12 +1655,63 @@ impl TxOverlay {
         let cp = self.checkpoint();
         let res = (|| -> Result<u128> {
             self.ensure_custody_allowed(true)?;
-            let cs = self.load_custody_state_mut()?;
-            cs.custody_balance = cs
-                .custody_balance
-                .checked_add(due)
-                .ok_or_else(|| anyhow::anyhow!("DAO custody_balance overflow on vesting claim"))?;
-            self.custody_dirty.insert(self.contract);
+            let return_amt = if split_role3 {
+                let (bounty_share, audits_share) = crate::vesting::split_pool3_release(due);
+                if bounty_share > 0 {
+                    let b_cs = self.load_custody_state_for_mut(bounty_addr)?;
+                    b_cs.custody_balance = b_cs
+                        .custody_balance
+                        .checked_add(bounty_share)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("BugBounty custody_balance overflow on Pool 3 split")
+                        })?;
+                    self.custody_dirty.insert(bounty_addr);
+                }
+                if audits_share > 0 {
+                    let d_cs = self.load_custody_state_for_mut(dao_addr)?;
+                    d_cs.custody_balance = d_cs
+                        .custody_balance
+                        .checked_add(audits_share)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("DAO custody_balance overflow on Pool 3 split")
+                        })?;
+                    self.custody_dirty.insert(dao_addr);
+                }
+                if is_bounty_caller {
+                    let next_pending = pending_dao_credit
+                        .checked_add(audits_share)
+                        .ok_or_else(|| anyhow::anyhow!("POOL3_DAO_PENDING_CREDIT overflow"))?;
+                    self.storage_writes.insert(
+                        (v_addr, crate::vesting::POOL3_DAO_PENDING_CREDIT.to_vec()),
+                        if next_pending == 0 {
+                            None
+                        } else {
+                            Some(next_pending.to_le_bytes().to_vec())
+                        },
+                    );
+                    bounty_share
+                } else {
+                    if pending_dao_credit > 0 {
+                        self.storage_writes.insert(
+                            (v_addr, crate::vesting::POOL3_DAO_PENDING_CREDIT.to_vec()),
+                            None,
+                        );
+                    }
+                    audits_share
+                        .checked_add(pending_dao_credit)
+                        .ok_or_else(|| anyhow::anyhow!("DAO Pool 3 return overflow"))?
+                }
+            } else {
+                let cs = self.load_custody_state_mut()?;
+                cs.custody_balance = cs
+                    .custody_balance
+                    .checked_add(due)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("DAO custody_balance overflow on vesting claim")
+                    })?;
+                self.custody_dirty.insert(self.contract);
+                due
+            };
             self.storage_writes.insert(
                 (v_addr, crate::vesting::RELEASED.to_vec()),
                 Some(vested.to_le_bytes().to_vec()),
@@ -1632,12 +1725,42 @@ impl TxOverlay {
                 .vesting_forwarded_total
                 .checked_add(due)
                 .ok_or_else(|| anyhow::anyhow!("vesting_forwarded_total overflow"))?;
-            Ok(due)
+            Ok(return_amt)
         })();
         if res.is_err() {
             self.rollback(cp);
         }
         res
+    }
+
+    /// Protocol V18 (`FIP-120`) helper invoked by the VM host when Role 3 (`security_research`)
+    /// `TreasuryVesting.wasm::release()` forwards `due` to `FortitudeGrantsDAO`: credits the
+    /// exact `30%` `bounty_share` directly to `FortitudeBugBountyProxy` FIP-115 custody while
+    /// `audits_share = due - bounty_share` is forwarded to `dao_addr.fundPool(3)`.
+    pub fn credit_fip120_bounty_from_vesting_release(
+        &mut self,
+        chain_id: u64,
+        bounty_share: u128,
+    ) -> Result<()> {
+        if bounty_share == 0 {
+            return Ok(());
+        }
+        ensure!(
+            !self.read_only,
+            "static-call: FIP-120 bounty split forbidden in read-only context"
+        );
+        let bounty_addr = crate::treasury::bug_bounty_proxy_address_for_chain(chain_id);
+        ensure!(
+            self.access_scope.allows_call(&bounty_addr),
+            "FIP-120 BugBounty target not declared in restricted AccessScope"
+        );
+        let b_cs = self.load_custody_state_for_mut(bounty_addr)?;
+        b_cs.custody_balance = b_cs
+            .custody_balance
+            .checked_add(bounty_share)
+            .ok_or_else(|| anyhow::anyhow!("BugBounty custody_balance overflow"))?;
+        self.custody_dirty.insert(bounty_addr);
+        Ok(())
     }
 
     /// Captures a deterministic savepoint before entering a nested `delegate-call`, `clone-contract`, or `call-contract`.
@@ -2024,12 +2147,13 @@ impl TxOverlay {
             Some(prev) => {
                 let prev_meta = existing_meta.unwrap_or_default();
                 if prev_meta.funder_contract == Some(caller_contract) {
-                    if prev_meta.target_contract.is_some() && target_contract.is_some() {
-                        ensure!(
-                            prev_meta.target_contract == target_contract,
-                            "DAO-001: cannot change target_contract of existing sponsor budget"
-                        );
-                    }
+                    // P2-5 Host Pool 4 Isolation: strictly require exact `target_contract` match
+                    // (including `None == None` so an unscoped Block-0 bootstrap sponsor can NEVER
+                    // be hijacked/merged into a target-scoped grant via `bridgePool4ToL1`!).
+                    ensure!(
+                        prev_meta.target_contract == target_contract,
+                        "P2-5 / DAO-001: cannot reuse sponsor_id for a different target_contract"
+                    );
                     let next_rem = prev
                         .remaining_budget
                         .checked_add(amount)
@@ -2046,7 +2170,7 @@ impl TxOverlay {
                             funder_contract: Some(caller_contract),
                             last_funder_contract: None,
                             admin_tag: prev_meta.admin_tag,
-                            target_contract: target_contract.or(prev_meta.target_contract),
+                            target_contract: prev_meta.target_contract,
                             expires_at_ms: if expires_at_ms > 0 {
                                 expires_at_ms
                             } else {
@@ -2056,12 +2180,20 @@ impl TxOverlay {
                         },
                     )
                 } else if prev.remaining_budget == 0 && prev_meta.funder_contract.is_none() {
-                    // DAO-001: Re-opening a closed, zero-balance reclaimed SponsorBudget requires
-                    // explicit ML-DSA-65 PoP unless the previous funder was this same DAO contract.
+                    // DAO-001 & P2-5: Re-opening a closed, zero-balance reclaimed SponsorBudget
+                    // requires explicit ML-DSA-65 PoP unless the previous funder was this same
+                    // contract, AND strictly prohibits switching `target_contract` across grants!
                     ensure!(
                         pop_verified || prev_meta.last_funder_contract == Some(caller_contract),
                         "DAO-001: renewing closed sponsor_id requires ML-DSA-65 PoP or original funder"
                     );
+                    if prev_meta.last_funder_contract.is_some() || prev_meta.target_contract.is_some()
+                    {
+                        ensure!(
+                            prev_meta.target_contract == target_contract,
+                            "P2-5: cannot reuse previously-used sponsor_id for a different target_contract"
+                        );
+                    }
                     (
                         SponsorBudget {
                             sponsor_id,
@@ -2145,11 +2277,22 @@ impl TxOverlay {
             meta.funder_contract == Some(caller_contract),
             "DAO-001: only funder_contract may reclaim sponsor budget via FORT103R"
         );
-        if let Some(scoped_target) = meta.target_contract {
-            ensure!(
-                scoped_target == target_contract,
-                "DAO-001: FORT103R target_contract mismatch"
-            );
+        // P2-5 Host Pool 4 Isolation: `FORT103R` MUST match the originating grant's `target_contract`
+        // (and an unscoped `target_contract == None` bootstrap sponsor can ONLY be reclaimed with
+        // `target_contract == caller_contract`, never stolen by a third-party grant's reclaim call!).
+        match meta.target_contract {
+            Some(scoped_target) => {
+                ensure!(
+                    scoped_target == target_contract,
+                    "DAO-001: FORT103R target_contract mismatch"
+                );
+            }
+            None => {
+                ensure!(
+                    target_contract == caller_contract,
+                    "P2-5: FORT103R on unscoped sponsor budget requires target_contract == funder_contract"
+                );
+            }
         }
         ensure!(
             force_revoke || (meta.expires_at_ms > 0 && block_ms >= meta.expires_at_ms),
@@ -2269,6 +2412,10 @@ impl TxOverlay {
 
     fn load_custody_state_mut(&mut self) -> Result<&mut ContractCustodyState> {
         let addr = self.contract;
+        self.load_custody_state_for_mut(addr)
+    }
+
+    fn load_custody_state_for_mut(&mut self, addr: Address) -> Result<&mut ContractCustodyState> {
         if !self.custody_states.contains_key(&addr) {
             let cs = match map_io_err(self.snapshot.get_custody_state(&addr))? {
                 Some(existing) => existing,

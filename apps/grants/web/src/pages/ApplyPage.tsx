@@ -1,15 +1,21 @@
 import React, { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import {
+  AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Code2,
   ExternalLink,
   FilePlus2,
   Fuel,
   Info,
   ShieldCheck,
+  Split,
   Wallet,
 } from "lucide-react";
 import {
+  BUG_BOUNTY_PORTAL_URL,
   DAO_POOLS,
   NETWORKS,
   type DaoStateSnapshot,
@@ -18,13 +24,19 @@ import {
 } from "../api/types";
 import {
   ONE_FORT,
+  computeSplitPayout,
   formatFort,
+  hexToBytes,
+  isValidFortAddress,
   parseFortToWei,
   sha3Hex,
   shortHex,
 } from "../codec/fip4";
 import { formatErrorDetails } from "../analytics/consoleSanitizer";
-import { encodeSubmitProposalCalldata } from "../api/daoClient";
+import {
+  encodeSubmitProposalCalldata,
+  encodeSubmitProposalWithSplitCalldata,
+} from "../api/daoClient";
 import { VestingChart } from "../components/VestingChart";
 import type { HoneypotSession } from "../wallet/honeypot";
 
@@ -79,6 +91,21 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
     () => searchParams.get("maxEpoch") || "5"
   );
 
+  // Optional smart-contract payout split fields (submitProposalWithSplit, Pools 1-3)
+  const [splitEnabled, setSplitEnabled] = useState(
+    () => Boolean(searchParams.get("splitContract")) || Number(searchParams.get("splitPct") || 0) > 0
+  );
+  const [splitContract, setSplitContract] = useState(
+    () => searchParams.get("splitContract") || ""
+  );
+  const [splitPctInput, setSplitPctInput] = useState(() => {
+    const v = Number(searchParams.get("splitPct"));
+    return Number.isFinite(v) && v >= 0 && v <= 100 ? String(v) : "0";
+  });
+  const [splitCalldataHex, setSplitCalldataHex] = useState(
+    () => searchParams.get("splitCalldata") || ""
+  );
+
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [txHash, setTxHash] = useState<string | null>(null);
@@ -91,6 +118,46 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
     }
   }, [amountFort]);
 
+  const splitBps = useMemo(() => {
+    if (poolId === 4 || !splitEnabled) return 0;
+    const n = Number(splitPctInput);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.min(10_000, Math.max(0, Math.round(n * 100)));
+  }, [poolId, splitEnabled, splitPctInput]);
+
+  const splitValidationError = useMemo(() => {
+    if (poolId === 4 || !splitEnabled || splitBps === 0) return null;
+    const target = splitContract.trim();
+    if (!target) return "Enter a deployed smart contract address (fort1...)";
+    if (!isValidFortAddress(target)) {
+      return "Smart contract recipient must be a valid Bech32m fort1... address";
+    }
+    if (
+      snapshot.daoContract &&
+      target.toLowerCase() === snapshot.daoContract.trim().toLowerCase()
+    ) {
+      return "Smart contract recipient cannot be FortitudeGrantsDAO itself";
+    }
+    const cd = splitCalldataHex.trim();
+    if (cd && cd !== "0x") {
+      try {
+        const b = hexToBytes(cd);
+        if (b.length > 256) return "Optional calldata must be at most 256 bytes";
+        if (b.length >= 4 && b[0] === 0 && b[1] === 0 && b[2] === 0 && b[3] === 0) {
+          return "Optional calldata cannot start with the zero (init) selector 0x00000000";
+        }
+      } catch {
+        return "Optional calldata must be valid even-length hex (e.g. 0x12345678...)";
+      }
+    }
+    return null;
+  }, [poolId, splitEnabled, splitBps, splitContract, splitCalldataHex, snapshot.daoContract]);
+
+  const splitPreview = useMemo(
+    () => computeSplitPayout(amountWei, splitBps),
+    [amountWei, splitBps]
+  );
+
   const effectiveUpfrontBps =
     poolId === 4 ? 0 : Math.min(4000, Math.max(0, Math.round(upfrontPct * 100)));
   const upfrontWei = (amountWei * BigInt(effectiveUpfrontBps)) / 10_000n;
@@ -98,6 +165,8 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
   const specDigest = useMemo(() => sha3Hex(`${title.trim()}\n${specUri.trim()}`), [title, specUri]);
   const poolAcct = snapshot.pools[poolId];
   const poolMeta = DAO_POOLS.find((p) => p.id === poolId)!;
+  const maxProposalWei = BigInt(poolMeta.maxProposalFort) * ONE_FORT;
+  const exceedsProposalCap = amountWei > maxProposalWei;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -111,29 +180,57 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
         throw new Error("Proposal title must be at most 160 characters.");
       }
       if (amountWei <= 0n) throw new Error("Requested FORT amount must be greater than zero.");
+      if (exceedsProposalCap) {
+        throw new Error(
+          `Requested amount exceeds Pool ${poolId} single-proposal ceiling (${poolMeta.maxProposalFort.toLocaleString()} FORT).`
+        );
+      }
       if (poolId === 4 && !sponsoredContract.trim()) {
         throw new Error(
           "Enter the target smart contract address (fort1...) for Pool 4 sponsorship."
         );
       }
+      if (splitValidationError) {
+        throw new Error(splitValidationError);
+      }
 
       const DAY_MS = 86_400_000n;
-      const calldata = encodeSubmitProposalCalldata({
-        poolId,
-        title,
-        specUri,
-        specHashHex: specDigest,
-        requestedAmountWei: amountWei,
-        upfrontBps: effectiveUpfrontBps,
-        cliffDurationMs: poolId === 4 ? 0n : BigInt(Math.max(0, cliffDays)) * DAY_MS,
-        vestingDurationMs: BigInt(Math.max(0, vestingDays)) * DAY_MS,
-        milestoneCount: poolId === 4 ? 1 : milestoneCount,
-        sponsoredContract: poolId === 4 ? sponsoredContract : undefined,
-        maxFeePerTxWei: poolId === 4 ? parseFortToWei(maxFeePerTxFort) : 0n,
-        maxSpendPerEpochWei: poolId === 4 ? parseFortToWei(maxSpendPerEpochFort) : 0n,
-      });
+      const useContractSplit = poolId !== 4 && splitEnabled && splitBps > 0;
+      const calldata = useContractSplit
+        ? encodeSubmitProposalWithSplitCalldata({
+            poolId,
+            title,
+            specUri,
+            specHashHex: specDigest,
+            requestedAmountWei: amountWei,
+            upfrontBps: effectiveUpfrontBps,
+            cliffDurationMs: BigInt(Math.max(0, cliffDays)) * DAY_MS,
+            vestingDurationMs: BigInt(Math.max(0, vestingDays)) * DAY_MS,
+            milestoneCount,
+            contractRecipient: splitContract.trim(),
+            contractShareBps: splitBps,
+            contractCalldataHex: splitCalldataHex.trim() || undefined,
+            daoContract: snapshot.daoContract,
+          })
+        : encodeSubmitProposalCalldata({
+            poolId,
+            title,
+            specUri,
+            specHashHex: specDigest,
+            requestedAmountWei: amountWei,
+            upfrontBps: effectiveUpfrontBps,
+            cliffDurationMs: poolId === 4 ? 0n : BigInt(Math.max(0, cliffDays)) * DAY_MS,
+            vestingDurationMs: BigInt(Math.max(0, vestingDays)) * DAY_MS,
+            milestoneCount: poolId === 4 ? 1 : milestoneCount,
+            sponsoredContract: poolId === 4 ? sponsoredContract : undefined,
+            maxFeePerTxWei: poolId === 4 ? parseFortToWei(maxFeePerTxFort) : 0n,
+            maxSpendPerEpochWei: poolId === 4 ? parseFortToWei(maxSpendPerEpochFort) : 0n,
+          });
 
-      const hash = await onExecuteTx("Submit Grant Proposal", calldata);
+      const hash = await onExecuteTx(
+        useContractSplit ? "Submit Grant Proposal (With Contract Split)" : "Submit Grant Proposal",
+        calldata
+      );
       if (hash) setTxHash(hash);
     } catch (e: unknown) {
       console.error("[grants:apply] submitProposal failed", formatErrorDetails(e));
@@ -156,6 +253,35 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
           <code className="font-mono">forts3:</code> receiving address. Per-grant vesting terms are
           enforced directly by <code className="font-mono">FortitudeGrantsDAO</code>.
         </p>
+      </div>
+
+      {/* Confidential Bug Bounty Disclosure Redirect (Zero Exploit Submissions in Public Grants DAO) */}
+      <div
+        className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-3 text-[12.5px] ${
+          poolId === 3
+            ? "border-[#F5D08A] bg-[#FFFBEB] text-[#92400E] dark:border-[#4D3B18] dark:bg-[#231B0B] dark:text-[#FBBF24]"
+            : "border-[#E5E5E0] bg-[#FAFAF8] text-[#52525B] dark:border-[#262932] dark:bg-[#15171C] dark:text-[#A1A1AA]"
+        }`}
+      >
+        <div className="flex items-start gap-2.5">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706] dark:text-[#FBBF24]" />
+          <span>
+            <strong className="text-[#111113] dark:text-white">
+              Reporting a security vulnerability or exploit?
+            </strong>{" "}
+            <strong>NEVER</strong> submit vulnerabilities or PoCs to the public Grants DAO. Pool 3
+            (4.9M FORT, 70% of Role 3) funds public audits &amp; research only. Submit confidential
+            disclosures to the dedicated 2.1M FORT Bug Bounty Program.
+          </span>
+        </div>
+        <a
+          href={BUG_BOUNTY_PORTAL_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="fs-btn-secondary shrink-0 py-1 text-[12px]"
+        >
+          bounty.fortitude.grexie.com <ExternalLink className="h-3 w-3" />
+        </a>
       </div>
 
       {/* Registration Guard */}
@@ -247,7 +373,8 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
                       <span className="font-mono text-[11px] text-[#71717A]">{p.sharePct}%</span>
                     </div>
                     <div className="mt-0.5 font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
-                      Vested: {formatFort(snapshot.pools[p.id].available, 0)} FORT
+                      Vested: {formatFort(snapshot.pools[p.id].available, 0)} · Max{" "}
+                      {(p.maxProposalFort / 1_000).toFixed(0)}K/prop
                     </div>
                   </button>
                 ))}
@@ -272,7 +399,12 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
                 />
               </div>
               <div>
-                <label className="fs-label mb-1 block">Requested Amount (FORT)</label>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="fs-label block">Requested Amount (FORT)</label>
+                  <span className="font-mono text-[10.5px] text-[#71717A] dark:text-[#8B949E]">
+                    Max {(poolMeta.maxProposalFort / 1_000).toFixed(0)}K
+                  </span>
+                </div>
                 <input
                   value={amountFort}
                   onChange={(e) => setAmountFort(e.target.value)}
@@ -280,6 +412,11 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
                   className="fs-input font-mono"
                   required
                 />
+                {exceedsProposalCap && (
+                  <div className="mt-1 text-[11px] font-medium text-[#B91C1C] dark:text-[#FCA5A5]">
+                    Exceeds Pool {poolId} ceiling ({poolMeta.maxProposalFort.toLocaleString()} FORT)
+                  </div>
+                )}
               </div>
             </div>
 
@@ -413,21 +550,188 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
               )}
             </div>
 
+            {/* Optional Smart-Contract Payout Split Delivery (submitProposalWithSplit, Pools 1-3) */}
+            {poolId !== 4 && (
+              <div className="overflow-hidden rounded-lg border border-[#E5E5E0] bg-[#FAFAF8] dark:border-[#20242C] dark:bg-[#0E1015]">
+                <button
+                  type="button"
+                  onClick={() => setSplitEnabled((v) => !v)}
+                  className="flex w-full items-center justify-between gap-3 px-3.5 py-3 text-left transition-colors hover:bg-[#F3F3EF] dark:hover:bg-[#151821]"
+                >
+                  <div className="flex items-center gap-2">
+                    <Split className="h-4 w-4 shrink-0 text-[#4E2A9E] dark:text-[#C4B5FD]" />
+                    <div>
+                      <div className="text-[12.5px] font-semibold text-[#111113] dark:text-white">
+                        5. Split grant payouts to a smart contract (optional)
+                      </div>
+                      <div className="text-[11px] text-[#71717A] dark:text-[#8B949E]">
+                        {splitEnabled && splitBps > 0
+                          ? `${((10_000 - splitBps) / 100).toFixed(splitBps % 100 === 0 ? 0 : 2)}% Honeypot Wallet · ${(splitBps / 100).toFixed(splitBps % 100 === 0 ? 0 : 2)}% Smart Contract (submitProposalWithSplit)`
+                          : "Default: 100% shielded payout to your Honeypot wallet (submitProposal)"}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={
+                        splitEnabled && splitBps > 0 ? "fs-pill-purple" : "fs-pill-muted"
+                      }
+                    >
+                      {splitEnabled && splitBps > 0
+                        ? `${(splitBps / 100).toFixed(splitBps % 100 === 0 ? 0 : 2)}% Split`
+                        : "Optional"}
+                    </span>
+                    {splitEnabled ? (
+                      <ChevronUp className="h-4 w-4 text-[#71717A]" />
+                    ) : (
+                      <ChevronDown className="h-4 w-4 text-[#71717A]" />
+                    )}
+                  </div>
+                </button>
+
+                {splitEnabled && (
+                  <div className="space-y-3.5 border-t border-[#E5E5E0] p-3.5 dark:border-[#20242C]">
+                    <p className="text-[12px] leading-relaxed text-[#52525B] dark:text-[#9CA3AF]">
+                      Route a fixed percentage (<strong>0%–100%</strong>) of every vested{" "}
+                      <code className="font-mono">claimGrantVested</code> disbursement directly to
+                      an on-chain smart contract (e.g., a multisig, treasury splitter, or protocol
+                      vault) while the remainder pays shielded to your Honeypot wallet. At{" "}
+                      <strong>0%</strong>, standard <code className="font-mono">submitProposal</code>{" "}
+                      is used.
+                    </p>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                      <div className="sm:col-span-2">
+                        <label className="fs-label mb-1 block">
+                          Smart Contract Recipient (fort1...)
+                        </label>
+                        <input
+                          value={splitContract}
+                          onChange={(e) => setSplitContract(e.target.value)}
+                          placeholder="fort1... (must have deployed contract code)"
+                          data-pii="true"
+                          className="ph-no-capture fs-input font-mono text-[12px]"
+                        />
+                      </div>
+                      <div>
+                        <label className="fs-label mb-1 block">Contract Share (0–100%)</label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          step="1"
+                          value={splitPctInput}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            if (raw === "") {
+                              setSplitPctInput("0");
+                              return;
+                            }
+                            const n = Number(raw);
+                            if (Number.isFinite(n)) {
+                              setSplitPctInput(String(Math.min(100, Math.max(0, n))));
+                            }
+                          }}
+                          className="fs-input font-mono"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={Math.round(splitBps / 100)}
+                        onChange={(e) => setSplitPctInput(e.target.value)}
+                        aria-label="Smart contract payout percentage"
+                        className="w-full accent-[#4E2A9E]"
+                      />
+                      <div className="flex flex-wrap items-center justify-between font-mono text-[11.5px]">
+                        <span className="text-[#157347] dark:text-[#6EE7B7]">
+                          Honeypot Wallet: {((10_000 - splitBps) / 100).toFixed(splitBps % 100 === 0 ? 0 : 2)}% (
+                          {formatFort(splitPreview.walletPart, 2)} FORT)
+                        </span>
+                        <span className="text-[#4E2A9E] dark:text-[#C4B5FD]">
+                          Smart Contract: {(splitBps / 100).toFixed(splitBps % 100 === 0 ? 0 : 2)}% (
+                          {formatFort(splitPreview.contractPart, 2)} FORT)
+                        </span>
+                      </div>
+                      <div className="flex h-2 w-full overflow-hidden rounded-full bg-[#E5E5E0] dark:bg-[#22252E]">
+                        <div
+                          style={{ width: `${(10_000 - splitBps) / 100}%` }}
+                          className="bg-[#157347] transition-all"
+                        />
+                        <div
+                          style={{ width: `${splitBps / 100}%` }}
+                          className="bg-[#4E2A9E] transition-all"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="fs-label mb-1 flex items-center gap-1">
+                        <Code2 className="h-3 w-3" /> Optional Calldata Hex (passed to contract,
+                        max 256 bytes)
+                      </label>
+                      <input
+                        value={splitCalldataHex}
+                        onChange={(e) => setSplitCalldataHex(e.target.value)}
+                        placeholder="0x (leave blank for plain custody deposit)"
+                        className="fs-input font-mono text-[12px]"
+                      />
+                    </div>
+
+                    {splitValidationError && (
+                      <div className="rounded-md border border-[#F5C2C7] bg-[#FEF2F2] px-3 py-1.5 text-[11.5px] font-medium text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2A1216] dark:text-[#FCA5A5]">
+                        {splitValidationError}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E5E5E0] pt-3 dark:border-[#20242C]">
               <div
                 data-pii="true"
                 className="ph-no-capture text-[12px] text-[#71717A] dark:text-[#8B949E]"
               >
-                Shielded payout target:{" "}
-                <strong className="font-mono text-[#111113] dark:text-white">
-                  {myParticipant?.registered
-                    ? `${myParticipant.handle} (${shortHex(myParticipant.spendPk, 10, 6)})`
-                    : "Register forts3: first"}
-                </strong>
+                {splitBps === 10_000 ? (
+                  <>
+                    100% Smart Contract delivery:{" "}
+                    <strong className="font-mono text-[#4E2A9E] dark:text-[#C4B5FD]">
+                      {shortHex(splitContract.trim(), 12, 6)}
+                    </strong>
+                  </>
+                ) : (
+                  <>
+                    Shielded payout target:{" "}
+                    <strong className="font-mono text-[#111113] dark:text-white">
+                      {myParticipant?.registered
+                        ? `${myParticipant.handle} (${shortHex(myParticipant.spendPk, 10, 6)})`
+                        : "Register forts3: first"}
+                    </strong>
+                    {splitBps > 0 && (
+                      <span className="ml-1 font-mono text-[#4E2A9E] dark:text-[#C4B5FD]">
+                        + {(splitBps / 100).toFixed(splitBps % 100 === 0 ? 0 : 2)}% to contract
+                      </span>
+                    )}
+                  </>
+                )}
               </div>
-              <button type="submit" disabled={!walletSession || busy} className="fs-btn-primary">
+              <button
+                type="submit"
+                disabled={!walletSession || busy || exceedsProposalCap || Boolean(splitValidationError)}
+                className="fs-btn-primary"
+              >
                 <FilePlus2 className="h-3.5 w-3.5" />
-                {busy ? "Confirm in Honeypot…" : "Submit Proposal via Honeypot"}
+                {busy
+                  ? "Confirm in Honeypot…"
+                  : splitBps > 0
+                    ? "Submit Split Proposal via Honeypot"
+                    : "Submit Proposal via Honeypot"}
               </button>
             </div>
           </div>
@@ -483,6 +787,39 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
                       </div>
                     </div>
                   </div>
+                  {splitBps > 0 && (
+                    <div className="rounded-lg border border-[#DDD6FE] bg-[#F5F3FF] p-3 text-[12px] dark:border-[#31255A] dark:bg-[#19152B]">
+                      <div className="flex items-center justify-between font-semibold text-[#4E2A9E] dark:text-[#C4B5FD]">
+                        <span className="flex items-center gap-1.5">
+                          <Split className="h-3.5 w-3.5" />
+                          Smart-Contract Split Delivery
+                        </span>
+                        <span className="font-mono">
+                          {((10_000 - splitBps) / 100).toFixed(splitBps % 100 === 0 ? 0 : 2)}% /{" "}
+                          {(splitBps / 100).toFixed(splitBps % 100 === 0 ? 0 : 2)}%
+                        </span>
+                      </div>
+                      <div className="mt-1.5 grid grid-cols-2 gap-2 font-mono text-[11.5px]">
+                        <div>
+                          <span className="fs-label block font-sans">To Honeypot Wallet</span>
+                          <span className="font-semibold text-[#157347] dark:text-[#6EE7B7]">
+                            {formatFort(splitPreview.walletPart, 2)} FORT
+                          </span>
+                        </div>
+                        <div>
+                          <span className="fs-label block font-sans">To Smart Contract</span>
+                          <span className="font-semibold text-[#4E2A9E] dark:text-[#C4B5FD]">
+                            {formatFort(splitPreview.contractPart, 2)} FORT
+                          </span>
+                        </div>
+                      </div>
+                      {splitContract.trim() && (
+                        <div className="mt-1.5 truncate font-mono text-[11px] text-[#5B21B6] dark:text-[#C4B5FD]/80">
+                          Contract: {splitContract.trim()}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </>
               ) : (
                 <div className="space-y-2 text-[12.5px] leading-relaxed text-[#4B5563] dark:text-[#9CA3AF]">

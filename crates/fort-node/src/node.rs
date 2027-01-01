@@ -7,8 +7,8 @@ use crate::fee::LocalFeeMarket;
 use crate::scheduler::{
     current_consensus_epoch, execute_block_staged_with_committee,
     execute_block_staged_with_seals, parallel_pre_verify_full_for_protocol,
-    required_shielded_base_fee, required_shielded_base_fee_with_hotspot, BlockExecutionOutput,
-    ProposerTipPolicy,
+    required_shielded_base_fee, required_shielded_base_fee_with_hotspot_for_protocol,
+    BlockExecutionOutput, ProposerTipPolicy,
 };
 use crate::sync::{DeltaSyncBundle, FinalityCertificate, StateCheckpoint, StateSyncBundle};
 use crate::types::{
@@ -52,6 +52,28 @@ pub struct SignerStatusSummary {
     pub build_version: String,
     pub build_git_sha: Option<String>,
     pub image_digest: Option<String>,
+}
+
+/// Explicit per-pool admin/issuer caller tags for Block-0 Grexie pools (`[CRITICAL-2]`).
+/// Used by synthetic testnets (Maranaia `4314` tests) so test wallets can supply contract-scoped
+/// tags without ever copying `initial_authority_tag` across pools. Mainnet `4134` strictly
+/// enforces its pinned Grexie Treasury defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenesisPoolAdminTags {
+    pub advisory: [u8; 32],
+    pub investor: [u8; 32],
+    pub liquidity: [u8; 32],
+}
+
+/// Optional V18 (`v0.9.5`) genesis authority overrides for synthetic Maranaia (`4314`) tests
+/// (Mainnet `4134` unconditionally enforces pinned Grexie operational tags).
+#[derive(Debug, Clone)]
+pub struct GenesisV18AuthorityConfig {
+    pub registry_op_tag: [u8; 32],
+    pub bounty_op_tag: [u8; 32],
+    pub bounty_backend_pubkey: Vec<u8>,
+    pub recovery_threshold: u8,
+    pub recovery_pubkeys: Vec<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1032,7 +1054,8 @@ impl FortNode {
             // `[HIGH-01]` + `MONETARY-013`: Enforce shielded fee floor with local hotspot multiplier!
             let base_fee = fm_snap.base_fee_for(s.target_contract);
             let hotspot_bps = fm_snap.hotspot_multiplier_bps(s.target_contract);
-            let min_fee_needed = required_shielded_base_fee_with_hotspot(
+            let min_fee_needed = required_shielded_base_fee_with_hotspot_for_protocol(
+                active_params.protocol_version,
                 active_params.fixed_resource_fees,
                 base_fee,
                 hotspot_bps,
@@ -5204,6 +5227,8 @@ impl FortNode {
             vesting_wasm,
             grants_dao_wasm,
             initial_authority_tag,
+            None,
+            None,
             Some((
                 bootstrap_sponsor_id,
                 bootstrap_amount,
@@ -5217,14 +5242,17 @@ impl FortNode {
         .await
     }
 
-    /// Deterministically installs the `FIP-101` / `FIP-116` monetary policy genesis contracts
-    /// (Mainnet `4134` and Maranaia Testnet `4314`) at height `0`:
-    /// - 5 immutable vesting contracts (`[10M/10y Grexie, 15M/20y Ecosystem, 6M/20y Community,
-    ///   7M/20y Security, 2M/20y Sponsored Transactions]`, totaling `40,000,000 FORT`), and
+    /// Deterministically installs the `FIP-101` / `FIP-116` / `FIP-119` monetary policy genesis
+    /// contracts (Mainnet `4134` and Maranaia Testnet `4314`) at height `0`:
+    /// - 5 immutable vesting contracts (`[8.0M/10y Grexie (350K genesis + 7.65M linear),
+    ///   15M/20y Ecosystem, 6M/20y Community, 7M/20y Security, 2M/20y Sponsored Transactions]`),
+    /// - 3 immutable Block-0 Grexie pools (`500K` `FortitudeLiquidityPool` + `500K` Advisory Pool
+    ///   + `1M` Investor Pool = `2.0M FORT` custody, total `40,000,000 FORT`), and
     /// - In Protocol V17+: the immutable self-governed `FIP-1967` `DaoUpgradeProxy` at
     ///   `dao_treasury_address_for_chain(chain_id)` delegating to the locked `FortitudeGrantsDAO`
     ///   implementation at `dao_implementation_address_for_chain(chain_id)`.
-    /// - In Legacy Protocol V16: raw `FortitudeGrantsDAO` directly at `dao_treasury_address_for_chain(chain_id)`.
+    /// - In Legacy Protocol V16 (Maranaia `4314` historical replay ONLY; hard-blocked on Mainnet `4134`):
+    ///   raw `FortitudeGrantsDAO` directly at `dao_treasury_address_for_chain(chain_id)`.
     pub async fn install_monetary_policy_genesis(
         &self,
         genesis_ms: u64,
@@ -5261,41 +5289,197 @@ impl FortNode {
             grants_dao_wasm,
             initial_authority_tag,
             None,
+            None,
+            None,
             expected_allocations_root,
         )
         .await
     }
 
-    #[allow(clippy::type_complexity)]
+    /// Explicit per-pool admin/issuer tag variant of [`Self::install_monetary_policy_genesis_checked`]
+    /// for synthetic testnets (Maranaia `4314` tests) so custom test wallets can supply properly
+    /// contract-scoped caller tags for Advisory, Investor, and Liquidity pools without ever copying
+    /// `initial_authority_tag` (`[CRITICAL-2]`). Mainnet `4134` unconditionally enforces its exact
+    /// pinned Grexie Treasury tags.
+    pub async fn install_monetary_policy_genesis_with_pool_tags_checked(
+        &self,
+        genesis_ms: u64,
+        vesting_wasm: &[u8],
+        grants_dao_wasm: &[u8],
+        initial_authority_tag: [u8; 32],
+        pool_admin_tags: GenesisPoolAdminTags,
+        expected_allocations_root: Option<[u8; 32]>,
+    ) -> Result<(Address, [Address; 5], StateRoots, StateRoots)> {
+        self.install_monetary_policy_genesis_inner(
+            genesis_ms,
+            vesting_wasm,
+            grants_dao_wasm,
+            initial_authority_tag,
+            Some(pool_admin_tags),
+            None,
+            None,
+            expected_allocations_root,
+        )
+        .await
+    }
+
+    /// Explicit V18 authority/bounty/recovery override variant for Maranaia (`4314`) integration tests.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn install_monetary_policy_genesis_with_authority_config_checked(
+        &self,
+        genesis_ms: u64,
+        vesting_wasm: &[u8],
+        grants_dao_wasm: &[u8],
+        initial_authority_tag: [u8; 32],
+        pool_admin_tags: Option<GenesisPoolAdminTags>,
+        v18_auth_config: GenesisV18AuthorityConfig,
+        expected_allocations_root: Option<[u8; 32]>,
+    ) -> Result<(Address, [Address; 5], StateRoots, StateRoots)> {
+        self.install_monetary_policy_genesis_inner(
+            genesis_ms,
+            vesting_wasm,
+            grants_dao_wasm,
+            initial_authority_tag,
+            pool_admin_tags,
+            Some(v18_auth_config),
+            None,
+            expected_allocations_root,
+        )
+        .await
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     async fn install_monetary_policy_genesis_inner(
         &self,
         genesis_ms: u64,
         vesting_wasm: &[u8],
         grants_dao_wasm: &[u8],
         initial_authority_tag: [u8; 32],
+        pool_admin_tags: Option<GenesisPoolAdminTags>,
+        v18_auth_config: Option<GenesisV18AuthorityConfig>,
         bootstrap_sponsor: Option<([u8; 32], u128, u128, u128, Option<Address>, u64)>,
         expected_allocations_root: Option<[u8; 32]>,
     ) -> Result<(Address, [Address; 5], StateRoots, StateRoots)> {
         const EMBEDDED_DAO_UPGRADE_PROXY_WASM: &[u8] =
             include_bytes!("../../../contracts/DaoUpgradeProxy.wasm");
+        const EMBEDDED_REGISTRY_PROXY_WASM: &[u8] =
+            include_bytes!("../../../contracts/GrexieAuthorityRegistryProxy.wasm");
+        const EMBEDDED_REGISTRY_IMPL_WASM: &[u8] =
+            include_bytes!("../../../contracts/GrexieAuthorityRegistry.wasm");
+        const EMBEDDED_BOUNTY_PROXY_WASM: &[u8] =
+            include_bytes!("../../../contracts/FortitudeBugBountyProxy.wasm");
+        const EMBEDDED_BOUNTY_IMPL_WASM: &[u8] =
+            include_bytes!("../../../contracts/FortitudeBugBountyPayout.wasm");
         const EMBEDDED_GREXIE_VESTING_POOL_WASM: &[u8] =
             include_bytes!("../../../contracts/GrexieVestingPool.wasm");
+        const EMBEDDED_LIQUIDITY_POOL_WASM: &[u8] =
+            include_bytes!("../../../contracts/FortitudeLiquidityPool.wasm");
+        const EMBEDDED_GREXIE_VESTING_POOL_V094_WASM: &[u8] =
+            include_bytes!("../../../contracts/GrexieVestingPool.v094.wasm");
+        const EMBEDDED_LIQUIDITY_POOL_V094_WASM: &[u8] =
+            include_bytes!("../../../contracts/FortitudeLiquidityPool.v094.wasm");
 
         let chain_id = self.config.chain_id;
         anyhow::ensure!(
             fort_state::treasury::is_monetary_policy_chain(chain_id),
             "install_monetary_policy_genesis only applies to Mainnet (4134) and Maranaia (4314)"
         );
-        if bootstrap_sponsor.is_some() {
-            anyhow::ensure!(
-                self.latest_height() == 0,
-                "genesis installation is only permitted at height 0"
-            );
-        }
+        // Unconditionally enforce Block-0-only genesis installation across ALL paths!
+        anyhow::ensure!(
+            self.latest_height() == 0,
+            "genesis installation is only permitted at height 0"
+        );
         anyhow::ensure!(
             initial_authority_tag != [0u8; 32],
             "initial_authority_tag must be non-zero"
         );
+
+        let pinned_dao_auth =
+            fort_state::treasury::default_grants_dao_authority_tag_for_chain(chain_id)
+                .ok_or_else(|| anyhow!("missing pinned Grants DAO authority tag for chain {chain_id}"))?;
+        let pinned_advisory =
+            fort_state::treasury::default_advisory_pool_admin_tag_for_chain(chain_id)
+                .ok_or_else(|| anyhow!("missing pinned Advisory Pool admin tag for chain {chain_id}"))?;
+        let pinned_investor =
+            fort_state::treasury::default_investor_pool_admin_tag_for_chain(chain_id)
+                .ok_or_else(|| anyhow!("missing pinned Investor Pool admin tag for chain {chain_id}"))?;
+        let pinned_liquidity =
+            fort_state::treasury::default_liquidity_pool_admin_tag_for_chain(chain_id)
+                .ok_or_else(|| anyhow!("missing pinned Liquidity Pool issuer tag for chain {chain_id}"))?;
+        let pinned_registry_op =
+            fort_state::treasury::default_registry_op_tag_for_chain(chain_id)
+                .ok_or_else(|| anyhow!("missing pinned Registry operational tag for chain {chain_id}"))?;
+        let pinned_bounty_op =
+            fort_state::treasury::default_bug_bounty_op_tag_for_chain(chain_id)
+                .ok_or_else(|| anyhow!("missing pinned Bug Bounty operational tag for chain {chain_id}"))?;
+
+        let (advisory_admin_tag, investor_admin_tag, liquidity_issuer_tag) =
+            if chain_id == fort_state::treasury::MAINNET_CHAIN_ID {
+                anyhow::ensure!(
+                    initial_authority_tag == pinned_dao_auth,
+                    "CRITICAL-2: Mainnet (4134) requires the exact pinned Grexie Treasury Grants DAO authority tag"
+                );
+                if let Some(custom) = pool_admin_tags {
+                    anyhow::ensure!(
+                        custom.advisory == pinned_advisory
+                            && custom.investor == pinned_investor
+                            && custom.liquidity == pinned_liquidity,
+                        "CRITICAL-2: Mainnet (4134) rejects custom non-pinned Grexie pool admin/issuer tags"
+                    );
+                }
+                (pinned_advisory, pinned_investor, pinned_liquidity)
+            } else if let Some(custom) = pool_admin_tags {
+                anyhow::ensure!(
+                    custom.advisory != [0u8; 32]
+                        && custom.investor != [0u8; 32]
+                        && custom.liquidity != [0u8; 32],
+                    "CRITICAL-2: custom pool admin/issuer tags must all be non-zero"
+                );
+                (custom.advisory, custom.investor, custom.liquidity)
+            } else {
+                (pinned_advisory, pinned_investor, pinned_liquidity)
+            };
+
+        let (default_rec_thresh, default_rec_keys) =
+            fort_state::treasury::default_recovery_set_for_chain(chain_id);
+        let default_backend_pk =
+            fort_state::treasury::default_bounty_backend_pubkey_for_chain(chain_id)
+                .ok_or_else(|| anyhow!("missing default bounty backend pubkey for chain {chain_id}"))?;
+        let (registry_op_tag, bounty_op_tag, bounty_backend_pk, rec_threshold, rec_keys) =
+            if let Some(custom) = v18_auth_config {
+                if chain_id == fort_state::treasury::MAINNET_CHAIN_ID {
+                    anyhow::ensure!(
+                        custom.registry_op_tag == pinned_registry_op
+                            && custom.bounty_op_tag == pinned_bounty_op,
+                        "CRITICAL-2: Mainnet (4134) rejects custom non-pinned Registry/Bounty operational tags"
+                    );
+                } else {
+                    anyhow::ensure!(
+                        custom.registry_op_tag != [0u8; 32] && custom.bounty_op_tag != [0u8; 32],
+                        "custom Registry/Bounty operational tags must be non-zero"
+                    );
+                }
+                anyhow::ensure!(
+                    custom.bounty_backend_pubkey.len() == 1952,
+                    "bounty_backend_pubkey must be 1952 bytes (ML-DSA-65)"
+                );
+                (
+                    custom.registry_op_tag,
+                    custom.bounty_op_tag,
+                    custom.bounty_backend_pubkey,
+                    custom.recovery_threshold,
+                    custom.recovery_pubkeys,
+                )
+            } else {
+                (
+                    pinned_registry_op,
+                    pinned_bounty_op,
+                    default_backend_pk,
+                    default_rec_thresh,
+                    default_rec_keys,
+                )
+            };
+
         let dao_addr = fort_state::treasury::dao_treasury_address_for_chain(chain_id);
         let vesting_addrs = [
             fort_state::treasury::vesting_contract_address_for_chain(chain_id, 0),
@@ -5310,10 +5494,23 @@ impl FortNode {
         }
 
         let active_params = self.active_protocol_params(0);
-        let active_vm = self.vm.for_protocol(active_params.protocol_version);
+        let is_v18 = active_params.enable_v18_features();
+        let active_vm = self
+            .vm
+            .for_protocol(active_params.protocol_version)
+            .with_chain_context(chain_id, self.genesis_hash());
         let prep_vest = active_vm.prepare_contract(vesting_wasm)?;
         let prep_dao = active_vm.prepare_contract(grants_dao_wasm)?;
-        let prep_pool = active_vm.prepare_contract(EMBEDDED_GREXIE_VESTING_POOL_WASM)?;
+        let prep_pool = active_vm.prepare_contract(if is_v18 {
+            EMBEDDED_GREXIE_VESTING_POOL_WASM
+        } else {
+            EMBEDDED_GREXIE_VESTING_POOL_V094_WASM
+        })?;
+        let prep_liq = active_vm.prepare_contract(if is_v18 {
+            EMBEDDED_LIQUIDITY_POOL_WASM
+        } else {
+            EMBEDDED_LIQUIDITY_POOL_V094_WASM
+        })?;
         let grexie_recipient = fort_state::treasury::MainnetTreasury::GrexieTreasury.recipient()?;
 
         let mut batch = if let Some((
@@ -5325,19 +5522,45 @@ impl FortNode {
             expires_at_ms,
         )) = bootstrap_sponsor
         {
-            fort_state::treasury::vesting_genesis_dao_v2_with_bootstrap_sponsor(
+            if is_v18 {
+                fort_state::treasury::vesting_genesis_dao_v2_with_bootstrap_sponsor_v18(
+                    chain_id,
+                    genesis_ms,
+                    &prep_vest.component_bytes,
+                    prep_vest.code_hash,
+                    &grexie_recipient,
+                    dao_addr,
+                    bootstrap_sponsor_id,
+                    bootstrap_amount,
+                    max_fee_per_tx,
+                    max_spend_per_epoch,
+                    target_contract,
+                    expires_at_ms,
+                )?
+            } else {
+                fort_state::treasury::vesting_genesis_dao_v2_with_bootstrap_sponsor(
+                    chain_id,
+                    genesis_ms,
+                    &prep_vest.component_bytes,
+                    prep_vest.code_hash,
+                    &grexie_recipient,
+                    dao_addr,
+                    bootstrap_sponsor_id,
+                    bootstrap_amount,
+                    max_fee_per_tx,
+                    max_spend_per_epoch,
+                    target_contract,
+                    expires_at_ms,
+                )?
+            }
+        } else if is_v18 {
+            fort_state::treasury::vesting_genesis_dao_v2_v18(
                 chain_id,
                 genesis_ms,
                 &prep_vest.component_bytes,
                 prep_vest.code_hash,
                 &grexie_recipient,
                 dao_addr,
-                bootstrap_sponsor_id,
-                bootstrap_amount,
-                max_fee_per_tx,
-                max_spend_per_epoch,
-                target_contract,
-                expires_at_ms,
             )?
         } else {
             fort_state::treasury::vesting_genesis_dao_v2(
@@ -5357,34 +5580,23 @@ impl FortNode {
             3 * 86_400_000u64
         };
 
-        // Attach immutable `GrexieVestingPool.wasm` bytecode to both physically ring-fenced
-        // Block-0 Grexie pools (`500K` Advisory Pool + `1M` Investor Pool) already prefunded in
-        // `batch.accounts` and `batch.custody_states` by `vesting_genesis_dao_v2*`.
+        let liquidity_pool_addr = fort_state::treasury::liquidity_pool_address_for_chain(chain_id);
         let advisory_pool_addr = fort_state::treasury::advisory_pool_address_for_chain(chain_id);
         let investor_pool_addr = fort_state::treasury::investor_pool_address_for_chain(chain_id);
-        let use_pinned_grexie_tags =
-            fort_state::treasury::default_grants_dao_authority_tag_for_chain(chain_id)
-                .is_some_and(|t| t == initial_authority_tag);
-        let advisory_admin_tag = if use_pinned_grexie_tags {
-            fort_state::treasury::default_advisory_pool_admin_tag_for_chain(chain_id)
-                .unwrap_or(initial_authority_tag)
-        } else {
-            initial_authority_tag
-        };
-        let investor_admin_tag = if use_pinned_grexie_tags {
-            fort_state::treasury::default_investor_pool_admin_tag_for_chain(chain_id)
-                .unwrap_or(initial_authority_tag)
-        } else {
-            initial_authority_tag
-        };
         let pool_cliff_ms = fort_state::treasury::grexie_pool_cliff_ms_for_chain(chain_id);
         batch
             .code
             .insert(prep_pool.code_hash, prep_pool.component_bytes.clone());
+        batch
+            .code
+            .insert(prep_liq.code_hash, prep_liq.component_bytes.clone());
         for pool_addr in [advisory_pool_addr, investor_pool_addr] {
             if let Some(acct) = batch.accounts.get_mut(&pool_addr) {
                 acct.code_hash = Some(prep_pool.code_hash);
             }
+        }
+        if let Some(acct) = batch.accounts.get_mut(&liquidity_pool_addr) {
+            acct.code_hash = Some(prep_liq.code_hash);
         }
         let grexie_pools_spec = [
             (
@@ -5406,6 +5618,413 @@ impl FortNode {
                 false,
             ),
         ];
+
+        if is_v18 {
+            let reg_addr =
+                fort_state::treasury::grexie_authority_registry_address_for_chain(chain_id);
+            let reg_impl_addr =
+                fort_state::treasury::grexie_authority_registry_impl_address_for_chain(chain_id);
+            let bounty_addr = fort_state::treasury::bug_bounty_proxy_address_for_chain(chain_id);
+            let bounty_impl_addr =
+                fort_state::treasury::bug_bounty_impl_address_for_chain(chain_id);
+            let dao_impl_addr =
+                fort_state::treasury::dao_implementation_address_for_chain(chain_id);
+
+            let prep_reg_proxy = active_vm.prepare_contract(EMBEDDED_REGISTRY_PROXY_WASM)?;
+            let prep_reg_impl = active_vm.prepare_contract(EMBEDDED_REGISTRY_IMPL_WASM)?;
+            let prep_bty_proxy = active_vm.prepare_contract(EMBEDDED_BOUNTY_PROXY_WASM)?;
+            let prep_bty_impl = active_vm.prepare_contract(EMBEDDED_BOUNTY_IMPL_WASM)?;
+            let prep_dao_proxy = active_vm.prepare_contract(EMBEDDED_DAO_UPGRADE_PROXY_WASM)?;
+
+            batch
+                .code
+                .insert(prep_reg_impl.code_hash, prep_reg_impl.component_bytes.clone());
+            batch.accounts.insert(
+                reg_impl_addr,
+                Account {
+                    balance: 0,
+                    code_hash: Some(prep_reg_impl.code_hash),
+                    ..Default::default()
+                },
+            );
+            batch
+                .code
+                .insert(prep_reg_proxy.code_hash, prep_reg_proxy.component_bytes.clone());
+            batch.accounts.insert(
+                reg_addr,
+                Account {
+                    balance: 0,
+                    code_hash: Some(prep_reg_proxy.code_hash),
+                    ..Default::default()
+                },
+            );
+
+            batch
+                .code
+                .insert(prep_bty_impl.code_hash, prep_bty_impl.component_bytes.clone());
+            batch.accounts.insert(
+                bounty_impl_addr,
+                Account {
+                    balance: 0,
+                    code_hash: Some(prep_bty_impl.code_hash),
+                    ..Default::default()
+                },
+            );
+            batch
+                .code
+                .insert(prep_bty_proxy.code_hash, prep_bty_proxy.component_bytes.clone());
+            if let Some(acct) = batch.accounts.get_mut(&bounty_addr) {
+                acct.code_hash = Some(prep_bty_proxy.code_hash);
+            } else {
+                anyhow::bail!("missing prefunded FortitudeBugBountyProxy account in V18 genesis batch");
+            }
+
+            batch
+                .code
+                .insert(prep_dao.code_hash, prep_dao.component_bytes.clone());
+            batch.accounts.insert(
+                dao_impl_addr,
+                Account {
+                    balance: 0,
+                    code_hash: Some(prep_dao.code_hash),
+                    ..Default::default()
+                },
+            );
+            batch
+                .code
+                .insert(prep_dao_proxy.code_hash, prep_dao_proxy.component_bytes.clone());
+            if let Some(acct) = batch.accounts.get_mut(&dao_addr) {
+                acct.code_hash = Some(prep_dao_proxy.code_hash);
+            } else {
+                anyhow::bail!("missing prefunded FortitudeGrantsDAO account in V18 genesis batch");
+            }
+
+            macro_rules! run_genesis_step {
+                ($label:expr, $prep:expr, $target:expr, $caller:expr, $tx_dom:expr, $payload:expr, $gas:expr) => {{
+                    let st_roots = self.provider.preview_batch_roots_staged(&mut batch)?;
+                    let st_overlay: Arc<dyn StateProvider> =
+                        Arc::new(fort_state::ChainedStateOverlay::new(
+                            self.provider.clone(),
+                            vec![(Arc::new(batch.clone()), st_roots)],
+                        )?);
+                    let res = active_vm
+                        .execute_contract(
+                            $prep.code_hash,
+                            &$prep.component_bytes,
+                            fort_vm::ChainCallContext {
+                                block_height: 0,
+                                block_timestamp: genesis_ms,
+                                tx_hash: fort_crypto::sha3_256($tx_dom.as_bytes()),
+                                caller_tag: $caller,
+                                contract_address: $target,
+                                attached_value_commitment: [0u8; 32],
+                                disclosed_value: None,
+                                has_mode_b_deposit: false,
+                            },
+                            $payload,
+                            $gas,
+                            fort_state::StateSnapshot::from_provider(st_overlay),
+                            fort_state::AccessScope::Unrestricted,
+                            0,
+                        )
+                        .await?;
+                    match res.status {
+                        fort_vm::VmStatus::Success(_) => {
+                            if let Some(wb) = res.write_batch {
+                                batch.merge(wb);
+                            }
+                        }
+                        other => anyhow::bail!("genesis {} failed: {other:?}", $label),
+                    }
+                }};
+            }
+
+            // 1. Lock bare GrexieAuthorityRegistry impl & initialize GrexieAuthorityRegistryProxy FIRST
+            let mut lock_u64 = Vec::with_capacity(12);
+            lock_u64.extend_from_slice(&fort_crypto::INIT_SELECTOR);
+            lock_u64.extend_from_slice(&0u64.to_le_bytes());
+            run_genesis_step!(
+                "GrexieAuthorityRegistry bare-impl lock",
+                prep_reg_impl,
+                reg_impl_addr,
+                registry_op_tag,
+                format!("fort:{chain_id}:grexie:authority-impl:lock:v1:"),
+                lock_u64.clone(),
+                2_000_000
+            );
+
+            let mut dev_dest = Vec::with_capacity(1601);
+            dev_dest.extend_from_slice(&grexie_recipient.spend_pk);
+            dev_dest.push(grexie_recipient.kem_alg.to_byte());
+            dev_dest.extend_from_slice(&grexie_recipient.viewing_ek);
+            anyhow::ensure!(dev_dest.len() == 1601, "invalid devTreasuryDestination length");
+
+            let entries = [
+                (reg_addr, registry_op_tag),
+                (bounty_addr, bounty_op_tag),
+                (liquidity_pool_addr, liquidity_issuer_tag),
+                (advisory_pool_addr, advisory_admin_tag),
+                (investor_pool_addr, investor_admin_tag),
+                (dao_addr, initial_authority_tag),
+            ];
+            let mut packed_entries = Vec::with_capacity(entries.len() * 72);
+            for (c_addr, raw_op) in entries {
+                packed_entries.extend_from_slice(c_addr.as_bytes());
+                let t40 = fort_crypto::derive_tag40(raw_op, chain_id, c_addr);
+                packed_entries.extend_from_slice(&t40);
+            }
+            let mut packed_rec_keys = Vec::with_capacity(rec_keys.len() * 1952);
+            for rk in &rec_keys {
+                anyhow::ensure!(rk.len() == 1952, "recovery ML-DSA-65 pubkey must be 1952 bytes");
+                packed_rec_keys.extend_from_slice(rk);
+            }
+
+            let mut reg_init = Vec::new();
+            reg_init.extend_from_slice(&fort_crypto::fip4_selector(
+                "initGenesis(u64,bytes,bytes,u8,bytes)",
+            ));
+            reg_init.extend_from_slice(&chain_id.to_le_bytes());
+            reg_init.extend_from_slice(&(dev_dest.len() as u16).to_le_bytes());
+            reg_init.extend_from_slice(&dev_dest);
+            reg_init.extend_from_slice(&(packed_entries.len() as u16).to_le_bytes());
+            reg_init.extend_from_slice(&packed_entries);
+            reg_init.push(rec_threshold);
+            reg_init.extend_from_slice(&(packed_rec_keys.len() as u16).to_le_bytes());
+            reg_init.extend_from_slice(&packed_rec_keys);
+
+            let mut reg_proxy_ctor = Vec::with_capacity(4 + 32 + 2 + reg_init.len());
+            reg_proxy_ctor.extend_from_slice(&fort_crypto::INIT_SELECTOR);
+            reg_proxy_ctor.extend_from_slice(reg_impl_addr.as_bytes());
+            reg_proxy_ctor.extend_from_slice(&(reg_init.len() as u16).to_le_bytes());
+            reg_proxy_ctor.extend_from_slice(&reg_init);
+            run_genesis_step!(
+                "GrexieAuthorityRegistryProxy init",
+                prep_reg_proxy,
+                reg_addr,
+                registry_op_tag,
+                format!("fort:{chain_id}:grexie:authority:init:v1:"),
+                reg_proxy_ctor,
+                10_000_000
+            );
+
+            // 1b. Initialize pinned hardware-backed Honeypot recovery `tag40` multisig (1-of-3 normal / 2-of-3 emergency)
+            let (rec_tag_norm, rec_tag_em, rec_tag_raws) =
+                fort_state::treasury::default_recovery_tag_set_for_chain(chain_id);
+            if !rec_tag_raws.is_empty() {
+                let mut packed_rec_tags = Vec::with_capacity(rec_tag_raws.len() * 40);
+                for raw in &rec_tag_raws {
+                    let t40 = fort_crypto::derive_tag40(*raw, chain_id, reg_addr);
+                    packed_rec_tags.extend_from_slice(&t40);
+                }
+                let mut init_rt = Vec::with_capacity(4 + 1 + 1 + 2 + packed_rec_tags.len());
+                init_rt.extend_from_slice(&fort_crypto::fip4_selector(
+                    "initRecoveryTags(u8,u8,bytes)",
+                ));
+                init_rt.push(rec_tag_norm);
+                init_rt.push(rec_tag_em);
+                init_rt.extend_from_slice(&(packed_rec_tags.len() as u16).to_le_bytes());
+                init_rt.extend_from_slice(&packed_rec_tags);
+                run_genesis_step!(
+                    "GrexieAuthorityRegistryProxy initRecoveryTags",
+                    prep_reg_proxy,
+                    reg_addr,
+                    registry_op_tag,
+                    format!("fort:{chain_id}:grexie:authority:init-recovery-tags:v1:"),
+                    init_rt,
+                    4_000_000
+                );
+            }
+
+            // 2. Lock bare FortitudeBugBountyPayout impl & initialize FortitudeBugBountyProxy (105K + 105K)
+            run_genesis_step!(
+                "FortitudeBugBountyPayout bare-impl lock",
+                prep_bty_impl,
+                bounty_impl_addr,
+                bounty_op_tag,
+                format!("fort:{chain_id}:fip120:bounty-impl:lock:v1:"),
+                lock_u64,
+                2_000_000
+            );
+            let mut bty_init = Vec::new();
+            bty_init.extend_from_slice(&fort_crypto::fip4_selector(
+                "initProxyCore(u64,address,address,u64,uint128,uint128,bytes)",
+            ));
+            bty_init.extend_from_slice(&chain_id.to_le_bytes());
+            bty_init.extend_from_slice(reg_addr.as_bytes());
+            bty_init.extend_from_slice(dao_addr.as_bytes());
+            bty_init.extend_from_slice(&genesis_ms.to_le_bytes());
+            bty_init.extend_from_slice(
+                &fort_state::vesting::BUG_BOUNTY_GENESIS_PRE_MAINNET_FORT.to_le_bytes(),
+            );
+            bty_init.extend_from_slice(
+                &fort_state::vesting::BUG_BOUNTY_GENESIS_POST_MAINNET_FORT.to_le_bytes(),
+            );
+            bty_init.extend_from_slice(&(bounty_backend_pk.len() as u16).to_le_bytes());
+            bty_init.extend_from_slice(&bounty_backend_pk);
+
+            let mut bty_proxy_ctor = Vec::with_capacity(4 + 32 + 2 + bty_init.len());
+            bty_proxy_ctor.extend_from_slice(&fort_crypto::INIT_SELECTOR);
+            bty_proxy_ctor.extend_from_slice(bounty_impl_addr.as_bytes());
+            bty_proxy_ctor.extend_from_slice(&(bty_init.len() as u16).to_le_bytes());
+            bty_proxy_ctor.extend_from_slice(&bty_init);
+            run_genesis_step!(
+                "FortitudeBugBountyProxy init",
+                prep_bty_proxy,
+                bounty_addr,
+                bounty_op_tag,
+                format!("fort:{chain_id}:fip120:bounty:init:v1:"),
+                bty_proxy_ctor,
+                10_000_000
+            );
+
+            // 3. Initialize immutable FortitudeLiquidityPool (500K, wired to GrexieAuthorityRegistry)
+            let mut liq_ctor = Vec::with_capacity(4 + 8 + 32 + 16);
+            liq_ctor.extend_from_slice(&fort_crypto::INIT_SELECTOR);
+            liq_ctor.extend_from_slice(&chain_id.to_le_bytes());
+            liq_ctor.extend_from_slice(reg_addr.as_bytes());
+            liq_ctor.extend_from_slice(&fort_state::vesting::LIQUIDITY_POOL_CAP.to_le_bytes());
+            run_genesis_step!(
+                "FortitudeLiquidityPool init",
+                prep_liq,
+                liquidity_pool_addr,
+                liquidity_issuer_tag,
+                format!("fort:{chain_id}:fip119:liquidity:init:v1:"),
+                liq_ctor,
+                2_000_000
+            );
+
+            // 4. Initialize immutable GrexieAdvisoryPool (500K) & GrexieInvestorPool (1M)
+            for (kind, pool_addr, pool_admin, pool_cap, cliff_ms, term_ms, revocable) in
+                grexie_pools_spec
+            {
+                let mut pool_ctor = Vec::with_capacity(4 + 8 + 32 + 16 + 8 + 8 + 1);
+                pool_ctor.extend_from_slice(&fort_crypto::INIT_SELECTOR);
+                pool_ctor.extend_from_slice(&chain_id.to_le_bytes());
+                pool_ctor.extend_from_slice(reg_addr.as_bytes());
+                pool_ctor.extend_from_slice(&pool_cap.to_le_bytes());
+                pool_ctor.extend_from_slice(&cliff_ms.to_le_bytes());
+                pool_ctor.extend_from_slice(&term_ms.to_le_bytes());
+                pool_ctor.push(u8::from(revocable));
+                run_genesis_step!(
+                    format!("GrexieVestingPool ({kind}) init"),
+                    prep_pool,
+                    pool_addr,
+                    pool_admin,
+                    format!("fort:{chain_id}:fip101:{kind}:init:v1:"),
+                    pool_ctor,
+                    2_000_000
+                );
+            }
+
+            // 5. Lock bare FortitudeGrantsDAO impl & initialize DaoUpgradeProxy (490K Pool 3 custody)
+            let mut dao_lock = Vec::with_capacity(4 + 28);
+            dao_lock.extend_from_slice(&fort_crypto::INIT_SELECTOR);
+            dao_lock.extend_from_slice(&[0u8; 28]);
+            run_genesis_step!(
+                "FortitudeGrantsDAO bare-impl lock",
+                prep_dao,
+                dao_impl_addr,
+                initial_authority_tag,
+                format!("fort:{chain_id}:fip116:dao-impl:lock:v1:"),
+                dao_lock,
+                2_000_000
+            );
+
+            let mut dao_inner_init = Vec::with_capacity(4 + 8 + 8 + 8 + 2 + 2);
+            dao_inner_init.extend_from_slice(&fort_crypto::fip4_selector(
+                "initProxyCore(u64,u64,u64,u16,u16)",
+            ));
+            dao_inner_init.extend_from_slice(&chain_id.to_le_bytes());
+            dao_inner_init.extend_from_slice(&voting_period_ms.to_le_bytes());
+            dao_inner_init.extend_from_slice(&timelock_ms.to_le_bytes());
+            dao_inner_init.extend_from_slice(&1500u16.to_le_bytes());
+            dao_inner_init.extend_from_slice(&5500u16.to_le_bytes());
+
+            let mut dao_proxy_ctor = Vec::with_capacity(4 + 32 + 2 + dao_inner_init.len());
+            dao_proxy_ctor.extend_from_slice(&fort_crypto::INIT_SELECTOR);
+            dao_proxy_ctor.extend_from_slice(dao_impl_addr.as_bytes());
+            dao_proxy_ctor.extend_from_slice(&(dao_inner_init.len() as u16).to_le_bytes());
+            dao_proxy_ctor.extend_from_slice(&dao_inner_init);
+            run_genesis_step!(
+                "DaoUpgradeProxy init",
+                prep_dao_proxy,
+                dao_addr,
+                initial_authority_tag,
+                format!("fort:{chain_id}:fip116:dao:init:v1:"),
+                dao_proxy_ctor,
+                4_000_000
+            );
+
+            // 6. Snapshot canonical pre-`genesisHash`-binding `allocations_root` (`CONSENSUS-006`)
+            let allocations_roots = self.provider.preview_batch_roots_staged(&mut batch)?;
+            if let Some(exp_root) = expected_allocations_root.filter(|r| *r != [0u8; 32]) {
+                anyhow::ensure!(
+                    allocations_roots.state_root == exp_root,
+                    "CONSENSUS-006: genesis state_root {} != --genesis-file allocations_root {}",
+                    hex::encode(allocations_roots.state_root),
+                    hex::encode(exp_root)
+                );
+            }
+
+            // 7. Stage 3: Bind canonical `self.genesis_hash()` irreversibly across ALL 6 contracts!
+            let mut bind32_payload = Vec::with_capacity(4 + 32);
+            bind32_payload
+                .extend_from_slice(&fort_crypto::fip4_selector("initWithGenesis(bytes32)"));
+            bind32_payload.extend_from_slice(&self.genesis_hash());
+
+            run_genesis_step!(
+                "GrexieAuthorityRegistryProxy initWithGenesis",
+                prep_reg_proxy,
+                reg_addr,
+                registry_op_tag,
+                format!("fort:{chain_id}:grexie:authority:bind-genesis:v1:"),
+                bind32_payload.clone(),
+                2_000_000
+            );
+            run_genesis_step!(
+                "FortitudeBugBountyProxy initWithGenesis",
+                prep_bty_proxy,
+                bounty_addr,
+                bounty_op_tag,
+                format!("fort:{chain_id}:fip120:bounty:bind-genesis:v1:"),
+                bind32_payload.clone(),
+                2_000_000
+            );
+            let dao_bind_payload = self.build_dao_genesis_init_payload(chain_id, timelock_ms);
+            run_genesis_step!(
+                "DaoUpgradeProxy initWithGenesis",
+                prep_dao_proxy,
+                dao_addr,
+                initial_authority_tag,
+                format!("fort:{chain_id}:fip116:dao:bind-genesis:v1:"),
+                dao_bind_payload,
+                2_000_000
+            );
+            for (kind, pool_addr, pool_admin, _, _, _, _) in grexie_pools_spec {
+                run_genesis_step!(
+                    format!("GrexieVestingPool ({kind}) initWithGenesis"),
+                    prep_pool,
+                    pool_addr,
+                    pool_admin,
+                    format!("fort:{chain_id}:fip101:{kind}:bind-genesis:v1:"),
+                    bind32_payload.clone(),
+                    2_000_000
+                );
+            }
+            run_genesis_step!(
+                "FortitudeLiquidityPool initWithGenesis",
+                prep_liq,
+                liquidity_pool_addr,
+                liquidity_issuer_tag,
+                format!("fort:{chain_id}:fip119:liquidity:bind-genesis:v1:"),
+                bind32_payload,
+                2_000_000
+            );
+
+            let final_roots = self.provider.commit_batch(batch)?;
+            self.history.write().unwrap().cached_checkpoint = None;
+            return Ok((dao_addr, vesting_addrs, allocations_roots, final_roots));
+        }
 
         if active_params.enable_v17_hardening() {
             // Protocol V17+ (`v0.9.4` / `FIP-116` §6 / `FIP-1967`):
@@ -5601,8 +6220,60 @@ impl FortNode {
                 }
             }
 
+            // Stage 2c: Initialize immutable `FIP-119` `FortitudeLiquidityPool` (`500K FORT`)
+            // BEFORE snapshotting `allocations_root` so its pinned issuer & cap are committed.
+            {
+                let pre_liq_roots = self.provider.preview_batch_roots_staged(&mut batch)?;
+                let pre_liq_overlay: Arc<dyn StateProvider> =
+                    Arc::new(fort_state::ChainedStateOverlay::new(
+                        self.provider.clone(),
+                        vec![(Arc::new(batch.clone()), pre_liq_roots)],
+                    )?);
+                let mut liq_ctor = Vec::with_capacity(4 + 8 + 40 + 16);
+                liq_ctor.extend_from_slice(&fort_crypto::INIT_SELECTOR);
+                liq_ctor.extend_from_slice(&chain_id.to_le_bytes());
+                let liq_issuer_tag40 =
+                    fort_crypto::derive_tag40(liquidity_issuer_tag, chain_id, liquidity_pool_addr);
+                liq_ctor.extend_from_slice(&liq_issuer_tag40);
+                liq_ctor.extend_from_slice(&fort_state::vesting::LIQUIDITY_POOL_CAP.to_le_bytes());
+                let liq_ctx = fort_vm::ChainCallContext {
+                    block_height: 0,
+                    block_timestamp: genesis_ms,
+                    tx_hash: fort_crypto::sha3_256(
+                        format!("fort:{chain_id}:fip119:liquidity:init:v1:").as_bytes(),
+                    ),
+                    caller_tag: liquidity_issuer_tag,
+                    contract_address: liquidity_pool_addr,
+                    attached_value_commitment: [0u8; 32],
+                    disclosed_value: None,
+                    has_mode_b_deposit: false,
+                };
+                let liq_res = active_vm
+                    .execute_contract(
+                        prep_liq.code_hash,
+                        &prep_liq.component_bytes,
+                        liq_ctx,
+                        liq_ctor,
+                        2_000_000,
+                        fort_state::StateSnapshot::from_provider(pre_liq_overlay),
+                        fort_state::AccessScope::Unrestricted,
+                        0,
+                    )
+                    .await?;
+                match liq_res.status {
+                    fort_vm::VmStatus::Success(_) => {
+                        if let Some(liq_batch) = liq_res.write_batch {
+                            batch.merge(liq_batch);
+                        }
+                    }
+                    other => {
+                        anyhow::bail!("genesis FortitudeLiquidityPool init failed: {other:?}");
+                    }
+                }
+            }
+
             // Canonical pre-`genesisHash`-binding `allocations_root` (`CONSENSUS-006`):
-            // commits to all 5 vesting contracts, 2 Grexie pools (40M FORT total), Role 0 genesis note,
+            // commits to all 5 vesting contracts, 3 Grexie pools (40M FORT total), Role 0 genesis note,
             // locked FortitudeGrantsDAO impl, DaoUpgradeProxy, FIP-1967 slots, grantAuthority & params,
             // cleanly breaking any circular dependency with `GenesisDocument::canonical_hash()`.
             let allocations_roots = self.provider.preview_batch_roots_staged(&mut batch)?;
@@ -5709,12 +6380,63 @@ impl FortNode {
                 }
             }
 
+            // Stage 3b: Bind canonical `self.genesis_hash()` irreversibly in `FortitudeLiquidityPool`.
+            {
+                let cur_roots = self.provider.preview_batch_roots_staged(&mut batch)?;
+                let liq_bind_overlay: Arc<dyn StateProvider> =
+                    Arc::new(fort_state::ChainedStateOverlay::new(
+                        self.provider.clone(),
+                        vec![(Arc::new(batch.clone()), cur_roots)],
+                    )?);
+                let lbind_ctx = fort_vm::ChainCallContext {
+                    block_height: 0,
+                    block_timestamp: genesis_ms,
+                    tx_hash: fort_crypto::sha3_256(
+                        format!("fort:{chain_id}:fip119:liquidity:bind-genesis:v1:").as_bytes(),
+                    ),
+                    caller_tag: liquidity_issuer_tag,
+                    contract_address: liquidity_pool_addr,
+                    attached_value_commitment: [0u8; 32],
+                    disclosed_value: None,
+                    has_mode_b_deposit: false,
+                };
+                let lbind_res = active_vm
+                    .execute_contract(
+                        prep_liq.code_hash,
+                        &prep_liq.component_bytes,
+                        lbind_ctx,
+                        pool_bind_payload,
+                        2_000_000,
+                        fort_state::StateSnapshot::from_provider(liq_bind_overlay),
+                        fort_state::AccessScope::Unrestricted,
+                        0,
+                    )
+                    .await?;
+                match lbind_res.status {
+                    fort_vm::VmStatus::Success(_) => {
+                        if let Some(lbind_batch) = lbind_res.write_batch {
+                            batch.merge(lbind_batch);
+                        }
+                    }
+                    other => {
+                        anyhow::bail!(
+                            "genesis FortitudeLiquidityPool initWithGenesis failed: {other:?}"
+                        );
+                    }
+                }
+            }
+
             let final_roots = self.provider.commit_batch(batch)?;
             self.history.write().unwrap().cached_checkpoint = None;
             return Ok((dao_addr, vesting_addrs, allocations_roots, final_roots));
         }
 
-        // Legacy Protocol V16 path (historical replay compatibility only): direct raw DAO install.
+        // Legacy Protocol V16 path (Maranaia historical replay compatibility ONLY):
+        // Hard-block Mainnet (4134) from EVER installing the raw non-proxy V16 DAO!
+        anyhow::ensure!(
+            chain_id != fort_state::treasury::MAINNET_CHAIN_ID,
+            "Mainnet (chain_id=4134) strictly requires Protocol V17+ DaoUpgradeProxy genesis; legacy V16 raw-DAO path is forbidden"
+        );
         batch
             .code
             .insert(prep_dao.code_hash, prep_dao.component_bytes.clone());
@@ -5816,6 +6538,52 @@ impl FortNode {
                     }
                 }
                 other => anyhow::bail!("genesis GrexieVestingPool ({kind}) init failed: {other:?}"),
+            }
+        }
+        {
+            let cur_roots = self.provider.preview_batch_roots_staged(&mut batch)?;
+            let liq_overlay: Arc<dyn StateProvider> =
+                Arc::new(fort_state::ChainedStateOverlay::new(
+                    self.provider.clone(),
+                    vec![(Arc::new(batch.clone()), cur_roots)],
+                )?);
+            let mut liq_ctor = Vec::with_capacity(4 + 8 + 40 + 16);
+            liq_ctor.extend_from_slice(&fort_crypto::INIT_SELECTOR);
+            liq_ctor.extend_from_slice(&chain_id.to_le_bytes());
+            let liq_issuer_tag40 =
+                fort_crypto::derive_tag40(liquidity_issuer_tag, chain_id, liquidity_pool_addr);
+            liq_ctor.extend_from_slice(&liq_issuer_tag40);
+            liq_ctor.extend_from_slice(&fort_state::vesting::LIQUIDITY_POOL_CAP.to_le_bytes());
+            let liq_res = active_vm
+                .execute_contract(
+                    prep_liq.code_hash,
+                    &prep_liq.component_bytes,
+                    fort_vm::ChainCallContext {
+                        block_height: 0,
+                        block_timestamp: genesis_ms,
+                        tx_hash: fort_crypto::sha3_256(
+                            format!("fort:{chain_id}:fip119:liquidity:init:v1:").as_bytes(),
+                        ),
+                        caller_tag: liquidity_issuer_tag,
+                        contract_address: liquidity_pool_addr,
+                        attached_value_commitment: [0u8; 32],
+                        disclosed_value: None,
+                        has_mode_b_deposit: false,
+                    },
+                    liq_ctor,
+                    2_000_000,
+                    fort_state::StateSnapshot::from_provider(liq_overlay),
+                    fort_state::AccessScope::Unrestricted,
+                    0,
+                )
+                .await?;
+            match liq_res.status {
+                fort_vm::VmStatus::Success(_) => {
+                    if let Some(lb) = liq_res.write_batch {
+                        batch.merge(lb);
+                    }
+                }
+                other => anyhow::bail!("genesis FortitudeLiquidityPool init failed: {other:?}"),
             }
         }
         let final_roots = self.provider.commit_batch(batch)?;
@@ -6402,7 +7170,8 @@ impl FortNode {
                             "FIP-103 sponsor authorization must use ML-DSA-65"
                         ));
                     }
-                    let min_fee_needed = required_shielded_base_fee_with_hotspot(
+                    let min_fee_needed = required_shielded_base_fee_with_hotspot_for_protocol(
+                        active_params.protocol_version,
                         active_params.fixed_resource_fees,
                         base_fee,
                         hotspot_bps,
@@ -6478,7 +7247,8 @@ impl FortNode {
                     }
                 } else {
                     // Enforce fee floor with local hotspot multiplier matching scheduler execution (`[NODE-H02]`, `MONETARY-013`).
-                    let min_fee_needed = required_shielded_base_fee_with_hotspot(
+                    let min_fee_needed = required_shielded_base_fee_with_hotspot_for_protocol(
+                        active_params.protocol_version,
                         active_params.fixed_resource_fees,
                         base_fee,
                         hotspot_bps,
@@ -7068,9 +7838,85 @@ impl FortNode {
                 return Err(anyhow!("FIP-103 sponsor fund preflight rejected: OutOfFuel"));
             }
             if let Some(prev) = self.provider.get_sponsor_budget(&parsed.sponsor_id)? {
+                // `[HIGH-4]`: Mirror `scheduler.rs:4830–4945` (`DAO-002`, `MONETARY-002`, `MONETARY-008`)
+                // so reverting top-level `FORT103F` updates are rejected before mempool admission!
+                let existing_meta = self.provider.get_sponsor_budget_meta(&parsed.sponsor_id)?;
+                let existing_admin = self.provider.get_storage(&target, &parsed.sponsor_id)?;
                 prev.remaining_budget
                     .checked_add(attached_value)
                     .ok_or_else(|| anyhow!("FIP-103 sponsor remaining_budget overflow"))?;
+                let mut reclaiming_contract_slot = false;
+                if let Some(ref prev_meta) = existing_meta {
+                    if prev_meta.funder_contract.is_some() {
+                        return Err(anyhow!(
+                            "DAO-002: top-level FORT103F cannot deposit into or take over a contract-funded sponsor budget (reclaim via contract FORT103R first)"
+                        ));
+                    }
+                    if prev_meta.last_funder_contract.is_some() {
+                        if prev.remaining_budget > 0 {
+                            return Err(anyhow!(
+                                "MONETARY-002: cannot transition non-zero contract-funded sponsor slot to EOA"
+                            ));
+                        }
+                        let Some((ref pk, ref sig)) = parsed.pop else {
+                            return Err(anyhow!(
+                                "MONETARY-002: EOA FORT103F cannot take over reclaimed contract-funded sponsor slot without ML-DSA-65 Proof-of-Possession"
+                            ));
+                        };
+                        fort_crypto::verify_fip103_sponsor_pop(
+                            self.config.chain_id,
+                            &self.config.genesis_hash,
+                            &parsed.sponsor_id,
+                            pk,
+                            &s.caller_tag,
+                            parsed.max_fee_per_tx,
+                            parsed.max_spend_per_epoch,
+                            parsed.target_contract,
+                            sig,
+                        )?;
+                        reclaiming_contract_slot = true;
+                    }
+                }
+                if !reclaiming_contract_slot {
+                    let is_admin = existing_admin
+                        .as_deref()
+                        .map(|a| a == s.caller_tag.as_slice())
+                        .unwrap_or(false)
+                        || existing_meta
+                            .as_ref()
+                            .and_then(|m| m.admin_tag)
+                            .is_some_and(|t| t == s.caller_tag);
+                    let meta_changed = existing_meta.as_ref().is_some_and(|m| {
+                        parsed.target_contract != m.target_contract
+                            || parsed.expires_at_ms != m.expires_at_ms
+                    });
+                    let caps_changed = parsed.max_fee_per_tx != prev.max_fee_per_tx
+                        || parsed.max_spend_per_epoch != prev.max_spend_per_epoch
+                        || meta_changed;
+                    if caps_changed {
+                        if !is_admin {
+                            return Err(anyhow!(
+                                "MONETARY-008: non-admin top-up cannot modify sponsor caps or metadata"
+                            ));
+                        }
+                        let Some((ref pk, ref sig)) = parsed.pop else {
+                            return Err(anyhow!(
+                                "MONETARY-008: FORT103F cap/metadata update requires ML-DSA-65 Proof-of-Possession"
+                            ));
+                        };
+                        fort_crypto::verify_fip103_sponsor_pop(
+                            self.config.chain_id,
+                            &self.config.genesis_hash,
+                            &parsed.sponsor_id,
+                            pk,
+                            &s.caller_tag,
+                            parsed.max_fee_per_tx,
+                            parsed.max_spend_per_epoch,
+                            parsed.target_contract,
+                            sig,
+                        )?;
+                    }
+                }
             } else {
                 // `MONETARY-008`: Initial sponsor registration requires valid ML-DSA-65 PoP!
                 let Some((ref pk, ref sig)) = parsed.pop else {
@@ -7092,6 +7938,12 @@ impl FortNode {
             }
             return Ok(());
         }
+        let is_vesting_target = fort_state::is_fip101_vesting_contract(&target);
+        if is_vesting_target {
+            return Err(anyhow!(
+                "FIP-115 positive attached_value cannot target immutable FIP-101 vesting contract"
+            ));
+        }
         let contract_acct = self.provider.get_account(&target)?.unwrap_or_default();
         let code_hash = contract_acct.code_hash.ok_or_else(|| {
             anyhow!(
@@ -7109,7 +7961,17 @@ impl FortNode {
         }
         let vm_gas_limit = tx.body.gas_limit - pq_fuel;
         let snapshot = fort_state::StateSnapshot::from_provider(self.provider.clone());
-        let payout_budget = contract_acct.balance.saturating_add(attached_value);
+        let active_vm = self
+            .vm
+            .for_protocol(active_params.protocol_version)
+            .with_chain_context(self.config.chain_id, self.config.genesis_hash);
+        // `[HIGH-4]`: Align `payout_budget` with `scheduler.rs:5125`: on V11+ (`FIP-115`), NEVER
+        // include unaccepted `attached_value` in legacy `payout_budget`!
+        let payout_budget = if active_vm.v11_fip115() && !is_vesting_target {
+            contract_acct.balance
+        } else {
+            contract_acct.balance.saturating_add(attached_value)
+        };
         let block_timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -7125,9 +7987,7 @@ impl FortNode {
             has_mode_b_deposit: false,
         };
         let access_scope = crate::scheduler::build_access_scope(tx, target);
-        let res = self
-            .vm
-            .for_protocol(active_params.protocol_version)
+        let res = active_vm
             .execute_contract(
                 code_hash,
                 &code_bytes,
@@ -7999,7 +8859,8 @@ impl FortNode {
                     }
                     let base_fee = fm_snapshot.base_fee_for(s.target_contract);
                     let hotspot_bps = fm_snapshot.hotspot_multiplier_bps(s.target_contract);
-                    let min_fee = required_shielded_base_fee_with_hotspot(
+                    let min_fee = required_shielded_base_fee_with_hotspot_for_protocol(
+                        active_params.protocol_version,
                         active_params.fixed_resource_fees,
                         base_fee,
                         hotspot_bps,
@@ -10977,7 +11838,7 @@ mod v051_audit_tests {
 
         // Install deterministic Maranaia 5-pool vesting + FortitudeGrantsDAO at genesis
         const VESTING_WASM: &[u8] = include_bytes!("../../../contracts/TreasuryVesting.wasm");
-        const DAO_WASM: &[u8] = include_bytes!("../../../contracts/FortitudeGrantsDAO.wasm");
+        const DAO_WASM: &[u8] = include_bytes!("../../../contracts/FortitudeGrantsDAO.v0810.wasm");
         let auth_wallet = ShieldedWallet::generate().unwrap();
         let dao_addr = fort_state::treasury::dao_treasury_address_for_chain(4314);
         let auth_tag = auth_wallet.derive_caller_tag(&dao_addr, None);
@@ -11469,7 +12330,7 @@ mod v051_audit_tests {
         use fort_state::MemoryStateProvider;
 
         const VESTING_WASM: &[u8] = include_bytes!("../../../contracts/TreasuryVesting.wasm");
-        const DAO_LEGACY_WASM: &[u8] = include_bytes!("../../../contracts/FortitudeGrantsDAO.wasm");
+        const DAO_LEGACY_WASM: &[u8] = include_bytes!("../../../contracts/FortitudeGrantsDAO.v0810.wasm");
         const DAO_V090_WASM: &[u8] = include_bytes!("../../../contracts/FortitudeGrantsDAO.v090.wasm");
 
         let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
@@ -11525,12 +12386,17 @@ mod v051_audit_tests {
         cfg_v17.trusted_validators = vec![kp.address()];
         cfg_v17.protocol_schedule = ProtocolSchedule::v17_090_genesis();
         let node_v17 = FortNode::new(cfg_v17, Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap());
+        let mainnet_auth_tag =
+            fort_state::treasury::default_grants_dao_authority_tag_for_chain(
+                fort_state::treasury::MAINNET_CHAIN_ID,
+            )
+            .unwrap();
         let (dao_4134, _, _) = node_v17
             .install_monetary_policy_genesis(
                 fort_state::treasury::DEFAULT_MARANAIA_VESTING_GENESIS_MS,
                 VESTING_WASM,
                 DAO_V090_WASM,
-                auth_tag,
+                mainnet_auth_tag,
             )
             .await
             .unwrap();

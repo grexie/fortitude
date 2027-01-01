@@ -256,6 +256,14 @@ fn write_slot_with_prepaid(
     if new == current {
         return Ok(());
     }
+    {
+        let st = call(store)?;
+        crate::host::enforce_genesis_proxy_slot_guard(
+            st,
+            &key,
+            if new == ZERO { None } else { Some(&new) },
+        )?;
+    }
     let overlay = &mut call(store)?.overlay;
     if new == original {
         overlay.discard_write(&key)

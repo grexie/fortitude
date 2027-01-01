@@ -1,0 +1,464 @@
+{
+  "contract": "FortitudeGrantsDAO",
+  "deferred_opcodes": [],
+  "format": "forlica-slots-v1",
+  "protocol": 7,
+  "storage": [
+    {
+      "name": "chainId",
+      "offset": 0,
+      "slot": 0,
+      "ty": "u64"
+    },
+    {
+      "name": "genesisHash",
+      "offset": 0,
+      "slot": 1,
+      "ty": "bytes32"
+    },
+    {
+      "name": "grantAuthority",
+      "offset": 0,
+      "slot": 2,
+      "ty": "tag40"
+    },
+    {
+      "name": "_pendAuth",
+      "offset": 0,
+      "slot": 3,
+      "ty": "tag40"
+    },
+    {
+      "name": "bootstrapMode",
+      "offset": 0,
+      "slot": 4,
+      "ty": "bool"
+    },
+    {
+      "name": "bootstrapSunsetMs",
+      "offset": 1,
+      "slot": 4,
+      "ty": "u64"
+    },
+    {
+      "name": "votingPeriodMs",
+      "offset": 9,
+      "slot": 4,
+      "ty": "u64"
+    },
+    {
+      "name": "timelockMs",
+      "offset": 17,
+      "slot": 4,
+      "ty": "u64"
+    },
+    {
+      "name": "quorumBps",
+      "offset": 25,
+      "slot": 4,
+      "ty": "u16"
+    },
+    {
+      "name": "approvalBps",
+      "offset": 27,
+      "slot": 4,
+      "ty": "u16"
+    },
+    {
+      "name": "_totPow",
+      "offset": 0,
+      "slot": 5,
+      "ty": "u64"
+    },
+    {
+      "name": "_qualVoters",
+      "offset": 8,
+      "slot": 5,
+      "ty": "u64"
+    },
+    {
+      "name": "_pVT",
+      "offset": 16,
+      "slot": 5,
+      "ty": "u64"
+    },
+    {
+      "name": "_pQAE",
+      "offset": 24,
+      "slot": 5,
+      "ty": "u64"
+    },
+    {
+      "name": "_pEta",
+      "offset": 0,
+      "slot": 6,
+      "ty": "u64"
+    },
+    {
+      "name": "poolAvailable",
+      "offset": 0,
+      "slot": 7,
+      "ty": "mapping(u8=>uint128)"
+    },
+    {
+      "name": "_pAlloc",
+      "offset": 0,
+      "slot": 8,
+      "ty": "mapping(u8=>uint128)"
+    },
+    {
+      "name": "_pClaim",
+      "offset": 0,
+      "slot": 9,
+      "ty": "mapping(u8=>uint128)"
+    },
+    {
+      "name": "_pQCap",
+      "offset": 0,
+      "slot": 10,
+      "ty": "mapping(u8=>uint128)"
+    },
+    {
+      "name": "_pBkt",
+      "offset": 0,
+      "slot": 11,
+      "ty": "mapping(u8=>mapping(u64=>uint128))"
+    },
+    {
+      "name": "_escrow",
+      "offset": 0,
+      "slot": 12,
+      "ty": "uint128"
+    },
+    {
+      "name": "participantCount",
+      "offset": 16,
+      "slot": 12,
+      "ty": "u64"
+    },
+    {
+      "name": "_pAt",
+      "offset": 0,
+      "slot": 13,
+      "ty": "mapping(u64=>tag40)"
+    },
+    {
+      "name": "_pR",
+      "offset": 0,
+      "slot": 14,
+      "ty": "mapping(tag40=>u64)"
+    },
+    {
+      "name": "_pRegAt",
+      "offset": 0,
+      "slot": 15,
+      "ty": "mapping(tag40=>u64)"
+    },
+    {
+      "name": "_pUpdAt",
+      "offset": 0,
+      "slot": 16,
+      "ty": "mapping(tag40=>u64)"
+    },
+    {
+      "name": "_pTrkPow",
+      "offset": 0,
+      "slot": 17,
+      "ty": "mapping(tag40=>u64)"
+    },
+    {
+      "name": "_pPrevBase",
+      "offset": 0,
+      "slot": 18,
+      "ty": "mapping(tag40=>u64)"
+    },
+    {
+      "name": "_pChgAt",
+      "offset": 0,
+      "slot": 19,
+      "ty": "mapping(tag40=>u64)"
+    },
+    {
+      "name": "_pHandle",
+      "offset": 0,
+      "slot": 20,
+      "ty": "mapping(tag40=>string)"
+    },
+    {
+      "name": "_pUri",
+      "offset": 0,
+      "slot": 21,
+      "ty": "mapping(tag40=>string)"
+    },
+    {
+      "name": "_pSpk",
+      "offset": 0,
+      "slot": 22,
+      "ty": "mapping(tag40=>bytes32)"
+    },
+    {
+      "name": "_pVek",
+      "offset": 0,
+      "slot": 23,
+      "ty": "mapping(tag40=>bytes)"
+    },
+    {
+      "name": "_pDisp",
+      "offset": 0,
+      "slot": 24,
+      "ty": "mapping(tag40=>bytes32)"
+    },
+    {
+      "name": "tagByDisplayAddr",
+      "offset": 0,
+      "slot": 25,
+      "ty": "mapping(bytes32=>tag40)"
+    },
+    {
+      "name": "_spkOwner",
+      "offset": 0,
+      "slot": 26,
+      "ty": "mapping(bytes32=>tag40)"
+    },
+    {
+      "name": "_spkFl",
+      "offset": 0,
+      "slot": 27,
+      "ty": "mapping(bytes32=>u8)"
+    },
+    {
+      "name": "proposalCount",
+      "offset": 0,
+      "slot": 28,
+      "ty": "u64"
+    },
+    {
+      "name": "_prC",
+      "offset": 0,
+      "slot": 29,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prApp",
+      "offset": 0,
+      "slot": 30,
+      "ty": "mapping(u64=>tag40)"
+    },
+    {
+      "name": "_prTitle",
+      "offset": 0,
+      "slot": 31,
+      "ty": "mapping(u64=>string)"
+    },
+    {
+      "name": "_prUri",
+      "offset": 0,
+      "slot": 32,
+      "ty": "mapping(u64=>string)"
+    },
+    {
+      "name": "_prHash",
+      "offset": 0,
+      "slot": 33,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_prReq",
+      "offset": 0,
+      "slot": 34,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_prClm",
+      "offset": 0,
+      "slot": 35,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_prCliff",
+      "offset": 0,
+      "slot": 36,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prVest",
+      "offset": 0,
+      "slot": 37,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prCrt",
+      "offset": 0,
+      "slot": 38,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prEnd",
+      "offset": 0,
+      "slot": 39,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prEta",
+      "offset": 0,
+      "slot": 40,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prVst",
+      "offset": 0,
+      "slot": 41,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prSnapP",
+      "offset": 0,
+      "slot": 42,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prSnapC",
+      "offset": 0,
+      "slot": 43,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_msS",
+      "offset": 0,
+      "slot": 44,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_bk",
+      "offset": 0,
+      "slot": 45,
+      "ty": "mapping(bytes32=>bool)"
+    },
+    {
+      "name": "_prY",
+      "offset": 0,
+      "slot": 46,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prN",
+      "offset": 0,
+      "slot": 47,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prA",
+      "offset": 0,
+      "slot": 48,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prV",
+      "offset": 0,
+      "slot": 49,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_msRnd",
+      "offset": 0,
+      "slot": 50,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_msChW",
+      "offset": 0,
+      "slot": 51,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_govAct",
+      "offset": 0,
+      "slot": 52,
+      "ty": "mapping(tag40=>u8)"
+    },
+    {
+      "name": "_govOwn",
+      "offset": 0,
+      "slot": 53,
+      "ty": "mapping(u64=>tag40)"
+    },
+    {
+      "name": "_govP",
+      "offset": 0,
+      "slot": 54,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_prSc",
+      "offset": 0,
+      "slot": 55,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_prFee",
+      "offset": 0,
+      "slot": 56,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_prEp",
+      "offset": 0,
+      "slot": 57,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_scM",
+      "offset": 0,
+      "slot": 58,
+      "ty": "mapping(bytes32=>u64)"
+    },
+    {
+      "name": "_scSid",
+      "offset": 0,
+      "slot": 59,
+      "ty": "mapping(bytes32=>bytes32)"
+    },
+    {
+      "name": "_mod",
+      "offset": 0,
+      "slot": 60,
+      "ty": "mapping(tag40=>u8)"
+    },
+    {
+      "name": "_initAuth",
+      "offset": 0,
+      "slot": 61,
+      "ty": "tag40"
+    },
+    {
+      "name": "_vAt",
+      "offset": 0,
+      "slot": 62,
+      "ty": "mapping(u64=>tag40)"
+    },
+    {
+      "name": "_vIdx",
+      "offset": 0,
+      "slot": 63,
+      "ty": "mapping(tag40=>u64)"
+    },
+    {
+      "name": "_msSnapT",
+      "offset": 0,
+      "slot": 64,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_msSnapP",
+      "offset": 0,
+      "slot": 65,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_msSnapM",
+      "offset": 0,
+      "slot": 66,
+      "ty": "mapping(u64=>u64)"
+    }
+  ]
+}

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Ultra-slim multi-stage build for Fortitude v0.8.11 ECS Fargate & standalone nodes (BFT validator & public RPC/faucet)
+# Ultra-slim multi-stage build for Fortitude v0.9.5 ECS Fargate & standalone nodes (BFT validator & public RPC/faucet)
 # Pure-Rust HTTPS SigV4 replaces `awscli` completely (zero Python/CLI subprocess bloat).
 # Base images are pinned by immutable multi-arch OCI manifest digest (`[NODE-M08]`, `NETWORK-014`).
 # Builds standalone directly from the public `fort` repository (fetches pinned `grexie/solid` commit via Cargo).
@@ -37,7 +37,7 @@ FROM ${RUNTIME_BASE_IMAGE}
 ARG FORT_GIT_SHA=unknown
 ARG SOLID_GIT_SHA=unknown
 LABEL org.opencontainers.image.title="Fortitude ECS Fargate Node" \
-      org.opencontainers.image.version="0.9.4" \
+      org.opencontainers.image.version="0.9.5" \
       org.opencontainers.image.revision="${FORT_GIT_SHA}" \
       com.fortitude.solid.revision="${SOLID_GIT_SHA}"
 
@@ -50,10 +50,10 @@ COPY --from=builder /src/fort/target/release/fort /usr/local/bin/fort
 COPY --from=builder /src/fort/target/release/forc /usr/local/bin/forc
 COPY --from=builder /src/fort/examples/fir1-token/target/wasm32-wasip2/release/fir1_token.wasm /etc/fortitude/fir1_token.wasm
 COPY --from=builder /src/fort/deploy/historical-certs/chain-4080 /etc/fortitude/historical-certs
-COPY --from=builder /src/fort/deploy/genesis/maranaia-v0.9.4.json /etc/fortitude/genesis/maranaia-v0.9.4.json
+COPY --from=builder /src/fort/deploy/genesis/maranaia-v0.9.5.json /etc/fortitude/genesis/maranaia-v0.9.5.json
 RUN mkdir -p /data && chown 65532:65532 /data && \
     chmod 755 /etc/fortitude /etc/fortitude/historical-certs /etc/fortitude/genesis && \
-    echo "4786ca08f1e7ecac3f0a179548e2b74b3438fea53ba2cb92201b66e354b2921a  /etc/fortitude/genesis/maranaia-v0.9.4.json" | sha256sum -c - && \
+    echo "7cdb41e21d4485f9b079a2ff9f309f71a708cc85409fced966609eb116d8d854  /etc/fortitude/genesis/maranaia-v0.9.5.json" | sha256sum -c - && \
     chmod 644 /etc/fortitude/fir1_token.wasm /etc/fortitude/historical-certs/*.json /etc/fortitude/genesis/*.json
 
 USER 65532:65532

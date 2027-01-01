@@ -1,0 +1,566 @@
+{
+  "contract": "FortitudeBugBountyPayout",
+  "deferred_opcodes": [],
+  "format": "forlica-slots-v1",
+  "protocol": 7,
+  "storage": [
+    {
+      "name": "chainId",
+      "offset": 0,
+      "slot": 0,
+      "ty": "u64"
+    },
+    {
+      "name": "genesisHash",
+      "offset": 0,
+      "slot": 1,
+      "ty": "bytes32"
+    },
+    {
+      "name": "genesisMs",
+      "offset": 0,
+      "slot": 2,
+      "ty": "u64"
+    },
+    {
+      "name": "daoProxy",
+      "offset": 0,
+      "slot": 3,
+      "ty": "address"
+    },
+    {
+      "name": "preMainnetBalance",
+      "offset": 0,
+      "slot": 4,
+      "ty": "uint128"
+    },
+    {
+      "name": "postMainnetBalance",
+      "offset": 16,
+      "slot": 4,
+      "ty": "uint128"
+    },
+    {
+      "name": "preMainnetReserved",
+      "offset": 0,
+      "slot": 5,
+      "ty": "uint128"
+    },
+    {
+      "name": "postMainnetReserved",
+      "offset": 16,
+      "slot": 5,
+      "ty": "uint128"
+    },
+    {
+      "name": "_trackedCustody",
+      "offset": 0,
+      "slot": 6,
+      "ty": "uint128"
+    },
+    {
+      "name": "totalPaid",
+      "offset": 16,
+      "slot": 6,
+      "ty": "uint128"
+    },
+    {
+      "name": "totalVestingCredited",
+      "offset": 0,
+      "slot": 7,
+      "ty": "uint128"
+    },
+    {
+      "name": "totalTopUps",
+      "offset": 16,
+      "slot": 7,
+      "ty": "uint128"
+    },
+    {
+      "name": "backendPubKey",
+      "offset": 0,
+      "slot": 8,
+      "ty": "bytes"
+    },
+    {
+      "name": "rewardTableVersion",
+      "offset": 0,
+      "slot": 9,
+      "ty": "u64"
+    },
+    {
+      "name": "preMainnetImportFinalized",
+      "offset": 8,
+      "slot": 9,
+      "ty": "bool"
+    },
+    {
+      "name": "preMainnetRolledOver",
+      "offset": 9,
+      "slot": 9,
+      "ty": "bool"
+    },
+    {
+      "name": "preMainnetTotalReports",
+      "offset": 10,
+      "slot": 9,
+      "ty": "u32"
+    },
+    {
+      "name": "preMainnetImportNonce",
+      "offset": 14,
+      "slot": 9,
+      "ty": "u64"
+    },
+    {
+      "name": "preMainnetAnchorCount",
+      "offset": 22,
+      "slot": 9,
+      "ty": "u64"
+    },
+    {
+      "name": "preMainnetAnchoredReports",
+      "offset": 0,
+      "slot": 10,
+      "ty": "u64"
+    },
+    {
+      "name": "resolvedPreMainnetReports",
+      "offset": 8,
+      "slot": 10,
+      "ty": "u64"
+    },
+    {
+      "name": "preMainnetManifestUrl",
+      "offset": 0,
+      "slot": 11,
+      "ty": "string"
+    },
+    {
+      "name": "preMainnetManifestHash",
+      "offset": 0,
+      "slot": 12,
+      "ty": "bytes32"
+    },
+    {
+      "name": "postMainnetAnchorNonce",
+      "offset": 0,
+      "slot": 13,
+      "ty": "u64"
+    },
+    {
+      "name": "postMainnetAnchorCount",
+      "offset": 8,
+      "slot": 13,
+      "ty": "u64"
+    },
+    {
+      "name": "postMainnetAnchoredReports",
+      "offset": 16,
+      "slot": 13,
+      "ty": "u64"
+    },
+    {
+      "name": "_ancExists",
+      "offset": 0,
+      "slot": 14,
+      "ty": "mapping(bytes32=>bool)"
+    },
+    {
+      "name": "_ancIsPre",
+      "offset": 0,
+      "slot": 15,
+      "ty": "mapping(bytes32=>bool)"
+    },
+    {
+      "name": "_ancTs",
+      "offset": 0,
+      "slot": 16,
+      "ty": "mapping(bytes32=>u64)"
+    },
+    {
+      "name": "_ancCount",
+      "offset": 0,
+      "slot": 17,
+      "ty": "mapping(bytes32=>u32)"
+    },
+    {
+      "name": "_ancRtVer",
+      "offset": 0,
+      "slot": 18,
+      "ty": "mapping(bytes32=>u64)"
+    },
+    {
+      "name": "_ancBlockTsa",
+      "offset": 0,
+      "slot": 19,
+      "ty": "mapping(bytes32=>bytes)"
+    },
+    {
+      "name": "_ancAwardCm",
+      "offset": 0,
+      "slot": 20,
+      "ty": "mapping(bytes32=>bytes32)"
+    },
+    {
+      "name": "_rtMin",
+      "offset": 0,
+      "slot": 21,
+      "ty": "mapping(bytes32=>uint128)"
+    },
+    {
+      "name": "_rtMax",
+      "offset": 0,
+      "slot": 22,
+      "ty": "mapping(bytes32=>uint128)"
+    },
+    {
+      "name": "pendingRewardTableActive",
+      "offset": 0,
+      "slot": 23,
+      "ty": "bool"
+    },
+    {
+      "name": "pendingRewardTableEta",
+      "offset": 1,
+      "slot": 23,
+      "ty": "u64"
+    },
+    {
+      "name": "_pendRtEpoch",
+      "offset": 9,
+      "slot": 23,
+      "ty": "u64"
+    },
+    {
+      "name": "_pendRtBands",
+      "offset": 0,
+      "slot": 24,
+      "ty": "bytes"
+    },
+    {
+      "name": "pendingUpgradeActive",
+      "offset": 0,
+      "slot": 25,
+      "ty": "bool"
+    },
+    {
+      "name": "pendingUpgradeImpl",
+      "offset": 0,
+      "slot": 26,
+      "ty": "address"
+    },
+    {
+      "name": "pendingUpgradeCodeHash",
+      "offset": 0,
+      "slot": 27,
+      "ty": "bytes32"
+    },
+    {
+      "name": "pendingUpgradeEta",
+      "offset": 0,
+      "slot": 28,
+      "ty": "u64"
+    },
+    {
+      "name": "pendingUpgradeLayoutVersion",
+      "offset": 8,
+      "slot": 28,
+      "ty": "u32"
+    },
+    {
+      "name": "_pendUpgEpoch",
+      "offset": 12,
+      "slot": 28,
+      "ty": "u64"
+    },
+    {
+      "name": "pendingBackendKeyActive",
+      "offset": 20,
+      "slot": 28,
+      "ty": "bool"
+    },
+    {
+      "name": "pendingBackendKeyEta",
+      "offset": 21,
+      "slot": 28,
+      "ty": "u64"
+    },
+    {
+      "name": "_pendBkEpoch",
+      "offset": 0,
+      "slot": 29,
+      "ty": "u64"
+    },
+    {
+      "name": "_pendBkKey",
+      "offset": 0,
+      "slot": 30,
+      "ty": "bytes"
+    },
+    {
+      "name": "_amendPayee",
+      "offset": 0,
+      "slot": 31,
+      "ty": "mapping(bytes32=>bytes32)"
+    },
+    {
+      "name": "_amendSeq",
+      "offset": 0,
+      "slot": 32,
+      "ty": "mapping(bytes32=>u64)"
+    },
+    {
+      "name": "_preResolved",
+      "offset": 0,
+      "slot": 33,
+      "ty": "mapping(bytes32=>bool)"
+    },
+    {
+      "name": "_preResKind",
+      "offset": 0,
+      "slot": 34,
+      "ty": "mapping(bytes32=>u8)"
+    },
+    {
+      "name": "payoutCount",
+      "offset": 0,
+      "slot": 35,
+      "ty": "u64"
+    },
+    {
+      "name": "nextBatchNonce",
+      "offset": 8,
+      "slot": 35,
+      "ty": "u64"
+    },
+    {
+      "name": "_reportPaid",
+      "offset": 0,
+      "slot": 36,
+      "ty": "mapping(bytes32=>bool)"
+    },
+    {
+      "name": "_reportActivePayout",
+      "offset": 0,
+      "slot": 37,
+      "ty": "mapping(bytes32=>u64)"
+    },
+    {
+      "name": "_repInitPayee",
+      "offset": 0,
+      "slot": 38,
+      "ty": "mapping(bytes32=>bytes32)"
+    },
+    {
+      "name": "_repAmendKeyHash",
+      "offset": 0,
+      "slot": 39,
+      "ty": "mapping(bytes32=>bytes32)"
+    },
+    {
+      "name": "tipCount",
+      "offset": 0,
+      "slot": 40,
+      "ty": "u64"
+    },
+    {
+      "name": "nextTipBatchNonce",
+      "offset": 8,
+      "slot": 40,
+      "ty": "u64"
+    },
+    {
+      "name": "_usedTipNonce",
+      "offset": 0,
+      "slot": 41,
+      "ty": "mapping(u64=>bool)"
+    },
+    {
+      "name": "_tipState",
+      "offset": 0,
+      "slot": 42,
+      "ty": "mapping(u64=>u8)"
+    },
+    {
+      "name": "_tipBucket",
+      "offset": 0,
+      "slot": 43,
+      "ty": "mapping(u64=>u8)"
+    },
+    {
+      "name": "_tipAmount",
+      "offset": 0,
+      "slot": 44,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_tipReport",
+      "offset": 0,
+      "slot": 45,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_tipRecipient",
+      "offset": 0,
+      "slot": 46,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_tipExpiresAt",
+      "offset": 0,
+      "slot": 47,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_tipExecuteAfter",
+      "offset": 0,
+      "slot": 48,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_tipName",
+      "offset": 0,
+      "slot": 49,
+      "ty": "mapping(u64=>string)"
+    },
+    {
+      "name": "_tipReason",
+      "offset": 0,
+      "slot": 50,
+      "ty": "mapping(u64=>string)"
+    },
+    {
+      "name": "_tipUrl",
+      "offset": 0,
+      "slot": 51,
+      "ty": "mapping(u64=>string)"
+    },
+    {
+      "name": "_tipRatHash",
+      "offset": 0,
+      "slot": 52,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_poState",
+      "offset": 0,
+      "slot": 53,
+      "ty": "mapping(u64=>u8)"
+    },
+    {
+      "name": "_poIsPre",
+      "offset": 0,
+      "slot": 54,
+      "ty": "mapping(u64=>bool)"
+    },
+    {
+      "name": "_poSeverity",
+      "offset": 0,
+      "slot": 55,
+      "ty": "mapping(u64=>u8)"
+    },
+    {
+      "name": "_poAmount",
+      "offset": 0,
+      "slot": 56,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_poAnchor",
+      "offset": 0,
+      "slot": 57,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_poReport",
+      "offset": 0,
+      "slot": 58,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_poContentCm",
+      "offset": 0,
+      "slot": 59,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_poInitPayeeCm",
+      "offset": 0,
+      "slot": 60,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_poAmendKeyHash",
+      "offset": 0,
+      "slot": 61,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_poSchedPayeeCm",
+      "offset": 0,
+      "slot": 62,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_poCreatedAt",
+      "offset": 0,
+      "slot": 63,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_poExpiresAt",
+      "offset": 0,
+      "slot": 64,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_poExecuteAfter",
+      "offset": 0,
+      "slot": 65,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_poPublished",
+      "offset": 0,
+      "slot": 66,
+      "ty": "mapping(u64=>bool)"
+    },
+    {
+      "name": "_poName",
+      "offset": 0,
+      "slot": 67,
+      "ty": "mapping(u64=>string)"
+    },
+    {
+      "name": "_poReason",
+      "offset": 0,
+      "slot": 68,
+      "ty": "mapping(u64=>string)"
+    },
+    {
+      "name": "_poUrl",
+      "offset": 0,
+      "slot": 69,
+      "ty": "mapping(u64=>string)"
+    },
+    {
+      "name": "_poRatHash",
+      "offset": 0,
+      "slot": 70,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_poFixRef",
+      "offset": 0,
+      "slot": 71,
+      "ty": "mapping(u64=>string)"
+    },
+    {
+      "name": "_entered",
+      "offset": 0,
+      "slot": 72,
+      "ty": "bool"
+    }
+  ]
+}

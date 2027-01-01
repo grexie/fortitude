@@ -2,47 +2,116 @@ import { describe, expect, it } from "vitest";
 import {
   advanceSnapshotVestingOnBlock,
   buildEmptySnapshot,
+  computeBugBountyVested,
+  computeDaoPoolVested,
   computeFip101Vested,
 } from "./daoClient";
-import type { DaoStateSnapshot, PoolId } from "./types";
+import {
+  AUTHORITY_REGISTRY_ADDRESS,
+  BUG_BOUNTY_PORTAL_URL,
+  BUG_BOUNTY_PROXY_ADDRESS,
+  DAO_POOLS,
+  LIQUIDITY_POOL_ADDRESS,
+  MAINNET_GENESIS_CONTRACTS,
+  MARANAIA_GENESIS_CONTRACTS,
+  NETWORKS,
+  V095_CONTRACT_CODE_HASHES,
+  type DaoStateSnapshot,
+  type PoolId,
+} from "./types";
 
 const FORT = 10n ** 18n;
 const TERM_10Y_MS = 315_360_000_000;
 const TERM_20Y_MS = 630_720_000_000;
 
-describe("FIP-101 live WebSocket vesting updates", () => {
-  it("matches exact integer multi-horizon schedule for Grexie (10y) and DAO Pools 1..4 (20y)", () => {
-    const g = 1_798_484_400_000;
-    expect(computeFip101Vested(0, g, g - 1)).toBe(0n);
-    expect(computeFip101Vested(0, g, g)).toBe(850_000n * FORT);
-    expect(computeFip101Vested(0, g, g + TERM_10Y_MS / 2)).toBe(4_675_000n * FORT);
-    expect(computeFip101Vested(0, g, g + TERM_10Y_MS)).toBe(8_500_000n * FORT);
-    expect(computeFip101Vested(0, g, g + TERM_20Y_MS)).toBe(8_500_000n * FORT);
+describe("FIP-101 / FIP-119 / FIP-120 v0.9.5 live WebSocket vesting updates & genesis constants", () => {
+  it("pins exact final v0.9.5 Maranaia genesis hash, Wasm code hashes, Bug Bounty, Authority Registry, and Liquidity Pool addresses", () => {
+    expect(NETWORKS[4314].defaultGenesisHash).toBe(
+      "c75bd28546165c461e1d2d49f44cfd314a4e84cbd72f27852d20c3012bd5f5c7"
+    );
+    expect(V095_CONTRACT_CODE_HASHES.FortitudeGrantsDAO.bytes).toBe(129_398);
+    expect(V095_CONTRACT_CODE_HASHES.FortitudeGrantsDAO.sha3_256).toBe(
+      "9d8d394e5be7689b06d2b5e1c95f0be132b4db63555f38043a998269e1f65006"
+    );
+    expect(BUG_BOUNTY_PORTAL_URL).toBe("https://bounty.fortitude.grexie.com");
+    expect(BUG_BOUNTY_PROXY_ADDRESS[4314]).toBe(
+      "fort14u9kp22prsuqd2q6vrau5dpfpvd4du896ypn5rccmsuq9dezds5seykwre"
+    );
+    expect(BUG_BOUNTY_PROXY_ADDRESS[4134]).toBe(
+      "fort1ja9y5gvgepeukplu5p9s2lwfag47m57u9erugzt69tzsswwcjtjq5a5g96"
+    );
+    expect(AUTHORITY_REGISTRY_ADDRESS[4314]).toBe(
+      "fort19x42eyx3wuur2sk8p5a32h8dzxva76k5nstjylprpz8jlnam8fwsqm2jm8"
+    );
+    expect(AUTHORITY_REGISTRY_ADDRESS[4134]).toBe(
+      "fort12wvfpwlpfy7xt8cq4444jwk3y0xj4k5s208mrdm4hyl5a6rj7qqsdjjz5c"
+    );
+    expect(LIQUIDITY_POOL_ADDRESS[4134]).toBe(
+      "fort1tmu5mxja8grslgllewr44qfrep3jqdjmyzx64q7y4cpvrua24jtq4yvspe"
+    );
+    expect(LIQUIDITY_POOL_ADDRESS[4314]).toBe(
+      "fort1dna0l5eg33frxtcvzlmwfxhju9qlwz55rj25a78pd4fseq9mwlmqtxfjgh"
+    );
+    expect(
+      MARANAIA_GENESIS_CONTRACTS.find((c) => c.id === "bug_bounty")?.address
+    ).toBe("fort14u9kp22prsuqd2q6vrau5dpfpvd4du896ypn5rccmsuq9dezds5seykwre");
+    expect(
+      MAINNET_GENESIS_CONTRACTS.find((c) => c.id === "bug_bounty")?.address
+    ).toBe("fort1ja9y5gvgepeukplu5p9s2lwfag47m57u9erugzt69tzsswwcjtjq5a5g96");
+    expect(MARANAIA_GENESIS_CONTRACTS.length).toBe(11);
+    expect(MAINNET_GENESIS_CONTRACTS.length).toBe(11);
 
-    expect(computeFip101Vested(1, g, g)).toBe(1_500_000n * FORT);
-    expect(computeFip101Vested(2, g, g)).toBe(600_000n * FORT);
-    expect(computeFip101Vested(3, g, g)).toBe(700_000n * FORT);
-    expect(computeFip101Vested(4, g, g)).toBe(200_000n * FORT);
-
-    const daoAt = (t: number) =>
-      ([1, 2, 3, 4] as const).reduce((acc, r) => acc + computeFip101Vested(r, g, t), 0n);
-    expect(daoAt(g)).toBe(3_000_000n * FORT);
-    expect(daoAt(g + TERM_20Y_MS / 2)).toBe(16_500_000n * FORT);
-    expect(daoAt(g + TERM_20Y_MS)).toBe(30_000_000n * FORT);
+    // Grants DAO 4-pool totals reflect exact Pool 3 70% / 30% split (27.9M DAO + 2.1M Bug Bounty)
+    expect(DAO_POOLS.reduce((s, p) => s + p.capFort, 0)).toBe(27_900_000);
+    expect(DAO_POOLS.reduce((s, p) => s + p.genesisUnlockFort, 0)).toBe(2_790_000);
+    expect(DAO_POOLS.reduce((s, p) => s + p.annualVestingFort, 0)).toBe(1_255_500);
+    const pool3 = DAO_POOLS.find((p) => p.id === 3)!;
+    expect(pool3.capFort).toBe(4_900_000);
+    expect(pool3.genesisUnlockFort).toBe(490_000);
+    expect(pool3.annualVestingFort).toBe(220_500);
+    // Single-proposal ceilings matching FortitudeGrantsDAO.for [L-1]
+    expect(DAO_POOLS.map((p) => p.maxProposalFort)).toEqual([150_000, 75_000, 105_000, 40_000]);
   });
 
-  it("advances Pools 1..4 and Grexie unclaimed/available/totalVested on new WS blocks while preserving custody/allocated/claimed", () => {
-    const g = 1_798_484_400_000;
+  it("matches exact v0.9.5 integer multi-horizon schedule for Grexie Dev (8M), DAO Pools 1..4 (27.9M), and Bug Bounty (2.1M)", () => {
+    const g = 1_798_794_000_000;
+    expect(computeFip101Vested(0, g, g - 1)).toBe(0n);
+    expect(computeFip101Vested(0, g, g)).toBe(350_000n * FORT);
+    expect(computeFip101Vested(0, g, g + TERM_10Y_MS / 2)).toBe(4_175_000n * FORT);
+    expect(computeFip101Vested(0, g, g + TERM_10Y_MS)).toBe(8_000_000n * FORT);
+    expect(computeFip101Vested(0, g, g + TERM_20Y_MS)).toBe(8_000_000n * FORT);
+
+    expect(computeDaoPoolVested(1, g, g)).toBe(1_500_000n * FORT);
+    expect(computeDaoPoolVested(2, g, g)).toBe(600_000n * FORT);
+    expect(computeDaoPoolVested(3, g, g)).toBe(490_000n * FORT);
+    expect(computeDaoPoolVested(4, g, g)).toBe(200_000n * FORT);
+    expect(computeBugBountyVested(g, g)).toBe(210_000n * FORT);
+
+    expect(computeDaoPoolVested(3, g, g + TERM_20Y_MS / 2)).toBe(2_695_000n * FORT);
+    expect(computeBugBountyVested(g, g + TERM_20Y_MS / 2)).toBe(1_155_000n * FORT);
+    expect(computeDaoPoolVested(3, g, g + TERM_20Y_MS)).toBe(4_900_000n * FORT);
+    expect(computeBugBountyVested(g, g + TERM_20Y_MS)).toBe(2_100_000n * FORT);
+
+    const daoAt = (t: number) =>
+      ([1, 2, 3, 4] as const).reduce((acc, r) => acc + computeDaoPoolVested(r, g, t), 0n);
+    expect(daoAt(g)).toBe(2_790_000n * FORT);
+    expect(daoAt(g + TERM_20Y_MS / 2)).toBe(15_345_000n * FORT);
+    expect(daoAt(g + TERM_20Y_MS)).toBe(27_900_000n * FORT);
+  });
+
+  it("advances Pools 1..4 (with 70% Pool 3 split), Bug Bounty (30%), and Grexie on new WS blocks", () => {
+    const g = 1_798_794_000_000;
     const t1 = g + 100_000;
     const t2 = g + 160_000; // +60s later on new block
-    const base = buildEmptySnapshot(4314, 10, t1, 16, 4, 4, 3);
+    const base = buildEmptySnapshot(4314, 10, t1, 18, 4, 4, 3);
     const p1Released = 500_000n * FORT;
     const p1InContract = 300_000n * FORT;
     const p1Allocated = 150_000n * FORT;
     const p1Claimed = 50_000n * FORT;
-    const p1UnclaimedT1 = computeFip101Vested(1, g, t1) - p1Released;
-    const gReleased = 850_000n * FORT;
+    const p1UnclaimedT1 = computeDaoPoolVested(1, g, t1) - p1Released;
+    const gReleased = 350_000n * FORT;
     const gUnclaimedT1 = computeFip101Vested(0, g, t1) - gReleased;
+    const bUnclaimedT1 = computeBugBountyVested(g, t1);
 
     const snap: DaoStateSnapshot = {
       ...base,
@@ -50,6 +119,9 @@ describe("FIP-101 live WebSocket vesting updates", () => {
       vestingGenesisMs: g,
       grexieUnclaimedVesting: gUnclaimedT1,
       grexieVestingReleased: gReleased,
+      bugBountyUnclaimedVesting: bUnclaimedT1,
+      bugBountyVestingReleased: 0n,
+      bugBountyTotalVested: bUnclaimedT1,
       pools: {
         1: {
           poolId: 1,
@@ -64,7 +136,7 @@ describe("FIP-101 live WebSocket vesting updates", () => {
           quarterSpent: 0n,
         },
         ...([2, 3, 4] as const).reduce((acc, pid) => {
-          const unc = computeFip101Vested(pid, g, t1);
+          const unc = computeDaoPoolVested(pid, g, t1);
           acc[pid] = {
             poolId: pid,
             inContractAvailable: 0n,
@@ -85,15 +157,17 @@ describe("FIP-101 live WebSocket vesting updates", () => {
     const next = advanceSnapshotVestingOnBlock(snap, 11, t2);
     expect(next.blockHeight).toBe(11);
     expect(next.blockTimestampMs).toBe(t2);
-    expect(next.pools[1].unclaimedVesting).toBe(computeFip101Vested(1, g, t2) - p1Released);
+    expect(next.pools[1].unclaimedVesting).toBe(computeDaoPoolVested(1, g, t2) - p1Released);
     expect(next.pools[1].available).toBe(p1InContract + next.pools[1].unclaimedVesting);
     expect(next.pools[1].totalVested).toBe(
       p1InContract + next.pools[1].unclaimedVesting + p1Allocated + p1Claimed
     );
-    expect(next.pools[1].allocated).toBe(p1Allocated);
-    expect(next.pools[1].claimed).toBe(p1Claimed);
-    expect(next.pools[1].unclaimedVesting > snap.pools[1].unclaimedVesting).toBe(true);
-    expect(next.pools[4].totalVested).toBe(computeFip101Vested(4, g, t2));
+    expect(next.pools[3].totalVested).toBe(computeDaoPoolVested(3, g, t2));
+    expect(next.bugBountyTotalVested).toBe(computeBugBountyVested(g, t2));
+    expect(next.pools[3].totalVested + (next.bugBountyTotalVested ?? 0n)).toBe(
+      computeFip101Vested(3, g, t2)
+    );
+    expect(next.pools[4].totalVested).toBe(computeDaoPoolVested(4, g, t2));
     expect(next.grexieUnclaimedVesting).toBe(computeFip101Vested(0, g, t2) - gReleased);
     expect((next.grexieUnclaimedVesting ?? 0n) > (snap.grexieUnclaimedVesting ?? 0n)).toBe(true);
   });

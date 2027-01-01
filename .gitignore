@@ -1,10 +1,13 @@
 /target
 /examples/*/target
 /apps/*/solid-app/target
+/apps/*/solid-app/health-sidecar/target
+/apps/*/solid-app/health-sidecar/*.solid
 /apps/*/web/node_modules
 /apps/*/web/dist
 /apps/*/solid-app/supervisor.solid
 /apps/*/solid-app/grants.solid
+/apps/*/solid-app/bounty.solid
 /dist
 *.sqlite
 *.sqlite-wal

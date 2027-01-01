@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -6,6 +7,8 @@ import {
   Crown,
   ExternalLink,
   KeyRound,
+  Link2,
+  RefreshCcw,
   ShieldCheck,
   UserPlus,
   Users,
@@ -18,14 +21,17 @@ import {
   type PoolId,
 } from "../api/types";
 import {
-  formatFort,
+  type BootstrapDisclosureInput,
   parseAndValidateForts3,
   parseFortToWei,
   shortHex,
+  validateBootstrapDisclosure,
 } from "../codec/fip4";
 import {
   encodeEnablePermissionlessCalldata,
   encodeFundPoolCalldata,
+  encodeLinkAliasCalldata,
+  encodeRefreshMyActivityCalldata,
   encodeRegisterParticipantCalldata,
   encodeRenounceGrantAuthorityCalldata,
   encodeRevokeGrantCalldata,
@@ -34,6 +40,7 @@ import {
   isGrantAuthorityCaller,
 } from "../api/daoClient";
 import { formatErrorDetails } from "../analytics/consoleSanitizer";
+import { BootstrapDisclosureFields } from "../components/BootstrapDisclosureFields";
 import { CopyButton } from "../components/StatusPill";
 import { HONEYPOT_ORIGIN, honeypotWallet, type HoneypotSession } from "../wallet/honeypot";
 
@@ -44,6 +51,13 @@ interface ReputationPageProps {
   myParticipant: ParticipantRecord | null;
   onExecuteTx: (label: string, dataHex: string, attachedValueWei?: bigint) => Promise<string | null>;
 }
+
+const EMPTY_DISCLOSURE: BootstrapDisclosureInput = {
+  targetName: "",
+  reason: "",
+  rationaleUrl: "",
+  rationaleHash: "",
+};
 
 export const ReputationPage: React.FC<ReputationPageProps> = ({
   snapshot,
@@ -63,22 +77,30 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
   const [callerTagInput, setCallerTagInput] = useState("");
   const [zkProofHex, setZkProofHex] = useState("");
 
+  // Optional FRC-135 Alias Linking (P2-2)
+  const [aliasShortAddr, setAliasShortAddr] = useState("");
+  const [aliasPkHex, setAliasPkHex] = useState("");
+  const [aliasSigHex, setAliasSigHex] = useState("");
+
   const effectiveCallerTag = useMemo(
     () => (callerTagInput.trim() || myCallerTag || myParticipant?.callerTag || "").trim(),
     [callerTagInput, myCallerTag, myParticipant?.callerTag]
   );
 
-  // Grexie Initial Grant Authority Console state
+  // Grexie Initial Grant Authority Console state (v0.9.5 G1: mandatory 4-field disclosure + 7d timelock)
   const [repTarget, setRepTarget] = useState("");
   const [repValBps, setRepValBps] = useState(10000);
   const [repUnits, setRepUnits] = useState(1);
   const [repRevBps, setRepRevBps] = useState(5000);
+  const [repDisclosure, setRepDisclosure] = useState<BootstrapDisclosureInput>(EMPTY_DISCLOSURE);
 
   const [fundPoolId, setFundPoolId] = useState<PoolId>(1);
   const [fundAmount, setFundAmount] = useState("100000");
 
   const [revokeProposalId, setRevokeProposalId] = useState("");
   const [revokeFraudSlash, setRevokeFraudSlash] = useState(false);
+  const [revokeDisclosure, setRevokeDisclosure] =
+    useState<BootstrapDisclosureInput>(EMPTY_DISCLOSURE);
 
   const [busy, setBusy] = useState<string | null>(null);
   const [fetchingTag40, setFetchingTag40] = useState(false);
@@ -116,6 +138,15 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
     }
   }, [forts3Input]);
 
+  const repDisclosureCheck = useMemo(
+    () => validateBootstrapDisclosure(repDisclosure),
+    [repDisclosure]
+  );
+  const revokeDisclosureCheck = useMemo(
+    () => validateBootstrapDisclosure(revokeDisclosure),
+    [revokeDisclosure]
+  );
+
   const runTx = async (label: string, dataHex: string, valueWei = 0n) => {
     setTxError(null);
     setTxResult(null);
@@ -145,13 +176,11 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
     }
     if (!zkProofHex.trim()) {
       setTxError(
-        "L2 STARK Proof-of-Possession (zkProofHex) is required for hardened v0.9.3+ registerParticipant."
+        "L2 STARK Proof-of-Possession (zkProofHex) is required for hardened registerParticipant."
       );
       return;
     }
     try {
-      // `[DAO-001]` `[DAO-009]` Always encodes hardened v0.9.3+ registerParticipant with bytes32(0)
-      // display address and mandatory L2 STARK PoP (never falls back to legacy v0.8.10 selectors).
       const data = encodeRegisterParticipantCalldata({
         handle,
         profileUri,
@@ -166,6 +195,21 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
     }
   };
 
+  const handleLinkAlias = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const data = encodeLinkAliasCalldata({
+        shortAddr: aliasShortAddr,
+        mlDsaPkHex: aliasPkHex,
+        mlDsaSigHex: aliasSigHex,
+      });
+      await runTx("Link FRC-135 Alias", data);
+    } catch (e: unknown) {
+      console.error("[grants:reputation] linkAlias failed", formatErrorDetails(e));
+      setTxError(e instanceof Error ? e.message : "Invalid alias parameters");
+    }
+  };
+
   const handleSetReputation = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
@@ -174,13 +218,14 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
         validatorBps: repValBps,
         storageUnits: repUnits,
         reviewerBps: repRevBps,
+        disclosure: repDisclosure,
         chainId: snapshot.chainId,
         daoContract: snapshot.daoContract,
       });
-      await runTx("Update Participant Reputation", data);
+      await runTx("Schedule Reputation Update (7d Timelock)", data);
     } catch (e: unknown) {
       console.error("[grants:reputation] setReputation failed", formatErrorDetails(e));
-      setTxError(e instanceof Error ? e.message : "Invalid reputation parameters");
+      setTxError(e instanceof Error ? e.message : "Invalid reputation or disclosure parameters");
     }
   };
 
@@ -200,20 +245,32 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
 
   return (
     <div className="space-y-4">
-      <div className="border-b border-[#E5E5E0] pb-3.5 dark:border-[#20242C]">
-        <h1 className="text-[18px] font-semibold tracking-[-0.015em] text-[#111113] dark:text-white">
-          Open Registration, Reputation &amp; Initial Grant Authority
-        </h1>
-        <p className="mt-0.5 text-[12.5px] text-[#71717A] dark:text-[#8B949E]">
-          Anyone can register a profile with a validated Honeypot{" "}
-          <code className="font-mono">forts3:</code> receiving address. Voting power is governed by
-          non-transferable, time-decaying, Sybil split-invariant reputation (
-          <code className="font-mono">R_val ≤ 1.0×</code>), bootstrapped on Maranaia by{" "}
-          <strong className="text-[#111113] dark:text-[#EAECEF]">
-            Grexie as Initial Grant Authority
-          </strong>
-          .
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#E5E5E0] pb-3.5 dark:border-[#20242C]">
+        <div>
+          <h1 className="text-[18px] font-semibold tracking-[-0.015em] text-[#111113] dark:text-white">
+            Open Registration, Reputation &amp; Initial Grant Authority
+          </h1>
+          <p className="mt-0.5 text-[12.5px] text-[#71717A] dark:text-[#8B949E]">
+            Anyone can register a profile with a validated Honeypot{" "}
+            <code className="font-mono">forts3:</code> receiving address. Voting power uses
+            deterministic decay-adjusted per-voter history (G2) with an O(20) water-filling
+            concentration cap.
+          </p>
+        </div>
+        {walletSession && myParticipant?.registered && (
+          <button
+            type="button"
+            disabled={Boolean(busy)}
+            onClick={() =>
+              void runTx("Refresh My Activity", encodeRefreshMyActivityCalldata())
+            }
+            className="fs-btn-secondary text-[12px]"
+            title="Calls refreshMyActivity() to renew your 90-day reputation decay anchor"
+          >
+            <RefreshCcw className="h-3.5 w-3.5" />
+            Refresh My Activity
+          </button>
+        )}
       </div>
 
       {txResult && (
@@ -398,46 +455,95 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
           </div>
         </form>
 
-        {/* Sound Reputation Model Explainer */}
-        <div className="fs-card overflow-hidden lg:col-span-5">
-          <div className="fs-card-header">
-            <h3 className="text-[14px] font-semibold text-[#111113] dark:text-white">
-              Three-Dimensional Reputation Model
-            </h3>
-            <span className="font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
-              FIP-116 §4
-            </span>
+        {/* Sound Reputation Model Explainer + Optional FRC-135 Alias Link */}
+        <div className="space-y-4 lg:col-span-5">
+          <div className="fs-card overflow-hidden">
+            <div className="fs-card-header">
+              <h3 className="text-[14px] font-semibold text-[#111113] dark:text-white">
+                Three-Dimensional Reputation Model
+              </h3>
+              <span className="font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
+                FIP-116 v0.9.5
+              </span>
+            </div>
+            <div className="divide-y divide-[#F0F1F3] text-[12.5px] text-[#4B5563] dark:divide-[#1E222A] dark:text-[#9CA3AF]">
+              <div className="p-3.5">
+                <div className="font-semibold text-[#111113] dark:text-white">
+                  1. Validator Governance Standing (R_val ≤ 10,000 bps)
+                </div>
+                <p className="mt-1 leading-relaxed">
+                  Acts strictly as an attenuation factor (≤ 1.0×) over verified storage units with{" "}
+                  <strong>deterministic per-voter history</strong> (G2) and O(20) water-filling
+                  concentration caps. Decays linearly after 90 days of inactivity.
+                </p>
+              </div>
+              <div className="p-3.5">
+                <div className="font-semibold text-[#111113] dark:text-white">
+                  2. Grantee Delivery Reputation (R_grant, 0 Voting Power)
+                </div>
+                <p className="mt-1 leading-relaxed">
+                  Accrues proportionally on delivered milestones (≥ 100 FORT cumulative floor,
+                  capped per grant under P2-3); slashed asymmetrically on proven fraud.
+                </p>
+              </div>
+              <div className="p-3.5">
+                <div className="font-semibold text-[#111113] dark:text-white">
+                  3. Domain Reviewer Standing (R_rev ≥ 5,000 bps)
+                </div>
+                <p className="mt-1 leading-relaxed">
+                  Enables milestone attestation with mandatory on-chain conflict-of-interest recusal
+                  and fresh Cycle 1 reviewers on challenged milestones (G4).
+                </p>
+              </div>
+            </div>
           </div>
-          <div className="divide-y divide-[#F0F1F3] text-[12.5px] text-[#4B5563] dark:divide-[#1E222A] dark:text-[#9CA3AF]">
-            <div className="p-3.5">
-              <div className="font-semibold text-[#111113] dark:text-white">
-                1. Validator Governance Standing (R_val ≤ 10,000 bps)
+
+          {snapshot.aliasRegistry && (
+            <form onSubmit={handleLinkAlias} className="fs-card overflow-hidden">
+              <div className="fs-card-header">
+                <h3 className="flex items-center gap-1.5 text-[13px] font-semibold text-[#111113] dark:text-white">
+                  <Link2 className="h-3.5 w-3.5 text-[#4E2A9E] dark:text-[#C4B5FD]" />
+                  Link FRC-135 Alias (P2-2)
+                </h3>
+                <span className="font-mono text-[10.5px] text-[#71717A]">
+                  {shortHex(snapshot.aliasRegistry, 10, 6)}
+                </span>
               </div>
-              <p className="mt-1 leading-relaxed">
-                Acts strictly as an attenuation factor (≤ 1.0×) over verified storage units,
-                guaranteeing <strong>Sybil split-invariance</strong>. Decays linearly after 90 days
-                of inactivity. Dissenting <strong>NO</strong> votes never reduce standing.
-              </p>
-            </div>
-            <div className="p-3.5">
-              <div className="font-semibold text-[#111113] dark:text-white">
-                2. Grantee Delivery Reputation (R_grant, 0 Voting Power)
+              <div className="space-y-2.5 p-3.5">
+                <div>
+                  <label className="fs-label mb-1 block">Alias Short Address (bytes32 / fort1…)</label>
+                  <input
+                    value={aliasShortAddr}
+                    onChange={(e) => setAliasShortAddr(e.target.value)}
+                    placeholder="0x... or fort1..."
+                    className="fs-input font-mono text-[11.5px]"
+                    required
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    value={aliasPkHex}
+                    onChange={(e) => setAliasPkHex(e.target.value)}
+                    placeholder="Optional ML-DSA pk hex"
+                    className="fs-input font-mono text-[11px]"
+                  />
+                  <input
+                    value={aliasSigHex}
+                    onChange={(e) => setAliasSigHex(e.target.value)}
+                    placeholder="Optional ML-DSA sig hex"
+                    className="fs-input font-mono text-[11px]"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={!walletSession || !aliasShortAddr.trim() || Boolean(busy)}
+                  className="fs-btn-secondary w-full text-[12px]"
+                >
+                  Link Alias via Honeypot
+                </button>
               </div>
-              <p className="mt-1 leading-relaxed">
-                Accrues automatically on independently approved grant milestones; slashed
-                asymmetrically on abandonment or proven fraud.
-              </p>
-            </div>
-            <div className="p-3.5">
-              <div className="font-semibold text-[#111113] dark:text-white">
-                3. Domain Reviewer Standing (R_rev ≥ 5,000 bps)
-              </div>
-              <p className="mt-1 leading-relaxed">
-                Enables milestone attestation with mandatory on-chain conflict-of-interest recusal
-                (recipients can never self-approve their own milestones).
-              </p>
-            </div>
-          </div>
+            </form>
+          )}
         </div>
       </div>
 
@@ -482,7 +588,17 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
                   return (
                     <tr
                       key={p.callerTag}
-                      onClick={isAuthority ? () => setRepTarget(p.callerTag) : undefined}
+                      onClick={
+                        isAuthority
+                          ? () => {
+                              setRepTarget(p.callerTag);
+                              setRepDisclosure((d) => ({
+                                ...d,
+                                targetName: d.targetName || p.handle || shortHex(p.callerTag, 10, 6),
+                              }));
+                            }
+                          : undefined
+                      }
                       className={isAuthority ? "cursor-pointer" : undefined}
                       title={
                         isAuthority
@@ -524,7 +640,7 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
                             onClick={(ev) => {
                               ev.stopPropagation();
                               void runTx(
-                                "Sync Decayed Reputation",
+                                "Check Decayed Reputation",
                                 encodeSyncDecayedReputationCalldata(
                                   p.callerTag,
                                   snapshot.chainId,
@@ -533,9 +649,9 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
                               );
                             }}
                             className="mt-1 font-sans text-[10.5px] font-medium text-[#71717A] underline hover:text-[#4E2A9E] dark:text-[#8B949E] dark:hover:text-[#C4B5FD]"
-                            title="Permissionlessly refresh decayed voting power in totalActiveVotingPower"
+                            title="Compatibility view check (G2 deterministic history is unaffected)"
                           >
-                            Sync Decay
+                            Check Decay
                           </button>
                         )}
                       </td>
@@ -548,191 +664,218 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
         </div>
       </div>
 
-      {/* Grexie Initial Grant Authority Console — visible strictly to the authorized connected Honeypot account */}
+      {/* Grexie Initial Grant Authority Console — strictly visible to authorized connected Honeypot account */}
       {isAuthority && (
-      <div data-pii="true" className="ph-no-capture fs-card overflow-hidden">
-        <div className="fs-card-header bg-[#FAFAF8] dark:bg-[#171A21]">
-          <div className="flex items-center gap-2">
-            <Crown className="h-4 w-4 text-[#D97706] dark:text-[#FBBF24]" />
-            <div>
-              <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
-                Grexie Initial Grant Authority Console (
-                {snapshot.bootstrapMode ? "Bootstrap Active" : "Permissionless Mode"})
-              </h2>
-              <div className="inline-flex flex-wrap items-center gap-2 font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
-                <span>Authority tag40: {shortHex(snapshot.grantAuthority, 16, 10)}</span>
-                <CopyButton value={snapshot.grantAuthority} label="Copy authority tag40" />
-                {snapshot.bootstrapSunsetMs ? (
-                  <span>
-                    · Hard Sunset: {new Date(snapshot.bootstrapSunsetMs).toLocaleDateString()}
-                  </span>
-                ) : null}
+        <div data-pii="true" className="ph-no-capture fs-card overflow-hidden">
+          <div className="fs-card-header bg-[#FAFAF8] dark:bg-[#171A21]">
+            <div className="flex items-center gap-2">
+              <Crown className="h-4 w-4 text-[#D97706] dark:text-[#FBBF24]" />
+              <div>
+                <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
+                  Grexie Bounded Bootstrap Authority Console (
+                  {snapshot.bootstrapMode && !snapshot.bootstrapRetired
+                    ? "G1 Bounded Bootstrap"
+                    : "Permissionless Mode"}
+                  )
+                </h2>
+                <div className="inline-flex flex-wrap items-center gap-2 font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
+                  <span>Authority tag40: {shortHex(snapshot.grantAuthority, 16, 10)}</span>
+                  <CopyButton value={snapshot.grantAuthority} label="Copy authority tag40" />
+                  {snapshot.bootstrapSunsetMs ? (
+                    <span>
+                      · Hard Sunset: {new Date(snapshot.bootstrapSunsetMs).toLocaleDateString()}
+                    </span>
+                  ) : null}
+                  <span>·</span>
+                  <Link to="/proposals?tab=bootstrap" className="fs-link font-sans font-semibold">
+                    View Scheduled Actions ({snapshot.bootstrapActionCount ?? 0}) →
+                  </Link>
+                </div>
               </div>
             </div>
+            {snapshot.bootstrapMode && !snapshot.bootstrapRetired && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!walletSession || Boolean(busy)}
+                  onClick={() =>
+                    runTx("Enable Permissionless DAO Mode", encodeEnablePermissionlessCalldata())
+                  }
+                  className="fs-btn-secondary text-[12px]"
+                >
+                  Hand Over to Permissionless DAO
+                </button>
+                <button
+                  type="button"
+                  disabled={!walletSession || Boolean(busy)}
+                  onClick={() =>
+                    runTx("Renounce Grant Authority", encodeRenounceGrantAuthorityCalldata())
+                  }
+                  className="fs-btn-secondary text-[12px] text-[#B91C1C] dark:text-[#FCA5A5]"
+                >
+                  Renounce Authority Permanently
+                </button>
+              </div>
+            )}
           </div>
-          {snapshot.bootstrapMode && (
-            <div className="flex flex-wrap items-center gap-2">
+
+          <div className="grid grid-cols-1 gap-5 p-4 lg:grid-cols-3">
+            {/* Schedule Reputation Update (7d timelock + 4-field disclosure) */}
+            <form onSubmit={handleSetReputation} className="space-y-3">
+              <h3 className="text-[13px] font-semibold text-[#111113] dark:text-white">
+                Schedule Reputation Update (7d Timelock)
+              </h3>
+              <div>
+                <label className="fs-label mb-1 block">Participant tag40 (ft1…)</label>
+                <input
+                  value={repTarget}
+                  onChange={(e) => setRepTarget(e.target.value)}
+                  placeholder="ft1... (or click row above)"
+                  className="fs-input font-mono text-[12px]"
+                  required
+                />
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="fs-label mb-1 block">R_val bps</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={10000}
+                    value={repValBps}
+                    onChange={(e) => setRepValBps(Number(e.target.value))}
+                    className="fs-input font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="fs-label mb-1 block">Units (≤10)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={10}
+                    value={repUnits}
+                    onChange={(e) => setRepUnits(Number(e.target.value))}
+                    className="fs-input font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="fs-label mb-1 block">R_rev bps</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={10000}
+                    value={repRevBps}
+                    onChange={(e) => setRepRevBps(Number(e.target.value))}
+                    className="fs-input font-mono"
+                  />
+                </div>
+              </div>
+              <BootstrapDisclosureFields
+                value={repDisclosure}
+                onChange={setRepDisclosure}
+                compact
+              />
+              <button
+                type="submit"
+                disabled={!walletSession || !repDisclosureCheck.ok || Boolean(busy)}
+                className="fs-btn-primary w-full"
+              >
+                Schedule Set Reputation (7d Timelock)
+              </button>
+            </form>
+
+            {/* Fund Ring-Fenced Pool via FIP-115 custody.accept */}
+            <form onSubmit={handleFundPool} className="space-y-3">
+              <h3 className="text-[13px] font-semibold text-[#111113] dark:text-white">
+                Fund Ring-Fenced Pool (FIP-115 Custody)
+              </h3>
+              <div>
+                <label className="fs-label mb-1 block">Target DAO Pool</label>
+                <select
+                  value={fundPoolId}
+                  onChange={(e) => setFundPoolId(Number(e.target.value) as PoolId)}
+                  className="fs-select w-full"
+                >
+                  {DAO_POOLS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      Pool {p.id}: {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="fs-label mb-1 block">Shielded FORT Deposit</label>
+                <input
+                  value={fundAmount}
+                  onChange={(e) => setFundAmount(e.target.value)}
+                  className="fs-input font-mono"
+                  required
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={!walletSession || Boolean(busy)}
+                className="fs-btn-emerald w-full"
+              >
+                <Coins className="h-3.5 w-3.5" />
+                Deposit {fundAmount || "0"} FORT via Honeypot
+              </button>
+            </form>
+
+            {/* Schedule Revoke / Clawback Grant (7d timelock + 4-field disclosure + claim freeze) */}
+            <div className="space-y-3">
+              <h3 className="text-[13px] font-semibold text-[#111113] dark:text-white">
+                Schedule Revoke &amp; Clawback (7d Timelock)
+              </h3>
+              <div>
+                <label className="fs-label mb-1 block">Grant Proposal ID</label>
+                <input
+                  type="number"
+                  min={1}
+                  value={revokeProposalId}
+                  onChange={(e) => setRevokeProposalId(e.target.value)}
+                  placeholder="1"
+                  className="fs-input font-mono"
+                />
+              </div>
+              <label className="flex items-center gap-2 text-[12px] text-[#4B5563] dark:text-[#9CA3AF]">
+                <input
+                  type="checkbox"
+                  checked={revokeFraudSlash}
+                  onChange={(e) => setRevokeFraudSlash(e.target.checked)}
+                />
+                Permanent Fraud Slash (zeroes R_grant &amp; voting standing)
+              </label>
+              <BootstrapDisclosureFields
+                value={revokeDisclosure}
+                onChange={setRevokeDisclosure}
+                compact
+              />
               <button
                 type="button"
-                disabled={!walletSession || Boolean(busy)}
-                onClick={() =>
-                  runTx("Enable Permissionless DAO Mode", encodeEnablePermissionlessCalldata())
+                disabled={
+                  !walletSession ||
+                  !revokeProposalId ||
+                  !revokeDisclosureCheck.ok ||
+                  Boolean(busy)
                 }
-                className="fs-btn-secondary text-[12px]"
-              >
-                Hand Over to Permissionless DAO
-              </button>
-              <button
-                type="button"
-                disabled={!walletSession || Boolean(busy)}
                 onClick={() =>
-                  runTx("Renounce Grant Authority", encodeRenounceGrantAuthorityCalldata())
+                  runTx(
+                    "Schedule Grant Revocation (7d Timelock)",
+                    encodeRevokeGrantCalldata(
+                      Number(revokeProposalId),
+                      revokeFraudSlash,
+                      revokeDisclosure
+                    )
+                  )
                 }
-                className="fs-btn-secondary text-[12px] text-[#B91C1C] dark:text-[#FCA5A5]"
+                className="fs-btn-danger w-full"
               >
-                Renounce Authority Permanently
+                Schedule Revoke (Freezes Claims 7d)
               </button>
             </div>
-          )}
-        </div>
-
-        <div className="grid grid-cols-1 gap-5 p-4 lg:grid-cols-3">
-          {/* Assign Reputation */}
-          <form onSubmit={handleSetReputation} className="space-y-3">
-            <h3 className="text-[13px] font-semibold text-[#111113] dark:text-white">
-              Assign / Update Reputation
-            </h3>
-            <div>
-              <label className="fs-label mb-1 block">Participant tag40 (ft1…)</label>
-              <input
-                value={repTarget}
-                onChange={(e) => setRepTarget(e.target.value)}
-                placeholder="ft1... (or click row above)"
-                className="fs-input font-mono text-[12px]"
-                required
-              />
-            </div>
-            <div className="grid grid-cols-3 gap-2">
-              <div>
-                <label className="fs-label mb-1 block">R_val bps</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={10000}
-                  value={repValBps}
-                  onChange={(e) => setRepValBps(Number(e.target.value))}
-                  className="fs-input font-mono"
-                />
-              </div>
-              <div>
-                <label className="fs-label mb-1 block">Units</label>
-                <input
-                  type="number"
-                  min={0}
-                  value={repUnits}
-                  onChange={(e) => setRepUnits(Number(e.target.value))}
-                  className="fs-input font-mono"
-                />
-              </div>
-              <div>
-                <label className="fs-label mb-1 block">R_rev bps</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={10000}
-                  value={repRevBps}
-                  onChange={(e) => setRepRevBps(Number(e.target.value))}
-                  className="fs-input font-mono"
-                />
-              </div>
-            </div>
-            <button
-              type="submit"
-              disabled={!walletSession || Boolean(busy)}
-              className="fs-btn-primary w-full"
-            >
-              Set Reputation via Honeypot
-            </button>
-          </form>
-
-          {/* Fund Ring-Fenced Pool via FIP-115 custody.accept */}
-          <form onSubmit={handleFundPool} className="space-y-3">
-            <h3 className="text-[13px] font-semibold text-[#111113] dark:text-white">
-              Fund Ring-Fenced Pool (FIP-115 Custody)
-            </h3>
-            <div>
-              <label className="fs-label mb-1 block">Target DAO Pool</label>
-              <select
-                value={fundPoolId}
-                onChange={(e) => setFundPoolId(Number(e.target.value) as PoolId)}
-                className="fs-select w-full"
-              >
-                {DAO_POOLS.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    Pool {p.id}: {p.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="fs-label mb-1 block">Shielded FORT Deposit</label>
-              <input
-                value={fundAmount}
-                onChange={(e) => setFundAmount(e.target.value)}
-                className="fs-input font-mono"
-                required
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={!walletSession || Boolean(busy)}
-              className="fs-btn-emerald w-full"
-            >
-              <Coins className="h-3.5 w-3.5" />
-              Deposit {fundAmount || "0"} FORT via Honeypot
-            </button>
-          </form>
-
-          {/* Revoke / Clawback Grant */}
-          <div className="space-y-3">
-            <h3 className="text-[13px] font-semibold text-[#111113] dark:text-white">
-              Revoke &amp; Clawback Grant
-            </h3>
-            <div>
-              <label className="fs-label mb-1 block">Proposal ID</label>
-              <input
-                type="number"
-                min={1}
-                value={revokeProposalId}
-                onChange={(e) => setRevokeProposalId(e.target.value)}
-                placeholder="1"
-                className="fs-input font-mono"
-              />
-            </div>
-            <label className="flex items-center gap-2 text-[12px] text-[#4B5563] dark:text-[#9CA3AF]">
-              <input
-                type="checkbox"
-                checked={revokeFraudSlash}
-                onChange={(e) => setRevokeFraudSlash(e.target.checked)}
-              />
-              Permanent Fraud Slash (zeroes R_grant &amp; voting standing)
-            </label>
-            <button
-              type="button"
-              disabled={!walletSession || !revokeProposalId || Boolean(busy)}
-              onClick={() =>
-                runTx(
-                  "Revoke & Reclaim Grant",
-                  encodeRevokeGrantCalldata(Number(revokeProposalId), revokeFraudSlash)
-                )
-              }
-              className="fs-btn-danger w-full"
-            >
-              Revoke &amp; Return Unvested Funds
-            </button>
           </div>
         </div>
-      </div>
       )}
     </div>
   );

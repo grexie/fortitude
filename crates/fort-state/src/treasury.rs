@@ -17,6 +17,7 @@ pub enum MainnetTreasury {
 pub struct Fip101DaoV2GrexiePool {
     pub role_index: u8,
     pub allocation_fort: u64,
+    pub initial_release_fort: u64,
     pub vesting_years: u64,
     pub term_ms: String,
     pub beneficiary_kind: String,
@@ -25,6 +26,16 @@ pub struct Fip101DaoV2GrexiePool {
     pub display_id: String,
     pub address_sha3_256: String,
     pub spend_pk: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fip101DaoV2LiquidityPool {
+    pub allocation_fort: u64,
+    pub immediate_genesis_unlock: bool,
+    pub public_disclosure_required: bool,
+    pub immutable: bool,
+    pub beneficiary_kind: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -41,6 +52,19 @@ pub struct Fip101DaoV2BeneficiaryPool {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Fip120HostSplit {
+    pub dao_audits_split_bps: u16,
+    pub bug_bounty_split_bps: u16,
+    pub dao_audits_allocation_fort: u64,
+    pub bug_bounty_allocation_fort: u64,
+    pub genesis_dao_audits_fort: u64,
+    pub genesis_bug_bounty_fort: u64,
+    pub genesis_bug_bounty_pre_mainnet_fort: u64,
+    pub genesis_bug_bounty_post_mainnet_fort: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Fip101DaoV2DaoPool {
     pub role_index: u8,
     pub allocation_fort: u64,
@@ -48,12 +72,15 @@ pub struct Fip101DaoV2DaoPool {
     pub term_ms: String,
     pub beneficiary_kind: String,
     pub dao_pool_id: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fip120_host_split: Option<Fip120HostSplit>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fip101DaoV2Pools {
     pub grexie_treasury: Fip101DaoV2GrexiePool,
+    pub grexie_liquidity_pool: Fip101DaoV2LiquidityPool,
     pub grexie_advisory_pool: Fip101DaoV2BeneficiaryPool,
     pub grexie_investor_pool: Fip101DaoV2BeneficiaryPool,
     pub ecosystem_grants: Fip101DaoV2DaoPool,
@@ -104,6 +131,7 @@ impl Fip101DaoV2Manifest {
                     .pools
                     .grexie_treasury
                     .allocation_fort
+                    .saturating_add(self.pools.grexie_liquidity_pool.allocation_fort)
                     .saturating_add(self.pools.grexie_advisory_pool.allocation_fort)
                     .saturating_add(self.pools.grexie_investor_pool.allocation_fort),
                 address: self.pools.grexie_treasury.address.clone(),
@@ -278,12 +306,22 @@ fn validate_fip101_dao_v2_structure(m: &Fip101DaoV2Manifest) -> Result<()> {
     let g = &m.pools.grexie_treasury;
     ensure!(
         g.role_index == 0
-            && g.allocation_fort == 8_500_000
+            && g.allocation_fort == 8_000_000
+            && g.initial_release_fort == 350_000
             && g.vesting_years == 10
             && g.term_ms == TERM_MS_10Y.to_string()
             && g.beneficiary_kind == "shielded_wallet"
             && g.dao_pool_id.is_none(),
         "invalid FIP-101 Role 0 grexie_treasury pool parameters"
+    );
+    let liq = &m.pools.grexie_liquidity_pool;
+    ensure!(
+        liq.allocation_fort == 500_000
+            && liq.immediate_genesis_unlock
+            && liq.public_disclosure_required
+            && liq.immutable
+            && liq.beneficiary_kind == "grexie_liquidity_pool",
+        "invalid FIP-119 grexie_liquidity_pool parameters"
     );
     let adv = &m.pools.grexie_advisory_pool;
     ensure!(
@@ -309,6 +347,7 @@ fn validate_fip101_dao_v2_structure(m: &Fip101DaoV2Manifest) -> Result<()> {
     );
     let grexie_total = g
         .allocation_fort
+        .saturating_add(liq.allocation_fort)
         .saturating_add(adv.allocation_fort)
         .saturating_add(inv.allocation_fort);
     ensure!(
@@ -332,11 +371,31 @@ fn validate_fip101_dao_v2_structure(m: &Fip101DaoV2Manifest) -> Result<()> {
                 && p.dao_pool_id == expected_role,
             "invalid FIP-101 DAO pool '{name}' parameters"
         );
+        if expected_role == 3 {
+            if let Some(ref split) = p.fip120_host_split {
+                ensure!(
+                    split.dao_audits_split_bps == 7000
+                        && split.bug_bounty_split_bps == 3000
+                        && split.dao_audits_allocation_fort == 4_900_000
+                        && split.bug_bounty_allocation_fort == 2_100_000
+                        && split.genesis_dao_audits_fort == 490_000
+                        && split.genesis_bug_bounty_fort == 210_000
+                        && split.genesis_bug_bounty_pre_mainnet_fort == 105_000
+                        && split.genesis_bug_bounty_post_mainnet_fort == 105_000,
+                    "invalid FIP-120 Pool 3 70/30 host split parameters"
+                );
+            }
+        } else {
+            ensure!(
+                p.fip120_host_split.is_none(),
+                "fip120_host_split only applies to Role 3 security_research"
+            );
+        }
         sum_fort = sum_fort.saturating_add(p.allocation_fort);
     }
     ensure!(
         sum_fort == m.total_allocation_fort,
-        "FIP-101 7-pool sum {sum_fort} != total_allocation_fort {}",
+        "FIP-101 8-pool sum {sum_fort} != total_allocation_fort {}",
         m.total_allocation_fort
     );
     let lg = &m.legacy_pre_dao_v07_recipients.grexie_treasury;
@@ -414,6 +473,7 @@ mod tests {
         assert_eq!(v2_manifest.total_allocation_fort, 40_000_000);
         assert_eq!(
             v2_manifest.pools.grexie_treasury.allocation_fort
+                + v2_manifest.pools.grexie_liquidity_pool.allocation_fort
                 + v2_manifest.pools.grexie_advisory_pool.allocation_fort
                 + v2_manifest.pools.grexie_investor_pool.allocation_fort
                 + v2_manifest.pools.ecosystem_grants.allocation_fort
@@ -453,9 +513,9 @@ mod tests {
         let hash = sha3_256(fake_wasm);
         #[allow(deprecated)]
         let batch = vesting_genesis(MAINNET_CHAIN_ID, 1_900_000_000_000, fake_wasm, hash)
-            .expect("vesting_genesis must succeed with canonical 7-account 40M layout");
-        assert_eq!(batch.accounts.len(), 7);
-        assert_eq!(batch.custody_updates.len(), 2);
+            .expect("vesting_genesis must succeed with canonical 8-account 40M layout");
+        assert_eq!(batch.accounts.len(), 8);
+        assert_eq!(batch.custody_updates.len(), 3);
         assert_eq!(batch.new_notes.len(), 1);
         assert_eq!(
             batch.accounts.values().map(|a| a.balance).sum::<u128>()
@@ -470,9 +530,9 @@ mod tests {
             hash,
             MANIFEST,
         )
-        .expect("vesting_genesis_from_koala_manifest must succeed with 7-account 40M layout");
-        assert_eq!(batch2.accounts.len(), 7);
-        assert_eq!(batch2.custody_updates.len(), 2);
+        .expect("vesting_genesis_from_koala_manifest must succeed with 8-account 40M layout");
+        assert_eq!(batch2.accounts.len(), 8);
+        assert_eq!(batch2.custody_updates.len(), 3);
         assert_eq!(batch2.new_notes.len(), 1);
         assert_eq!(
             batch2.accounts.values().map(|a| a.balance).sum::<u128>()
@@ -517,9 +577,9 @@ mod tests {
                 &grexie,
                 dao_addr,
             )
-            .expect("7-account DAO + Grexie pools vesting genesis must succeed on 4134 & 4314");
-            assert_eq!(dao_batch.accounts.len(), 7);
-            assert_eq!(dao_batch.custody_updates.len(), 2);
+            .expect("8-account DAO + Grexie pools vesting genesis must succeed on 4134 & 4314");
+            assert_eq!(dao_batch.accounts.len(), 8);
+            assert_eq!(dao_batch.custody_updates.len(), 3);
             assert_eq!(dao_batch.new_notes.len(), 1);
             let total_genesis: u128 = dao_batch.accounts.values().map(|a| a.balance).sum::<u128>()
                 + crate::vesting::ROLE0_INITIAL_RELEASE_FORT;
@@ -534,19 +594,29 @@ mod tests {
             dao_treasury_address_for_chain(MAINNET_CHAIN_ID)
         )
         .is_err());
-        // Verify exact 10-year Grexie Development (8.5M) vs 20-year DAO (30M) multi-horizon curve
+        // Verify exact 10-year Grexie Development (8.0M: 350K genesis + 7.65M over 10y) vs 20-year DAO (30M)
         use crate::vesting::{vested, FORT, TERM_MS_10Y, TERM_MS_20Y};
         let g = 1_900_000_000_000u64;
-        assert_eq!(vested(0, g, g).unwrap(), 850_000 * FORT);
-        assert_eq!(vested(0, g, g + TERM_MS_10Y / 2).unwrap(), 4_675_000 * FORT);
-        assert_eq!(vested(0, g, g + TERM_MS_10Y).unwrap(), 8_500_000 * FORT);
+        assert_eq!(vested(0, g, g).unwrap(), 350_000 * FORT);
+        assert_eq!(vested(0, g, g + TERM_MS_10Y / 2).unwrap(), 4_175_000 * FORT);
+        assert_eq!(vested(0, g, g + TERM_MS_10Y).unwrap(), 8_000_000 * FORT);
         let dao_at = |t: u64| -> u128 { (1u8..=4).map(|r| vested(r, g, t).unwrap()).sum() };
         assert_eq!(dao_at(g), 3_000_000 * FORT);
         assert_eq!(dao_at(g + TERM_MS_20Y / 4), 9_750_000 * FORT); // Year 5
         assert_eq!(dao_at(g + TERM_MS_20Y / 2), 16_500_000 * FORT); // Year 10
         assert_eq!(dao_at(g + TERM_MS_20Y), 30_000_000 * FORT); // Year 20
 
-        // 6. Verify pinned default Grexie Development Grants DAO authority & Vesting Pool admin tags are canonical KoalaBear digests
+        // Verify deterministic FIP-119 Liquidity Pool addresses
+        assert_eq!(
+            liquidity_pool_address_for_chain(MAINNET_CHAIN_ID).to_bech32m(),
+            "fort1tmu5mxja8grslgllewr44qfrep3jqdjmyzx64q7y4cpvrua24jtq4yvspe"
+        );
+        assert_eq!(
+            liquidity_pool_address_for_chain(MARANAIA_CHAIN_ID).to_bech32m(),
+            "fort1dna0l5eg33frxtcvzlmwfxhju9qlwz55rj25a78pd4fseq9mwlmqtxfjgh"
+        );
+
+        // 6. Verify pinned default Grexie Development Grants DAO authority & Vesting/Liquidity Pool admin tags are canonical KoalaBear digests
         let mainnet_auth = default_grants_dao_authority_tag_for_chain(MAINNET_CHAIN_ID)
             .expect("mainnet default authority tag");
         let maranaia_auth = default_grants_dao_authority_tag_for_chain(MARANAIA_CHAIN_ID)
@@ -559,6 +629,10 @@ mod tests {
             .expect("mainnet investor admin tag");
         let maranaia_inv = default_investor_pool_admin_tag_for_chain(MARANAIA_CHAIN_ID)
             .expect("maranaia investor admin tag");
+        let mainnet_liq = default_liquidity_pool_admin_tag_for_chain(MAINNET_CHAIN_ID)
+            .expect("mainnet liquidity issuer tag");
+        let maranaia_liq = default_liquidity_pool_admin_tag_for_chain(MARANAIA_CHAIN_ID)
+            .expect("maranaia liquidity issuer tag");
         assert_eq!(
             hex::encode(mainnet_auth),
             "46ce390a28846455b902784411ac03421d4f4844d28bd131540b963b99056d41"
@@ -583,6 +657,14 @@ mod tests {
             hex::encode(maranaia_inv),
             "6d252a3eae68c666ef4e0d242d326b4720c9da6554ca5f5caa881863d151513a"
         );
+        assert_eq!(
+            hex::encode(mainnet_liq),
+            "32faa023c0b5c879834ccb397402be00e643a4733155231d908b2e1d6559603f"
+        );
+        assert_eq!(
+            hex::encode(maranaia_liq),
+            "2ca6906989cba724f9c85a0ff5cd555d02e2bb12fbc0a957c286632a1b29d82a"
+        );
         let all_tags = [
             mainnet_auth,
             maranaia_auth,
@@ -590,6 +672,8 @@ mod tests {
             maranaia_adv,
             mainnet_inv,
             maranaia_inv,
+            mainnet_liq,
+            maranaia_liq,
         ];
         for i in 0..all_tags.len() {
             for j in (i + 1)..all_tags.len() {
@@ -599,12 +683,182 @@ mod tests {
         assert!(default_grants_dao_authority_tag_for_chain(4080).is_none());
         assert!(default_advisory_pool_admin_tag_for_chain(4080).is_none());
         assert!(default_investor_pool_admin_tag_for_chain(4080).is_none());
+        assert!(default_liquidity_pool_admin_tag_for_chain(4080).is_none());
         const KOALABEAR_PRIME: u32 = 0x7f00_0001;
         for tag in all_tags {
             assert_ne!(tag, [0u8; 32]);
             for chunk in tag.chunks_exact(4) {
                 let limb = u32::from_le_bytes(chunk.try_into().unwrap());
                 assert!(limb < KOALABEAR_PRIME, "non-canonical KoalaBear limb {limb:#x}");
+            }
+        }
+
+        // 7. Verify exact deterministic FIP-120 Bug Bounty & GrexieAuthorityRegistry addresses
+        //    and Tim's 4 real pinned Grexie Treasury tag40s!
+        let m_reg = grexie_authority_registry_address_for_chain(MAINNET_CHAIN_ID);
+        let t_reg = grexie_authority_registry_address_for_chain(MARANAIA_CHAIN_ID);
+        let m_bty = bug_bounty_proxy_address_for_chain(MAINNET_CHAIN_ID);
+        let t_bty = bug_bounty_proxy_address_for_chain(MARANAIA_CHAIN_ID);
+        assert_eq!(
+            m_reg.to_bech32m(),
+            "fort12wvfpwlpfy7xt8cq4444jwk3y0xj4k5s208mrdm4hyl5a6rj7qqsdjjz5c"
+        );
+        assert_eq!(
+            t_reg.to_bech32m(),
+            "fort19x42eyx3wuur2sk8p5a32h8dzxva76k5nstjylprpz8jlnam8fwsqm2jm8"
+        );
+        assert_eq!(
+            m_bty.to_bech32m(),
+            "fort1ja9y5gvgepeukplu5p9s2lwfag47m57u9erugzt69tzsswwcjtjq5a5g96"
+        );
+        assert_eq!(
+            t_bty.to_bech32m(),
+            "fort14u9kp22prsuqd2q6vrau5dpfpvd4du896ypn5rccmsuq9dezds5seykwre"
+        );
+
+        let pinned_new = [
+            (
+                MAINNET_CHAIN_ID,
+                m_reg,
+                default_registry_op_tag_for_chain(MAINNET_CHAIN_ID).unwrap(),
+                "ef0bc75b695131307485651725d75c5f505c29494da62e07763e547c12867434b96d0a3171e15787",
+                "ft1n70919q2snfmds9anlcsc33a8h27b1qd9yt9tbgi0za0wl0z01daygx82nb0qv",
+            ),
+            (
+                MAINNET_CHAIN_ID,
+                m_bty,
+                default_bug_bounty_op_tag_for_chain(MAINNET_CHAIN_ID).unwrap(),
+                "af48ce4473ad06239c6b02006091ed5952c7f843c5db0b165bc9f8696e2222417f107b9c5a0c870e",
+                "ft1h0a659928no772m1z9c7wyo37emfcm9wk6v7ccvu5suk8erqw6175hins6cgzy",
+            ),
+            (
+                MARANAIA_CHAIN_ID,
+                t_reg,
+                default_registry_op_tag_for_chain(MARANAIA_CHAIN_ID).unwrap(),
+                "5ae2ff79da29912cb11872782f0caa197726b96d83d0976ed0f99e3144a2801d097010a1b748dce6",
+                "ft18th3315iq8tqro4u1bzxyt9jholc4qrvxt1zvtstivvzdwu4ygzvu1rkah5aee",
+            ),
+            (
+                MARANAIA_CHAIN_ID,
+                t_bty,
+                default_bug_bounty_op_tag_for_chain(MARANAIA_CHAIN_ID).unwrap(),
+                "025d8f53ca7740736be7c87d340a80382ad8187e0359595fd365e47c2f5b273d92d498dc502a9347",
+                "ft1089gjumo4scg6wt80kjdsog6k2kragsfyefj4p784b9y0tn20b450arjrntbnr",
+            ),
+        ];
+        for (cid, contract_addr, raw_tag32, expected_hex, expected_ft1) in pinned_new {
+            for chunk in raw_tag32.chunks_exact(4) {
+                let limb = u32::from_le_bytes(chunk.try_into().unwrap());
+                assert!(limb < KOALABEAR_PRIME, "non-canonical KoalaBear limb {limb:#x}");
+            }
+            let tag40 = fort_crypto::derive_tag40(raw_tag32, cid, contract_addr);
+            assert_eq!(hex::encode(tag40), expected_hex);
+            assert_eq!(fort_crypto::encode_tag40_base36(&tag40), expected_ft1);
+            assert!(fort_crypto::verify_tag40(&tag40, cid, contract_addr));
+        }
+
+        // 8. Verify Pool 3 70/30 exact overflow-safe split & V18 genesis batch conservation!
+        use crate::vesting::{
+            split_pool3_release, BUG_BOUNTY_GENESIS_FORT, DAO_POOL3_AUDITS_GENESIS_FORT,
+            ROLE0_INITIAL_RELEASE_FORT, ROLE3_INITIAL_RELEASE_FORT, TOTAL_GENESIS_VESTING_FORT,
+        };
+        for due in [
+            0u128,
+            1,
+            2,
+            3,
+            4,
+            7,
+            9,
+            10,
+            11,
+            99,
+            100,
+            1_000_000_000_000_000_001,
+            ROLE3_INITIAL_RELEASE_FORT,
+            7_000_000 * FORT,
+            u128::MAX,
+        ] {
+            let (bounty, audits) = split_pool3_release(due);
+            assert_eq!(bounty.checked_add(audits), Some(due));
+        }
+        assert_eq!(split_pool3_release(10), (3, 7));
+        assert_eq!(split_pool3_release(11), (3, 8));
+        assert_eq!(split_pool3_release(700_000 * FORT), (210_000 * FORT, 490_000 * FORT));
+
+        for cid in [MAINNET_CHAIN_ID, MARANAIA_CHAIN_ID] {
+            let dao_addr = dao_treasury_address_for_chain(cid);
+            let v18_batch = vesting_genesis_dao_v2_v18(
+                cid,
+                1_900_000_000_000,
+                fake_wasm,
+                hash,
+                &grexie,
+                dao_addr,
+            )
+            .expect("V18 genesis batch");
+            assert_eq!(v18_batch.accounts.len(), 10);
+            assert_eq!(v18_batch.custody_updates.len(), 5);
+            assert_eq!(
+                v18_batch.custody_updates[&bug_bounty_proxy_address_for_chain(cid)].custody_balance,
+                BUG_BOUNTY_GENESIS_FORT
+            );
+            assert_eq!(
+                v18_batch.custody_updates[&dao_addr].custody_balance,
+                DAO_POOL3_AUDITS_GENESIS_FORT
+            );
+            let tot: u128 = v18_batch.accounts.values().map(|a| a.balance).sum::<u128>()
+                + ROLE0_INITIAL_RELEASE_FORT;
+            assert_eq!(tot, TOTAL_GENESIS_VESTING_FORT);
+        }
+        assert_eq!(default_recovery_set_for_chain(MAINNET_CHAIN_ID).0, 0);
+        assert!(default_recovery_set_for_chain(MAINNET_CHAIN_ID).1.is_empty());
+        assert_eq!(default_recovery_set_for_chain(MARANAIA_CHAIN_ID).0, 2);
+        assert_eq!(default_recovery_set_for_chain(MARANAIA_CHAIN_ID).1.len(), 3);
+        for cid in [MAINNET_CHAIN_ID, MARANAIA_CHAIN_ID] {
+            let bpk = default_bounty_backend_pubkey_for_chain(cid).unwrap();
+            assert_eq!(bpk.len(), 1952);
+            assert_eq!(
+                hex::encode(fort_crypto::sha3_256(&bpk)),
+                "7aae0c18487fe0b7e88c9c4a09a90ce7811f74738808053853534df620900a0c",
+                "unified production ML-DSA-65 backend pubkey SHA3-256 mismatch on chain {cid}"
+            );
+        }
+
+        // Verify ALL 6 pinned hardware-backed Honeypot recovery tag40s (3 Mainnet + 3 Maranaia):
+        // exact FIP-4 base36 encodings, canonical KoalaBear limbs, strict pairwise distinctness,
+        // and strict distinctness from each chain's registry operational key!
+        let expected_mainnet_rec = [
+            "ft1lr2zkcpd2uijopm7g6rcy56rq361zjnjyncuugqaqlpexnub6ws1jg1g4xwwsu",
+            "ft1c2ohv0lid8x2ze32drkdvgindmd7nap99x1ob9c2gvdt099vqut99a08cbp492",
+            "ft1jyg50a11h34g7xm2l8wl1lasip1fxg8t8i8yzxsg6kgy33m2g7mgh4sh8v0tlz",
+        ];
+        let expected_maranaia_rec = [
+            "ft1mocvoc36zfwnpdri6ozz8sg8a24sta78l8tw1u792vybjmz5ze2ebbdeq5ap2u",
+            "ft17pwcz0e44k63ywz6tarok4suo8pt7mvwwdql01rikajhj5qpmtjaa41ftd3dhk",
+            "ft17zjlz5har00jrm8bbyvdmxx5bfcytin8dyaejccdnya6haeojshv8azc9v4bsm",
+        ];
+        for (cid, expected_strs) in [
+            (MAINNET_CHAIN_ID, expected_mainnet_rec),
+            (MARANAIA_CHAIN_ID, expected_maranaia_rec),
+        ] {
+            let (norm, em, raws) = default_recovery_tag_set_for_chain(cid);
+            assert_eq!(norm, DEFAULT_RECOVERY_TAG_NORMAL_THRESHOLD);
+            assert_eq!(em, DEFAULT_RECOVERY_TAG_EMERGENCY_THRESHOLD);
+            assert_eq!((norm, em, raws.len()), (1, 2, 3));
+            let reg_addr = grexie_authority_registry_address_for_chain(cid);
+            let op_raw = default_registry_op_tag_for_chain(cid).unwrap();
+            for (i, raw) in raws.iter().enumerate() {
+                assert_ne!(*raw, op_raw, "recovery tag {i} must differ from operational tag");
+                for j in 0..i {
+                    assert_ne!(*raw, raws[j], "recovery tags {i} and {j} must be distinct");
+                }
+                assert!(
+                    fort_zk::koala::bytes32_to_koala_strict(raw).is_ok(),
+                    "recovery tag {i} on chain {cid} must have canonical KoalaBear limbs"
+                );
+                let t40 = fort_crypto::derive_tag40(*raw, cid, reg_addr);
+                assert_eq!(fort_crypto::encode_tag40_base36(&t40), expected_strs[i]);
             }
         }
     }
@@ -678,6 +932,322 @@ pub const DEFAULT_MARANAIA_INVESTOR_POOL_ADMIN_TAG: [u8; 32] = [
     0xaa, 0x88, 0x18, 0x63, 0xd1, 0x51, 0x51, 0x3a,
 ];
 
+/// Default Grexie Development `FortitudeLiquidityPool` issuer `tag32` for Mainnet (`Chain 4134`),
+/// scoped to `liquidity_pool_address_for_chain(4134)` (`fort1tmu5mxja8grslgllewr44qfrep3jqdjmyzx64q7y4cpvrua24jtq4yvspe`).
+pub const DEFAULT_MAINNET_LIQUIDITY_POOL_ADMIN_TAG: [u8; 32] = [
+    0x32, 0xfa, 0xa0, 0x23, 0xc0, 0xb5, 0xc8, 0x79,
+    0x83, 0x4c, 0xcb, 0x39, 0x74, 0x02, 0xbe, 0x00,
+    0xe6, 0x43, 0xa4, 0x73, 0x31, 0x55, 0x23, 0x1d,
+    0x90, 0x8b, 0x2e, 0x1d, 0x65, 0x59, 0x60, 0x3f,
+];
+
+/// Default Grexie Development `FortitudeLiquidityPool` issuer `tag32` for Maranaia (`Chain 4314`),
+/// scoped to `liquidity_pool_address_for_chain(4314)` (`fort1dna0l5eg33frxtcvzlmwfxhju9qlwz55rj25a78pd4fseq9mwlmqtxfjgh`).
+pub const DEFAULT_MARANAIA_LIQUIDITY_POOL_ADMIN_TAG: [u8; 32] = [
+    0x2c, 0xa6, 0x90, 0x69, 0x89, 0xcb, 0xa7, 0x24,
+    0xf9, 0xc8, 0x5a, 0x0f, 0xf5, 0xcd, 0x55, 0x5d,
+    0x02, 0xe2, 0xbb, 0x12, 0xfb, 0xc0, 0xa9, 0x57,
+    0xc2, 0x86, 0x63, 0x2a, 0x1b, 0x29, 0xd8, 0x2a,
+];
+
+/// Pinned Grexie Development `GrexieAuthorityRegistryProxy` operational `raw_tag32` for Mainnet (`Chain 4134`),
+/// scoped to `grexie_authority_registry_address_for_chain(4134)` (`fort12wvfpwlpfy7xt8cq4444jwk3y0xj4k5s208mrdm4hyl5a6rj7qqsdjjz5c`,
+/// `tag40` = `ft1n70919q2snfmds9anlcsc33a8h27b1qd9yt9tbgi0za0wl0z01daygx82nb0qv`).
+pub const DEFAULT_MAINNET_REGISTRY_OP_TAG: [u8; 32] = [
+    0xef, 0x0b, 0xc7, 0x5b, 0x69, 0x51, 0x31, 0x30,
+    0x74, 0x85, 0x65, 0x17, 0x25, 0xd7, 0x5c, 0x5f,
+    0x50, 0x5c, 0x29, 0x49, 0x4d, 0xa6, 0x2e, 0x07,
+    0x76, 0x3e, 0x54, 0x7c, 0x12, 0x86, 0x74, 0x34,
+];
+
+/// Pinned Grexie Development `GrexieAuthorityRegistryProxy` operational `raw_tag32` for Maranaia (`Chain 4314`),
+/// scoped to `grexie_authority_registry_address_for_chain(4314)` (`fort19x42eyx3wuur2sk8p5a32h8dzxva76k5nstjylprpz8jlnam8fwsqm2jm8`,
+/// `tag40` = `ft18th3315iq8tqro4u1bzxyt9jholc4qrvxt1zvtstivvzdwu4ygzvu1rkah5aee`).
+pub const DEFAULT_MARANAIA_REGISTRY_OP_TAG: [u8; 32] = [
+    0x5a, 0xe2, 0xff, 0x79, 0xda, 0x29, 0x91, 0x2c,
+    0xb1, 0x18, 0x72, 0x78, 0x2f, 0x0c, 0xaa, 0x19,
+    0x77, 0x26, 0xb9, 0x6d, 0x83, 0xd0, 0x97, 0x6e,
+    0xd0, 0xf9, 0x9e, 0x31, 0x44, 0xa2, 0x80, 0x1d,
+];
+
+/// Pinned Grexie Development `FortitudeBugBountyProxy` operational `raw_tag32` for Mainnet (`Chain 4134`),
+/// scoped to `bug_bounty_proxy_address_for_chain(4134)` (`fort1ja9y5gvgepeukplu5p9s2lwfag47m57u9erugzt69tzsswwcjtjq5a5g96`,
+/// `tag40` = `ft1h0a659928no772m1z9c7wyo37emfcm9wk6v7ccvu5suk8erqw6175hins6cgzy`).
+pub const DEFAULT_MAINNET_BOUNTY_OP_TAG: [u8; 32] = [
+    0xaf, 0x48, 0xce, 0x44, 0x73, 0xad, 0x06, 0x23,
+    0x9c, 0x6b, 0x02, 0x00, 0x60, 0x91, 0xed, 0x59,
+    0x52, 0xc7, 0xf8, 0x43, 0xc5, 0xdb, 0x0b, 0x16,
+    0x5b, 0xc9, 0xf8, 0x69, 0x6e, 0x22, 0x22, 0x41,
+];
+
+/// Pinned Grexie Development `FortitudeBugBountyProxy` operational `raw_tag32` for Maranaia (`Chain 4314`),
+/// scoped to `bug_bounty_proxy_address_for_chain(4314)` (`fort14u9kp22prsuqd2q6vrau5dpfpvd4du896ypn5rccmsuq9dezds5seykwre`,
+/// `tag40` = `ft1089gjumo4scg6wt80kjdsog6k2kragsfyefj4p784b9y0tn20b450arjrntbnr`).
+pub const DEFAULT_MARANAIA_BOUNTY_OP_TAG: [u8; 32] = [
+    0x02, 0x5d, 0x8f, 0x53, 0xca, 0x77, 0x40, 0x73,
+    0x6b, 0xe7, 0xc8, 0x7d, 0x34, 0x0a, 0x80, 0x38,
+    0x2a, 0xd8, 0x18, 0x7e, 0x03, 0x59, 0x59, 0x5f,
+    0xd3, 0x65, 0xe4, 0x7c, 0x2f, 0x5b, 0x27, 0x3d,
+];
+
+const fn hex_nibble(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => panic!("invalid hex nibble"),
+    }
+}
+
+const fn decode_hex_1952(s: &str) -> [u8; 1952] {
+    let b = s.as_bytes();
+    assert!(b.len() == 3904, "expected 3904 hex chars for ML-DSA-65 pubkey");
+    let mut out = [0u8; 1952];
+    let mut i = 0usize;
+    while i < 1952 {
+        out[i] = (hex_nibble(b[i * 2]) << 4) | hex_nibble(b[i * 2 + 1]);
+        i += 1;
+    }
+    out
+}
+
+/// Pinned unified production `ML-DSA-65` public key (`1,952` bytes) for `bounty.fortitude.grexie.com`
+/// (shared across pre-mainnet, Mainnet `4134`, and Maranaia `4314`):
+/// - `kid`: `sig-v1`
+/// - `fingerprint`: `757a0abeaf6378a5311fe293c9dd14f0a8c8cc7a3596483ae1fd5cd7ea0591bd`
+/// - `SHA3-256(pk)`: `7aae0c18487fe0b7e88c9c4a09a90ce7811f74738808053853534df620900a0c`
+pub const DEFAULT_BOUNTY_BACKEND_MLDSA65_PUBKEY: [u8; 1952] = decode_hex_1952(
+    "cf15cf529c12727af214aeda1d90f0a4d42217881354cafa05903200eac5a1f4\
+     ad291eb2160942eabd4675e2653a641fa21982d609b6f2bcc9adc4bd8465b2e4\
+     364ede5d162744df19219dafe7b44aa1565cbd88eb14448c2338e1bb998be522\
+     08ec07a38fc0f32ff691f3130da91ddfb9955f382533e5acdf03f207ed4b6c48\
+     c3d31ba9e0e6e5de771245b83cd34460b1cca0f9153b49b72c01bf0ee5ba0912\
+     78bfa73de3ac923f831cce112b36664789600321f36391dfb303b9f45f6b3adf\
+     1e70bf49ec74e5d09f133ee10cbed4bac90e174fb471a10ec44fba963b78ca91\
+     e81060815af8c5d5dd3f3ff53ea391ded82fd95b2e0df788ef0b1af2306e3b6b\
+     cbd2cd6a6c8ed08fed540eb5d428bb7514637fe6cac080588d16366ca6c3c10a\
+     6f2ca8dfba0539de3db12a704dc993bdce9a8312fb1e6fd7dd71a46f6259024c\
+     1c450a36b750ea1b704815f7404820eac6bdd84b9b6d9cc5f617dccb0a0a6630\
+     59ab44c3d1f1e62b981c03a1d63aba05a787b5e007a2ed78bd28378d5b434f71\
+     d1ab3ef652c5ee3ab09b26cf8dd70772f027af21338250aca61750d1c8c53344\
+     bdfdfe964e67f71f94559c88eaa8af622c81e49c149f21edfe99debe589ca94f\
+     09e1c5646bcc20902e61a2b89d32524df8433844aac6a99d5f5fa4ab841126b8\
+     b286a80bd0c48bdde56671fd394dac0bb903202561d669985ecfeeceba918dcd\
+     9db2a19f384fadbf6a732c39da89c04e1d629d512f51a75e70b0263bd2be121d\
+     bd120c0ff774aa45bc6adeab111e9491955d59fd8e672ebb05749b5d69ee34c5\
+     5bd251cb43561b4038bf2f823d566803c56886fa7aeca19ebb06680dd7aef5e5\
+     f524e10dccf71d7f5757fe2eb383594e427c3d2637102503ffb584079c106578\
+     358a5ef4737d663006671b214253fda167308ccf13838378a4ee8bef37bf3c13\
+     4638684b68d66cb80349f9c1f4e0693c6d26bbcb433f950d96fc779172c3073e\
+     57a28cbb93d9de3218c56da8f714ec406ec549d0310372719e0b579c64d27350\
+     dffefbb0c736e26e5fb8c08d2ec8b0ab41631e3227f46f5ea7b97fd0c31171ed\
+     a792e1431c55d08bb0a858fdceb77604848622eb34da12d7977dc4e26daf280a\
+     283bd732dbaf29939a0eee5c23fd2b1da44414e0e9d9b45fa4b228ebfee0203e\
+     8e041f6860c8803d221de4634ecfca66fe4c5c03550924adbd5faa35df4a24dd\
+     03a05a874d8d4c17edaf3385e7424b8008b1a1ecac47684c16d58c3e6839b2ff\
+     9844feb952e5cfae455dd6aeb111b025684199d60f1f8225dd1592801f8a3dd4\
+     04d8f75fad8ff63e8683ea671816a62173880237759f9f225be004e27f731cef\
+     585dc02fc3567fcfe1bef2d3b23f823aaabb73bff0d7ca24161edafd3a179b1d\
+     4b8a18e126cc64c42932e8e62bfab41b3e4dedbe4b6b1551b3bdb16354b1a52f\
+     609e93fc51ecece282cd08130b6f8992857179705fde9c7733a1dcf785842f31\
+     8122c3ff940eb43c493ade3f3e1b12817c5654da1188fb584d9e4ef4a2d070ea\
+     e3723560f4c764f2f863edaf52da553aaa77d9fdce066c283c6b7eb2479db4dd\
+     6c9dbbe8682b3aad419d578010e18c2eb4bf5427779a2ee1561c3a3c77d7d401\
+     135429317d21240fffdf1ca6a9d627e1e57585d9e7efa0a715e3e8e88742e65c\
+     bf3c34760b3d074a5b3ac44ec09c527ba15d51993f5667b7df6ddfb49560c2f0\
+     370e93134f412b2c7eb62ea92857a9f5591efbe4734820b33e1ca0f7819bff5a\
+     0f7f8f0fd6dbfe76c2cc08dc55dbc3103a70d81f2e5e93430528317d7e9c8642\
+     182eca37b671988711f541e873d9cf6e2e03b142ddc83530bb8dfc8b16b7c9c7\
+     e2ab6f34699392c46f9d1f98d878a032855cac39b421afb9a61d001502ec3d7c\
+     4d73d77f06946c6cc2eeb36510ce7eef86d25bb426078e8ada5162dd2280f123\
+     fc87abd75ca2134a6bb46fe460cf67a897e08aa140e89c3dd764964e57d7e2a9\
+     d346fe4e90be1414e657fe60965eebf224c19809cc4098db059ba36f356dcaac\
+     e23a5560df7cf4a31ab3b5d2af0b83351f25a6d5fd090c476253e00be28e5c92\
+     25b7add886be5549a9dc2d85c462a8c56e1ae7b8e09360192993ec1ca36ef01b\
+     7c1c46cb961fabab454472bcdf474076b9eeff5976e9b672904ea1b0e34ab758\
+     a815610e742aca79fe345f39f3d16ee634169ff206ec476394114ceddad4b867\
+     bc79b5ca3bb512b33cc6104156968dcfda849a8ede241ea749c57e272a8a091f\
+     c433590e52e80457d2ceb4efb779d3555a9c5927b7022c02aa1d30b75335a94f\
+     e4b671283cc24bcf8cc1528618069c5ee02c25b40112b5ffb5e9c5a35e878cc8\
+     e96acfae95884bc18c5a10163c7f5b0c5dd130a32274fc9f50d1f8a96b6fd50a\
+     5482c2af1a64bf30b47664e957961d92fa5449b2c91208f0c667420ac0156104\
+     753f8ef50b296675d204b9fe6a59c5695be049e9928c57c826314a6ee388dfea\
+     7303933e72f1f76fab53691898fa33d7beee8ad27e0e2a6d3aa1b4290287f224\
+     71e7000b960d7dd7de7f22143df778c246af56a2c4ecc2ea7aee4b7c99b7e420\
+     24fdf5cee2a371c164c2bb11ee4fd9dc249b509bad9c16e2f962ab77e4c0b361\
+     5a8eb92f67a7e911bc3687f1824d9dc3db70dee70cc48866ebe111f157a22647\
+     94c1f984157203f93273ee7ac656aecdb1cf4b2c03906854c707076689a31177\
+     6a0fa3cef186b316c3823af1a1459296cd1c446c8ea839dde384990096045ab9",
+);
+
+pub const DEFAULT_BOUNTY_BACKEND_MLDSA65_PUBKEY_OVERRIDE: Option<&[u8]> =
+    Some(&DEFAULT_BOUNTY_BACKEND_MLDSA65_PUBKEY);
+
+/// Deterministic ML-DSA-65 test seed used to derive the unified Bug Bounty backend public key
+/// until `DEFAULT_BOUNTY_BACKEND_MLDSA65_PUBKEY_OVERRIDE` is pinned to the Solid-Hosted key.
+pub const DEFAULT_BOUNTY_BACKEND_MLDSA65_SEED: [u8; 32] = [
+    0x66, 0x6f, 0x72, 0x74, 0x3a, 0x66, 0x69, 0x70,
+    0x31, 0x32, 0x30, 0x3a, 0x62, 0x61, 0x63, 0x6b,
+    0x65, 0x6e, 0x64, 0x3a, 0x6d, 0x6c, 0x64, 0x73,
+    0x61, 0x36, 0x35, 0x3a, 0x76, 0x30, 0x39, 0x35,
+];
+
+/// Maranaia (`Chain 4314`) 2-of-3 testnet ML-DSA-65 recovery set threshold for `GrexieAuthorityRegistry`.
+/// Mainnet (`Chain 4134`) leaves the recovery set empty/unset (`threshold = 0`, `keys = []`) at genesis
+/// by default until explicitly populated in the `v1.0.0` Mainnet genesis ceremony.
+pub const DEFAULT_MARANAIA_RECOVERY_THRESHOLD: u8 = 2;
+
+/// Deterministic 3-signer ML-DSA-65 seeds for the Maranaia (`Chain 4314`) 2-of-3 testnet recovery set.
+pub const DEFAULT_MARANAIA_RECOVERY_SEEDS: [[u8; 32]; 3] = [
+    [
+        0x4d, 0x41, 0x52, 0x41, 0x4e, 0x41, 0x49, 0x41,
+        0x5f, 0x52, 0x45, 0x43, 0x4f, 0x56, 0x45, 0x52,
+        0x59, 0x5f, 0x53, 0x49, 0x47, 0x4e, 0x45, 0x52,
+        0x5f, 0x30, 0x31, 0x5f, 0x76, 0x30, 0x39, 0x35,
+    ],
+    [
+        0x4d, 0x41, 0x52, 0x41, 0x4e, 0x41, 0x49, 0x41,
+        0x5f, 0x52, 0x45, 0x43, 0x4f, 0x56, 0x45, 0x52,
+        0x59, 0x5f, 0x53, 0x49, 0x47, 0x4e, 0x45, 0x52,
+        0x5f, 0x30, 0x32, 0x5f, 0x76, 0x30, 0x39, 0x35,
+    ],
+    [
+        0x4d, 0x41, 0x52, 0x41, 0x4e, 0x41, 0x49, 0x41,
+        0x5f, 0x52, 0x45, 0x43, 0x4f, 0x56, 0x45, 0x52,
+        0x59, 0x5f, 0x53, 0x49, 0x47, 0x4e, 0x45, 0x52,
+        0x5f, 0x30, 0x33, 0x5f, 0x76, 0x30, 0x39, 0x35,
+    ],
+];
+
+pub const fn default_registry_op_tag_for_chain(chain_id: u64) -> Option<[u8; 32]> {
+    match chain_id {
+        MAINNET_CHAIN_ID => Some(DEFAULT_MAINNET_REGISTRY_OP_TAG),
+        MARANAIA_CHAIN_ID => Some(DEFAULT_MARANAIA_REGISTRY_OP_TAG),
+        _ => None,
+    }
+}
+
+pub const fn default_bug_bounty_op_tag_for_chain(chain_id: u64) -> Option<[u8; 32]> {
+    match chain_id {
+        MAINNET_CHAIN_ID => Some(DEFAULT_MAINNET_BOUNTY_OP_TAG),
+        MARANAIA_CHAIN_ID => Some(DEFAULT_MARANAIA_BOUNTY_OP_TAG),
+        _ => None,
+    }
+}
+
+/// Returns the unified 1,952-byte ML-DSA-65 Bug Bounty backend public key for monetary-policy chains.
+pub fn default_bounty_backend_pubkey_for_chain(chain_id: u64) -> Option<Vec<u8>> {
+    if !is_monetary_policy_chain(chain_id) {
+        return None;
+    }
+    if let Some(pinned) = DEFAULT_BOUNTY_BACKEND_MLDSA65_PUBKEY_OVERRIDE {
+        return Some(pinned.to_vec());
+    }
+    let kp = fort_crypto::PqKeypair::from_seed(
+        fort_crypto::SigAlg::MlDsa65,
+        &DEFAULT_BOUNTY_BACKEND_MLDSA65_SEED,
+    )
+    .expect("deterministic ML-DSA-65 backend keypair");
+    Some(kp.pubkey.clone())
+}
+
+/// Locked recovery `tag40` normal-proposal quorum (`1`-of-`3` for `30d` Mainnet / `1h` Maranaia).
+pub const DEFAULT_RECOVERY_TAG_NORMAL_THRESHOLD: u8 = 1;
+
+/// Locked recovery `tag40` emergency-rotation quorum (`2`-of-`3` for `48h` Mainnet / `10m` Maranaia).
+pub const DEFAULT_RECOVERY_TAG_EMERGENCY_THRESHOLD: u8 = 2;
+
+/// Pinned hardware-backed Honeypot recovery `tag32`s for Mainnet (`Chain 4134`)
+/// `GrexieAuthorityRegistryProxy` (`fort12wvfpwlpfy7xt8cq4444jwk3y0xj4k5s208mrdm4hyl5a6rj7qqsdjjz5c`):
+/// 1. `ft1lr2zkcpd2uijopm7g6rcy56rq361zjnjyncuugqaqlpexnub6ws1jg1g4xwwsu`
+/// 2. `ft1c2ohv0lid8x2ze32drkdvgindmd7nap99x1ob9c2gvdt099vqut99a08cbp492`
+/// 3. `ft1jyg50a11h34g7xm2l8wl1lasip1fxg8t8i8yzxsg6kgy33m2g7mgh4sh8v0tlz`
+pub const DEFAULT_MAINNET_RECOVERY_TAGS: [[u8; 32]; 3] = [
+    [
+        0xe0, 0x2e, 0x63, 0x43, 0x86, 0x88, 0xc0, 0x0f,
+        0x63, 0x42, 0xa4, 0x6d, 0x96, 0x50, 0xc4, 0x06,
+        0x0e, 0xc0, 0x55, 0x17, 0x7a, 0xbc, 0x0a, 0x3c,
+        0x80, 0xa1, 0xb5, 0x37, 0x3b, 0x21, 0x20, 0x10,
+    ],
+    [
+        0x7c, 0x70, 0xc0, 0x11, 0x29, 0x2a, 0xe8, 0x3a,
+        0x67, 0x94, 0x5a, 0x5e, 0xb3, 0x96, 0x18, 0x39,
+        0xfd, 0xb1, 0xb5, 0x41, 0xd0, 0xb0, 0x46, 0x62,
+        0xaa, 0x33, 0x6a, 0x37, 0x43, 0xf3, 0x4e, 0x75,
+    ],
+    [
+        0xcd, 0xad, 0x75, 0x01, 0x2b, 0xa2, 0xdd, 0x0f,
+        0x7c, 0x71, 0x55, 0x34, 0xde, 0x31, 0x27, 0x2e,
+        0x7e, 0xa1, 0x11, 0x63, 0x2b, 0xb3, 0xc3, 0x31,
+        0xa9, 0x74, 0xa8, 0x43, 0x77, 0x85, 0xcc, 0x69,
+    ],
+];
+
+/// Pinned hardware-backed Honeypot recovery `tag32`s for Maranaia (`Chain 4314`)
+/// `GrexieAuthorityRegistryProxy` (`fort19x42eyx3wuur2sk8p5a32h8dzxva76k5nstjylprpz8jlnam8fwsqm2jm8`):
+/// 1. `ft1mocvoc36zfwnpdri6ozz8sg8a24sta78l8tw1u792vybjmz5ze2ebbdeq5ap2u`
+/// 2. `ft17pwcz0e44k63ywz6tarok4suo8pt7mvwwdql01rikajhj5qpmtjaa41ftd3dhk`
+/// 3. `ft17zjlz5har00jrm8bbyvdmxx5bfcytin8dyaejccdnya6haeojshv8azc9v4bsm`
+pub const DEFAULT_MARANAIA_RECOVERY_TAGS: [[u8; 32]; 3] = [
+    [
+        0xe9, 0xb5, 0x05, 0x68, 0xbf, 0xeb, 0x06, 0x1e,
+        0x68, 0x57, 0x96, 0x58, 0x5e, 0x73, 0x8b, 0x27,
+        0xc7, 0x18, 0xed, 0x6c, 0x4e, 0x40, 0xb6, 0x59,
+        0x81, 0x60, 0xae, 0x2f, 0x27, 0xf9, 0xcd, 0x05,
+    ],
+    [
+        0x4f, 0x8e, 0x95, 0x77, 0x7c, 0xcc, 0x95, 0x28,
+        0x8b, 0xd3, 0x76, 0x4a, 0x5c, 0x20, 0x61, 0x41,
+        0x1d, 0x9c, 0x8d, 0x22, 0xd2, 0x92, 0xfa, 0x50,
+        0x1c, 0x81, 0x6e, 0x10, 0x91, 0xb9, 0x28, 0x0b,
+    ],
+    [
+        0x52, 0x51, 0x81, 0x65, 0xbb, 0x22, 0x34, 0x29,
+        0xaf, 0xc1, 0x2d, 0x46, 0x12, 0x46, 0xa7, 0x09,
+        0xdf, 0xf1, 0xe3, 0x53, 0xf0, 0xa5, 0x0d, 0x16,
+        0x1b, 0x52, 0xf4, 0x05, 0xb6, 0xfd, 0x21, 0x55,
+    ],
+];
+
+/// Returns the pinned hardware-backed Honeypot recovery tag set `(normal_threshold, emergency_threshold, raw_tag32s)`:
+/// `1`-of-`3` normal (`30d` Mainnet / `1h` Maranaia) and `2`-of-`3` emergency (`48h` Mainnet / `10m` Maranaia).
+pub fn default_recovery_tag_set_for_chain(chain_id: u64) -> (u8, u8, Vec<[u8; 32]>) {
+    match chain_id {
+        MAINNET_CHAIN_ID => (
+            DEFAULT_RECOVERY_TAG_NORMAL_THRESHOLD,
+            DEFAULT_RECOVERY_TAG_EMERGENCY_THRESHOLD,
+            DEFAULT_MAINNET_RECOVERY_TAGS.to_vec(),
+        ),
+        MARANAIA_CHAIN_ID => (
+            DEFAULT_RECOVERY_TAG_NORMAL_THRESHOLD,
+            DEFAULT_RECOVERY_TAG_EMERGENCY_THRESHOLD,
+            DEFAULT_MARANAIA_RECOVERY_TAGS.to_vec(),
+        ),
+        _ => (0, 0, Vec::new()),
+    }
+}
+
+/// Returns the default genesis `(threshold, recovery_pubkeys)` for `GrexieAuthorityRegistry`:
+/// - Maranaia (`4314`): `2`-of-`3` testnet ML-DSA-65 recovery set
+/// - Mainnet (`4134`): `(0, [])` (empty/unset at genesis by default; explicitly supplied at `v1.0.0` ceremony)
+pub fn default_recovery_set_for_chain(chain_id: u64) -> (u8, Vec<Vec<u8>>) {
+    match chain_id {
+        MARANAIA_CHAIN_ID => {
+            let keys = DEFAULT_MARANAIA_RECOVERY_SEEDS
+                .iter()
+                .map(|seed| {
+                    fort_crypto::PqKeypair::from_seed(fort_crypto::SigAlg::MlDsa65, seed)
+                        .expect("deterministic Maranaia ML-DSA-65 recovery key")
+                        .pubkey
+                        .clone()
+                })
+                .collect();
+            (DEFAULT_MARANAIA_RECOVERY_THRESHOLD, keys)
+        }
+        _ => (0, Vec::new()),
+    }
+}
+
 pub const fn default_advisory_pool_admin_tag_for_chain(chain_id: u64) -> Option<[u8; 32]> {
     match chain_id {
         MAINNET_CHAIN_ID => Some(DEFAULT_MAINNET_ADVISORY_POOL_ADMIN_TAG),
@@ -692,6 +1262,21 @@ pub const fn default_investor_pool_admin_tag_for_chain(chain_id: u64) -> Option<
         MARANAIA_CHAIN_ID => Some(DEFAULT_MARANAIA_INVESTOR_POOL_ADMIN_TAG),
         _ => None,
     }
+}
+
+pub const fn default_liquidity_pool_admin_tag_for_chain(chain_id: u64) -> Option<[u8; 32]> {
+    match chain_id {
+        MAINNET_CHAIN_ID => Some(DEFAULT_MAINNET_LIQUIDITY_POOL_ADMIN_TAG),
+        MARANAIA_CHAIN_ID => Some(DEFAULT_MARANAIA_LIQUIDITY_POOL_ADMIN_TAG),
+        _ => None,
+    }
+}
+
+/// Deterministic chain-scoped Grexie Genesis Liquidity Pool (`5%` of Grexie = `500,000 FORT`, `FIP-119`)
+/// immutable contract address (`FortitudeLiquidityPool`).
+pub fn liquidity_pool_address_for_chain(chain_id: u64) -> fort_crypto::Address {
+    let prefix = format!("fort:{chain_id}:fip119:liquidity:v1:");
+    fort_crypto::Address(sha3_256(prefix.as_bytes()))
 }
 
 /// Deterministic chain-scoped Grexie Advisory Pool (`5%` of Grexie = `500,000 FORT`) contract address.
@@ -754,6 +1339,44 @@ pub fn ensure_genesis_liquid_mint_allowed(chain_id: u64) -> Result<()> {
 pub fn vesting_contract_address_for_chain(chain_id: u64, index: u8) -> fort_crypto::Address {
     let prefix = format!("fort:{chain_id}:fip101:vesting:v1:");
     fort_crypto::Address(sha3_256(&[prefix.as_bytes(), &[index]].concat()))
+}
+
+/// Deterministic chain-scoped `GrexieAuthorityRegistryProxy` contract address (`v0.9.5` / Protocol V18).
+/// - Mainnet `4134`: `fort12wvfpwlpfy7xt8cq4444jwk3y0xj4k5s208mrdm4hyl5a6rj7qqsdjjz5c`
+/// - Maranaia `4314`: `fort19x42eyx3wuur2sk8p5a32h8dzxva76k5nstjylprpz8jlnam8fwsqm2jm8`
+pub fn grexie_authority_registry_address_for_chain(chain_id: u64) -> fort_crypto::Address {
+    let prefix = format!("fort:{chain_id}:grexie:authority:v1:");
+    fort_crypto::Address(sha3_256(prefix.as_bytes()))
+}
+
+/// Deterministic chain-scoped Block-0 `GrexieAuthorityRegistry` implementation address.
+pub fn grexie_authority_registry_impl_address_for_chain(chain_id: u64) -> fort_crypto::Address {
+    let prefix = format!("fort:{chain_id}:grexie:authority-impl:v1:");
+    fort_crypto::Address(sha3_256(prefix.as_bytes()))
+}
+
+/// Deterministic chain-scoped `FIP-120` `FortitudeBugBountyProxy` contract address (`v0.9.5` / Protocol V18).
+/// - Mainnet `4134`: `fort1ja9y5gvgepeukplu5p9s2lwfag47m57u9erugzt69tzsswwcjtjq5a5g96`
+/// - Maranaia `4314`: `fort14u9kp22prsuqd2q6vrau5dpfpvd4du896ypn5rccmsuq9dezds5seykwre`
+pub fn bug_bounty_proxy_address_for_chain(chain_id: u64) -> fort_crypto::Address {
+    let prefix = format!("fort:{chain_id}:fip120:bounty:v1:");
+    fort_crypto::Address(sha3_256(prefix.as_bytes()))
+}
+
+/// Deterministic chain-scoped Block-0 `FIP-120` `FortitudeBugBountyPayout` implementation address.
+pub fn bug_bounty_impl_address_for_chain(chain_id: u64) -> fort_crypto::Address {
+    let prefix = format!("fort:{chain_id}:fip120:bounty-impl:v1:");
+    fort_crypto::Address(sha3_256(prefix.as_bytes()))
+}
+
+/// Returns `true` iff `addr` is the canonical `GrexieAuthorityRegistryProxy` address for `chain_id`.
+pub fn is_grexie_authority_registry_address(chain_id: u64, addr: &fort_crypto::Address) -> bool {
+    *addr == grexie_authority_registry_address_for_chain(chain_id)
+}
+
+/// Returns `true` iff `addr` is the canonical `FIP-120` `FortitudeBugBountyProxy` address for `chain_id`.
+pub fn is_fip120_bug_bounty_address(chain_id: u64, addr: &fort_crypto::Address) -> bool {
+    *addr == bug_bounty_proxy_address_for_chain(chain_id)
 }
 
 /// Deterministic chain-scoped `FIP-116` Fortitude Grants DAO contract address
@@ -820,7 +1443,7 @@ pub fn vesting_genesis_dao_v2(
 ) -> Result<crate::StateWriteBatch> {
     use crate::vesting::{
         ADVISORY_POOL_CAP, CAPS, CONFIG, GREXIE_GENESIS_EMITTED_FORT, GREXIE_POOLS_TOTAL_CAP,
-        INVESTOR_POOL_CAP, RELEASED, ROLE0_INITIAL_RELEASE_FORT, TERM_MS_20Y,
+        INVESTOR_POOL_CAP, LIQUIDITY_POOL_CAP, RELEASED, ROLE0_INITIAL_RELEASE_FORT, TERM_MS_20Y,
         TOTAL_GENESIS_VESTING_FORT,
     };
     ensure!(
@@ -909,11 +1532,13 @@ pub fn vesting_genesis_dao_v2(
         );
     }
 
-    // Prefund the two physically ring-fenced Grexie beneficiary vesting pools at Block 0
-    // (5% = 500,000 FORT Advisory Pool + 10% = 1,000,000 FORT Investor Pool = 1,500,000 FORT)
-    // directly in host-owned FIP-115 custody. `fort-node` attaches `GrexieVestingPool.wasm`
+    // Prefund the three physically ring-fenced Grexie pools at Block 0
+    // (5% = 500,000 FORT Genesis Liquidity Pool + 5% = 500,000 FORT Advisory Pool +
+    //  10% = 1,000,000 FORT Investor Pool = 2,000,000 FORT) directly in host-owned FIP-115
+    // custody. `fort-node` attaches `FortitudeLiquidityPool.wasm` and `GrexieVestingPool.wasm`
     // and initializes immutable pool parameters atomically at Block 0.
     for (pool_addr, pool_cap) in [
+        (liquidity_pool_address_for_chain(chain_id), LIQUIDITY_POOL_CAP),
         (advisory_pool_address_for_chain(chain_id), ADVISORY_POOL_CAP),
         (investor_pool_address_for_chain(chain_id), INVESTOR_POOL_CAP),
     ] {
@@ -937,9 +1562,9 @@ pub fn vesting_genesis_dao_v2(
             .ok_or_else(|| anyhow::anyhow!("vesting genesis sum overflow"))?;
     }
 
-    // Initialize ChainMeta.supply_snapshot with the Block-0 Role 0 release (850K) plus
-    // Grexie Advisory (500K) and Investor (1M) pool custody (total 2,350,000 FORT emitted,
-    // of which 1,500,000 FORT is locked in FIP-115 contract custody) so FIP-104 supply
+    // Initialize ChainMeta.supply_snapshot with the Block-0 Role 0 release (350K) plus
+    // Grexie Liquidity (500K), Advisory (500K), and Investor (1M) pool custody (total 2,350,000 FORT
+    // emitted, of which 2,000,000 FORT is locked in FIP-115 contract custody) so FIP-104 supply
     // accounting matches the shielded note tree and custody map from Block 0 onward.
     let mut meta = batch.meta.unwrap_or_default();
     let supply = crate::SupplyState {
@@ -955,13 +1580,227 @@ pub fn vesting_genesis_dao_v2(
     batch.meta = Some(meta);
 
     ensure!(
-        batch.accounts.len() == 7
-            && batch.custody_updates.len() == 2
+        batch.accounts.len() == 8
+            && batch.custody_updates.len() == 3
             && batch.new_notes.len() == 1
             && total_funded
                 .checked_add(ROLE0_INITIAL_RELEASE_FORT)
                 .is_some_and(|tot| tot == TOTAL_GENESIS_VESTING_FORT),
-        "MONETARY-012: genesis vesting must account for exactly 40,000,000 FORT across 5 vesting contracts + 2 Grexie pools + Block-0 Role 0 release, got {total_funded} + {ROLE0_INITIAL_RELEASE_FORT}"
+        "MONETARY-012: genesis vesting must account for exactly 40,000,000 FORT across 5 vesting contracts + 3 Grexie pools + Block-0 Role 0 release, got {total_funded} + {ROLE0_INITIAL_RELEASE_FORT}"
+    );
+    Ok(batch)
+}
+
+/// Protocol V18 (`v0.9.5` / `FIP-120`) multi-horizon genesis batch for **Mainnet (`4134`)**
+/// and **Maranaia Testnet (`4314`)**:
+/// - Splits Role 3 (`security_research`) Block-0 `700,000 FORT` initial unlock **70% / 30%**:
+///   * **`490,000 FORT` (70%)** -> `FortitudeGrantsDAO` (`dao_contract`) FIP-115 custody (Pool 3 Community Audits)
+///   * **`210,000 FORT` (30%)** -> `FortitudeBugBountyProxy` FIP-115 custody (`105,000` pre-mainnet + `105,000` post-mainnet)
+///   * Role 3 vesting contract retains `6,300,000 FORT` (`RELEASED = 700,000 FORT`), linearly vesting over 20y
+///     with every future release split **70% DAO Pool 3 / 30% Bug Bounty Proxy** at the protocol host!
+/// - Preserves exact `40,000,000 FORT` total genesis cap and `3,850,000 FORT` total genesis float:
+///   `2,790,000` Grants DAO + `210,000` Bug Bounty + `350,000` Grexie Dev + `500,000` Liquidity Pool.
+pub fn vesting_genesis_dao_v2_v18(
+    chain_id: u64,
+    genesis_ms: u64,
+    component: &[u8],
+    expected_code_hash: [u8; 32],
+    grexie_recipient: &ShieldedPaymentAddress,
+    dao_contract: fort_crypto::Address,
+) -> Result<crate::StateWriteBatch> {
+    use crate::vesting::{
+        BUG_BOUNTY_GENESIS_FORT, DAO_POOL3_AUDITS_GENESIS_FORT, GREXIE_GENESIS_EMITTED_FORT,
+        GREXIE_POOLS_TOTAL_CAP, RELEASED, ROLE0_INITIAL_RELEASE_FORT, ROLE3_INITIAL_RELEASE_FORT,
+        TOTAL_GENESIS_VESTING_FORT,
+    };
+    let mut batch = vesting_genesis_dao_v2(
+        chain_id,
+        genesis_ms,
+        component,
+        expected_code_hash,
+        grexie_recipient,
+        dao_contract,
+    )?;
+
+    // Carve Role 3's Block-0 10% unlock (`700,000 FORT`) directly into 70% DAO Pool 3 (`490,000 FORT`)
+    // and 30% FIP-120 `FortitudeBugBountyProxy` (`210,000 FORT`).
+    let role3_addr = vesting_contract_address_for_chain(chain_id, 3);
+    let role3_acct = batch
+        .accounts
+        .get_mut(&role3_addr)
+        .ok_or_else(|| anyhow::anyhow!("missing Role 3 vesting contract"))?;
+    role3_acct.balance = role3_acct
+        .balance
+        .checked_sub(ROLE3_INITIAL_RELEASE_FORT)
+        .ok_or_else(|| anyhow::anyhow!("Role 3 balance underflow"))?;
+    batch.storage.insert(
+        (role3_addr, RELEASED.to_vec()),
+        Some(ROLE3_INITIAL_RELEASE_FORT.to_le_bytes().to_vec()),
+    );
+
+    let bounty_addr = bug_bounty_proxy_address_for_chain(chain_id);
+    for (addr, amount) in [
+        (bounty_addr, BUG_BOUNTY_GENESIS_FORT),
+        (dao_contract, DAO_POOL3_AUDITS_GENESIS_FORT),
+    ] {
+        batch.accounts.insert(
+            addr,
+            crate::Account {
+                balance: amount,
+                ..Default::default()
+            },
+        );
+        batch.custody_updates.insert(
+            addr,
+            crate::ContractCustodyState {
+                custody_balance: amount,
+                reserved_total: 0,
+                active_bucket_count: 0,
+            },
+        );
+    }
+
+    let total_emitted = GREXIE_GENESIS_EMITTED_FORT
+        .checked_add(ROLE3_INITIAL_RELEASE_FORT)
+        .ok_or_else(|| anyhow::anyhow!("total_emitted overflow"))?;
+    let total_custody = GREXIE_POOLS_TOTAL_CAP
+        .checked_add(ROLE3_INITIAL_RELEASE_FORT)
+        .ok_or_else(|| anyhow::anyhow!("total_contract_custody overflow"))?;
+    let mut meta = batch.meta.unwrap_or_default();
+    let supply = crate::SupplyState {
+        grexie_treasury_emitted: GREXIE_GENESIS_EMITTED_FORT,
+        security_research_emitted: ROLE3_INITIAL_RELEASE_FORT,
+        total_contract_custody: total_custody,
+        total_emitted,
+        issued_net_of_burns: total_emitted,
+        ..Default::default()
+    };
+    let supply_ext = batch.supply_ext.clone().unwrap_or_default();
+    supply.verify_conservation_with_ext(chain_id, &supply_ext)?;
+    meta.supply_snapshot = Some(supply);
+    batch.meta = Some(meta);
+
+    let total_funded: u128 = batch.accounts.values().map(|a| a.balance).sum();
+    ensure!(
+        batch.accounts.len() == 10
+            && batch.custody_updates.len() == 5
+            && batch.new_notes.len() == 1
+            && total_funded
+                .checked_add(ROLE0_INITIAL_RELEASE_FORT)
+                .is_some_and(|tot| tot == TOTAL_GENESIS_VESTING_FORT),
+        "FIP-120: V18 genesis vesting must account for exactly 40,000,000 FORT across 5 vesting contracts + 5 custody pools + Block-0 Role 0 note, got {total_funded} + {ROLE0_INITIAL_RELEASE_FORT}"
+    );
+    Ok(batch)
+}
+
+/// Protocol V18 (`v0.9.5` / `FIP-120`) variant of [`vesting_genesis_dao_v2_with_bootstrap_sponsor`].
+#[allow(clippy::too_many_arguments)]
+pub fn vesting_genesis_dao_v2_with_bootstrap_sponsor_v18(
+    chain_id: u64,
+    genesis_ms: u64,
+    component: &[u8],
+    expected_code_hash: [u8; 32],
+    grexie_recipient: &ShieldedPaymentAddress,
+    dao_contract: fort_crypto::Address,
+    bootstrap_sponsor_id: [u8; 32],
+    bootstrap_amount: u128,
+    max_fee_per_tx: u128,
+    max_spend_per_epoch: u128,
+    target_contract: Option<fort_crypto::Address>,
+    expires_at_ms: u64,
+) -> Result<crate::StateWriteBatch> {
+    use crate::vesting::{
+        RELEASED, ROLE0_INITIAL_RELEASE_FORT, ROLE4_INITIAL_RELEASE_FORT,
+        TOTAL_GENESIS_VESTING_FORT,
+    };
+    ensure!(bootstrap_sponsor_id != [0u8; 32], "bootstrap_sponsor_id cannot be all-zero");
+    ensure!(
+        bootstrap_amount > 0 && bootstrap_amount <= ROLE4_INITIAL_RELEASE_FORT,
+        "MONETARY-006: bootstrap sponsor amount {bootstrap_amount} must be in 1..={ROLE4_INITIAL_RELEASE_FORT}"
+    );
+    ensure!(max_fee_per_tx > 0, "bootstrap max_fee_per_tx must be > 0");
+    ensure!(
+        max_spend_per_epoch >= max_fee_per_tx,
+        "bootstrap max_spend_per_epoch must be >= max_fee_per_tx"
+    );
+    ensure!(
+        expires_at_ms > genesis_ms,
+        "bootstrap sponsor expires_at_ms ({expires_at_ms}) must be > genesis_ms ({genesis_ms})"
+    );
+
+    let mut batch = vesting_genesis_dao_v2_v18(
+        chain_id,
+        genesis_ms,
+        component,
+        expected_code_hash,
+        grexie_recipient,
+        dao_contract,
+    )?;
+
+    let role4_addr = vesting_contract_address_for_chain(chain_id, 4);
+    let role4_acct = batch
+        .accounts
+        .get_mut(&role4_addr)
+        .ok_or_else(|| anyhow::anyhow!("missing Role 4 vesting contract"))?;
+    role4_acct.balance = role4_acct
+        .balance
+        .checked_sub(bootstrap_amount)
+        .ok_or_else(|| anyhow::anyhow!("Role 4 balance underflow"))?;
+    batch.storage.insert(
+        (role4_addr, RELEASED.to_vec()),
+        Some(bootstrap_amount.to_le_bytes().to_vec()),
+    );
+
+    batch.sponsor_updates.insert(
+        bootstrap_sponsor_id,
+        crate::SponsorBudget {
+            sponsor_id: bootstrap_sponsor_id,
+            remaining_budget: bootstrap_amount,
+            max_fee_per_tx,
+            max_spend_per_epoch,
+            epoch_spent: 0,
+        },
+    );
+    batch.sponsor_meta_updates.insert(
+        bootstrap_sponsor_id,
+        Some(crate::SponsorBudgetMeta {
+            funder_contract: Some(dao_contract),
+            last_funder_contract: None,
+            admin_tag: None,
+            target_contract,
+            expires_at_ms,
+            pop_verified: true,
+        }),
+    );
+    let mut supply_ext = batch.supply_ext.unwrap_or_default();
+    supply_ext.unspent_sponsor_budgets = bootstrap_amount;
+    batch.supply_ext = Some(supply_ext.clone());
+
+    let mut meta = batch.meta.unwrap_or_default();
+    let mut supply = meta.supply_snapshot.unwrap_or_default();
+    supply.sponsored_transactions_emitted = supply
+        .sponsored_transactions_emitted
+        .checked_add(bootstrap_amount)
+        .ok_or_else(|| anyhow::anyhow!("sponsored_transactions_emitted overflow"))?;
+    supply.total_emitted = supply
+        .total_emitted
+        .checked_add(bootstrap_amount)
+        .ok_or_else(|| anyhow::anyhow!("total_emitted overflow"))?;
+    supply.issued_net_of_burns = supply
+        .issued_net_of_burns
+        .checked_add(bootstrap_amount)
+        .ok_or_else(|| anyhow::anyhow!("issued_net_of_burns overflow"))?;
+    supply.verify_conservation_with_ext(chain_id, &supply_ext)?;
+    meta.supply_snapshot = Some(supply);
+    batch.meta = Some(meta);
+
+    let remaining_vesting: u128 = batch.accounts.values().map(|a| a.balance).sum();
+    ensure!(
+        remaining_vesting
+            .checked_add(ROLE0_INITIAL_RELEASE_FORT)
+            .and_then(|v| v.checked_add(bootstrap_amount))
+            .is_some_and(|tot| tot == TOTAL_GENESIS_VESTING_FORT),
+        "MONETARY-006: V18 genesis conservation invariant violated"
     );
     Ok(batch)
 }
@@ -1254,13 +2093,13 @@ impl GenesisInventory {
         block_ms: u64,
         requested: u128,
     ) -> Result<u128> {
-        use crate::vesting::{vested, CAPS, TERM_MS};
+        use crate::vesting::{vested, ROLE0_INITIAL_RELEASE_FORT, TERM_MS};
         ensure!(chain_id == MAINNET_CHAIN_ID && source == MainnetTreasury::GrexieTreasury,
             "only the Grexie development treasury on 4134");
         ensure!(genesis_ms.checked_add(TERM_MS).is_some() && block_ms >= genesis_ms,
             "outside mainnet history");
         ensure!(self.released <= vested(0, genesis_ms, block_ms).unwrap(), "release exceeds vesting");
-        let inventory = self.released.min(CAPS[0] / 10)
+        let inventory = self.released.min(ROLE0_INITIAL_RELEASE_FORT)
             .checked_sub(self.other_committed).ok_or_else(|| anyhow::anyhow!("insufficient initial release"))?;
         let available = GREXIE_PRIVATE_SALE_CAP.min(inventory);
         available.checked_sub(self.sold_or_reserved)

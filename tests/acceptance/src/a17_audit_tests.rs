@@ -1688,7 +1688,8 @@ fn a14_mainnet_treasury_pins_and_vesting_vectors() {
     assert_eq!(grexie_addr.len(), 2147);
     let grexie_pool = &manifest["pools"]["grexie_treasury"];
     assert_eq!(grexie_pool["role_index"], 0);
-    assert_eq!(grexie_pool["allocation_fort"], 8_500_000);
+    assert_eq!(grexie_pool["allocation_fort"], 8_000_000);
+    assert_eq!(grexie_pool["initial_release_fort"], 350_000);
     assert_eq!(grexie_pool["vesting_years"], 10);
     assert_eq!(grexie_pool["beneficiary_kind"], "shielded_wallet");
     assert_eq!(grexie_pool["address"], grexie_addr);
@@ -1698,6 +1699,11 @@ fn a14_mainnet_treasury_pins_and_vesting_vectors() {
         grexie_pool["address_sha3_256"],
         hex::encode(sha3_256(grexie_addr.as_bytes()))
     );
+    let liq_pool = &manifest["pools"]["grexie_liquidity_pool"];
+    assert_eq!(liq_pool["allocation_fort"], 500_000);
+    assert_eq!(liq_pool["immediate_genesis_unlock"], true);
+    assert_eq!(liq_pool["public_disclosure_required"], true);
+    assert_eq!(liq_pool["immutable"], true);
     let adv_pool = &manifest["pools"]["grexie_advisory_pool"];
     assert_eq!(adv_pool["allocation_fort"], 500_000);
     assert_eq!(adv_pool["revocable_unvested"], true);
@@ -1717,8 +1723,10 @@ fn a14_mainnet_treasury_pins_and_vesting_vectors() {
     assert!(grexie_section.contains(&hex::encode(grexie.spend_pk)));
     assert!(grexie_section.contains(&hex::encode(sha3_256(grexie_addr.as_bytes()))));
 
-    // 2. All 7 FIP-101/FIP-116 pools sum to 40,000,000 FORT (8.5M Grexie 10y + 500K Advisory + 1M Investor + 30M DAO 20y).
+    // 2. All 8 FIP-101/FIP-116/FIP-119 pools sum to 40,000,000 FORT
+    //    (8.0M Grexie 10y + 500K Liquidity + 500K Advisory + 1M Investor + 30M DAO 20y).
     let mut total: u64 = grexie_pool["allocation_fort"].as_u64().unwrap()
+        + liq_pool["allocation_fort"].as_u64().unwrap()
         + adv_pool["allocation_fort"].as_u64().unwrap()
         + inv_pool["allocation_fort"].as_u64().unwrap();
     for (idx, bucket, cap) in [
@@ -1766,14 +1774,20 @@ fn a14_mainnet_treasury_pins_and_vesting_vectors() {
         assert!(viewing_keys.insert(recipient.viewing_ek));
     }
 
-    // 4. Multi-horizon 5-role linear vesting vectors (8.5M 10y Grexie Role 0 + 30M 20y DAO Pools 1..=4;
-    //    remaining 1.5M lives in immutable Block-0 GrexieAdvisoryPool 500K + GrexieInvestorPool 1M).
-    use fort_state::vesting::{vested, FORT, TERM_MS_10Y, TERM_MS_20Y};
+    // 4. Multi-horizon 5-role linear vesting vectors (8.0M 10y Grexie Role 0 with 350K genesis release
+    //    + 30M 20y DAO Pools 1..=4; remaining 2.0M lives in immutable Block-0 FortitudeLiquidityPool 500K
+    //    + GrexieAdvisoryPool 500K + GrexieInvestorPool 1M).
+    //    Genesis immediate float = 350K Dev + 500K Liquidity Pool + 3M DAO = 3,850,000 FORT.
+    use fort_state::vesting::{vested, FORT, LIQUIDITY_POOL_CAP, TERM_MS_10Y, TERM_MS_20Y};
+    assert_eq!(
+        (0..5u8).map(|role| vested(role, 0, 0).unwrap()).sum::<u128>() + LIQUIDITY_POOL_CAP,
+        3_850_000 * FORT
+    );
     for (time, amount) in [
-        (0, 3_850_000u128),                // Genesis: 850K Grexie + 3M DAO
-        (TERM_MS_10Y / 2, 14_425_000u128), // Year 5: 4.675M Grexie + 9.75M DAO
-        (TERM_MS_10Y, 25_000_000u128),     // Year 10: 8.5M Grexie (100%) + 16.5M DAO (55%)
-        (TERM_MS_20Y, 38_500_000u128),     // Year 20: 8.5M Grexie + 30M DAO (100%)
+        (0, 3_350_000u128),                // Genesis vesting: 350K Grexie + 3M DAO (+ 500K Liquidity = 3.85M float)
+        (TERM_MS_10Y / 2, 13_925_000u128), // Year 5: 4.175M Grexie + 9.75M DAO
+        (TERM_MS_10Y, 24_500_000u128),     // Year 10: 8.0M Grexie (100%) + 16.5M DAO (55%)
+        (TERM_MS_20Y, 38_000_000u128),     // Year 20: 8.0M Grexie + 30M DAO (100%; + 2.0M pools = 40M total)
     ] {
         assert_eq!(
             (0..5u8).map(|role| vested(role, 0, time).unwrap()).sum::<u128>(),

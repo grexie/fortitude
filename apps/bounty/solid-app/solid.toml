@@ -1,0 +1,28 @@
+[app]
+name = "fortitude-bounty"
+entry = "supervisor.solid"
+mode = "cli"
+http_bind = "0.0.0.0:8080"
+
+[metering]
+fuel_default = 200_000_000
+epoch_interval_ms = 10
+max_memory_bytes = 67_108_864
+
+[embed]
+modules = []
+# Built SPA dist assets are embedded at build time via build.rs + include_bytes! (gzipped + plain)
+mounts = []
+
+[network]
+# Strict allowlist: BlockTSA timestamping, Honeypot passkey approval MCP, Fortitude RPC nodes,
+# and Amazon Bedrock Nova Runtime (advisory pre-triage only). Zero analytics/support script egress.
+allow_egress = [
+  "blocktsa.com:443",
+  "honeypot.grexie.com:443",
+  "rpc.testnet-maranaia.fortitude.grexie.com:443",
+  "rpc.mainnet.fortitude.grexie.com:443",
+  "bedrock-runtime.eu-west-2.amazonaws.com:443",
+  "bedrock-runtime.eu-central-1.amazonaws.com:443",
+  "bedrock-runtime.us-east-1.amazonaws.com:443",
+]

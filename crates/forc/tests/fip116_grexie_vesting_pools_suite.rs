@@ -22,6 +22,64 @@ use fort_vm::{ChainCallContext, FortVm, VmStatus};
 use std::sync::Arc;
 
 const DAY_MS: u64 = 86_400_000;
+const REG_PROXY_WASM: &[u8] = include_bytes!("../../../contracts/GrexieAuthorityRegistryProxy.wasm");
+const REG_IMPL_WASM: &[u8] = include_bytes!("../../../contracts/GrexieAuthorityRegistry.wasm");
+
+async fn deploy_test_registry_for_pools(
+    provider: &Arc<MemoryStateProvider>,
+    vm: &FortVm,
+    chain_id: u64,
+    genesis_hash: [u8; 32],
+    entries: &[(Address, [u8; 32])],
+    t0: u64,
+) -> Address {
+    let reg_addr = fort_state::treasury::grexie_authority_registry_address_for_chain(chain_id);
+    let reg_impl = fort_state::treasury::grexie_authority_registry_impl_address_for_chain(chain_id);
+    let prep_p = vm.prepare_contract_onchain(REG_PROXY_WASM).unwrap();
+    let prep_i = vm.prepare_contract_onchain(REG_IMPL_WASM).unwrap();
+    let mut b = StateWriteBatch::default();
+    b.code.insert(prep_p.code_hash, prep_p.component_bytes.clone());
+    b.code.insert(prep_i.code_hash, prep_i.component_bytes.clone());
+    b.accounts.insert(reg_addr, Account { balance: 0, code_hash: Some(prep_p.code_hash), ..Default::default() });
+    b.accounts.insert(reg_impl, Account { balance: 0, code_hash: Some(prep_i.code_hash), ..Default::default() });
+    provider.commit_batch(b).unwrap();
+
+    let reg_op = [0x91u8; 32];
+    let mut lock_pl = INIT_SELECTOR.to_vec();
+    lock_pl.extend_from_slice(&0u64.to_le_bytes());
+    assert!(exec_pool(provider, vm, prep_i.code_hash, &prep_i.component_bytes, reg_impl, reg_op, 0, t0, lock_pl).await.status.is_success());
+
+    let dev_wallet = ShieldedWallet::generate().unwrap();
+    let pa = dev_wallet.payment_address();
+    let mut dev_dest = Vec::with_capacity(1601);
+    dev_dest.extend_from_slice(&pa.spend_pk);
+    dev_dest.push(pa.kem_alg as u8);
+    dev_dest.extend_from_slice(&pa.viewing_ek);
+    let mut packed_entries = Vec::new();
+    packed_entries.extend_from_slice(reg_addr.as_bytes());
+    packed_entries.extend_from_slice(&derive_tag40(reg_op, chain_id, reg_addr));
+    for (addr, op) in entries {
+        packed_entries.extend_from_slice(addr.as_bytes());
+        packed_entries.extend_from_slice(&derive_tag40(*op, chain_id, *addr));
+    }
+
+    let mut reg_init = fip4_selector("initGenesis(u64,bytes,bytes,u8,bytes)").to_vec();
+    reg_init.extend_from_slice(&chain_id.to_le_bytes());
+    reg_init.extend_from_slice(&encode_bytes(&dev_dest));
+    reg_init.extend_from_slice(&encode_bytes(&packed_entries));
+    reg_init.push(0u8);
+    reg_init.extend_from_slice(&encode_bytes(&[]));
+
+    let mut ctor = INIT_SELECTOR.to_vec();
+    ctor.extend_from_slice(reg_impl.as_bytes());
+    ctor.extend_from_slice(&encode_bytes(&reg_init));
+    assert!(exec_pool(provider, vm, prep_p.code_hash, &prep_p.component_bytes, reg_addr, reg_op, 0, t0, ctor).await.status.is_success());
+
+    let mut bind = fip4_selector("initWithGenesis(bytes32)").to_vec();
+    bind.extend_from_slice(&genesis_hash);
+    assert!(exec_pool(provider, vm, prep_p.code_hash, &prep_p.component_bytes, reg_addr, reg_op, 0, t0, bind).await.status.is_success());
+    reg_addr
+}
 
 fn compile_pool() -> Vec<u8> {
     let src = std::fs::read_to_string(concat!(
@@ -258,9 +316,8 @@ async fn grexie_advisory_and_investor_pools_full_lifecycle() {
     let wasm = compile_pool();
     let chain_id = 4134u64;
     let genesis_hash = sha3_256(b"fortitude:mainnet:v094:test");
-    let vm = FortVm::with_defaults()
+    let vm = FortVm::with_v18_defaults()
         .unwrap()
-        .for_protocol(17)
         .with_chain_context(chain_id, genesis_hash);
     let prep = vm.prepare_contract_onchain(&wasm).unwrap();
     let provider = Arc::new(MemoryStateProvider::new());
@@ -294,16 +351,24 @@ async fn grexie_advisory_and_investor_pools_full_lifecycle() {
     provider.commit_batch(seed).unwrap();
 
     let t0 = 1_800_000_000_000u64;
+    let reg_addr = deploy_test_registry_for_pools(
+        &provider,
+        &vm,
+        chain_id,
+        genesis_hash,
+        &[(adv_addr, admin), (inv_addr, admin)],
+        t0,
+    )
+    .await;
 
     // 1. Initialize Advisory Pool (500K, 30d cliff, 4y term, revocable=true) & Investor Pool (1M, 30d cliff, 180d term, revocable=false).
     for (addr, cap, cliff, term, revocable) in [
         (adv_addr, ADVISORY_POOL_CAP, POOL_CLIFF_MS_30D, TERM_MS_4Y, true),
         (inv_addr, INVESTOR_POOL_CAP, POOL_CLIFF_MS_30D, TERM_MS_180D, false),
     ] {
-        let admin_tag40 = derive_tag40(admin, chain_id, addr);
         let mut ctor = INIT_SELECTOR.to_vec();
         ctor.extend_from_slice(&chain_id.to_le_bytes());
-        ctor.extend_from_slice(&admin_tag40);
+        ctor.extend_from_slice(reg_addr.as_bytes());
         ctor.extend_from_slice(&cap.to_le_bytes());
         ctor.extend_from_slice(&cliff.to_le_bytes());
         ctor.extend_from_slice(&term.to_le_bytes());
@@ -316,6 +381,18 @@ async fn grexie_advisory_and_investor_pools_full_lifecycle() {
         let r2 = exec_pool(&provider, &vm, prep.code_hash, &prep.component_bytes, addr, admin, 0, t0, bind).await;
         assert!(r2.status.is_success(), "initWithGenesis failed: {:?}", r2.status);
     }
+
+    // Verify legacy transferAdmin & acceptAdmin are permanently disabled (authority managed only in GrexieAuthorityRegistry)!
+    let mut ta = fip4_selector("transferAdmin(tag40)").to_vec();
+    ta.extend_from_slice(&derive_tag40(rando, chain_id, adv_addr));
+    assert!(
+        !exec_pool(&provider, &vm, prep.code_hash, &prep.component_bytes, adv_addr, admin, 0, t0, ta).await.status.is_success(),
+        "transferAdmin MUST revert pointing to GrexieAuthorityRegistry"
+    );
+    assert!(
+        !exec_pool(&provider, &vm, prep.code_hash, &prep.component_bytes, adv_addr, admin, 0, t0, fip4_selector("acceptAdmin()").to_vec()).await.status.is_success(),
+        "acceptAdmin MUST revert pointing to GrexieAuthorityRegistry"
+    );
 
     // 2. Advisory Pool: batch import 3 advisors (2 by tag40, 1 by fort1 ML-DSA-65 address) in ONE transaction!
     let adv1_wallet = ShieldedWallet::generate().unwrap();
@@ -597,18 +674,26 @@ async fn grexie_advisory_and_investor_pools_full_lifecycle() {
     );
 
     // 9. Verify Maranaia (Chain 4314) 0-day cliff unlocks immediately on Day 1 AND rejects Mainnet 4134 tag40!
-    let mar_vm = FortVm::with_defaults()
+    let mar_vm = FortVm::with_v18_defaults()
         .unwrap()
-        .for_protocol(17)
         .with_chain_context(4314, genesis_hash);
     let mar_addr = fort_state::treasury::advisory_pool_address_for_chain(4314);
+    let mar_reg = deploy_test_registry_for_pools(
+        &provider,
+        &mar_vm,
+        4314,
+        genesis_hash,
+        &[(mar_addr, admin)],
+        t0,
+    )
+    .await;
     let mut m_seed = StateWriteBatch::default();
     m_seed.accounts.insert(mar_addr, Account { balance: ADVISORY_POOL_CAP, code_hash: Some(prep.code_hash), ..Default::default() });
     m_seed.custody_updates.insert(mar_addr, ContractCustodyState { custody_balance: ADVISORY_POOL_CAP, reserved_total: 0, active_bucket_count: 0 });
     provider.commit_batch(m_seed).unwrap();
     let mut m_ctor = INIT_SELECTOR.to_vec();
     m_ctor.extend_from_slice(&4314u64.to_le_bytes());
-    m_ctor.extend_from_slice(&derive_tag40(admin, 4314, mar_addr));
+    m_ctor.extend_from_slice(mar_reg.as_bytes());
     m_ctor.extend_from_slice(&ADVISORY_POOL_CAP.to_le_bytes());
     m_ctor.extend_from_slice(&0u64.to_le_bytes()); // Maranaia 0-day cliff!
     m_ctor.extend_from_slice(&TERM_MS_4Y.to_le_bytes());

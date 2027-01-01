@@ -1023,8 +1023,8 @@ fn monetary_006_012_vesting_genesis_40m_parity_and_mainnet_guards() {
         ("vesting_genesis", &legacy),
         ("vesting_genesis_dao_v2", &v2),
     ] {
-        assert_eq!(batch.accounts.len(), 7, "{name}: must fund 5 FIP-101/116 vesting contracts + 2 Grexie pools");
-        assert_eq!(batch.custody_updates.len(), 2, "{name}: must prefund Advisory (500K) and Investor (1M) custody");
+        assert_eq!(batch.accounts.len(), 8, "{name}: must fund 5 FIP-101/116 vesting contracts + 3 Grexie pools");
+        assert_eq!(batch.custody_updates.len(), 3, "{name}: must prefund Liquidity (500K), Advisory (500K), and Investor (1M) custody");
         assert_eq!(
             batch.new_notes.len(),
             1,

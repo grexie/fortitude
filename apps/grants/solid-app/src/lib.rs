@@ -66,6 +66,28 @@ const MAINNET_VESTING_CONTRACTS: &[&str] = &[
     "fort1ws36qfsnf78605j2g70kwqxrsy7868j9tkzm094l449f8yacvfeszalr78",
 ];
 
+/// Canonical v0.9.5 FIP-119 / FIP-120 / FIP-101 genesis custody & governance contracts on Maranaia (`4314`):
+/// FortitudeLiquidityPool (500K), GrexieAdvisoryPool (500K), GrexieInvestorPool (1M),
+/// FortitudeBugBountyProxy (2.1M, 30% of Role 3), and GrexieAuthorityRegistry.
+const MARANAIA_POOL_CONTRACTS: &[&str] = &[
+    "fort1dna0l5eg33frxtcvzlmwfxhju9qlwz55rj25a78pd4fseq9mwlmqtxfjgh",
+    "fort1gwf3n5e83anvjfshezm6emh8lvye54acydph3plw5q08v8q6gasqzww66g",
+    "fort12gnftuytx3x4ktqynkrmavq7chvpa3jpe7ceqwc0lssvcyre5d0s5arcxu",
+    "fort14u9kp22prsuqd2q6vrau5dpfpvd4du896ypn5rccmsuq9dezds5seykwre",
+    "fort19x42eyx3wuur2sk8p5a32h8dzxva76k5nstjylprpz8jlnam8fwsqm2jm8",
+];
+
+/// Canonical v0.9.5 FIP-119 / FIP-120 / FIP-101 genesis custody & governance contracts on Mainnet (`4134`):
+/// FortitudeLiquidityPool (500K), GrexieAdvisoryPool (500K), GrexieInvestorPool (1M),
+/// FortitudeBugBountyProxy (2.1M, 30% of Role 3), and GrexieAuthorityRegistry.
+const MAINNET_POOL_CONTRACTS: &[&str] = &[
+    "fort1tmu5mxja8grslgllewr44qfrep3jqdjmyzx64q7y4cpvrua24jtq4yvspe",
+    "fort1cv77rm0pape4vwwkzjusz9mxdk2hkmkgjzvaxzgqnrj2y8543pgs4l68x3",
+    "fort1ayt4g8ulcshgwjjwnm8r6az9ztjk5tsv8py2aaqz3967zk2j29us8rdghv",
+    "fort1ja9y5gvgepeukplu5p9s2lwfag47m57u9erugzt69tzsswwcjtjq5a5g96",
+    "fort12wvfpwlpfy7xt8cq4444jwk3y0xj4k5s208mrdm4hyl5a6rj7qqsdjjz5c",
+];
+
 const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self' https://hello.grexie.com; style-src 'self' 'unsafe-inline' https://hello.grexie.com; img-src 'self' data: https:; connect-src 'self' https://p.grexie.com https://hello.grexie.com wss://hello.grexie.com https://honeypot.grexie.com wss://honeypot.grexie.com https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com; worker-src 'self' blob:; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 struct GrantsServer;
@@ -197,7 +219,7 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
                     "ok": true,
                     "service": "fortitude-grants",
                     "domain": "grants.fortitude.grexie.com",
-                    "version": "1.0.0",
+                    "version": "0.9.5",
                     "runtime": "solid-hosted-wasip2",
                     "contracts": {
                         "4314": c4314,
@@ -698,6 +720,18 @@ fn allowed_rpc_call_targets(chain_id: u64) -> Vec<[u8; 32]> {
         _ => &[],
     };
     for addr in vesting_addrs {
+        if let Ok(b) = sponsor::decode_fort_address(addr) {
+            if !allowed.contains(&b) {
+                allowed.push(b);
+            }
+        }
+    }
+    let pool_addrs: &[&str] = match chain_id {
+        4314 => MARANAIA_POOL_CONTRACTS,
+        4134 => MAINNET_POOL_CONTRACTS,
+        _ => &[],
+    };
+    for addr in pool_addrs {
         if let Ok(b) = sponsor::decode_fort_address(addr) {
             if !allowed.contains(&b) {
                 allowed.push(b);
@@ -1614,6 +1648,26 @@ mod tests {
             }))
             .unwrap();
             assert!(validate_rpc_call_body(4134, &ok_4134).is_ok());
+        }
+
+        // Mainnet 4134 & Maranaia 4314 v0.9.5 FIP-119 Liquidity / Advisory / Investor pools MUST be allowlisted
+        for addr in MARANAIA_POOL_CONTRACTS {
+            let ok_pool = serde_json::to_vec(&json!({
+                "to": addr,
+                "data": "0x02bd1509",
+                "gas_limit": 500_000
+            }))
+            .unwrap();
+            assert!(validate_rpc_call_body(4314, &ok_pool).is_ok());
+        }
+        for addr in MAINNET_POOL_CONTRACTS {
+            let ok_pool = serde_json::to_vec(&json!({
+                "to": addr,
+                "data": "0x02bd1509",
+                "gas_limit": 500_000
+            }))
+            .unwrap();
+            assert!(validate_rpc_call_body(4134, &ok_pool).is_ok());
         }
 
         // Public RPC proxy MUST NEVER fall back to privileged FORT_RPC_API_KEY

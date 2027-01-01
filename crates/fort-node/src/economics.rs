@@ -102,15 +102,28 @@ pub fn quote(request: QuoteRequest) -> Result<Quote> {
 
 /// Deterministic `FIP-100` `fixed-fort-v1` base resource fee for a single operation (V11+).
 pub fn fixed_base_fee(operation: Operation) -> Result<u128> {
-    operation_base(operation)
+    operation_base_with_max_code(operation, MAX_DEPLOY_CODE_BYTES)
+}
+
+/// Protocol-aware `FIP-100` `fixed-fort-v1` base resource fee preserving the `65_536`-byte deploy
+/// cap for V11–V17 historical replay and raising it to `131_072` bytes (`128 KiB`) on V18+.
+pub fn fixed_base_fee_for_protocol(protocol_version: u32, operation: Operation) -> Result<u128> {
+    operation_base_with_max_code(
+        operation,
+        fort_vm::max_deploy_code_bytes_for_protocol(protocol_version),
+    )
 }
 
 fn operation_base(operation: Operation) -> Result<u128> {
+    operation_base_with_max_code(operation, MAX_DEPLOY_CODE_BYTES)
+}
+
+fn operation_base_with_max_code(operation: Operation, max_code_bytes: usize) -> Result<u128> {
     match operation {
         Operation::ShieldedTransfer => Ok(TRANSFER),
         Operation::ContractDeploy { code_bytes } => {
             ensure!(
-                (1..=MAX_DEPLOY_CODE_BYTES as u64).contains(&code_bytes),
+                (1..=max_code_bytes as u64).contains(&code_bytes),
                 "invalid code size"
             );
             PER_BYTE
@@ -887,7 +900,7 @@ pub fn preview(serving_chain: u64) -> Value {
 pub fn preview_with_active(serving_chain: u64, active: bool) -> Value {
     use fort_state::{
         treasury::GREXIE_PRIVATE_SALE_CAP,
-        vesting::{CAPS, FORT},
+        vesting::{CAPS, FORT, ROLE0_INITIAL_RELEASE_FORT},
     };
     json!({
         "model": MODEL, "active": active, "serving_chain_id": serving_chain,
@@ -914,7 +927,7 @@ pub fn preview_with_active(serving_chain: u64, active: bool) -> Value {
         },
         "grexie_private_sale": {
             "source": "grexie_treasury", "unit": "FORT",
-            "treasury": CAPS[0] / FORT, "initial": CAPS[0] / 10 / FORT,
+            "treasury": CAPS[0] / FORT, "initial": ROLE0_INITIAL_RELEASE_FORT / FORT,
             "maximum": GREXIE_PRIVATE_SALE_CAP / FORT, "additional_issuance": 0,
         },
         "monetary_policy": {
@@ -923,24 +936,40 @@ pub fn preview_with_active(serving_chain: u64, active: bool) -> Value {
             "permissionless_network_rewards_fort": 60_000_000u64,
             "fortitude_grants_dao": {
                 "portal_url": "https://grants.fortitude.grexie.com",
-                "total_fort": 30_000_000u64,
+                "total_fort": 27_900_000u64,
                 "vesting_years": 20u32,
-                "genesis_unlock_fort": 3_000_000u64,
-                "annual_vesting_fort": 1_350_000u64,
-                "monthly_vesting_fort": 112_500u64,
+                "genesis_unlock_fort": 2_790_000u64,
+                "annual_vesting_fort": 1_255_500u64,
+                "monthly_vesting_fort": 104_625u64,
                 "pools": {
                     "ecosystem_grants_fort": 15_000_000u64,
                     "community_adoption_fort": 6_000_000u64,
-                    "security_research_fort": 7_000_000u64,
+                    "security_research_fort": 4_900_000u64,
                     "sponsored_transactions_fort": 2_000_000u64,
                 }
             },
+            "fortitude_bug_bounty": {
+                "total_fort": 2_100_000u64,
+                "pool3_share_bps": 3000u32,
+                "vesting_years": 20u32,
+                "genesis_unlock_fort": 210_000u64,
+                "genesis_pre_mainnet_fort": 105_000u64,
+                "genesis_post_mainnet_fort": 105_000u64,
+                "annual_vesting_fort": 94_500u64,
+            },
             "grexie_development_treasury": {
-                "total_fort": 8_500_000u64,
+                "total_fort": 8_000_000u64,
                 "vesting_years": 10u32,
-                "genesis_unlock_fort": 850_000u64,
+                "genesis_unlock_fort": 350_000u64,
                 "annual_vesting_fort": 765_000u64,
                 "monthly_vesting_fort": 63_750u64,
+            },
+            "grexie_liquidity_pool": {
+                "total_fort": 500_000u64,
+                "share_of_grexie_pct": 5u32,
+                "immediate_genesis_unlock": true,
+                "public_disclosure_required": true,
+                "immutable": true,
             },
             "grexie_advisory_pool": {
                 "total_fort": 500_000u64,
@@ -1003,6 +1032,7 @@ mod tests {
             ),
             (ContractDeploy { code_bytes: 1 }, 250_001_000_000),
             (ContractDeploy { code_bytes: 65_536 }, 315_536_000_000),
+            (ContractDeploy { code_bytes: 131_072 }, 381_072_000_000),
         ] {
             let q = request(op);
             assert_eq!(quote(q).unwrap().total, expected);

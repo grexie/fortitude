@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Protocol **V16** (`v0.8.11+`) is the active supported release series on Maranaia Testnet (`chain_id = 4314`).
+Protocol **V18** (`v0.9.5+`) is the active supported release series on Maranaia Testnet (`chain_id = 4314`).
 
 ## Verifying Official Release Artifacts
 
@@ -50,6 +50,14 @@ MCowBQYDK2VwAyEAKmimRJZc7YeOWc5qmx7wVv8sSYKe9MF3QzeNSSSyPTM=
    npm audit signatures
    ```
 
-## Reporting a Vulnerability
+## Reporting a Vulnerability (Bug Bounty Program — `FIP-120`)
 
-Please report security issues privately to **security@grexie.com** (do not open public GitHub issues for unpatched consensus, cryptographic, or wallet vulnerabilities).
+Please report all security vulnerabilities privately through the official **Fortitude Bug Bounty Portal** at **[https://bounty.fortitude.grexie.com](https://bounty.fortitude.grexie.com)** (do **not** open public GitHub issues or DAO proposals for unpatched consensus, cryptographic, VM, contract, or wallet vulnerabilities).
+
+Under [`specs/FIP-120.md`](./specs/FIP-120.md), the portal provides:
+- **Anonymous Passkey Authentication:** FIDO2/WebAuthn passkeys with zero PRF wallet linkage and `0 FORT` fee or stake required.
+- **Double-Layer Post-Quantum Encryption:** Client-side hybrid **`ML-KEM-1024 + X25519`** (`fort-bounty-pq-v1`, optional PGP fallback) encrypted to the published triage public key at **`https://bounty.fortitude.grexie.com/.well-known/bounty-keys`** (with `ML-DSA-65` cross-signed key history), plus independent server-side database at-rest `AES-256-GCM` encryption.
+- **Verifiable Submission Timestamps:** Pre-mainnet reports receive portable **`BlockTSA`** (`blocktsa-merkle-sha512-v1`, Base Mainnet `8453`) inclusion proofs ahead of the irreversible Mainnet `4134` cutover; post-mainnet reports anchor directly on-chain via `FortitudeBugBountyProxy`.
+- **Safe Harbour, Severity Rewards & Confidential Payouts:** Dedicated `2,100,000 FORT` (`30%` of Pool `3`) Bug Bounty pool with pre-mainnet (`105,000 FORT` bucket) and post-mainnet (`105,000` + `94,500 FORT/yr` bucket) severity schedules up to `5,000 FORT` per Critical finding (`2,500 – 5,000 FORT`), discretionary contributor tips up to `5,000 FORT`, confidential `ML-KEM-1024` shielded payouts, and Researcher MCP access (`https://bounty.fortitude.grexie.com/mcp`).
+
+**Emergency Fallback Only:** If `https://bounty.fortitude.grexie.com` is unreachable, you may send a ciphertext encrypted to our published triage key (`/.well-known/bounty-keys`) to **security@grexie.com**.

@@ -1,0 +1,634 @@
+{
+  "compiler": "forc 0.9.4",
+  "contract": "FortitudeLiquidityPool",
+  "interface_ids": [
+    [
+      "IFRC165",
+      "0x80ada41b"
+    ],
+    [
+      "IFortitudeLiquidityPool",
+      "0x6f8e3f01"
+    ]
+  ],
+  "entries": [
+    {
+      "kind": "constructor",
+      "name": "init",
+      "signature": "init(u64,address,uint128)",
+      "selector": "0x00000000",
+      "inputs": [
+        {
+          "name": "_chainId",
+          "type": "u64"
+        },
+        {
+          "name": "_authorityRegistry",
+          "type": "address"
+        },
+        {
+          "name": "_poolCap",
+          "type": "uint128"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "chainId",
+      "signature": "chainId()",
+      "selector": "0x0101332c",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "genesisHash",
+      "signature": "genesisHash()",
+      "selector": "0xab35892b",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "authorityRegistry",
+      "signature": "authorityRegistry()",
+      "selector": "0xbe1d26f0",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "poolCap",
+      "signature": "poolCap()",
+      "selector": "0x11ebd709",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "totalDisbursed",
+      "signature": "totalDisbursed()",
+      "selector": "0x4b325383",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "totalReserved",
+      "signature": "totalReserved()",
+      "selector": "0x8d754f3a",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "totalReturnedFort",
+      "signature": "totalReturnedFort()",
+      "selector": "0x6055c4eb",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "totalCancelled",
+      "signature": "totalCancelled()",
+      "selector": "0x30253542",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "issuanceCount",
+      "signature": "issuanceCount()",
+      "selector": "0x20aaafec",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "issuer",
+      "signature": "issuer()",
+      "selector": "0x800ec1ee",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "tag40"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "initWithGenesis",
+      "signature": "initWithGenesis(bytes32)",
+      "selector": "0x8ea7fa72",
+      "inputs": [
+        {
+          "name": "_genesisHash",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "issueAndWithdraw",
+      "signature": "issueAndWithdraw(u8,string,string,string,string,bytes32,uint128,bytes)",
+      "selector": "0x8b241973",
+      "inputs": [
+        {
+          "name": "kind",
+          "type": "u8"
+        },
+        {
+          "name": "venue",
+          "type": "string"
+        },
+        {
+          "name": "recipientName",
+          "type": "string"
+        },
+        {
+          "name": "reason",
+          "type": "string"
+        },
+        {
+          "name": "rationaleUrl",
+          "type": "string"
+        },
+        {
+          "name": "rationaleHash",
+          "type": "bytes32"
+        },
+        {
+          "name": "amount",
+          "type": "uint128"
+        },
+        {
+          "name": "sealedEnvelope",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "issueToRecipient",
+      "signature": "issueToRecipient(u8,string,u8,bytes32,string,string,string,bytes32,uint128)",
+      "selector": "0x6979ddc2",
+      "inputs": [
+        {
+          "name": "kind",
+          "type": "u8"
+        },
+        {
+          "name": "venue",
+          "type": "string"
+        },
+        {
+          "name": "destKind",
+          "type": "u8"
+        },
+        {
+          "name": "destId",
+          "type": "bytes32"
+        },
+        {
+          "name": "recipientName",
+          "type": "string"
+        },
+        {
+          "name": "reason",
+          "type": "string"
+        },
+        {
+          "name": "rationaleUrl",
+          "type": "string"
+        },
+        {
+          "name": "rationaleHash",
+          "type": "bytes32"
+        },
+        {
+          "name": "amount",
+          "type": "uint128"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "cancelUnclaimedIssuance",
+      "signature": "cancelUnclaimedIssuance(u64)",
+      "selector": "0x58cbdae1",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "bindRecipientWallet",
+      "signature": "bindRecipientWallet(address,bytes,bytes)",
+      "selector": "0x18938d16",
+      "inputs": [
+        {
+          "name": "recipientAddr",
+          "type": "address"
+        },
+        {
+          "name": "pk",
+          "type": "bytes"
+        },
+        {
+          "name": "sig",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "claimIssuance",
+      "signature": "claimIssuance(u64,uint128,bytes)",
+      "selector": "0x534ac463",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        },
+        {
+          "name": "amount",
+          "type": "uint128"
+        },
+        {
+          "name": "sealedEnvelope",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "bindAndClaimIssuance",
+      "signature": "bindAndClaimIssuance(u64,bytes,bytes,uint128,bytes)",
+      "selector": "0x22559b08",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        },
+        {
+          "name": "pk",
+          "type": "bytes"
+        },
+        {
+          "name": "sig",
+          "type": "bytes"
+        },
+        {
+          "name": "amount",
+          "type": "uint128"
+        },
+        {
+          "name": "sealedEnvelope",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "returnFort",
+      "signature": "returnFort(u64)",
+      "selector": "0x1dc7b8a2",
+      "inputs": [
+        {
+          "name": "issuanceId",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "registerIssuanceLpToken",
+      "signature": "registerIssuanceLpToken(u64,address)",
+      "selector": "0x1b625ced",
+      "inputs": [
+        {
+          "name": "issuanceId",
+          "type": "u64"
+        },
+        {
+          "name": "lpToken",
+          "type": "address"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "returnLpTokens",
+      "signature": "returnLpTokens(u64,address)",
+      "selector": "0xc6830e0c",
+      "inputs": [
+        {
+          "name": "issuanceId",
+          "type": "u64"
+        },
+        {
+          "name": "lpToken",
+          "type": "address"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "redeemLpPosition",
+      "signature": "redeemLpPosition(u64,address,address,bytes)",
+      "selector": "0xb99eebdd",
+      "inputs": [
+        {
+          "name": "issuanceId",
+          "type": "u64"
+        },
+        {
+          "name": "lpToken",
+          "type": "address"
+        },
+        {
+          "name": "router",
+          "type": "address"
+        },
+        {
+          "name": "redeemCalldata",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "availableFort",
+      "signature": "availableFort()",
+      "selector": "0xc44e2b2b",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "poolInfo",
+      "signature": "poolInfo()",
+      "selector": "0x7d02e6c7",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(u64,bytes32,tag40,uint128,uint128,uint128,uint128,uint128,uint128,u64)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "getIssuance",
+      "signature": "getIssuance(u64)",
+      "selector": "0x27b973af",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(u8,u8,bytes32,uint128,uint128,uint128,uint128,u64,bool)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "getIssuanceDisclosure",
+      "signature": "getIssuanceDisclosure(u64)",
+      "selector": "0x24e05630",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(string,string,string,string,bytes32)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "getIssuanceLpHolding",
+      "signature": "getIssuanceLpHolding(u64,address)",
+      "selector": "0x41d3abb3",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        },
+        {
+          "name": "lpToken",
+          "type": "address"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(bool,uint256)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "boundTagOf",
+      "signature": "boundTagOf(address)",
+      "selector": "0x527b66f8",
+      "inputs": [
+        {
+          "name": "recipientAddr",
+          "type": "address"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "tag40"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "listIssuances",
+      "signature": "listIssuances(u64,u64)",
+      "selector": "0xe2362df8",
+      "inputs": [
+        {
+          "name": "offset",
+          "type": "u64"
+        },
+        {
+          "name": "limit",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "supportsInterface",
+      "signature": "supportsInterface(bytes4)",
+      "selector": "0x80ada41b",
+      "inputs": [
+        {
+          "name": "interfaceId",
+          "type": "bytes4"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
+    }
+  ]
+}

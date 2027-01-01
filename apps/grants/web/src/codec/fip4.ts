@@ -94,32 +94,48 @@ export function fip4SelectorHex(signature: string): string {
 }
 
 /**
- * Exact hardened v0.9.3+ user-only `FortitudeGrantsDAO` write methods allowlisted by the L1
+ * Exact hardened v0.9.5 user/public/DAO `FortitudeGrantsDAO` write methods allowlisted by the L1
  * FIP-103 paymaster (`apps/grants/solid-app/src/sponsor.rs::ALLOWED_DAO_SIGNATURES`).
- * Legacy v0.8.10 fallback selectors and privileged/bootstrap authority actions (`setReputation`,
- * `authorityAwardGrant`, `revokeGrant`, `fundPool`, `setModerator`, `setProposalBlacklist`, etc.)
- * are never sponsored.
+ * Dropped v0.9.4 unbounded immediate selectors, privileged bootstrap scheduling actions, legacy
+ * `tag32` selectors, `fundPool`, and `init` are never sponsored.
  */
 export const SPONSOR_ALLOWLISTED_DAO_SIGNATURES: readonly string[] = [
   "registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)",
   "linkDisplayAddress(bytes32,bytes,bytes)",
+  "linkAlias(bytes32,bytes,bytes)",
   "updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)",
   "syncDecayedReputation(tag40)",
   "refreshMyActivity()",
   "proposeGovAction(u8,tag40,u16,u64,u16)",
+  "proposeBountyTopUp(u8,uint128,u8)",
   "govUpdateReputation(u64)",
   "submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)",
+  "submitProposalWithSplit(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128,address,u16,bytes)",
   "castVote(u64,u8)",
+  "advanceProposalSnapshot(u64,u64)",
+  "advanceProposalTally(u64,u64)",
   "queueProposal(u64)",
   "vetoProposal(u64)",
   "finalizeAndAward(u64)",
-  "executeGovernanceParams()",
+  "expireProposal(u64)",
   "approveMilestone(u64)",
+  "advanceMilestoneSnapshot(u64,u64)",
   "challengeMilestone(u64)",
+  "finalizeMilestone(u64)",
+  "claimChallengeBondRefund(u64,u8,bytes)",
   "claimGrantVested(u64,uint128,bytes)",
+  "reclaimExpiredGrant(u64)",
   "voteRevokeGrant(u64,bool)",
   "bridgePool4ToL1(bytes32,bytes32,bytes,bytes)",
   "reclaimExpiredSponsorship(bytes32)",
+  "recoveryCancelBootstrapAction(u64,string,bytes,bytes)",
+  "advanceBootstrapSnapshot(u64,u64)",
+  "executeBootstrapAction(u64)",
+  "cancelBootstrapAction(u64)",
+  "authorityVetoBootstrapAction(u64,string)",
+  "expireBootstrapAction(u64)",
+  "publicVetoBootstrapAction(u64)",
+  "authorityVetoProposal(u64,string)",
 ];
 
 const SPONSOR_ALLOWLISTED_SELECTOR_SET: ReadonlySet<string> = new Set(
@@ -273,6 +289,14 @@ export class Fip4Reader {
     return encodeTag40Base36(this.readTag40Bytes());
   }
 
+  readBytes(): Uint8Array {
+    const len = this.readU16();
+    if (this.off + len > this.buf.length) throw new Error("Truncated bytes");
+    const out = this.buf.slice(this.off, this.off + len);
+    this.off += len;
+    return out;
+  }
+
   readString(): string {
     const len = this.readU16();
     if (this.off + len > this.buf.length) throw new Error("Truncated string");
@@ -351,7 +375,7 @@ export function parseAndValidateForts3(input: string): ParsedForts3Address {
   const trimmed = input.trim();
   if (trimmed.startsWith("forts2:") || trimmed.startsWith("forts1:")) {
     throw new Error(
-      "Legacy forts2:/forts1: addresses are rejected on Protocol V16. Copy your new FIP-118 ML-KEM-1024 forts3: address from Honeypot Receive."
+      "Legacy forts2:/forts1: addresses are rejected on Protocol V16+. Copy your new FIP-118 ML-KEM-1024 forts3: address from Honeypot Receive."
     );
   }
   if (!trimmed.startsWith("forts3:")) {
@@ -414,6 +438,38 @@ export function parseAndValidateForts3(input: string): ParsedForts3Address {
     checksumHex: bytesToHex(checksum, true),
     displayId,
   };
+}
+
+/**
+ * Exact Pool 3 70% / 30% consensus host split matching `crates/fort-state/src/vesting.rs::split_pool3_release`:
+ * - 30% (`bountyShare`) routes directly at consensus to `FortitudeBugBountyProxy` (`FIP-120`)
+ * - 70% (`auditsShare`) routes to `FortitudeGrantsDAO` Pool 3 (Community Audits & Research)
+ * Conservatively avoids overflow and guarantees `bountyShare + auditsShare === due`.
+ */
+export function splitPool3Release(due: bigint): {
+  bountyShare: bigint;
+  auditsShare: bigint;
+} {
+  if (due <= 0n) return { bountyShare: 0n, auditsShare: 0n };
+  const bountyShare = (due / 10n) * 3n + ((due % 10n) * 3n) / 10n;
+  return { bountyShare, auditsShare: due - bountyShare };
+}
+
+/**
+ * Exact integer smart-contract payout split matching `FortitudeGrantsDAO.for::_disburseGrant`:
+ * `contractPart = (amount / 10000) * sbps + ((amount % 10000) * sbps) / 10000`
+ * `walletPart = amount - contractPart`
+ */
+export function computeSplitPayout(
+  amount: bigint,
+  contractShareBps: number
+): { walletPart: bigint; contractPart: bigint } {
+  if (amount <= 0n) return { walletPart: 0n, contractPart: 0n };
+  const clamped = Math.min(10_000, Math.max(0, Math.trunc(contractShareBps)));
+  if (clamped === 0) return { walletPart: amount, contractPart: 0n };
+  const sbps = BigInt(clamped);
+  const contractPart = (amount / 10_000n) * sbps + ((amount % 10_000n) * sbps) / 10_000n;
+  return { walletPart: amount - contractPart, contractPart };
 }
 
 // --- Exact Integer Per-Grant Vesting Calculation (Matches FortitudeGrantsDAO.for::claimableGrant) ---
@@ -612,4 +668,196 @@ export function shortHex(s: string | null | undefined, start = 10, end = 6): str
   if (!s) return "—";
   if (s.length <= start + end + 3) return s;
   return `${s.slice(0, start)}…${s.slice(-end)}`;
+}
+
+// --- v0.9.5 G1 / FIP-119 4-Field Public Disclosure & Commit-Pinned GitHub URL Validation ---
+
+export interface BootstrapDisclosureInput {
+  targetName: string;
+  reason: string;
+  rationaleUrl: string;
+  rationaleHash: string;
+}
+
+function isGithubIdentChar(c: number): boolean {
+  return (
+    (c >= 48 && c <= 57) ||
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    c === 45 ||
+    c === 46 ||
+    c === 95
+  );
+}
+
+function isDotSegment(u: Uint8Array, start: number, len: number): boolean {
+  if (len === 1 && u[start] === 46) return true;
+  if (len === 2 && u[start] === 46 && u[start + 1] === 46) return true;
+  return false;
+}
+
+/**
+ * Exact client-side mirror of `FortitudeGrantsDAO.for::_validateGithubBlobUrl` (and
+ * `FortitudeLiquidityPool.for`): enforces commit-pinned GitHub blob URLs strictly matching
+ * `https://github.com/<owner>/<repo>/blob/<40-lower-hex>/<path>` (70..=512 ASCII bytes,
+ * no query/fragment/backslash, no `.` or `..` segments, no trailing `/`).
+ */
+export function validateGithubBlobUrl(url: string): { ok: true } | { ok: false; error: string } {
+  const u = te.encode(url);
+  const len = u.length;
+  if (len < 70 || len > 512) {
+    return {
+      ok: false,
+      error: "Rationale URL must be 70–512 ASCII bytes in the form https://github.com/<owner>/<repo>/blob/<40-lower-hex>/<path>",
+    };
+  }
+  for (let i = 0; i < len; i++) {
+    const c = u[i];
+    if (c < 33 || c > 126 || c === 63 || c === 35 || c === 92) {
+      return {
+        ok: false,
+        error: "Rationale URL must be printable ASCII without whitespace, query (?), fragment (#), or backslash",
+      };
+    }
+  }
+  const prefix = "https://github.com/";
+  if (!url.startsWith(prefix)) {
+    return { ok: false, error: "Rationale URL must start with https://github.com/" };
+  }
+  const ownerStart = prefix.length;
+  let slash1 = ownerStart;
+  while (slash1 < len && u[slash1] !== 47) {
+    if (!isGithubIdentChar(u[slash1])) {
+      return { ok: false, error: "Invalid character in GitHub owner segment" };
+    }
+    slash1++;
+  }
+  if (slash1 >= len) {
+    return { ok: false, error: "Missing /<repo>/blob/<sha>/<path> segments" };
+  }
+  const ownerLen = slash1 - ownerStart;
+  if (ownerLen < 1 || ownerLen > 39 || isDotSegment(u, ownerStart, ownerLen)) {
+    return { ok: false, error: "GitHub owner must be 1–39 valid characters" };
+  }
+
+  const repoStart = slash1 + 1;
+  let slash2 = repoStart;
+  while (slash2 < len && u[slash2] !== 47) {
+    if (!isGithubIdentChar(u[slash2])) {
+      return { ok: false, error: "Invalid character in GitHub repository segment" };
+    }
+    slash2++;
+  }
+  if (slash2 >= len) {
+    return { ok: false, error: "Missing /blob/<40-lower-hex>/<path> segments" };
+  }
+  const repoLen = slash2 - repoStart;
+  if (repoLen < 1 || repoLen > 100 || isDotSegment(u, repoStart, repoLen)) {
+    return { ok: false, error: "GitHub repository must be 1–100 valid characters" };
+  }
+
+  if (slash2 + 47 >= len) {
+    return { ok: false, error: "URL must include /blob/<40-lower-hex>/<path>" };
+  }
+  const blobMarker = url.slice(slash2, slash2 + 6);
+  if (blobMarker !== "/blob/") {
+    return { ok: false, error: "URL must use /blob/<40-lower-hex>/ commit-pinned blob path" };
+  }
+  const shaStart = slash2 + 6;
+  for (let k = 0; k < 40; k++) {
+    const h = u[shaStart + k];
+    if (!((h >= 48 && h <= 57) || (h >= 97 && h <= 102))) {
+      return {
+        ok: false,
+        error: "Commit SHA must be exactly 40 lowercase hexadecimal characters (0-9, a-f)",
+      };
+    }
+  }
+  if (u[shaStart + 40] !== 47) {
+    return { ok: false, error: "Missing file path after 40-character commit SHA" };
+  }
+  const pathStart = shaStart + 41;
+  if (pathStart >= len || u[len - 1] === 47) {
+    return { ok: false, error: "File path must be non-empty and must not end with '/'" };
+  }
+  let segStart = pathStart;
+  for (let j = pathStart; j <= len; j++) {
+    if (j === len || u[j] === 47) {
+      const segLen = j - segStart;
+      if (segLen < 1 || isDotSegment(u, segStart, segLen)) {
+        return { ok: false, error: "File path must not contain empty, '.', or '..' segments" };
+      }
+      segStart = j + 1;
+    }
+  }
+  return { ok: true };
+}
+
+export function isValidGithubBlobUrl(url: string): boolean {
+  return validateGithubBlobUrl(url).ok;
+}
+
+function validateDisclosureText(
+  s: string,
+  label: string,
+  minLen: number,
+  maxLen: number,
+  allowNewlines: boolean
+): string | null {
+  const b = te.encode(s);
+  if (b.length < minLen || b.length > maxLen) {
+    return `${label} must be ${minLen}–${maxLen} bytes`;
+  }
+  let nonWs = false;
+  for (let i = 0; i < b.length; i++) {
+    const c = b[i];
+    if (allowNewlines) {
+      if (!((c >= 32 && c !== 127) || c === 9 || c === 10 || c === 13)) {
+        return `${label} contains unsupported control characters`;
+      }
+      if (c !== 32 && c !== 9 && c !== 10 && c !== 13) nonWs = true;
+    } else {
+      if (c < 32 || c === 127) {
+        return `${label} must be single-line printable ASCII`;
+      }
+      if (c !== 32) nonWs = true;
+    }
+  }
+  if (!nonWs) return `${label} cannot be blank`;
+  return null;
+}
+
+export function validateBootstrapDisclosure(
+  d: BootstrapDisclosureInput
+): { ok: true; rationaleHashBytes: Uint8Array } | { ok: false; error: string } {
+  const nameErr = validateDisclosureText(d.targetName, "Target Name", 1, 128, false);
+  if (nameErr) return { ok: false, error: nameErr };
+  const reasonErr = validateDisclosureText(d.reason, "Reason", 1, 512, true);
+  if (reasonErr) return { ok: false, error: reasonErr };
+  const urlRes = validateGithubBlobUrl(d.rationaleUrl.trim());
+  if (!urlRes.ok) return urlRes;
+  let hashBytes: Uint8Array;
+  try {
+    hashBytes = hexToBytes(d.rationaleHash.trim());
+  } catch {
+    return { ok: false, error: "Rationale hash must be a 32-byte (64-hex) SHA3-256 digest" };
+  }
+  if (hashBytes.length !== 32 || hashBytes.every((b) => b === 0)) {
+    return { ok: false, error: "Rationale hash must be a non-zero 32-byte SHA3-256 digest" };
+  }
+  return { ok: true, rationaleHashBytes: hashBytes };
+}
+
+export function formatCountdown(targetMs: number, nowMs: number): string {
+  if (!Number.isFinite(targetMs) || targetMs <= 0) return "—";
+  const diffMs = targetMs - nowMs;
+  if (diffMs <= 0) return "Elapsed";
+  const totalSec = Math.floor(diffMs / 1000);
+  const days = Math.floor(totalSec / 86_400);
+  const hours = Math.floor((totalSec % 86_400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h ${mins}m`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  const secs = totalSec % 60;
+  return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
 }

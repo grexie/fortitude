@@ -1,0 +1,72 @@
+package solid:db@0.1.0;
+
+interface store {
+    record key-value {
+        pk: string,
+        sk: option<string>,
+    }
+
+    record item {
+        pk: string,
+        sk: option<string>,
+        attributes-json: string,
+    }
+
+    record query-request {
+        table: string,
+        pk: string,
+        sk-prefix: option<string>,
+        limit: option<u32>,
+        consistent-read: bool,
+    }
+
+    record query-result {
+        items: list<item>,
+        scanned-bytes: u64,
+    }
+
+    record query-page-request {
+        table: string,
+        pk: string,
+        sk-prefix: option<string>,
+        after-sk: option<string>,
+        limit: option<u32>,
+        consistent-read: bool,
+    }
+
+    record query-page-result {
+        items: list<item>,
+        scanned-bytes: u64,
+        next-sk: option<string>,
+    }
+
+    variant write-op {
+        put(item),
+        delete(key-value),
+    }
+
+    record transact-item {
+        table: string,
+        op: write-op,
+    }
+
+    record db-usage {
+        rcu-consumed: f64,
+        wcu-consumed: f64,
+        storage-bytes: u64,
+    }
+
+    get-item: func(table: string, key: key-value, consistent-read: bool) -> result<option<item>, string>;
+    put-item: func(table: string, item: item) -> result<_, string>;
+    delete-item: func(table: string, key: key-value) -> result<_, string>;
+    update-item: func(table: string, key: key-value, patch-json: string) -> result<item, string>;
+    query: func(req: query-request) -> result<query-result, string>;
+    query-page: func(req: query-page-request) -> result<query-page-result, string>;
+    scan: func(table: string, limit: option<u32>) -> result<query-result, string>;
+    transact-write: func(ops: list<transact-item>) -> result<_, string>;
+    usage: func() -> db-usage;
+}
+
+world db-host {
+    import store;
+}

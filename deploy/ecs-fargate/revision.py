@@ -49,7 +49,7 @@ def revision(task, image, proxies=(), new_reader=None, reader_role=None):
             if s.get("name") == "FORT_SYNC_AUTH_TOKEN"
         ]
         env.update(FORT_TRUSTED_VALIDATORS=roster, FORT_BOOTSTRAP_PEERS=peers)
-        env.setdefault("FORT_GENESIS_FILE", "/etc/fortitude/genesis/maranaia-v0.9.4.json")
+        env.setdefault("FORT_GENESIS_FILE", "/etc/fortitude/genesis/maranaia-v0.9.5.json")
         out = {k: out[k] for k in ("networkMode", "requiresCompatibilities", "cpu", "memory",
                                     "runtimePlatform", "executionRoleArn")}
         c = {k: copy.deepcopy(c[k]) for k in ("name", "healthCheck", "logConfiguration")}
@@ -77,7 +77,7 @@ def revision(task, image, proxies=(), new_reader=None, reader_role=None):
         else:
             out["taskRoleArn"] = reader_role
         cmd = ["node", "--role", "rpc", "--consensus", "bft",
-               "--genesis-file", "/etc/fortitude/genesis/maranaia-v0.9.4.json",
+               "--genesis-file", "/etc/fortitude/genesis/maranaia-v0.9.5.json",
                "--db", "/tmp/reader.sqlite", "--chain-id", chain_id,
                "--min-quorum", "3", "--max-inflight", "128", "--max-per-client", "8",
                "--bind", "0.0.0.0:8545"]

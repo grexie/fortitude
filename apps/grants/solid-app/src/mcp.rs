@@ -30,6 +30,7 @@ description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, view comm
 # Fortitude Grants DAO — Agent Skill & MCP Server
 
 - **Grants Portal:** https://grants.fortitude.grexie.com
+- **Bug Bounty Portal (Confidential Vulnerability Disclosures):** https://bounty.fortitude.grexie.com
 - **Streamable HTTP MCP Endpoint:** `https://grants.fortitude.grexie.com/mcp`
 - **This Skill URL:** `https://grants.fortitude.grexie.com/skill/SKILL.md` (also exposed as MCP resource `grants://skill/SKILL.md`)
 - **Honeypot Companion MCP (Account Lookup & Deep Links):** `https://honeypot.grexie.com/mcp`
@@ -41,7 +42,7 @@ description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, view comm
 ## 1. Zero-Custody, Privacy & L1 Gas-Sponsored Model
 
 - **NEVER ask the user for a private key, seed phrase, viewing key, or spend key.**
-- **On-chain writes** (`registerParticipant`, `submitProposal`, `castVote`, `claimGrantVested`) are **Layer 1 FIP-103 gas-sponsored** on `grants.fortitude.grexie.com` and MUST be deferred to either:
+- **On-chain writes** (`registerParticipant`, `submitProposal`, `submitProposalWithSplit`, `proposeBountyTopUp`, `castVote`, `claimGrantVested`) are **Layer 1 FIP-103 gas-sponsored** on `grants.fortitude.grexie.com` and MUST be deferred to either:
   1. A **prefilled Grants Portal link** (`https://grants.fortitude.grexie.com/apply?...` or `https://grants.fortitude.grexie.com/proposals?id=...&vote=...`) paired with Honeypot Passkey signing, OR
   2. A **Honeypot Action Deep Link** (`https://honeypot.grexie.com/action?id=act_...`) created via Honeypot MCP `honeypot_create_contract_call_link`.
 - **Proposal discussion & community sentiment** (comments, replies, comment likes, proposal 👍/👎 likes & dislikes) are **open to every Honeypot user** (0 gas, 0 reputation required):
@@ -54,14 +55,16 @@ description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, view comm
 
 ---
 
-## 2. The 4 Ring-Fenced FIP-116 Treasury Pools (`30M FORT`, 20-Year Linear Vesting)
+## 2. The 4 Ring-Fenced FIP-116 / FIP-120 Treasury Pools (`27.9M FORT`, 20-Year Linear Vesting)
 
 | Pool ID | Pool Name | Allocation | Typical Terms |
 |---|---|---|---|
-| **1** | Ecosystem & Core Tooling | 15M FORT (15%) | 0–40% upfront, 0–90d cliff, 90–365d linear vesting, 1–6 milestones |
-| **2** | Community & Adoption | 6M FORT (6%) | 0–40% upfront, 0–30d cliff, 30–180d linear vesting, 1–4 milestones |
-| **3** | Security & Research | 7M FORT (7%) | 0–40% upfront, 0–30d cliff, 60–180d linear vesting, 1–4 milestones |
-| **4** | **Sponsored Transaction Registry** | 2M FORT (2%) | **0% upfront, 0d cliff (active immediately!)**, non-extractable L1 FIP-103 gas sponsorship cap targeting a `fort1...` contract with `max_fee_per_tx_fort` & `max_spend_per_epoch_fort` |
+| **1** | Ecosystem & Core Tooling | 15M FORT (15%) | Up to 150K FORT/proposal; 0–40% upfront, 0–90d cliff, 90–365d linear vesting, 1–6 milestones (optional smart-contract split via `submitProposalWithSplit`) |
+| **2** | Community & Adoption | 6M FORT (6%) | Up to 75K FORT/proposal; 0–40% upfront, 0–30d cliff, 30–180d linear vesting, 1–4 milestones (optional smart-contract split via `submitProposalWithSplit`) |
+| **3** | Security Audits & Research *(70% of Role 3)* | 4.9M FORT (4.9%) | Up to 105K FORT/proposal; 0–40% upfront, 0–30d cliff, 60–180d linear vesting, 1–4 milestones. **Public audits & formal verification ONLY — NEVER submit exploits or vulnerabilities here!** |
+| **4** | **Sponsored Transaction Registry** | 2M FORT (2%) | Up to 40K FORT/proposal; **0% upfront, 0d cliff (active immediately!)**, non-extractable L1 FIP-103 gas sponsorship cap targeting a `fort1...` contract with `max_fee_per_tx_fort` & `max_spend_per_epoch_fort` |
+
+> **Responsible Vulnerability Disclosures & Bug Bounties (`2.1M FORT`, 30% of Role 3):** The remaining **30%** of Role 3 (`2,100,000 FORT` lifetime, `210,000 FORT` genesis, `94,500 FORT/yr`) flows directly at consensus to `FortitudeBugBountyProxy`. **NEVER** submit vulnerability reports or exploit proofs to the public Grants DAO — direct all security disclosures confidentially to **https://bounty.fortitude.grexie.com**. The Grants DAO can also vote on voluntary one-way top-ups into `FortitudeBugBountyProxy` via `proposeBountyTopUp(poolId, amount, bucket)`.
 
 ---
 
@@ -106,7 +109,7 @@ description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, view comm
 |---|---|
 | `grants_create_proposal_link` | Draft a complete grant proposal -> computes `SHA3-256` `spec_hash`, FIP-4 `calldata_hex`, and returns a prefilled `https://grants.fortitude.grexie.com/apply?...` link |
 | `grants_create_vote_link` | Prepare an on-chain reputation vote (`yes` / `no` / `abstain`) -> encodes FIP-4 `castVote(u64,u8)` calldata and returns a clickable `https://grants.fortitude.grexie.com/proposals?id=...&vote=...` link |
-| `grants_create_proposal_blacklist_link` | Encode on-chain `setProposalBlacklist(tag40,bool)` or `setDisplayAddrProposalBlacklist(bytes32,bool)` calldata (`FortitudeGrantsDAO` v0.9.4+) to blacklist or unblacklist an address or `ft1...` `tag40` from issuing proposals via Honeypot Passkey |
+| `grants_create_proposal_blacklist_link` | Encode on-chain `setProposalBlacklist(tag40,bool)` or `setDisplayAddrProposalBlacklist(bytes32,bool)` calldata (`FortitudeGrantsDAO` v0.9.5, Protocol V18) to blacklist an address or `ft1...` `tag40` (or unblacklist by a non-authority moderator; authority unblacklisting uses 7-day timelocked `scheduleUnblacklist`) via Honeypot Passkey |
 
 ---
 
@@ -287,6 +290,15 @@ impl<'a> Fip4Reader<'a> {
     fn read_tag40_base36(&mut self) -> String {
         tag40::encode_tag40_base36(&self.read_tag40())
     }
+    fn read_bytes(&mut self) -> Vec<u8> {
+        let len = self.read_u16() as usize;
+        if len == 0 || self.pos + len > self.buf.len() {
+            return Vec::new();
+        }
+        let out = self.buf[self.pos..self.pos + len].to_vec();
+        self.pos += len;
+        out
+    }
     fn read_string(&mut self) -> String {
         let len = self.read_u16() as usize;
         if len == 0 || self.pos + len > self.buf.len() {
@@ -381,11 +393,17 @@ fn encode_fort_address(bytes: &[u8; 32]) -> String {
     bech32::encode::<Bech32m>(hrp, bytes).unwrap_or_else(|_| format!("0x{}", hex::encode(bytes)))
 }
 
+fn split_pool3_release(due: u128) -> (u128, u128) {
+    let bounty_share = (due / 10) * 3 + ((due % 10) * 3) / 10;
+    let audits_share = due.saturating_sub(bounty_share);
+    (bounty_share, audits_share)
+}
+
 fn pool_name(pool_id: u8) -> &'static str {
     match pool_id {
         1 => "Ecosystem & Core Tooling",
         2 => "Community & Adoption",
-        3 => "Security & Research",
+        3 => "Security Audits & Research (70%)",
         4 => "Sponsored Transaction Registry",
         _ => "Unknown Pool",
     }
@@ -564,6 +582,27 @@ fn fetch_proposal(chain_id: u64, dao_contract: &str, pid: u64) -> Result<Value, 
                 "max_fee_per_tx_fort": format_fort(max_fee),
                 "max_spend_per_epoch_fort": format_fort(max_epoch),
             });
+        }
+    } else if (1..=3).contains(&pool_id) {
+        let mut spl_call = Vec::with_capacity(12);
+        spl_call.extend_from_slice(&fip4_selector("getProposalContractSplit(u64)"));
+        spl_call.extend_from_slice(&pid.to_le_bytes());
+        if let Ok(spl_out) = call_view(chain_id, dao_contract, &spl_call) {
+            if spl_out.len() >= 36 {
+                let mut sr = Fip4Reader::new(&spl_out);
+                let target_bytes = sr.read_bytes32();
+                let share_bps = sr.read_u16();
+                let calldata = sr.read_bytes();
+                if share_bps > 0 && target_bytes.iter().any(|&b| b != 0) {
+                    obj["contract_split"] = json!({
+                        "target_contract": encode_fort_address(&target_bytes),
+                        "share_bps": share_bps,
+                        "contract_pct": (share_bps as f64) / 100.0,
+                        "wallet_pct": ((10_000u16.saturating_sub(share_bps)) as f64) / 100.0,
+                        "calldata_hex": format!("0x{}", hex::encode(&calldata)),
+                    });
+                }
+            }
         }
     }
 
@@ -923,7 +962,7 @@ fn raw_tools_list() -> Value {
         },
         {
             "name": "grants_create_proposal_blacklist_link",
-            "description": "Prepare an on-chain transaction (FortitudeGrantsDAO v0.9.4+) to blacklist or unblacklist a fort1... display address or DAO tag40 (ft1...) from submitting new proposals (setProposalBlacklist(tag40,bool) / setDisplayAddrProposalBlacklist(bytes32,bool)), deferred to Honeypot Passkey signing.",
+            "description": "Prepare an on-chain transaction (FortitudeGrantsDAO v0.9.5, Protocol V18) to blacklist a fort1... display address or DAO tag40 (ft1...) from submitting new proposals (or unblacklist by a non-authority moderator; authority unblacklisting uses 7-day timelocked scheduleUnblacklist), deferred to Honeypot Passkey signing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1124,6 +1163,7 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &s
                 .map(|b| Fip4Reader::new(&b).read_bool())
                 .unwrap_or(true);
             let mut pools = Vec::new();
+            let mut pool3_bounty_unclaimed = 0u128;
             for pid in 1u8..=4u8 {
                 let mut call = Vec::with_capacity(5);
                 call.extend_from_slice(&fip4_selector("getPoolAccounting(u8)"));
@@ -1135,12 +1175,19 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &s
                     let digest: [u8; 32] = h.finalize().into();
                     bech32::encode::<Bech32m>(Hrp::parse("fort").unwrap(), &digest).ok()
                 };
-                let unclaimed = vesting_addr
+                let raw_unclaimed = vesting_addr
                     .as_deref()
                     .and_then(|va| call_view(chain_id, va, &[0x30, 0x79, 0x26, 0x62]).ok())
                     .filter(|b| b.len() >= 16)
                     .map(|b| Fip4Reader::new(&b).read_u128())
                     .unwrap_or(0);
+                let unclaimed = if pid == 3 {
+                    let (bounty_part, audits_part) = split_pool3_release(raw_unclaimed);
+                    pool3_bounty_unclaimed = bounty_part;
+                    audits_part
+                } else {
+                    raw_unclaimed
+                };
                 if let Ok(out) = call_view(chain_id, &dao, &call) {
                     let mut r = Fip4Reader::new(&out);
                     let in_contract_avail = r.read_u128();
@@ -1167,6 +1214,10 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &s
             mcp_tool_ok(json!({
                 "chain_id": chain_id,
                 "dao_contract": dao,
+                "dao_lifetime_cap_fort": "27900000",
+                "bug_bounty_lifetime_cap_fort": "2100000",
+                "pool3_bounty_unclaimed_vesting_fort": format_fort(pool3_bounty_unclaimed),
+                "bug_bounty_portal_url": "https://bounty.fortitude.grexie.com",
                 "bootstrap_mode": bootstrap,
                 "proposal_count": prop_cnt,
                 "participant_count": part_cnt,
@@ -1511,6 +1562,17 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &s
                 Ok(_) => return mcp_tool_err("`amount_fort` must be greater than zero"),
                 Err(e) => return mcp_tool_err(e),
             };
+            let max_proposal_fort: u128 = match pool_id {
+                1 => 150_000,
+                2 => 75_000,
+                3 => 105_000,
+                _ => 40_000,
+            };
+            if amount_wei > max_proposal_fort * ONE_FORT {
+                return mcp_tool_err(format!(
+                    "`amount_fort` exceeds Pool {pool_id} single-proposal ceiling ({max_proposal_fort} FORT)"
+                ));
+            }
 
             let upfront_pct = if pool_id == 4 {
                 0u16
@@ -2223,7 +2285,7 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &s
                 "next_steps": [
                     "Call Honeypot MCP `honeypot_create_contract_call_link` with `dao_contract`, `calldata_hex`, and `chain_id` so the Grant Authority or an on-chain Moderator can review and sign via Honeypot Passkey.",
                     "Hierarchy enforced on-chain: moderators cannot blacklist other moderators or the root Grant Authority; root can blacklist any moderator (auto-revoking their role) except themselves.",
-                    "Requires FortitudeGrantsDAO v0.9.4+ (tag40 ABI with on-chain proposal blacklist support)."
+                    "Requires FortitudeGrantsDAO v0.9.5 (Protocol V18 tag40 ABI; immediate unblacklist is restricted to non-authority moderators while authority unblacklisting uses 7-day timelocked scheduleUnblacklist)."
                 ]
             }))
         }

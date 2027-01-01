@@ -232,6 +232,76 @@
     },
     {
       "kind": "function",
+      "name": "bootstrapActionCount",
+      "signature": "bootstrapActionCount()",
+      "selector": "0x859698a8",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "bondEscrow",
+      "signature": "bondEscrow()",
+      "selector": "0xef393a98",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "aliasRegistry",
+      "signature": "aliasRegistry()",
+      "selector": "0x79cf54bf",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "authorityRegistry",
+      "signature": "authorityRegistry()",
+      "selector": "0xbe1d26f0",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "bugBountyProxy",
+      "signature": "bugBountyProxy()",
+      "selector": "0xe0c35c3a",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
       "name": "initProxyCore",
       "signature": "initProxyCore(u64,u64,u64,u16,u16)",
       "selector": "0xcf0ef9b1",
@@ -255,6 +325,24 @@
         {
           "name": "_approvalBps",
           "type": "u16"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "initAuthorityConfig",
+      "signature": "initAuthorityConfig(address,address)",
+      "selector": "0x89d3a662",
+      "inputs": [
+        {
+          "name": "_reg",
+          "type": "address"
+        },
+        {
+          "name": "_bounty",
+          "type": "address"
         }
       ],
       "outputs": [],
@@ -296,6 +384,20 @@
     },
     {
       "kind": "function",
+      "name": "currentGrantAuthority",
+      "signature": "currentGrantAuthority()",
+      "selector": "0x42e55f5d",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "tag40"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
       "name": "totalActiveVotingPower",
       "signature": "totalActiveVotingPower()",
       "selector": "0xcec0545f",
@@ -329,9 +431,224 @@
     },
     {
       "kind": "function",
+      "name": "scheduleBootstrapAction",
+      "signature": "scheduleBootstrapAction(u8,u64,tag40,uint128,u64,u64,bytes32,string,string,string,bytes32)",
+      "selector": "0xb9f2a0f6",
+      "inputs": [
+        {
+          "name": "kind",
+          "type": "u8"
+        },
+        {
+          "name": "targetId",
+          "type": "u64"
+        },
+        {
+          "name": "targetTag",
+          "type": "tag40"
+        },
+        {
+          "name": "amount",
+          "type": "uint128"
+        },
+        {
+          "name": "param1",
+          "type": "u64"
+        },
+        {
+          "name": "param2",
+          "type": "u64"
+        },
+        {
+          "name": "extraHash",
+          "type": "bytes32"
+        },
+        {
+          "name": "targetName",
+          "type": "string"
+        },
+        {
+          "name": "reason",
+          "type": "string"
+        },
+        {
+          "name": "rationaleUrl",
+          "type": "string"
+        },
+        {
+          "name": "rationaleHash",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "authorityAwardGrant",
+      "signature": "authorityAwardGrant(u64,string,string,string,bytes32)",
+      "selector": "0x5b0aae01",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        },
+        {
+          "name": "tn",
+          "type": "string"
+        },
+        {
+          "name": "rs",
+          "type": "string"
+        },
+        {
+          "name": "ru",
+          "type": "string"
+        },
+        {
+          "name": "rh",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "revokeGrant",
+      "signature": "revokeGrant(u64,bool,string,string,string,bytes32)",
+      "selector": "0x94facdc1",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        },
+        {
+          "name": "fs",
+          "type": "bool"
+        },
+        {
+          "name": "tn",
+          "type": "string"
+        },
+        {
+          "name": "rs",
+          "type": "string"
+        },
+        {
+          "name": "ru",
+          "type": "string"
+        },
+        {
+          "name": "rh",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "setReputation",
+      "signature": "setReputation(tag40,u16,u64,u16,string,string,string,bytes32)",
+      "selector": "0x958a2be4",
+      "inputs": [
+        {
+          "name": "a",
+          "type": "tag40"
+        },
+        {
+          "name": "vb",
+          "type": "u16"
+        },
+        {
+          "name": "su",
+          "type": "u64"
+        },
+        {
+          "name": "rb",
+          "type": "u16"
+        },
+        {
+          "name": "tn",
+          "type": "string"
+        },
+        {
+          "name": "rs",
+          "type": "string"
+        },
+        {
+          "name": "ru",
+          "type": "string"
+        },
+        {
+          "name": "rh",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "slashValidatorStanding",
+      "signature": "slashValidatorStanding(tag40,string,string,string,bytes32)",
+      "selector": "0x31f7cffc",
+      "inputs": [
+        {
+          "name": "a",
+          "type": "tag40"
+        },
+        {
+          "name": "tn",
+          "type": "string"
+        },
+        {
+          "name": "rs",
+          "type": "string"
+        },
+        {
+          "name": "ru",
+          "type": "string"
+        },
+        {
+          "name": "rh",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
       "name": "setPoolQuarterlyCap",
-      "signature": "setPoolQuarterlyCap(u8,uint128)",
-      "selector": "0x2c0ea923",
+      "signature": "setPoolQuarterlyCap(u8,uint128,string,string,string,bytes32)",
+      "selector": "0x8c33b65f",
       "inputs": [
         {
           "name": "poolId",
@@ -340,16 +657,37 @@
         {
           "name": "cap",
           "type": "uint128"
+        },
+        {
+          "name": "tn",
+          "type": "string"
+        },
+        {
+          "name": "rs",
+          "type": "string"
+        },
+        {
+          "name": "ru",
+          "type": "string"
+        },
+        {
+          "name": "rh",
+          "type": "bytes32"
         }
       ],
-      "outputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
       "mutability": "mutable"
     },
     {
       "kind": "function",
       "name": "setGovernanceParams",
-      "signature": "setGovernanceParams(u64,u64,u16,u16)",
-      "selector": "0x3bfa3ea9",
+      "signature": "setGovernanceParams(u64,u64,u16,u16,string,string,string,bytes32)",
+      "selector": "0xc0df4181",
       "inputs": [
         {
           "name": "v",
@@ -366,18 +704,260 @@
         {
           "name": "a",
           "type": "u16"
+        },
+        {
+          "name": "tn",
+          "type": "string"
+        },
+        {
+          "name": "rs",
+          "type": "string"
+        },
+        {
+          "name": "ru",
+          "type": "string"
+        },
+        {
+          "name": "rh",
+          "type": "bytes32"
         }
       ],
-      "outputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
       "mutability": "mutable"
     },
     {
       "kind": "function",
-      "name": "executeGovernanceParams",
-      "signature": "executeGovernanceParams()",
-      "selector": "0xe1b1cf1b",
-      "inputs": [],
-      "outputs": [],
+      "name": "scheduleSetModerator",
+      "signature": "scheduleSetModerator(tag40,string,string,string,bytes32)",
+      "selector": "0x2a0ad14e",
+      "inputs": [
+        {
+          "name": "a",
+          "type": "tag40"
+        },
+        {
+          "name": "tn",
+          "type": "string"
+        },
+        {
+          "name": "rs",
+          "type": "string"
+        },
+        {
+          "name": "ru",
+          "type": "string"
+        },
+        {
+          "name": "rh",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "scheduleUnblacklist",
+      "signature": "scheduleUnblacklist(tag40,bytes32,string,string,string,bytes32)",
+      "selector": "0xd62e0d1e",
+      "inputs": [
+        {
+          "name": "a",
+          "type": "tag40"
+        },
+        {
+          "name": "d",
+          "type": "bytes32"
+        },
+        {
+          "name": "tn",
+          "type": "string"
+        },
+        {
+          "name": "rs",
+          "type": "string"
+        },
+        {
+          "name": "ru",
+          "type": "string"
+        },
+        {
+          "name": "rh",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "scheduleTransferGrantAuthority",
+      "signature": "scheduleTransferGrantAuthority(tag40,string,string,string,bytes32)",
+      "selector": "0xdac5d53e",
+      "inputs": [
+        {
+          "name": "_arg0",
+          "type": "tag40"
+        },
+        {
+          "name": "_arg1",
+          "type": "string"
+        },
+        {
+          "name": "_arg2",
+          "type": "string"
+        },
+        {
+          "name": "_arg3",
+          "type": "string"
+        },
+        {
+          "name": "_arg4",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "pure"
+    },
+    {
+      "kind": "function",
+      "name": "scheduleBridgePool4ToL1",
+      "signature": "scheduleBridgePool4ToL1(bytes32,bytes32,bytes,bytes,string,string,string,bytes32)",
+      "selector": "0xd29ff39b",
+      "inputs": [
+        {
+          "name": "tg",
+          "type": "bytes32"
+        },
+        {
+          "name": "sid",
+          "type": "bytes32"
+        },
+        {
+          "name": "spk",
+          "type": "bytes"
+        },
+        {
+          "name": "ssig",
+          "type": "bytes"
+        },
+        {
+          "name": "tn",
+          "type": "string"
+        },
+        {
+          "name": "rs",
+          "type": "string"
+        },
+        {
+          "name": "ru",
+          "type": "string"
+        },
+        {
+          "name": "rh",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "recordSponsoredUsage",
+      "signature": "recordSponsoredUsage(bytes32,uint128,string,string,string,bytes32)",
+      "selector": "0x2ce4a3f0",
+      "inputs": [
+        {
+          "name": "tg",
+          "type": "bytes32"
+        },
+        {
+          "name": "d",
+          "type": "uint128"
+        },
+        {
+          "name": "tn",
+          "type": "string"
+        },
+        {
+          "name": "rs",
+          "type": "string"
+        },
+        {
+          "name": "ru",
+          "type": "string"
+        },
+        {
+          "name": "rh",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "scheduleSetAliasRegistry",
+      "signature": "scheduleSetAliasRegistry(address,string,string,string,bytes32)",
+      "selector": "0xbc77d08b",
+      "inputs": [
+        {
+          "name": "reg",
+          "type": "address"
+        },
+        {
+          "name": "tn",
+          "type": "string"
+        },
+        {
+          "name": "rs",
+          "type": "string"
+        },
+        {
+          "name": "ru",
+          "type": "string"
+        },
+        {
+          "name": "rh",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
       "mutability": "mutable"
     },
     {
@@ -387,8 +967,163 @@
       "selector": "0xb8e1ea4e",
       "inputs": [
         {
-          "name": "n",
+          "name": "_arg0",
           "type": "tag40"
+        }
+      ],
+      "outputs": [],
+      "mutability": "pure"
+    },
+    {
+      "kind": "function",
+      "name": "acceptGrantAuthority",
+      "signature": "acceptGrantAuthority(u64)",
+      "selector": "0x267f5290",
+      "inputs": [
+        {
+          "name": "_arg0",
+          "type": "u64"
+        }
+      ],
+      "outputs": [],
+      "mutability": "pure"
+    },
+    {
+      "kind": "function",
+      "name": "recoveryCancelBootstrapAction",
+      "signature": "recoveryCancelBootstrapAction(u64,string,bytes,bytes)",
+      "selector": "0x043e5451",
+      "inputs": [
+        {
+          "name": "actionId",
+          "type": "u64"
+        },
+        {
+          "name": "reason",
+          "type": "string"
+        },
+        {
+          "name": "signerIndices",
+          "type": "bytes"
+        },
+        {
+          "name": "packedSigs",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "advanceBootstrapSnapshot",
+      "signature": "advanceBootstrapSnapshot(u64,u64)",
+      "selector": "0x80036fd4",
+      "inputs": [
+        {
+          "name": "actionId",
+          "type": "u64"
+        },
+        {
+          "name": "maxSteps",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "executeBootstrapAction",
+      "signature": "executeBootstrapAction(u64)",
+      "selector": "0xcfbc9c57",
+      "inputs": [
+        {
+          "name": "actionId",
+          "type": "u64"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "cancelBootstrapAction",
+      "signature": "cancelBootstrapAction(u64)",
+      "selector": "0xdf2c94d2",
+      "inputs": [
+        {
+          "name": "actionId",
+          "type": "u64"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "authorityVetoBootstrapAction",
+      "signature": "authorityVetoBootstrapAction(u64,string)",
+      "selector": "0xc1426118",
+      "inputs": [
+        {
+          "name": "actionId",
+          "type": "u64"
+        },
+        {
+          "name": "reason",
+          "type": "string"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "expireBootstrapAction",
+      "signature": "expireBootstrapAction(u64)",
+      "selector": "0x85f66b5a",
+      "inputs": [
+        {
+          "name": "actionId",
+          "type": "u64"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "publicVetoBootstrapAction",
+      "signature": "publicVetoBootstrapAction(u64)",
+      "selector": "0x413b7a30",
+      "inputs": [
+        {
+          "name": "actionId",
+          "type": "u64"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "authorityVetoProposal",
+      "signature": "authorityVetoProposal(u64,string)",
+      "selector": "0x569551b1",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        },
+        {
+          "name": "reason",
+          "type": "string"
         }
       ],
       "outputs": [],
@@ -478,6 +1213,28 @@
       "mutability": "mutable"
     },
     {
+      "kind": "function",
+      "name": "linkAlias",
+      "signature": "linkAlias(bytes32,bytes,bytes)",
+      "selector": "0x84100c97",
+      "inputs": [
+        {
+          "name": "shortAddr",
+          "type": "bytes32"
+        },
+        {
+          "name": "pk",
+          "type": "bytes"
+        },
+        {
+          "name": "sig",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
       "kind": "shielded_function",
       "name": "updateReceivingAddress",
       "signature": "updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)",
@@ -507,46 +1264,6 @@
       "outputs": [],
       "mutability": "mutable",
       "shielded": true
-    },
-    {
-      "kind": "function",
-      "name": "setReputation",
-      "signature": "setReputation(tag40,u16,u64,u16)",
-      "selector": "0xc5191f97",
-      "inputs": [
-        {
-          "name": "a",
-          "type": "tag40"
-        },
-        {
-          "name": "vb",
-          "type": "u16"
-        },
-        {
-          "name": "su",
-          "type": "u64"
-        },
-        {
-          "name": "rb",
-          "type": "u16"
-        }
-      ],
-      "outputs": [],
-      "mutability": "mutable"
-    },
-    {
-      "kind": "function",
-      "name": "slashValidatorStanding",
-      "signature": "slashValidatorStanding(tag40)",
-      "selector": "0x39beeb69",
-      "inputs": [
-        {
-          "name": "a",
-          "type": "tag40"
-        }
-      ],
-      "outputs": [],
-      "mutability": "mutable"
     },
     {
       "kind": "function",
@@ -613,6 +1330,33 @@
     },
     {
       "kind": "function",
+      "name": "proposeBountyTopUp",
+      "signature": "proposeBountyTopUp(u8,uint128,u8)",
+      "selector": "0x7496cfb5",
+      "inputs": [
+        {
+          "name": "poolId",
+          "type": "u8"
+        },
+        {
+          "name": "amount",
+          "type": "uint128"
+        },
+        {
+          "name": "bucket",
+          "type": "u8"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
       "name": "govUpdateReputation",
       "signature": "govUpdateReputation(u64)",
       "selector": "0x56c01fdb",
@@ -640,6 +1384,25 @@
         {
           "name": "",
           "type": "bool"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "moderatorExpiry",
+      "signature": "moderatorExpiry(tag40)",
+      "selector": "0xb359684f",
+      "inputs": [
+        {
+          "name": "a",
+          "type": "tag40"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
         }
       ],
       "mutability": "view"
@@ -801,6 +1564,100 @@
     },
     {
       "kind": "function",
+      "name": "submitProposalWithSplit",
+      "signature": "submitProposalWithSplit(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128,address,u16,bytes)",
+      "selector": "0x275a38d1",
+      "inputs": [
+        {
+          "name": "p",
+          "type": "u8"
+        },
+        {
+          "name": "t",
+          "type": "string"
+        },
+        {
+          "name": "u",
+          "type": "string"
+        },
+        {
+          "name": "h",
+          "type": "bytes32"
+        },
+        {
+          "name": "amt",
+          "type": "uint128"
+        },
+        {
+          "name": "upf",
+          "type": "u16"
+        },
+        {
+          "name": "cl",
+          "type": "u64"
+        },
+        {
+          "name": "vs",
+          "type": "u64"
+        },
+        {
+          "name": "ms",
+          "type": "u8"
+        },
+        {
+          "name": "sc",
+          "type": "bytes32"
+        },
+        {
+          "name": "fee",
+          "type": "uint128"
+        },
+        {
+          "name": "ep",
+          "type": "uint128"
+        },
+        {
+          "name": "contractRecipient",
+          "type": "address"
+        },
+        {
+          "name": "contractShareBps",
+          "type": "u16"
+        },
+        {
+          "name": "contractCalldata",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "getProposalContractSplit",
+      "signature": "getProposalContractSplit(u64)",
+      "selector": "0x73a9254b",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(address,u16,bytes)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
       "name": "castVote",
       "signature": "castVote(u64,u8)",
       "selector": "0x181cef6b",
@@ -815,6 +1672,52 @@
         }
       ],
       "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "advanceProposalSnapshot",
+      "signature": "advanceProposalSnapshot(u64,u64)",
+      "selector": "0x7f6e5a4b",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        },
+        {
+          "name": "maxSteps",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "advanceProposalTally",
+      "signature": "advanceProposalTally(u64,u64)",
+      "selector": "0x86b7c49f",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        },
+        {
+          "name": "maxSteps",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
       "mutability": "mutable"
     },
     {
@@ -861,9 +1764,9 @@
     },
     {
       "kind": "function",
-      "name": "authorityAwardGrant",
-      "signature": "authorityAwardGrant(u64)",
-      "selector": "0x3cda9d8a",
+      "name": "expireProposal",
+      "signature": "expireProposal(u64)",
+      "selector": "0xce363d80",
       "inputs": [
         {
           "name": "id",
@@ -872,6 +1775,44 @@
       ],
       "outputs": [],
       "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "isProposalExpired",
+      "signature": "isProposalExpired(u64)",
+      "selector": "0x9f5cf782",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "requiredChallengeBond",
+      "signature": "requiredChallengeBond(u64)",
+      "selector": "0xd513706c",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
+      "mutability": "view"
     },
     {
       "kind": "function",
@@ -889,6 +1830,29 @@
     },
     {
       "kind": "function",
+      "name": "advanceMilestoneSnapshot",
+      "signature": "advanceMilestoneSnapshot(u64,u64)",
+      "selector": "0x5d8e628c",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        },
+        {
+          "name": "maxSteps",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
       "name": "challengeMilestone",
       "signature": "challengeMilestone(u64)",
       "selector": "0x6e7c72da",
@@ -899,6 +1863,47 @@
         }
       ],
       "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "finalizeMilestone",
+      "signature": "finalizeMilestone(u64)",
+      "selector": "0x2c9dfd25",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "claimChallengeBondRefund",
+      "signature": "claimChallengeBondRefund(u64,u8,bytes)",
+      "selector": "0xb654e831",
+      "inputs": [
+        {
+          "name": "grantId",
+          "type": "u64"
+        },
+        {
+          "name": "milestoneIdx",
+          "type": "u8"
+        },
+        {
+          "name": "sealedEnvelope",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
       "mutability": "mutable"
     },
     {
@@ -949,20 +1954,40 @@
     },
     {
       "kind": "function",
-      "name": "revokeGrant",
-      "signature": "revokeGrant(u64,bool)",
-      "selector": "0x09aa65b5",
+      "name": "grantClawbackDeadline",
+      "signature": "grantClawbackDeadline(u64)",
+      "selector": "0x4257076d",
       "inputs": [
         {
           "name": "id",
           "type": "u64"
-        },
-        {
-          "name": "fs",
-          "type": "bool"
         }
       ],
-      "outputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "reclaimExpiredGrant",
+      "signature": "reclaimExpiredGrant(u64)",
+      "selector": "0xcba6c7bb",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint128"
+        }
+      ],
       "mutability": "mutable"
     },
     {
@@ -1009,24 +2034,6 @@
         {
           "name": "ssig",
           "type": "bytes"
-        }
-      ],
-      "outputs": [],
-      "mutability": "mutable"
-    },
-    {
-      "kind": "function",
-      "name": "recordSponsoredUsage",
-      "signature": "recordSponsoredUsage(bytes32,uint128)",
-      "selector": "0x36e88f57",
-      "inputs": [
-        {
-          "name": "tg",
-          "type": "bytes32"
-        },
-        {
-          "name": "d",
-          "type": "uint128"
         }
       ],
       "outputs": [],
@@ -1148,6 +2155,142 @@
     },
     {
       "kind": "function",
+      "name": "getProposalTally",
+      "signature": "getProposalTally(u64)",
+      "selector": "0x7ec0a4ad",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(bool,bool,u64,u64,u64,u64,u64,u64,u64)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "getGrantStatus",
+      "signature": "getGrantStatus(u64)",
+      "selector": "0x5a50bd30",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(bool,u64,bool,uint128,u64,u64,u64,bool)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "getBootstrapAction",
+      "signature": "getBootstrapAction(u64)",
+      "selector": "0xd3e1cce3",
+      "inputs": [
+        {
+          "name": "actionId",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(u8,u8,u64,tag40,uint128,u64,u64,u64,u64,u64,bool)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "getBootstrapActionDisclosure",
+      "signature": "getBootstrapActionDisclosure(u64)",
+      "selector": "0x04b5e246",
+      "inputs": [
+        {
+          "name": "actionId",
+          "type": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(string,string,string,bytes32)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "getCustodyAccounting",
+      "signature": "getCustodyAccounting()",
+      "selector": "0xa88bef86",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(uint128,uint128,uint128,uint128)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "getMilestoneBondState",
+      "signature": "getMilestoneBondState(u64,u8,tag40)",
+      "selector": "0x2adade2a",
+      "inputs": [
+        {
+          "name": "grantId",
+          "type": "u64"
+        },
+        {
+          "name": "milestoneIdx",
+          "type": "u8"
+        },
+        {
+          "name": "challenger",
+          "type": "tag40"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(u8,uint128,uint128,bool)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "getApplicantAllocation180d",
+      "signature": "getApplicantAllocation180d(tag40)",
+      "selector": "0x81ae496e",
+      "inputs": [
+        {
+          "name": "a",
+          "type": "tag40"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "(uint128,u8)"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
       "name": "getPoolAccounting",
       "signature": "getPoolAccounting(u8)",
       "selector": "0x3a0e0d7d",
@@ -1205,6 +2348,39 @@
     },
     {
       "kind": "function",
+      "name": "sponsorIdGrant",
+      "signature": "sponsorIdGrant(bytes32)",
+      "selector": "0x3e793555",
+      "inputs": [
+        {
+          "name": "sid",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "u64"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "bootstrapRetired",
+      "signature": "bootstrapRetired()",
+      "selector": "0x52ac7242",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
       "name": "proxiableUUID",
       "signature": "proxiableUUID()",
       "selector": "0x9b4a4562",
@@ -1237,6 +2413,25 @@
       "signature": "pendingImplementation()",
       "selector": "0x8019885a",
       "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "pendingUpgradeCodeHash",
+      "signature": "pendingUpgradeCodeHash(u64)",
+      "selector": "0xb1163324",
+      "inputs": [
+        {
+          "name": "proposalId",
+          "type": "u64"
+        }
+      ],
       "outputs": [
         {
           "name": "",

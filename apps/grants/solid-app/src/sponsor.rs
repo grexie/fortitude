@@ -64,29 +64,47 @@ const EXPIRY_LEAD_BLOCKS: u64 = 40;
 const SIMPLE_CALL_FUEL: u64 = 100_000;
 const FIXED_CALL_BASE: u128 = 100_000_000_000;
 
-/// `[DAO-001]` `[DAO-006]` Strict hardened v0.9.4 user-only allowlist of `FortitudeGrantsDAO`
-/// write method signatures. Legacy v0.8.10 / v0.9.3 `tag32` selectors, privileged/bootstrap admin
-/// methods, and `init` (`0x00000000`) are NEVER gas-sponsored.
+/// `[DAO-001]` `[DAO-006]` Strict hardened v0.9.5 user/public/DAO allowlist of `FortitudeGrantsDAO`
+/// write method signatures. Dropped v0.9.4 unbounded immediate selectors, privileged/bootstrap
+/// scheduling methods (with 4-field disclosure), legacy `tag32` selectors, `fundPool`, and `init`
+/// (`0x00000000`) are NEVER gas-sponsored.
 const ALLOWED_DAO_SIGNATURES: &[&str] = &[
     "registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)",
     "linkDisplayAddress(bytes32,bytes,bytes)",
+    "linkAlias(bytes32,bytes,bytes)",
     "updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)",
     "syncDecayedReputation(tag40)",
     "refreshMyActivity()",
     "proposeGovAction(u8,tag40,u16,u64,u16)",
+    "proposeBountyTopUp(u8,uint128,u8)",
     "govUpdateReputation(u64)",
     "submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)",
+    "submitProposalWithSplit(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128,address,u16,bytes)",
     "castVote(u64,u8)",
+    "advanceProposalSnapshot(u64,u64)",
+    "advanceProposalTally(u64,u64)",
     "queueProposal(u64)",
     "vetoProposal(u64)",
     "finalizeAndAward(u64)",
-    "executeGovernanceParams()",
+    "expireProposal(u64)",
     "approveMilestone(u64)",
+    "advanceMilestoneSnapshot(u64,u64)",
     "challengeMilestone(u64)",
+    "finalizeMilestone(u64)",
+    "claimChallengeBondRefund(u64,u8,bytes)",
     "claimGrantVested(u64,uint128,bytes)",
+    "reclaimExpiredGrant(u64)",
     "voteRevokeGrant(u64,bool)",
     "bridgePool4ToL1(bytes32,bytes32,bytes,bytes)",
     "reclaimExpiredSponsorship(bytes32)",
+    "recoveryCancelBootstrapAction(u64,string,bytes,bytes)",
+    "advanceBootstrapSnapshot(u64,u64)",
+    "executeBootstrapAction(u64)",
+    "cancelBootstrapAction(u64)",
+    "authorityVetoBootstrapAction(u64,string)",
+    "expireBootstrapAction(u64)",
+    "publicVetoBootstrapAction(u64)",
+    "authorityVetoProposal(u64,string)",
 ];
 
 fn sha3_256(data: &[u8]) -> [u8; 32] {
@@ -2170,21 +2188,46 @@ mod tests {
     fn dao006_allowlist_blocks_privileged_admin_methods_and_init() {
         assert!(!is_allowed_dao_selector([0, 0, 0, 0]));
         let forbidden = [
+            // All 8 dropped v0.9.4 unbounded immediate selectors:
             "authorityAwardGrant(u64)",
+            "revokeGrant(u64,bool)",
             "setReputation(tag40,u16,u64,u16)",
-            "setReputation(tag32,u16,u64,u16)",
             "slashValidatorStanding(tag40)",
+            "setPoolQuarterlyCap(u8,uint128)",
+            "setGovernanceParams(u64,u64,u16,u16)",
+            "executeGovernanceParams()",
+            "recordSponsoredUsage(bytes32,uint128)",
+            // Legacy tag32 selectors:
+            "setReputation(tag32,u16,u64,u16)",
             "slashValidatorStanding(tag32)",
             "syncDecayedReputation(tag32)",
             "proposeGovAction(u8,tag32,u16,u64,u16)",
-            "fundPool(u8)",
-            "setPoolQuarterlyCap(u8,uint128)",
-            "setGovernanceParams(u64,u64,u16,u16)",
-            "transferGrantAuthority(tag40)",
             "transferGrantAuthority(tag32)",
+            // Privileged v0.9.5 bootstrap scheduling & admin selectors:
+            "scheduleBootstrapAction(u8,u64,tag40,uint128,u64,u64,bytes32,string,string,string,bytes32)",
+            "authorityAwardGrant(u64,string,string,string,bytes32)",
+            "revokeGrant(u64,bool,string,string,string,bytes32)",
+            "setReputation(tag40,u16,u64,u16,string,string,string,bytes32)",
+            "slashValidatorStanding(tag40,string,string,string,bytes32)",
+            "setPoolQuarterlyCap(u8,uint128,string,string,string,bytes32)",
+            "setGovernanceParams(u64,u64,u16,u16,string,string,string,bytes32)",
+            "scheduleSetModerator(tag40,string,string,string,bytes32)",
+            "scheduleUnblacklist(tag40,bytes32,string,string,string,bytes32)",
+            "scheduleTransferGrantAuthority(tag40,string,string,string,bytes32)",
+            "scheduleBridgePool4ToL1(bytes32,bytes32,bytes,bytes,string,string,string,bytes32)",
+            "recordSponsoredUsage(bytes32,uint128,string,string,string,bytes32)",
+            "scheduleSetAliasRegistry(address,string,string,string,bytes32)",
+            "fundPool(u8)",
+            "initAuthorityConfig(address,address)",
+            "initProxyCore(u64,u64,u64,u16,u16)",
+            "initWithGenesis(u64,bytes32,u64,u64,u16,u16)",
+            "transferGrantAuthority(tag40)",
+            "acceptGrantAuthority(u64)",
             "enablePermissionlessDaoMode()",
-            "revokeGrant(u64,bool)",
-            "recordSponsoredUsage(bytes32,uint128)",
+            "renounceGrantAuthority()",
+            "setModerator(tag40,bool)",
+            "setProposalBlacklist(tag40,bool)",
+            "setDisplayAddrProposalBlacklist(bytes32,bool)",
         ];
         for sig in forbidden {
             assert!(
@@ -2195,26 +2238,45 @@ mod tests {
         let allowed = [
             "registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)",
             "linkDisplayAddress(bytes32,bytes,bytes)",
+            "linkAlias(bytes32,bytes,bytes)",
             "updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)",
             "syncDecayedReputation(tag40)",
+            "refreshMyActivity()",
             "proposeGovAction(u8,tag40,u16,u64,u16)",
+            "proposeBountyTopUp(u8,uint128,u8)",
             "govUpdateReputation(u64)",
             "submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)",
+            "submitProposalWithSplit(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128,address,u16,bytes)",
             "castVote(u64,u8)",
+            "advanceProposalSnapshot(u64,u64)",
+            "advanceProposalTally(u64,u64)",
             "queueProposal(u64)",
             "vetoProposal(u64)",
             "finalizeAndAward(u64)",
+            "expireProposal(u64)",
             "approveMilestone(u64)",
+            "advanceMilestoneSnapshot(u64,u64)",
             "challengeMilestone(u64)",
+            "finalizeMilestone(u64)",
+            "claimChallengeBondRefund(u64,u8,bytes)",
             "claimGrantVested(u64,uint128,bytes)",
+            "reclaimExpiredGrant(u64)",
             "voteRevokeGrant(u64,bool)",
             "bridgePool4ToL1(bytes32,bytes32,bytes,bytes)",
             "reclaimExpiredSponsorship(bytes32)",
+            "recoveryCancelBootstrapAction(u64,string,bytes,bytes)",
+            "advanceBootstrapSnapshot(u64,u64)",
+            "executeBootstrapAction(u64)",
+            "cancelBootstrapAction(u64)",
+            "authorityVetoBootstrapAction(u64,string)",
+            "expireBootstrapAction(u64)",
+            "publicVetoBootstrapAction(u64)",
+            "authorityVetoProposal(u64,string)",
         ];
         for sig in allowed {
             assert!(
                 is_allowed_dao_selector(sel(sig)),
-                "public governance method must be allowlisted: {sig}"
+                "public/participant/DAO method must be allowlisted: {sig}"
             );
         }
     }
