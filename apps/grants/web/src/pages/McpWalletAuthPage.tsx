@@ -154,7 +154,7 @@ export const McpWalletAuthPage: React.FC<McpWalletAuthPageProps> = ({
             <Bot className="h-4 w-4 text-[#6D28D9] dark:text-[#A78BFA]" />
             <span>Authorize Agent for Grants Discussion</span>
           </div>
-          <span className="fs-pill-purple">0 Gas · Pseudonymous</span>
+          <span className="fs-pill-purple">0 Gas, Pseudonymous</span>
         </div>
 
         <div className="space-y-4 p-5">
@@ -187,7 +187,7 @@ export const McpWalletAuthPage: React.FC<McpWalletAuthPageProps> = ({
                   <span>{meta.agent_name} Authorized!</span>
                 </div>
                 <p className="mt-1.5 text-[12.5px] opacity-90">
-                  Return to your agent — it can now poll{" "}
+                  Return to your agent. It can now poll{" "}
                   <code className="font-mono">grants_poll_wallet_auth</code> with its private{" "}
                   <code className="font-mono">poll_secret</code> (never included in this URL) to
                   pick up its 30-day pseudonymous discussion session. You can close this tab.

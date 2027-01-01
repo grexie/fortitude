@@ -99,7 +99,7 @@ export const BootstrapActionsPanel: React.FC<BootstrapActionsPanelProps> = ({
               )}
             </div>
             <div className="mt-1 text-[11px] text-[#71717A] dark:text-[#8B949E]">
-              7-day fixed timelock · 14-day expiry · &gt;1/3 non-Grexie veto
+              7-day fixed timelock, 14-day expiry, &gt;1/3 non-Grexie veto
             </div>
           </div>
           <div className="p-4">
@@ -109,7 +109,7 @@ export const BootstrapActionsPanel: React.FC<BootstrapActionsPanelProps> = ({
                 ? snapshot.bootstrapRetired || nowMs >= snapshot.bootstrapSunsetMs
                   ? "Ended"
                   : formatCountdown(snapshot.bootstrapSunsetMs, nowMs)
-                : "—"}
+                : "-"}
             </div>
             <div className="mt-0.5 font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
               {snapshot.bootstrapSunsetMs
@@ -493,7 +493,7 @@ export const BootstrapActionsPanel: React.FC<BootstrapActionsPanelProps> = ({
                 ({vetoModalAction.targetName}) and emits an on-chain cancellation reason.
               </p>
               <div>
-                <label className="fs-label mb-1 block">Cancellation Reason (1–512 chars)</label>
+                <label className="fs-label mb-1 block">Cancellation Reason (1-512 chars)</label>
                 <textarea
                   rows={3}
                   maxLength={512}

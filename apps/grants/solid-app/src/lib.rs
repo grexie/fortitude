@@ -250,6 +250,16 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
                 .map(|s| s.trim().trim_end_matches('/').to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| DEFAULT_HONEYPOT_RELAY.to_string());
+            let rpc_4314_url = std::env::var("FORT_RPC_4314_URL")
+                .ok()
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| DEFAULT_RPC_4314.to_string());
+            let rpc_4134_url = std::env::var("FORT_RPC_4134_URL")
+                .ok()
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| DEFAULT_RPC_4134.to_string());
             send_json(
                 response_out,
                 200,
@@ -260,6 +270,8 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
                     "dao_contract_4134": c4134,
                     "honeypot_relay": honeypot_relay,
                     "rpc_proxy_path": "/rpc",
+                    "rpc_4314_url": rpc_4314_url,
+                    "rpc_4134_url": rpc_4134_url,
                 }),
                 is_head,
             );

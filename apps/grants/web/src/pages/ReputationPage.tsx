@@ -664,7 +664,7 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
         </div>
       </div>
 
-      {/* Grexie Initial Grant Authority Console — strictly visible to authorized connected Honeypot account */}
+      {/* Grexie Initial Grant Authority Console, strictly visible to authorized connected Honeypot account */}
       {isAuthority && (
         <div data-pii="true" className="ph-no-capture fs-card overflow-hidden">
           <div className="fs-card-header bg-[#FAFAF8] dark:bg-[#171A21]">
@@ -683,10 +683,10 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
                   <CopyButton value={snapshot.grantAuthority} label="Copy authority tag40" />
                   {snapshot.bootstrapSunsetMs ? (
                     <span>
-                      · Hard Sunset: {new Date(snapshot.bootstrapSunsetMs).toLocaleDateString()}
+                      | Hard Sunset: {new Date(snapshot.bootstrapSunsetMs).toLocaleDateString()}
                     </span>
                   ) : null}
-                  <span>·</span>
+                  <span>|</span>
                   <Link to="/proposals?tab=bootstrap" className="fs-link font-sans font-semibold">
                     View Scheduled Actions ({snapshot.bootstrapActionCount ?? 0}) →
                   </Link>

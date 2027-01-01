@@ -170,7 +170,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
   const [blockPurgeExisting, setBlockPurgeExisting] = useState(true);
   const [modBusy, setModBusy] = useState(false);
 
-  // Public Report Modal state (open to anyone — no wallet required!)
+  // Public Report Modal state (open to anyone, no wallet required)
   const [reportTarget, setReportTarget] = useState<{
     commentId: string;
     displayName: string;
@@ -429,7 +429,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
       setNotice(
         res.duplicate
           ? res.message || "You have already reported this comment."
-          : "Report submitted — comments from this user are temporarily hidden from your view until a moderator actions your report."
+          : "Report submitted. Comments from this user are temporarily hidden from your view until a moderator actions your report."
       );
       setReportTarget(null);
       setReportDetails("");
@@ -504,7 +504,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
       setNotice(
         `Blocked ${blockTarget.displayName} (${res.author_id})` +
           (blockPurgeExisting
-            ? ` — purged ${res.purged.comments} comments, ${res.purged.comment_likes} comment likes, and ${res.purged.proposal_reactions} proposal reactions.`
+            ? `: purged ${res.purged.comments} comments, ${res.purged.comment_likes} comment likes, and ${res.purged.proposal_reactions} proposal reactions.`
             : ".")
       );
       setBlockTarget(null);
@@ -678,7 +678,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
               </p>
             </div>
 
-            {/* Social Action Row: Timestamp · Like · Reply · Delete */}
+            {/* Social Action Row: Timestamp, Like, Reply, Delete */}
             <div className="mt-1 flex flex-wrap items-center gap-3.5 pl-2 text-[11.5px] font-medium text-[#71717A] dark:text-[#8B949E]">
               <span title={new Date(c.created_at_ms).toLocaleString()}>
                 {formatRelativeTime(c.created_at_ms, nowMs)}
@@ -1027,7 +1027,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                           </span>
                           <span className="font-mono text-[11px] text-[#52525B] dark:text-[#A1A1AA]">
                             Proposal #{r.proposal_id}
-                            {r.target_type === "comment" && r.comment_id ? ` · ${r.comment_id}` : ""}
+                            {r.target_type === "comment" && r.comment_id ? ` | ${r.comment_id}` : ""}
                           </span>
                           {r.target_author_id && (
                             <span className="font-mono text-[10.5px] text-[#71717A]">
@@ -1103,11 +1103,11 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                         </span>
                         {u.reason && (
                           <span className="ml-2 text-[11px] text-[#71717A] dark:text-[#9CA3AF]">
-                            — {u.reason}
+                            - {u.reason}
                           </span>
                         )}
                         <div className="text-[10.5px] text-[#71717A] dark:text-[#8B949E]">
-                          Purged {u.purged_comments} comments · {u.purged_comment_likes} likes ·{" "}
+                          Purged {u.purged_comments} comments, {u.purged_comment_likes} likes,{" "}
                           {u.purged_proposal_reactions} reactions
                         </div>
                       </div>
@@ -1165,7 +1165,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                           </span>
                           {m.note && (
                             <span className="ml-2 text-[11px] text-[#71717A] dark:text-[#9CA3AF]">
-                              — {m.note}
+                              - {m.note}
                             </span>
                           )}
                         </div>
@@ -1268,7 +1268,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                 {waitingSignIn && (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#C7D2FE] bg-[#EEF2FF] px-3 py-2 text-[12px] text-[#3730A3] dark:border-[#312E81] dark:bg-[#1E1B4B]/60 dark:text-[#C7D2FE]">
                     <span>
-                      Switch to your connected <strong>Honeypot Wallet</strong> tab to approve the free sign-in message (0 gas) — or click <strong>Reconnect Honeypot</strong> if you reloaded/closed Honeypot (the sign-in prompt will appear automatically right after).
+                      Switch to your connected <strong>Honeypot Wallet</strong> tab to approve the free sign-in message (0 gas), or click <strong>Reconnect Honeypot</strong> if you reloaded/closed Honeypot (the sign-in prompt will appear automatically right after).
                     </span>
                     <div className="flex items-center gap-2">
                       <button
@@ -1298,9 +1298,9 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[11px] text-[#71717A] dark:text-[#8B949E]">
                     {hasAuthToken
-                      ? "Off-chain · Zero gas · Instant"
+                      ? "Off-chain, zero gas, instant"
                       : "First post/like signs a free off-chain Honeypot message (0 gas)"}
-                    {body.length > 0 ? ` · ${body.length}/2000` : ""}
+                    {body.length > 0 ? ` | ${body.length}/2000` : ""}
                   </span>
                   <button
                     type="button"
@@ -1319,7 +1319,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E5E5E0] bg-[#FAFAF8] px-3.5 py-3 text-[12.5px] text-[#52525B] dark:border-[#23272F] dark:bg-[#12141A] dark:text-[#A1A1AA]">
             <span>
               Sign in with your <strong>Honeypot Wallet</strong> to comment, explain your vote, or
-              like posts — open to everyone, even with 0 reputation.
+              like posts. Open to everyone, even with 0 reputation.
             </span>
             <button
               type="button"
@@ -1506,7 +1506,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                   className="mt-0.5 h-4 w-4 accent-[#DC2626]"
                 />
                 <span>
-                  <strong>Bulk-delete all existing activity</strong> — removes all comments,
+                  <strong>Bulk-delete all existing activity:</strong> removes all comments,
                   comment likes, and proposal likes/dislikes by this user across all proposals.
                 </span>
               </label>

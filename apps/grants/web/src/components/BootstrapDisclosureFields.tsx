@@ -36,7 +36,7 @@ export const BootstrapDisclosureFields: React.FC<BootstrapDisclosureFieldsProps>
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-[12px] font-semibold text-[#111113] dark:text-white">
-          Mandatory 4-Field Public Disclosure (G1 · 7-Day Fixed Timelock)
+          Mandatory 4-Field Public Disclosure (G1, 7-Day Fixed Timelock)
         </span>
         {fullCheck.ok ? (
           <span className="inline-flex items-center gap-1 font-mono text-[11px] font-medium text-[#157347] dark:text-[#6EE7B7]">
@@ -51,7 +51,7 @@ export const BootstrapDisclosureFields: React.FC<BootstrapDisclosureFieldsProps>
 
       <div>
         <div className="mb-1 flex items-center justify-between">
-          <label className="fs-label block">Target Name (1–128 chars)</label>
+          <label className="fs-label block">Target Name (1-128 chars)</label>
           <span className="font-mono text-[10.5px] text-[#71717A]">
             {value.targetName.length}/128
           </span>
@@ -68,7 +68,7 @@ export const BootstrapDisclosureFields: React.FC<BootstrapDisclosureFieldsProps>
 
       <div>
         <div className="mb-1 flex items-center justify-between">
-          <label className="fs-label block">Public Reason (1–512 chars)</label>
+          <label className="fs-label block">Public Reason (1-512 chars)</label>
           <span className="font-mono text-[10.5px] text-[#71717A]">
             {value.reason.length}/512
           </span>

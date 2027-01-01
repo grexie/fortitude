@@ -743,7 +743,7 @@ export class HoneypotGrantsWallet {
     let deadline = Date.now() + 180_000;
     while (Date.now() < deadline) {
       if (this.disconnectGen !== startDisconnectGen || !this.session) {
-        throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
+        throw new Error("Honeypot wallet disconnected. Reconnect Honeypot and try again.");
       }
       if (this.sessionSwitchGen !== activeSwitchGen) {
         activeSwitchGen = this.sessionSwitchGen;
@@ -757,7 +757,7 @@ export class HoneypotGrantsWallet {
         activeSession.sessionAuthHex
       );
       if (this.disconnectGen !== startDisconnectGen || !this.session) {
-        throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
+        throw new Error("Honeypot wallet disconnected. Reconnect Honeypot and try again.");
       }
       if (this.sessionSwitchGen !== activeSwitchGen) continue;
       for (const m of msgs) {
@@ -780,7 +780,7 @@ export class HoneypotGrantsWallet {
             if (this.session?.sessionTopic === activeSession.sessionTopic) {
               this.saveSession(null);
             }
-            throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
+            throw new Error("Honeypot wallet disconnected. Reconnect Honeypot and try again.");
           }
           if (dec.type === "wc_session_response" && dec.id === reqId) {
             if (m.sk)
@@ -862,7 +862,7 @@ export class HoneypotGrantsWallet {
         throw err;
       }
       if (this.disconnectGen !== startDisconnectGen || !this.session) {
-        throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
+        throw new Error("Honeypot wallet disconnected. Reconnect Honeypot and try again.");
       }
       if (this.sessionSwitchGen !== activeSwitchGen) {
         activeSwitchGen = this.sessionSwitchGen;
@@ -881,7 +881,7 @@ export class HoneypotGrantsWallet {
         throw err;
       }
       if (this.disconnectGen !== startDisconnectGen || !this.session) {
-        throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
+        throw new Error("Honeypot wallet disconnected. Reconnect Honeypot and try again.");
       }
       if (this.sessionSwitchGen !== activeSwitchGen) continue;
       for (const m of msgs) {
@@ -904,7 +904,7 @@ export class HoneypotGrantsWallet {
             if (this.session?.sessionTopic === activeSession.sessionTopic) {
               this.saveSession(null);
             }
-            throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
+            throw new Error("Honeypot wallet disconnected. Reconnect Honeypot and try again.");
           }
           if (dec.type === "wc_session_response" && dec.id === reqId) {
             if (m.sk)
@@ -980,7 +980,7 @@ export class HoneypotGrantsWallet {
     let deadline = Date.now() + 120_000;
     while (Date.now() < deadline) {
       if (this.disconnectGen !== startDisconnectGen || !this.session) {
-        throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
+        throw new Error("Honeypot wallet disconnected. Reconnect Honeypot and try again.");
       }
       if (this.sessionSwitchGen !== activeSwitchGen) {
         activeSwitchGen = this.sessionSwitchGen;
@@ -994,7 +994,7 @@ export class HoneypotGrantsWallet {
         activeSession.sessionAuthHex
       );
       if (this.disconnectGen !== startDisconnectGen || !this.session) {
-        throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
+        throw new Error("Honeypot wallet disconnected. Reconnect Honeypot and try again.");
       }
       if (this.sessionSwitchGen !== activeSwitchGen) continue;
       for (const m of msgs) {
@@ -1017,7 +1017,7 @@ export class HoneypotGrantsWallet {
             if (this.session?.sessionTopic === activeSession.sessionTopic) {
               this.saveSession(null);
             }
-            throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
+            throw new Error("Honeypot wallet disconnected. Reconnect Honeypot and try again.");
           }
           if (dec.type === "wc_session_response" && dec.id === reqId) {
             if (m.sk)

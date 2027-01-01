@@ -1,10 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   advanceSnapshotVestingOnBlock,
   buildEmptySnapshot,
+  callContractView,
   computeBugBountyVested,
   computeDaoPoolVested,
   computeFip101Vested,
+  fetchBlockHeaderTimestamp,
+  fetchServerConfig,
+  getDirectRpcUrl,
+  resetDirectRpcUrlOverrides,
 } from "./daoClient";
 import {
   AUTHORITY_REGISTRY_ADDRESS,
@@ -170,5 +175,90 @@ describe("FIP-101 / FIP-119 / FIP-120 v0.9.5 live WebSocket vesting updates & ge
     expect(next.pools[4].totalVested).toBe(computeDaoPoolVested(4, g, t2));
     expect(next.grexieUnclaimedVesting).toBe(computeFip101Vested(0, g, t2) - gReleased);
     expect((next.grexieUnclaimedVesting ?? 0n) > (snap.grexieUnclaimedVesting ?? 0n)).toBe(true);
+  });
+});
+
+describe("Direct Fortitude RPC routing with same-origin /rpc fallback", () => {
+  afterEach(() => {
+    resetDirectRpcUrlOverrides();
+    vi.restoreAllMocks();
+  });
+
+  it("routes read-only /call and /block-header directly to Fortitude RPC without hammering /rpc proxy", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "https://rpc.testnet-maranaia.fortitude.grexie.com/call") {
+        expect(init?.method).toBe("POST");
+        expect(init?.cache).toBe("no-store");
+        expect(init?.headers).toEqual({ "content-type": "application/json" });
+        return new Response(JSON.stringify({ output_hex: "0x01020304" }), { status: 200 });
+      }
+      if (url === "https://rpc.testnet-maranaia.fortitude.grexie.com/block-header/42") {
+        expect(init?.cache).toBe("no-store");
+        return new Response(JSON.stringify({ height: 42, timestamp_ms: 1_800_000_000_000 }), {
+          status: 200,
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const out = await callContractView(
+      4314,
+      "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h",
+      new Uint8Array([0xaa, 0xbb, 0xcc, 0xdd])
+    );
+    expect(Array.from(out)).toEqual([1, 2, 3, 4]);
+
+    const ts = await fetchBlockHeaderTimestamp(4314, 42);
+    expect(ts).toBe(1_800_000_000_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls.every(([u]) => !String(u).startsWith("/rpc"))).toBe(true);
+  });
+
+  it("falls back to same-origin /rpc only when direct RPC fails with a network/CORS error", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("https://rpc.testnet-maranaia.fortitude.grexie.com/")) {
+        throw new TypeError("Failed to fetch (CORS/network)");
+      }
+      if (url === "/rpc/call") {
+        return new Response(JSON.stringify({ output_hex: "0xdeadbeef" }), { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const out = await callContractView(
+      4314,
+      "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h",
+      new Uint8Array([0x11, 0x22, 0x33, 0x44])
+    );
+    expect(Array.from(out)).toEqual([0xde, 0xad, 0xbe, 0xef]);
+    expect(fetchMock.mock.calls.map(([u]) => String(u))).toEqual([
+      "https://rpc.testnet-maranaia.fortitude.grexie.com/call",
+      "/rpc/call",
+    ]);
+  });
+
+  it("updates direct RPC URLs from /api/config only for valid https:// URLs", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      expect(String(input)).toBe("/api/config");
+      return new Response(
+        JSON.stringify({
+          dao_contract_4314: "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h",
+          rpc_4314_url: "https://custom-rpc.testnet.fortitude.grexie.com/",
+          rpc_4134_url: "http://insecure.example.com",
+        }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const cfg = await fetchServerConfig();
+    expect(cfg.rpcUrls[4314]).toBe("https://custom-rpc.testnet.fortitude.grexie.com");
+    expect(cfg.rpcUrls[4134]).toBeUndefined();
+    expect(getDirectRpcUrl(4314)).toBe("https://custom-rpc.testnet.fortitude.grexie.com");
+    expect(getDirectRpcUrl(4134)).toBe("https://rpc.mainnet.fortitude.grexie.com");
   });
 });

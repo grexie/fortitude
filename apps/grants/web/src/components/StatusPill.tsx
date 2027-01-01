@@ -23,7 +23,7 @@ export const PoolBadge: React.FC<{
       return <span className="fs-pill-amber">Milestone Dispute (k=3)</span>;
     }
     if (govKindHint === "bounty_top_up") {
-      return <span className="fs-pill-amber">Bug Bounty Top-Up (k=8)</span>;
+      return <span className="fs-pill-amber">Fortitude Bounty Top-Up (k=8)</span>;
     }
     return <span className="fs-pill-purple">DAO Governance</span>;
   }

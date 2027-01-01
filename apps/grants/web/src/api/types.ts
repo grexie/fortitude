@@ -5,6 +5,7 @@ export interface NetworkSpec {
   name: string;
   badge: string;
   rpcBase: string;
+  directRpcUrl: string;
   wsUrl: string;
   explorerUrl: string;
   defaultGenesisHash: string;
@@ -91,6 +92,7 @@ export const NETWORKS: Record<NetworkId, NetworkSpec> = {
     name: "Maranaia Testnet",
     badge: "Maranaia, Chain 4314",
     rpcBase: "/rpc",
+    directRpcUrl: "https://rpc.testnet-maranaia.fortitude.grexie.com",
     wsUrl: "wss://rpc.testnet-maranaia.fortitude.grexie.com/ws",
     explorerUrl: "https://fortscan.grexie.com/testnet-maranaia",
     defaultGenesisHash: "c75bd28546165c461e1d2d49f44cfd314a4e84cbd72f27852d20c3012bd5f5c7",
@@ -104,6 +106,7 @@ export const NETWORKS: Record<NetworkId, NetworkSpec> = {
     name: "Fortitude Mainnet",
     badge: "Mainnet, Chain 4134",
     rpcBase: "/rpc?chain=4134",
+    directRpcUrl: "https://rpc.mainnet.fortitude.grexie.com",
     wsUrl: "wss://rpc.mainnet.fortitude.grexie.com/ws",
     explorerUrl: "https://fortscan.grexie.com/mainnet",
     defaultGenesisHash: "",
@@ -165,7 +168,7 @@ export const MARANAIA_GENESIS_CONTRACTS: readonly GenesisPolicyContract[] = [
   {
     id: "pool3",
     name: "Pool 3, Security Audits & Research Vesting",
-    roleLabel: "Role 3, 70% DAO Audits / 30% Bug Bounty",
+    roleLabel: "Role 3, 70% DAO Audits / 30% Fortitude Bounty",
     address: "fort1z9y57ydhdjf4gh3gpk4eac0uq0a2rh7r9dmhhzjxr02r6gjwk8gqngqw78",
     standard: "FIP-101 / 120",
     allocationLabel: "4,900,000 DAO / 2,100,000 Bounty",
@@ -174,7 +177,7 @@ export const MARANAIA_GENESIS_CONTRACTS: readonly GenesisPolicyContract[] = [
   },
   {
     id: "bug_bounty",
-    name: "FortitudeBugBountyProxy (Bug Bounty Program)",
+    name: "FortitudeBugBountyProxy (Fortitude Bounty)",
     roleLabel: "30% of Role 3, Confidential Disclosures",
     address: BUG_BOUNTY_PROXY_ADDRESS[4314],
     standard: "FIP-120",
@@ -276,7 +279,7 @@ export const MAINNET_GENESIS_CONTRACTS: readonly GenesisPolicyContract[] = [
   {
     id: "pool3",
     name: "Pool 3, Security Audits & Research Vesting",
-    roleLabel: "Role 3, 70% DAO Audits / 30% Bug Bounty",
+    roleLabel: "Role 3, 70% DAO Audits / 30% Fortitude Bounty",
     address: "fort1ld4qq80kaw3swpajwh3rm3evs0pgkqt4gpnaa62zep88sq6htalqtrqvtc",
     standard: "FIP-101 / 120",
     allocationLabel: "4,900,000 DAO / 2,100,000 Bounty",
@@ -285,7 +288,7 @@ export const MAINNET_GENESIS_CONTRACTS: readonly GenesisPolicyContract[] = [
   },
   {
     id: "bug_bounty",
-    name: "FortitudeBugBountyProxy (Bug Bounty Program)",
+    name: "FortitudeBugBountyProxy (Fortitude Bounty)",
     roleLabel: "30% of Role 3, Confidential Disclosures",
     address: BUG_BOUNTY_PROXY_ADDRESS[4134],
     standard: "FIP-120",

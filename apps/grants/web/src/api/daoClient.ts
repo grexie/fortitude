@@ -141,7 +141,7 @@ export async function fetchBlockHeaderTimestamp(
 ): Promise<number | null> {
   if (!Number.isSafeInteger(height) || height <= 0) return null;
   try {
-    const res = await fetch(rpcUrl(chainId, `/block-header/${height}`), { cache: "no-store" });
+    const res = await fetchRpc(chainId, `/block-header/${height}`);
     if (!res.ok) return null;
     const hdr = (await res.json()) as { timestamp_ms?: unknown; height?: unknown };
     if (
@@ -276,29 +276,98 @@ export function setSavedDaoContract(chainId: NetworkId, address: string): void {
   } catch {}
 }
 
-export async function fetchServerConfig(): Promise<{
-  daoContracts: Partial<Record<NetworkId, string>>;
-}> {
+const directRpcOverrides: Partial<Record<NetworkId, string>> = {};
+
+function sanitizeHttpsRpcUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) return null;
   try {
-    const res = await fetch("/api/config", { cache: "no-store" });
-    if (!res.ok) return { daoContracts: {} };
-    const data = (await res.json()) as {
-      dao_contract_4314?: string;
-      dao_contract_4134?: string;
-    };
-    const daoContracts: Partial<Record<NetworkId, string>> = {};
-    if (data.dao_contract_4314) daoContracts[4314] = data.dao_contract_4314;
-    if (data.dao_contract_4134) daoContracts[4134] = data.dao_contract_4134;
-    return { daoContracts };
-  } catch (e: unknown) {
-    console.error("[grants:rpc] fetchServerConfig failed", formatErrorDetails(e));
-    return { daoContracts: {} };
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return null;
+    }
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return null;
   }
 }
 
-function rpcUrl(chainId: NetworkId, path: string): string {
+export function getDirectRpcUrl(chainId: NetworkId): string {
+  return directRpcOverrides[chainId] || NETWORKS[chainId].directRpcUrl;
+}
+
+export function resetDirectRpcUrlOverrides(): void {
+  delete directRpcOverrides[4314];
+  delete directRpcOverrides[4134];
+}
+
+export async function fetchServerConfig(): Promise<{
+  daoContracts: Partial<Record<NetworkId, string>>;
+  rpcUrls: Partial<Record<NetworkId, string>>;
+}> {
+  try {
+    const res = await fetch("/api/config", { cache: "no-store" });
+    if (!res.ok) return { daoContracts: {}, rpcUrls: {} };
+    const data = (await res.json()) as {
+      dao_contract_4314?: string;
+      dao_contract_4134?: string;
+      rpc_4314_url?: string;
+      rpc_4134_url?: string;
+    };
+    const daoContracts: Partial<Record<NetworkId, string>> = {};
+    const rpcUrls: Partial<Record<NetworkId, string>> = {};
+    if (data.dao_contract_4314) daoContracts[4314] = data.dao_contract_4314;
+    if (data.dao_contract_4134) daoContracts[4134] = data.dao_contract_4134;
+    const rpc4314 = sanitizeHttpsRpcUrl(data.rpc_4314_url);
+    if (rpc4314) {
+      directRpcOverrides[4314] = rpc4314;
+      rpcUrls[4314] = rpc4314;
+    }
+    const rpc4134 = sanitizeHttpsRpcUrl(data.rpc_4134_url);
+    if (rpc4134) {
+      directRpcOverrides[4134] = rpc4134;
+      rpcUrls[4134] = rpc4134;
+    }
+    return { daoContracts, rpcUrls };
+  } catch (e: unknown) {
+    console.error("[grants:rpc] fetchServerConfig failed", formatErrorDetails(e));
+    return { daoContracts: {}, rpcUrls: {} };
+  }
+}
+
+function rpcProxyUrl(chainId: NetworkId, path: string): string {
   const clean = path.startsWith("/") ? path : `/${path}`;
   return chainId === 4134 ? `/rpc${clean}?chain=4134` : `/rpc${clean}`;
+}
+
+/**
+ * Routes read-only browser RPC calls directly to Fortitude RPC first (CORS-enabled, zero Solid
+ * Hosted proxy/DB contention), falling back to same-origin `/rpc/...` ONLY when the direct
+ * fetch throws a network or CORS error.
+ */
+async function fetchRpc(
+  chainId: NetworkId,
+  path: string,
+  init?: RequestInit
+): Promise<Response> {
+  const clean = path.startsWith("/") ? path : `/${path}`;
+  const reqInit: RequestInit = { cache: "no-store", ...init };
+  const directBase = getDirectRpcUrl(chainId);
+  if (directBase) {
+    try {
+      return await fetch(`${directBase}${clean}`, reqInit);
+    } catch {
+      // Direct network/CORS failure: fall back once to same-origin Solid proxy.
+    }
+  }
+  return fetch(rpcProxyUrl(chainId, clean), reqInit);
 }
 
 export async function callContractView(
@@ -317,7 +386,7 @@ export async function callContractView(
       await new Promise((resolve) => setTimeout(resolve, attempt === 1 ? 250 : 650));
     }
     try {
-      const res = await fetch(rpcUrl(chainId, "/call"), {
+      const res = await fetchRpc(chainId, "/call", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body,
@@ -563,7 +632,7 @@ function encodeDisclosureFields(disclosure: BootstrapDisclosureInput): Uint8Arra
 function requireReasonText(reason: string): string {
   const trimmed = reason.trim();
   if (!trimmed || trimmed.length > 512) {
-    throw new Error("Reason must be 1–512 characters");
+    throw new Error("Reason must be 1-512 characters");
   }
   return trimmed;
 }
@@ -1528,7 +1597,7 @@ export function encodeSetDisplayAddrProposalBlacklistCalldata(
 }
 
 // ============================================================================
-// Live Chain + Contract Reader (Strict Live Data — No Dummy Preview Fixtures)
+// Live Chain + Contract Reader (Strict Live Data, No Dummy Preview Fixtures)
 // ============================================================================
 
 function bytes32HexToFortAddress(hex: string): string {
@@ -1639,8 +1708,8 @@ export async function fetchDaoSnapshot(
 
   try {
     const [statusRes, supplyRes] = await Promise.all([
-      fetch(rpcUrl(chainId, "/status"), { cache: "no-store" }),
-      fetch(rpcUrl(chainId, "/supply"), { cache: "no-store" }).catch(() => null),
+      fetchRpc(chainId, "/status"),
+      fetchRpc(chainId, "/supply").catch(() => null),
     ]);
     if (statusRes.ok) {
       const st = (await statusRes.json()) as Record<string, unknown>;
@@ -2275,7 +2344,7 @@ export async function fetchProposalsRange(
       const fallbackTitle =
         poolId === 0
           ? govKindHint === "bounty_top_up"
-            ? `Bug Bounty Top-Up Proposal #${pid}`
+            ? `Fortitude Bounty Top-Up Proposal #${pid}`
             : govKindHint === "freeze"
               ? `DAO Implementation Freeze Proposal #${pid}`
               : govKindHint === "upgrade"
@@ -2405,7 +2474,7 @@ export async function waitForTxReceipt(
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(rpcUrl(chainId, `/receipt/0x${clean}`), { cache: "no-store" });
+      const res = await fetchRpc(chainId, `/receipt/0x${clean}`);
       if (res.ok) {
         const data = (await res.json()) as {
           success?: boolean;
@@ -2426,7 +2495,7 @@ export async function waitForTxReceipt(
         }
       }
     } catch {
-      // Transient network error — retry until deadline
+      // Transient network error: retry until deadline
     }
     await new Promise((resolve) => setTimeout(resolve, 700));
   }

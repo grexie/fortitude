@@ -165,7 +165,7 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
               {formatFort(pool4.available, 2)} FORT
             </div>
             <div className="mt-0.5 text-[11.5px] text-[#71717A] dark:text-[#8B949E]">
-              200K genesis, 90K/yr (7,500/mo) · auto-claimed on proposal processing
+              200K genesis, 90K/yr (7,500/mo), auto-claimed on proposal processing
             </div>
           </div>
           <div className="p-4">
@@ -181,13 +181,13 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
             <div className="fs-label">Sponsored Gas Burned</div>
             <div
               className="mt-1 font-mono text-[18px] font-semibold tabular-nums text-[#111113] dark:text-white"
-              title={`Active L1 contract budgets burned: ${formatFort(liveBridgedL1Spent, 18)} FORT · Settled in DAO contract: ${formatFort(pool4.claimed, 18)} FORT`}
+              title={`Active L1 contract budgets burned: ${formatFort(liveBridgedL1Spent, 18)} FORT | Settled in DAO contract: ${formatFort(pool4.claimed, 18)} FORT`}
             >
               {formatFortMetric(pool4.claimed + liveBridgedL1Spent)}
             </div>
             <div className="mt-0.5 text-[11.5px] text-[#71717A] dark:text-[#8B949E]">
               {liveBridgedL1Spent > 0n
-                ? `${formatFortMetric(liveBridgedL1Spent)} live on L1 · ${formatFortMetric(pool4.claimed)} settled on expiry`
+                ? `${formatFortMetric(liveBridgedL1Spent)} live on L1, ${formatFortMetric(pool4.claimed)} settled on expiry`
                 : "Burned by contract-scoped FIP-103 budgets"}
             </div>
           </div>

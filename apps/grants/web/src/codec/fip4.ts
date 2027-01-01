@@ -665,7 +665,7 @@ export function parseFortToWei(input: string): bigint {
 }
 
 export function shortHex(s: string | null | undefined, start = 10, end = 6): string {
-  if (!s) return "—";
+  if (!s) return "-";
   if (s.length <= start + end + 3) return s;
   return `${s.slice(0, start)}…${s.slice(-end)}`;
 }
@@ -708,7 +708,7 @@ export function validateGithubBlobUrl(url: string): { ok: true } | { ok: false; 
   if (len < 70 || len > 512) {
     return {
       ok: false,
-      error: "Rationale URL must be 70–512 ASCII bytes in the form https://github.com/<owner>/<repo>/blob/<40-lower-hex>/<path>",
+      error: "Rationale URL must be 70-512 ASCII bytes in the form https://github.com/<owner>/<repo>/blob/<40-lower-hex>/<path>",
     };
   }
   for (let i = 0; i < len; i++) {
@@ -737,7 +737,7 @@ export function validateGithubBlobUrl(url: string): { ok: true } | { ok: false; 
   }
   const ownerLen = slash1 - ownerStart;
   if (ownerLen < 1 || ownerLen > 39 || isDotSegment(u, ownerStart, ownerLen)) {
-    return { ok: false, error: "GitHub owner must be 1–39 valid characters" };
+    return { ok: false, error: "GitHub owner must be 1-39 valid characters" };
   }
 
   const repoStart = slash1 + 1;
@@ -753,7 +753,7 @@ export function validateGithubBlobUrl(url: string): { ok: true } | { ok: false; 
   }
   const repoLen = slash2 - repoStart;
   if (repoLen < 1 || repoLen > 100 || isDotSegment(u, repoStart, repoLen)) {
-    return { ok: false, error: "GitHub repository must be 1–100 valid characters" };
+    return { ok: false, error: "GitHub repository must be 1-100 valid characters" };
   }
 
   if (slash2 + 47 >= len) {
@@ -806,7 +806,7 @@ function validateDisclosureText(
 ): string | null {
   const b = te.encode(s);
   if (b.length < minLen || b.length > maxLen) {
-    return `${label} must be ${minLen}–${maxLen} bytes`;
+    return `${label} must be ${minLen}-${maxLen} bytes`;
   }
   let nonWs = false;
   for (let i = 0; i < b.length; i++) {
@@ -849,7 +849,7 @@ export function validateBootstrapDisclosure(
 }
 
 export function formatCountdown(targetMs: number, nowMs: number): string {
-  if (!Number.isFinite(targetMs) || targetMs <= 0) return "—";
+  if (!Number.isFinite(targetMs) || targetMs <= 0) return "-";
   const diffMs = targetMs - nowMs;
   if (diffMs <= 0) return "Elapsed";
   const totalSec = Math.floor(diffMs / 1000);

@@ -670,7 +670,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                       {shortHex(snapshot.proxyStatus.pendingImplementation, 12, 8)}
                     </code>{" "}
                     (Fixed {snapshot.chainId === 4134 ? "30-day Mainnet" : "1-hour Maranaia"}{" "}
-                    timelock · &gt;1/3 non-Grexie public veto enabled).
+                    timelock, &gt;1/3 non-Grexie public veto enabled).
                   </>
                 )}
               </span>
@@ -803,7 +803,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                             ? shortHex(p.govTargetAddress, 10, 6)
                             : p.applicantHandle || shortHex(p.applicant, 8, 6)}
                           {p.voterCount > 0
-                            ? ` · ${p.voterCount} on-chain vote${p.voterCount === 1 ? "" : "s"}`
+                            ? `, ${p.voterCount} on-chain vote${p.voterCount === 1 ? "" : "s"}`
                             : ""}
                         </span>
                         <div className="flex shrink-0 items-center gap-2.5">
@@ -872,7 +872,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                   >
                     {loadingOlder
                       ? "Loading Older Proposals…"
-                      : `Load Older Proposals (#1–#${oldestLoadedId - 1} of ${snapshot.totalProposalCount})`}
+                      : `Load Older Proposals (#1-#${oldestLoadedId - 1} of ${snapshot.totalProposalCount})`}
                   </button>
                 </div>
               )}
@@ -1080,7 +1080,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="flex items-center gap-1.5 font-semibold text-[#92400E] dark:text-[#FBBF24]">
                             <ShieldCheck className="h-3.5 w-3.5" />
-                            Voluntary One-Way Bug Bounty Top-Up (proposeBountyTopUp, k == 8)
+                            Voluntary One-Way Fortitude Bounty Top-Up (proposeBountyTopUp, k == 8)
                           </span>
                           <span className="font-mono text-[11.5px] font-semibold text-[#92400E] dark:text-[#FBBF24]">
                             {formatFort(selected.requestedAmount, 2)} FORT
@@ -1129,7 +1129,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                             rel="noopener noreferrer"
                             className="inline-flex items-center gap-1 font-semibold text-[#92400E] underline dark:text-[#FBBF24]"
                           >
-                            Bug Bounty Portal <ExternalLink className="h-3 w-3" />
+                            Fortitude Bounty <ExternalLink className="h-3 w-3" />
                           </a>
                         </div>
                       </div>
@@ -1216,7 +1216,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                             <div>
                               <span className="fs-label block">Threshold Requirements</span>
                               <span className="font-mono text-[#5B21B6] dark:text-[#C4B5FD]">
-                                ≥ 50% Quorum · &gt; 75% YES · &gt; 1/3 Non-Grexie Public Veto
+                                ≥ 50% Quorum, &gt; 75% YES, &gt; 1/3 Non-Grexie Public Veto
                               </span>
                             </div>
                           </div>
@@ -1266,7 +1266,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                             </span>
                             <span className="font-mono">
                               {nowMs >= selected.grantStatus.renewedVetoEndsAt
-                                ? "Window Elapsed — Ready"
+                                ? "Window Elapsed, Ready"
                                 : formatCountdown(selected.grantStatus.renewedVetoEndsAt, nowMs)}
                             </span>
                           </div>
@@ -1319,7 +1319,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                     {/* G4 / P2-4: Closed Grant Preserved Claimable Banner */}
                     {selected.grantStatus?.grantClosed && (
                       <div className="rounded-lg border border-[#CFE2F3] bg-[#F0F7FC] px-3.5 py-2.5 text-[12px] text-[#065A87] dark:border-[#1F3A52] dark:bg-[#102030] dark:text-[#DDD6FE]">
-                        <strong>Grant Closed — Earned Claimable Preserved:</strong> Unearned escrow
+                        <strong>Grant Closed (Earned Claimable Preserved):</strong> Unearned escrow
                         has been returned to Pool {selected.poolId}. Remaining preserved claimable
                         balance:{" "}
                         <strong className="font-mono">
@@ -1352,13 +1352,13 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                             <span className="fs-label block font-sans">Max Fee / Tx</span>
                             {selected.maxFeePerTx
                               ? `${formatFort(selected.maxFeePerTx, 8)} FORT`
-                              : "—"}
+                              : "-"}
                           </div>
                           <div>
                             <span className="fs-label block font-sans">Max Spend / Epoch</span>
                             {selected.maxSpendPerEpoch
                               ? `${formatFort(selected.maxSpendPerEpoch, 2)} FORT`
-                              : "—"}
+                              : "-"}
                           </div>
                         </div>
                       </div>
@@ -1405,7 +1405,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                                 Gas Sponsorship Allowance &amp; Validity Window
                               </h3>
                               <span className="font-mono text-[11px] text-[#198754] dark:text-[#56D39A]">
-                                Active Immediately · {validityDays}d Validity · Non-Extractable
+                                Active Immediately, {validityDays}d Validity, Non-Extractable
                               </span>
                             </div>
                             <p className="text-[12px] leading-relaxed text-[#52525B] dark:text-[#9CA3AF]">
@@ -1421,7 +1421,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                                 </div>
                                 {l1 && (
                                   <div className="mt-0.5 text-[10.5px] text-[#71717A] dark:text-[#8B949E]">
-                                    L1 live · {formatFortMetric(l1.l1EpochSpent)} this epoch
+                                    L1 live, {formatFortMetric(l1.l1EpochSpent)} this epoch
                                   </div>
                                 )}
                               </div>
@@ -1450,9 +1450,9 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                             Per-Grant Vesting Terms &amp; Milestone Schedule
                           </h3>
                           <span className="font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
-                            {(selected.upfrontBps / 100).toFixed(0)}% Upfront ·{" "}
-                            {Math.round(selected.cliffDurationMs / DAY_MS)}d Cliff ·{" "}
-                            {Math.round(selected.vestingDurationMs / DAY_MS)}d Linear ·{" "}
+                            {(selected.upfrontBps / 100).toFixed(0)}% Upfront,{" "}
+                            {Math.round(selected.cliffDurationMs / DAY_MS)}d Cliff,{" "}
+                            {Math.round(selected.vestingDurationMs / DAY_MS)}d Linear,{" "}
                             {selected.approvedMilestones}/{selected.milestoneCount} Milestones
                           </span>
                         </div>
@@ -1514,7 +1514,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                                   Smart-Contract Payout Split (getProposalContractSplit)
                                 </span>
                                 <span className="font-mono text-[11.5px] font-semibold text-[#5B21B6] dark:text-[#C4B5FD]">
-                                  {walletPct.toFixed(spl.shareBps % 100 === 0 ? 0 : 2)}% Wallet ·{" "}
+                                  {walletPct.toFixed(spl.shareBps % 100 === 0 ? 0 : 2)}% Wallet,{" "}
                                   {contractPct.toFixed(spl.shareBps % 100 === 0 ? 0 : 2)}% Contract
                                 </span>
                               </div>
@@ -1610,10 +1610,10 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                                 <div className="mt-0.5 font-mono text-[13px] font-semibold tabular-nums text-[#D97706] dark:text-[#FBBF24]">
                                   {selected.requiredChallengeBond !== undefined
                                     ? `${formatFort(selected.requiredChallengeBond, 2)} FORT`
-                                    : "2% (10–200 FORT)"}
+                                    : "2% (10-200 FORT)"}
                                 </div>
                                 <div className="text-[10.5px] text-[#71717A]">
-                                  2% of tranche, clamped 10–200 FORT
+                                  2% of tranche, clamped 10-200 FORT
                                 </div>
                               </div>
                               <div className="rounded-md border border-[#E5E5E0] bg-white p-2.5 dark:border-[#262932] dark:bg-[#15171C]">
@@ -1638,7 +1638,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                                   )}
                                 </div>
                                 <div className="text-[10.5px] text-[#71717A]">
-                                  Cycle 0 reopens · Cycle 1 opens k=3 dispute
+                                  Cycle 0 reopens, Cycle 1 opens k=3 dispute
                                 </div>
                               </div>
                               <div className="rounded-md border border-[#E5E5E0] bg-white p-2.5 dark:border-[#262932] dark:bg-[#15171C]">
@@ -1652,7 +1652,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                                           selected.grantStatus.clawbackDeadline,
                                           nowMs
                                         )
-                                    : "—"}
+                                    : "-"}
                                 </div>
                                 <div className="font-mono text-[10.5px] text-[#71717A]">
                                   {selected.grantStatus &&
@@ -1762,7 +1762,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                           <span className="font-mono text-[11px] text-[#6D28D9] dark:text-[#A78BFA]">
                             executeBootstrapAction()
                             {selected.vestingStartAt > 0
-                              ? ` · ${new Date(selected.vestingStartAt).toLocaleDateString()}`
+                              ? ` (${new Date(selected.vestingStartAt).toLocaleDateString()})`
                               : ""}
                           </span>
                         </div>
@@ -1825,7 +1825,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                                       {tally.tallyDone
                                         ? "Tally Finalized"
                                         : tally.snapDone
-                                          ? "Snapshot Done · Tally Pending"
+                                          ? "Snapshot Done, Tally Pending"
                                           : "Ballots Collecting"}
                                     </span>
                                   )}
@@ -1843,7 +1843,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                                   <code className="font-mono">
                                     {selected.votingEndsAt > 0
                                       ? new Date(selected.votingEndsAt).toLocaleString()
-                                      : "—"}
+                                      : "-"}
                                   </code>
                                   ) with an O(20) water-filling concentration cap (G2).
                                   {selected.votingEndsAt > 0 && nowMs < selected.votingEndsAt
@@ -1902,7 +1902,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                                       Timelock ETA:{" "}
                                       {selected.timelockEta > 0
                                         ? `${formatCountdown(selected.timelockEta, nowMs)} (${new Date(selected.timelockEta).toLocaleString()})`
-                                        : "—"}
+                                        : "-"}
                                     </span>
                                     <span>
                                       14d Exec Deadline:{" "}
@@ -1911,7 +1911,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                                             selected.timelockEta + EXEC_DEADLINE_MS,
                                             nowMs
                                           )
-                                        : "—"}
+                                        : "-"}
                                     </span>
                                   </div>
                                 </div>
@@ -2445,7 +2445,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
             <div className="flex items-center justify-between border-b border-[#E5E5E0] px-5 py-3.5 dark:border-[#20242C]">
               <div className="flex items-center gap-2 text-[14.5px] font-semibold text-[#4E2A9E] dark:text-[#C4B5FD]">
                 <Award className="h-4 w-4" />
-                <span>Schedule Bootstrap Award — Proposal #{awardModalTarget.id}</span>
+                <span>Schedule Bootstrap Award: Proposal #{awardModalTarget.id}</span>
               </div>
               <button
                 type="button"
@@ -2639,7 +2639,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                 reverse already-executed awards.
               </p>
               <div>
-                <label className="fs-label mb-1 block">Veto Reason (1–512 chars)</label>
+                <label className="fs-label mb-1 block">Veto Reason (1-512 chars)</label>
                 <textarea
                   rows={3}
                   maxLength={512}
@@ -2716,7 +2716,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
               <div className="flex items-center justify-between border-b border-[#E5E5E0] px-5 py-3.5 dark:border-[#20242C]">
                 <div className="flex items-center gap-2 text-[14px] font-semibold text-[#92400E] dark:text-[#FBBF24]">
                   <ShieldCheck className="h-4 w-4" />
-                  <span>Propose Bug Bounty Top-Up (k == 8)</span>
+                  <span>Propose Fortitude Bounty Top-Up (k == 8)</span>
                 </div>
                 <button
                   type="button"
@@ -2739,7 +2739,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                     rel="noopener noreferrer"
                     className="fs-link font-medium"
                   >
-                    bounty.fortitude.grexie.com
+                    Fortitude Bounty
                   </a>
                   ) after reputation voting &amp; timelock.
                 </p>
@@ -2752,7 +2752,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                     className="fs-select text-[12.5px]"
                   >
                     <option value={3}>
-                      Pool 3: Security Audits &amp; Research — Recommended (Avail:{" "}
+                      Pool 3: Security Audits &amp; Research (Recommended, Avail:{" "}
                       {formatFort(snapshot.pools[3].available, 0)} FORT)
                     </option>
                     <option value={1}>
@@ -2782,7 +2782,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                 </div>
 
                 <div>
-                  <label className="fs-label mb-1.5 block">Destination Bug Bounty Bucket</label>
+                  <label className="fs-label mb-1.5 block">Destination Fortitude Bounty Bucket</label>
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
@@ -2837,7 +2837,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                     const bkt = bountyTopUpBucket;
                     setBountyTopUpModalOpen(false);
                     void runAction(
-                      `Propose Bug Bounty Top-Up (${formatFort(amt, 0)} FORT from Pool ${pid})`,
+                      `Propose Fortitude Bounty Top-Up (${formatFort(amt, 0)} FORT from Pool ${pid})`,
                       encodeProposeBountyTopUpCalldata({
                         poolId: pid,
                         amountWei: amt,
@@ -3074,7 +3074,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                     setReportProposalFeedback(
                       res.duplicate
                         ? res.message || "You have already reported this proposal."
-                        : "Proposal report submitted — moderators have been notified."
+                        : "Proposal report submitted. Moderators have been notified."
                     );
                     setReportProposalTarget(null);
                   } catch (e: unknown) {

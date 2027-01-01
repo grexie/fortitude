@@ -197,8 +197,8 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
             <p className="mb-5 text-[14.5px] leading-relaxed text-[#52525B] dark:text-[#A1A1AA]">
               27.9M FORT allocated across four ring-fenced 20-year linear vesting pools for
               ecosystem development, community adoption, security audits &amp; research (70% of
-              Role 3), and sponsored transactions—while 2.1M FORT (30% of Role 3) funds the
-              confidential Bug Bounty program directly at consensus.
+              Role 3), and sponsored transactions, while 2.1M FORT (30% of Role 3) funds Fortitude
+              Bounty directly at consensus.
             </p>
 
             <form
@@ -257,7 +257,7 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 font-semibold text-[#B45309] hover:underline dark:text-[#FBBF24]"
               >
-                Bug Bounty Portal <ExternalLink className="h-3 w-3" />
+                Fortitude Bounty <ExternalLink className="h-3 w-3" />
               </a>
             </div>
           </div>
@@ -387,7 +387,7 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
                 <div className="mt-1 font-mono text-[13.5px] font-semibold tabular-nums text-[#111113] dark:text-white">
                   {snapshot.custodyAccounting
                     ? `${formatFort(snapshot.custodyAccounting.totalCustody, 2)} FORT`
-                    : "—"}
+                    : "-"}
                 </div>
                 <div className="mt-0.5 text-[11px] text-[#71717A]">
                   FIP-115 host custody balance
@@ -398,7 +398,7 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
                 <div className="mt-1 font-mono text-[13.5px] font-semibold tabular-nums text-[#111113] dark:text-white">
                   {snapshot.custodyAccounting
                     ? `${formatFort(snapshot.custodyAccounting.grantEscrow, 2)} FORT`
-                    : "—"}
+                    : "-"}
                 </div>
                 <div className="mt-0.5 text-[11px] text-[#71717A]">
                   Awarded unclaimed principal
@@ -430,7 +430,7 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
                 <div className="mt-0.5 text-[11px] text-[#71717A]">
                   {snapshot.bootstrapRetired || !snapshot.bootstrapMode
                     ? "Bootstrap retired"
-                    : "7d timelock · >1/3 public veto"}
+                    : "7d timelock, >1/3 public veto"}
                 </div>
               </div>
               <div className="col-span-2 p-3.5 lg:col-span-1">
@@ -463,7 +463,7 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
               Monetary Policy Allocation (100,000,000 FORT Maximum Lifetime Supply)
             </span>
             <span className="font-mono text-[11.5px] text-[#71717A]">
-              3,850,000 FORT Block-0 float across 10 accounts / 5 custody pools · zero admin minting
+              3,850,000 FORT Block-0 float across 10 accounts / 5 custody pools, zero admin minting
             </span>
           </div>
           <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-[#ECECE7] dark:bg-[#22252E]">
@@ -485,12 +485,12 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
             <div
               style={{ width: "4.9%" }}
               className="bg-[#B45309]"
-              title="4.9% Pool 3: Security Audits & Research — 70% of Role 3 (4.9M FORT, 20y)"
+              title="4.9% Pool 3: Security Audits & Research, 70% of Role 3 (4.9M FORT, 20y)"
             />
             <div
               style={{ width: "2.1%" }}
               className="bg-[#DC2626]"
-              title="2.1% Bug Bounty Program — 30% of Role 3 via FortitudeBugBountyProxy (2.1M FORT, 20y)"
+              title="2.1% Fortitude Bounty, 30% of Role 3 via FortitudeBugBountyProxy (2.1M FORT, 20y)"
             />
             <div
               style={{ width: "2%" }}
@@ -540,7 +540,7 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full bg-[#DC2626]" />
-              <strong className="text-[#111113] dark:text-[#F4F4F5]">2.1%</strong> Bug Bounty
+              <strong className="text-[#111113] dark:text-[#F4F4F5]">2.1%</strong> Fortitude Bounty
               (2.1M, 20y)
             </span>
             <span className="inline-flex items-center gap-1.5">
@@ -570,24 +570,16 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
           </div>
         </section>
 
-        {/* Dedicated Confidential Bug Bounty Callout (FIP-120 — Zero Exploit Intake in Public DAO) */}
+        {/* Dedicated Confidential Bug Bounty Callout */}
         <section className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#F5D08A] bg-[#FFFBEB] px-5 py-4 dark:border-[#4D3B18] dark:bg-[#231B0B]">
           <div className="max-w-3xl space-y-1">
             <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[#92400E] dark:text-[#FBBF24]">
               <ShieldCheck className="h-4 w-4 shrink-0" />
-              <span>
-                Responsible Vulnerability Disclosures — Dedicated 2.1M FORT Bug Bounty Program
-                (FIP-120)
-              </span>
+              <span>Fortitude Bounty</span>
             </div>
             <p className="text-[12.5px] leading-relaxed text-[#78350F] dark:text-[#FDE68A]/90">
-              <strong>Do NOT submit security vulnerabilities or exploit proofs to the public Grants DAO.</strong>{" "}
-              30% of Role 3 (<strong>2,100,000 FORT</strong> lifetime · <strong>210,000 FORT</strong>{" "}
-              Block-0 · <strong>94,500 FORT/yr</strong>) routes directly at consensus to{" "}
-              <code className="font-mono">FortitudeBugBountyProxy</code>, while Pool 3 here funds
-              public security audits &amp; research (70% · <strong>4,900,000 FORT</strong>). DAO
-              voters may also propose voluntary one-way bounty top-ups (
-              <code className="font-mono">proposeBountyTopUp</code>).
+              Do not submit security vulnerabilities or exploit proofs to the public Grants DAO.
+              Report vulnerabilities confidentially through Fortitude Bounty.
             </p>
           </div>
           <a
@@ -596,8 +588,7 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
             rel="noopener noreferrer"
             className="fs-btn-primary shrink-0"
           >
-            Report Vulnerability at bounty.fortitude.grexie.com{" "}
-            <ExternalLink className="h-3.5 w-3.5" />
+            Report Vulnerability <ExternalLink className="h-3.5 w-3.5" />
           </a>
         </section>
 
@@ -662,7 +653,7 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
                     <div className="col-span-5 text-right">
                       <div
                         className="fs-badge-value tabular-nums"
-                        title={`In DAO custody: ${formatFort(acct.inContractAvailable, 2)} FORT · Auto-claimable on next proposal: ${formatFort(acct.unclaimedVesting, 2)} FORT`}
+                        title={`In DAO custody: ${formatFort(acct.inContractAvailable, 2)} FORT | Auto-claimable on next proposal: ${formatFort(acct.unclaimedVesting, 2)} FORT`}
                       >
                         {formatFort(acct.available, 2)} FORT
                       </div>
@@ -801,7 +792,7 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
                 Immutable Genesis Monetary Policy Contracts
               </h2>
               <span className="font-mono text-[11.5px] text-[#71717A]">
-                ({genesisContracts.length} contracts · 10 genesis accounts / 5 custody pools, Block
+                ({genesisContracts.length} contracts, 10 genesis accounts / 5 custody pools, Block
                 #0)
               </span>
             </div>
@@ -912,11 +903,11 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
         <section className="fs-card overflow-hidden">
           <div className="fs-card-header">
             <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
-              FIP-101 / FIP-119 / FIP-120 Vesting Schedule (20-Year DAO &amp; Bug Bounty vs.
+              FIP-101 / FIP-119 / FIP-120 Vesting Schedule (20-Year DAO &amp; Fortitude Bounty vs.
               10-Year Grexie Dev)
             </h2>
             <span className="font-mono text-[11.5px] text-[#71717A]">
-              3,850,000 FORT Block-0 float · linear accrual
+              3,850,000 FORT Block-0 float, linear accrual
             </span>
           </div>
           <div className="overflow-x-auto">
@@ -928,7 +919,7 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
                   <th className="text-right">Pool 1 (15M)</th>
                   <th className="text-right">Pool 2 (6M)</th>
                   <th className="text-right">Pool 3 Audits (4.9M)</th>
-                  <th className="text-right">Bug Bounty (2.1M)</th>
+                  <th className="text-right">Fortitude Bounty (2.1M)</th>
                   <th className="text-right">Pool 4 (2M)</th>
                   <th className="text-right">Grexie Dev (8M, 10y)</th>
                 </tr>
@@ -1014,7 +1005,7 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
           <div className="grid grid-cols-1 gap-3 border-t border-[#E5E5E0] bg-[#FAFAF8] px-4 py-3 text-[12px] sm:grid-cols-3 dark:border-[#20242C] dark:bg-[#111317]">
             <div>
               <div className="font-semibold text-[#111113] dark:text-white">
-                Genesis Liquidity Pool (FIP-119) — 500,000 FORT
+                Genesis Liquidity Pool (FIP-119): 500,000 FORT
               </div>
               <div className="mt-0.5 text-[#52525B] dark:text-[#9CA3AF]">
                 Block-0 FIP-115 custody; every outflow requires mandatory 4-field commit-pinned
@@ -1023,7 +1014,7 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
             </div>
             <div>
               <div className="font-semibold text-[#111113] dark:text-white">
-                Advisory Pool — 500,000 FORT
+                Advisory Pool: 500,000 FORT
               </div>
               <div className="mt-0.5 text-[#52525B] dark:text-[#9CA3AF]">
                 4-year linear vesting, 30-day Mainnet / 0-day Maranaia cliff (revocable unvested
@@ -1032,7 +1023,7 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
             </div>
             <div>
               <div className="font-semibold text-[#111113] dark:text-white">
-                Investor Pool — 1,000,000 FORT
+                Investor Pool: 1,000,000 FORT
               </div>
               <div className="mt-0.5 text-[#52525B] dark:text-[#9CA3AF]">
                 180-day linear vesting, 30-day Mainnet / 0-day Maranaia cliff (irrevocable once

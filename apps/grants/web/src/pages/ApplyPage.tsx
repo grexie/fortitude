@@ -255,7 +255,7 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
         </p>
       </div>
 
-      {/* Confidential Bug Bounty Disclosure Redirect (Zero Exploit Submissions in Public Grants DAO) */}
+      {/* Confidential Fortitude Bounty Disclosure Redirect */}
       <div
         className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-3 text-[12.5px] ${
           poolId === 3
@@ -267,11 +267,10 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706] dark:text-[#FBBF24]" />
           <span>
             <strong className="text-[#111113] dark:text-white">
-              Reporting a security vulnerability or exploit?
+              Reporting a security vulnerability?
             </strong>{" "}
-            <strong>NEVER</strong> submit vulnerabilities or PoCs to the public Grants DAO. Pool 3
-            (4.9M FORT, 70% of Role 3) funds public audits &amp; research only. Submit confidential
-            disclosures to the dedicated 2.1M FORT Bug Bounty Program.
+            Never submit exploits or PoCs to the public Grants DAO. Use Fortitude Bounty for
+            confidential disclosures.
           </span>
         </div>
         <a
@@ -280,7 +279,7 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
           rel="noopener noreferrer"
           className="fs-btn-secondary shrink-0 py-1 text-[12px]"
         >
-          bounty.fortitude.grexie.com <ExternalLink className="h-3 w-3" />
+          Fortitude Bounty <ExternalLink className="h-3 w-3" />
         </a>
       </div>
 
@@ -373,7 +372,7 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
                       <span className="font-mono text-[11px] text-[#71717A]">{p.sharePct}%</span>
                     </div>
                     <div className="mt-0.5 font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
-                      Vested: {formatFort(snapshot.pools[p.id].available, 0)} · Max{" "}
+                      Vested: {formatFort(snapshot.pools[p.id].available, 0)} | Max{" "}
                       {(p.maxProposalFort / 1_000).toFixed(0)}K/prop
                     </div>
                   </button>
@@ -442,14 +441,14 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
                   4. {poolId === 4 ? "Sponsorship Cap & Validity Window" : "Per-Grant Vesting Terms"}
                 </h3>
                 <span className="font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
-                  {poolId === 4 ? "FIP-103 · 0d cliff" : "claimGrantVested()"}
+                  {poolId === 4 ? "FIP-103, 0d cliff" : "claimGrantVested()"}
                 </span>
               </div>
 
               {poolId !== 4 ? (
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                   <div>
-                    <label className="fs-label mb-1 block">Upfront (0–40%)</label>
+                    <label className="fs-label mb-1 block">Upfront (0-40%)</label>
                     <input
                       type="number"
                       min={0}
@@ -484,7 +483,7 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="fs-label mb-1 block">Milestones (1–12)</label>
+                    <label className="fs-label mb-1 block">Milestones (1-12)</label>
                     <input
                       type="number"
                       min={1}
@@ -566,7 +565,7 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
                       </div>
                       <div className="text-[11px] text-[#71717A] dark:text-[#8B949E]">
                         {splitEnabled && splitBps > 0
-                          ? `${((10_000 - splitBps) / 100).toFixed(splitBps % 100 === 0 ? 0 : 2)}% Honeypot Wallet · ${(splitBps / 100).toFixed(splitBps % 100 === 0 ? 0 : 2)}% Smart Contract (submitProposalWithSplit)`
+                          ? `${((10_000 - splitBps) / 100).toFixed(splitBps % 100 === 0 ? 0 : 2)}% Honeypot Wallet, ${(splitBps / 100).toFixed(splitBps % 100 === 0 ? 0 : 2)}% Smart Contract (submitProposalWithSplit)`
                           : "Default: 100% shielded payout to your Honeypot wallet (submitProposal)"}
                       </div>
                     </div>
@@ -592,7 +591,7 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
                 {splitEnabled && (
                   <div className="space-y-3.5 border-t border-[#E5E5E0] p-3.5 dark:border-[#20242C]">
                     <p className="text-[12px] leading-relaxed text-[#52525B] dark:text-[#9CA3AF]">
-                      Route a fixed percentage (<strong>0%–100%</strong>) of every vested{" "}
+                      Route a fixed percentage (<strong>0%-100%</strong>) of every vested{" "}
                       <code className="font-mono">claimGrantVested</code> disbursement directly to
                       an on-chain smart contract (e.g., a multisig, treasury splitter, or protocol
                       vault) while the remainder pays shielded to your Honeypot wallet. At{" "}
@@ -614,7 +613,7 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
                         />
                       </div>
                       <div>
-                        <label className="fs-label mb-1 block">Contract Share (0–100%)</label>
+                        <label className="fs-label mb-1 block">Contract Share (0-100%)</label>
                         <input
                           type="number"
                           min={0}
@@ -777,7 +776,7 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
                       <div className="font-mono font-semibold tabular-nums">
                         {milestoneCount > 0
                           ? `${formatFort(amountWei / BigInt(milestoneCount), 2)} FORT`
-                          : "—"}
+                          : "-"}
                       </div>
                     </div>
                     <div>
@@ -868,8 +867,8 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
             Once your grant passes reputation voting and timelock, claim unlocked tranches anytime
             via <code className="font-mono">claimGrantVested(proposalId, amount, sealedEnvelope)</code>.
             Honeypot seals a fresh OS-CSPRNG <strong>ML-KEM-1024 shielded FORT note</strong> using a
-            one-time stealth key (<code className="font-mono">custody.emitSealedOutput</code>)—visible
-            immediately inside Honeypot.
+            one-time stealth key (<code className="font-mono">custody.emitSealedOutput</code>),
+            visible immediately inside Honeypot.
           </div>
         </div>
       </form>

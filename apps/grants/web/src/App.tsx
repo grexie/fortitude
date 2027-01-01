@@ -217,7 +217,7 @@ export const App: React.FC = () => {
     };
   }, [chainId, reloadState]);
 
-  // 2. Real-time updates via WebSocket (/ws) — no periodic REST polling loop.
+  // 2. Real-time updates via WebSocket (/ws), no periodic REST polling loop.
   useEffect(() => {
     let cancelled = false;
     let debounceTimer: number | null = null;
@@ -409,7 +409,7 @@ export const App: React.FC = () => {
   };
 
   // `[DAO-001]` Keep DAO Pool 4 contract accounting strictly separated from L1 FIP-103 paymaster
-  // telemetry — NEVER synthesize phantom DAO spend via `approvedAllocation - l1RemainingBudget`.
+  // telemetry; NEVER synthesize phantom DAO spend via `approvedAllocation - l1RemainingBudget`.
   const effectiveSnapshot = snapshot;
 
   // Live L1 paymaster spend shown alongside settled DAO fees in the top-bar Sponsored pill.

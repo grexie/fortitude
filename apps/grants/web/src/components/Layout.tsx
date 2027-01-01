@@ -144,20 +144,6 @@ export const Layout: React.FC<LayoutProps> = ({
                   )}
                 </NavLink>
               ))}
-              <a
-                href={BUG_BOUNTY_PORTAL_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="whitespace-nowrap text-[14px] font-medium text-[#52525B] transition-colors hover:text-[#111113] dark:text-[#A1A1AA] dark:hover:text-white"
-              >
-                Bug Bounty
-              </a>
-              <a
-                href={net.explorerUrl}
-                className="whitespace-nowrap text-[14px] font-medium text-[#52525B] transition-colors hover:text-[#111113] dark:text-[#A1A1AA] dark:hover:text-white"
-              >
-                Explorer
-              </a>
             </nav>
           </div>
 
@@ -291,20 +277,6 @@ export const Layout: React.FC<LayoutProps> = ({
                   {item.label}
                 </Link>
               ))}
-              <a
-                href={BUG_BOUNTY_PORTAL_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="rounded-lg border border-[#E5E5E0] px-3 py-2 font-medium text-[#111113] hover:bg-[#F7F7F5] dark:border-[#262932] dark:text-[#E4E4E7] dark:hover:bg-[#191C22]"
-              >
-                Bug Bounty
-              </a>
-              <a
-                href={net.explorerUrl}
-                className="rounded-lg border border-[#E5E5E0] px-3 py-2 font-medium text-[#111113] hover:bg-[#F7F7F5] dark:border-[#262932] dark:text-[#E4E4E7] dark:hover:bg-[#191C22]"
-              >
-                Explorer
-              </a>
             </div>
           </div>
         )}
@@ -342,24 +314,24 @@ export const Layout: React.FC<LayoutProps> = ({
           <section className="mx-auto my-8 max-w-2xl">
             <div className="fs-card px-8 py-12 text-center sm:px-12">
               <div className="inline-flex items-center gap-2 rounded-full border border-[#E5E5E0] bg-[#F7F7F5] px-3 py-1 font-mono text-[11px] font-semibold uppercase tracking-wider text-[#52525B] dark:border-[#2E323D] dark:bg-[#1B1E26] dark:text-[#A1A1AA]">
-                Chain 4134 &middot; Fortitude Mainnet
+                Chain 4134, Fortitude Mainnet
               </div>
               <h1 className="mt-4 text-[26px] font-bold tracking-[-0.03em] text-[#111113] sm:text-[32px] dark:text-white">
                 Coming Soon
               </h1>
               <p className="mt-3 text-[15px] font-semibold text-[#111113] dark:text-[#F4F4F5]">
-                Expected March &ndash; April 2027
+                Expected March - April 2027
               </p>
               <p className="mx-auto mt-2.5 max-w-lg text-[14px] leading-relaxed text-[#52525B] dark:text-[#9CA3AF]">
                 The Fortitude Mainnet Grants DAO (27.9M FORT 20-year ecosystem treasury under
-                FIP-116 / FIP-120, plus 2.1M FORT Bug Bounty at{" "}
+                FIP-116 / FIP-120, plus 2.1M FORT in{" "}
                 <a
                   href={BUG_BOUNTY_PORTAL_URL}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="font-medium text-[#111113] underline underline-offset-4 hover:text-[#4E2A9E] dark:text-white dark:hover:text-[#C4B5FD]"
                 >
-                  bounty.fortitude.grexie.com
+                  Fortitude Bounty
                 </a>
                 ) will open at Mainnet Genesis. Email{" "}
                 <a
