@@ -145,6 +145,7 @@ async fn run_validator_child(idx: usize, dir: PathBuf) {
     p2p_cfg.static_peers = peers;
     p2p_cfg.validator_allowlist = Some(roster);
     p2p_cfg.allow_public_followers = false;
+    p2p_cfg.max_per_ip = 32;
     let p2p = P2pHandle::start(node.clone(), p2p_cfg)
         .await
         .expect("start P2P");
@@ -189,6 +190,11 @@ async fn fetch_status(addr: &str) -> Option<serde_json::Value> {
 }
 
 fn spawn_child(exe: &PathBuf, idx: usize, dir: &PathBuf) -> Child {
+    let err_log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(format!("val-{idx}.stderr.log")))
+        .expect("open child stderr log");
     Command::new(exe)
         .arg("--exact")
         .arg("sigkill_bft_validator_crash_recovery")
@@ -198,9 +204,22 @@ fn spawn_child(exe: &PathBuf, idx: usize, dir: &PathBuf) -> Child {
         .env("FORT_SQLITE_WAL", "0")
         .env("FORT_SIGNER_LEASE_TTL_MS", "1000")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(err_log))
         .spawn()
         .expect("spawn validator child")
+}
+
+fn dump_child_logs(dir: &PathBuf) -> String {
+    let mut out = String::new();
+    for i in 0..4usize {
+        if let Ok(txt) = std::fs::read_to_string(dir.join(format!("val-{i}.stderr.log"))) {
+            let tail: Vec<&str> = txt.lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect();
+            if !tail.is_empty() {
+                out.push_str(&format!("\n--- val-{i}.stderr.log ---\n{}", tail.join("\n")));
+            }
+        }
+    }
+    out
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -268,7 +287,8 @@ async fn sigkill_bft_validator_crash_recovery() {
         }
         assert!(
             Instant::now() < deadline,
-            "BENCH-001: 4 validator child processes failed to finalize >= 4 blocks in 150s (heights={heights:?})"
+            "BENCH-001: 4 validator child processes failed to finalize >= 4 blocks in 150s (heights={heights:?}){}",
+            dump_child_logs(&dir_path)
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -310,7 +330,8 @@ async fn sigkill_bft_validator_crash_recovery() {
             }
             assert!(
                 Instant::now() < live_deadline,
-                "BENCH-001: remaining 3 validators stalled after SIGKILL of V{victim} (target_h={target_h})"
+                "BENCH-001: remaining 3 validators stalled after SIGKILL of V{victim} (target_h={target_h}){}",
+                dump_child_logs(&dir_path)
             );
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -338,7 +359,8 @@ async fn sigkill_bft_validator_crash_recovery() {
             }
             assert!(
                 Instant::now() < recover_deadline,
-                "BENCH-001: validator V{victim} failed to recover and catch up to height {recover_target} after SIGKILL"
+                "BENCH-001: validator V{victim} failed to recover and catch up to height {recover_target} after SIGKILL{}",
+                dump_child_logs(&dir_path)
             );
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
