@@ -966,7 +966,12 @@ mod tests {
         let node = FortNode::new(legacy_v4_devnet_config(), provider, vm);
 
         let deployer = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
-        let bob = ShieldedWallet::generate().unwrap();
+        // Legacy Protocol V4 pre-dates FIP-118 ML-KEM-1024 activation (V17); use ML-KEM-768 wallet.
+        let bob = ShieldedWallet::from_master_seed_with_kem(
+            &[0xC2; 32],
+            fort_crypto::KemAlg::MlKem768,
+        )
+        .unwrap();
         node.credit_genesis_account(deployer.address(), 100_000_000_000)
             .unwrap();
 
@@ -1449,7 +1454,12 @@ mod tests {
         let node2 = FortNode::new(cfg.clone(), p2.clone(), FortVm::with_defaults().unwrap());
 
         let deployer = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
-        let bob = ShieldedWallet::generate().unwrap();
+        // Legacy Protocol V4 pre-dates FIP-118 ML-KEM-1024 activation (V17); use ML-KEM-768 wallet.
+        let bob = ShieldedWallet::from_master_seed_with_kem(
+            &[0xC2; 32],
+            fort_crypto::KemAlg::MlKem768,
+        )
+        .unwrap();
         node1.credit_genesis_account(deployer.address(), 100_000_000_000).unwrap();
         node2.credit_genesis_account(deployer.address(), 100_000_000_000).unwrap();
 
