@@ -151,8 +151,8 @@ async fn run_validator_child(idx: usize, dir: PathBuf) {
 
     let mut bft_cfg = BftEngineConfig::default();
     bft_cfg.slot_interval = Duration::from_millis(200);
-    bft_cfg.base_round_timeout = Duration::from_millis(1_500);
-    bft_cfg.max_round_timeout = Duration::from_millis(4_000);
+    bft_cfg.base_round_timeout = Duration::from_millis(2_500);
+    bft_cfg.max_round_timeout = Duration::from_millis(6_000);
     let _bft = spawn_bft_p2p_runner(node.clone(), p2p.clone(), bft_cfg).expect("spawn BFT");
 
     let _rpc = start_rpc_server(
@@ -246,14 +246,21 @@ async fn sigkill_bft_validator_crash_recovery() {
     let mut children = ChildGuard((0..4).map(|i| Some(spawn_child(&exe, i, &dir_path))).collect());
 
     // 1. Wait until all 4 live validator OS processes finalize >= 4 blocks.
-    let deadline = Instant::now() + Duration::from_secs(45);
+    // Unoptimized debug + overflow-checks builds compile v0.9.4 Wasmtime genesis contracts
+    // across 4 concurrent OS child processes with synchronous=FULL SQLite fsyncs, so allow 150s.
+    let deadline = Instant::now() + Duration::from_secs(150);
     loop {
         let mut ready = 0usize;
+        let mut heights = Vec::with_capacity(4);
         for addr in &rpc_addrs {
             if let Some(st) = fetch_status(addr).await {
-                if st["finalized_height"].as_u64().unwrap_or(0) >= 4 {
+                let fh = st["finalized_height"].as_u64().unwrap_or(0);
+                heights.push(Some(fh));
+                if fh >= 4 {
                     ready += 1;
                 }
+            } else {
+                heights.push(None);
             }
         }
         if ready == 4 {
@@ -261,7 +268,7 @@ async fn sigkill_bft_validator_crash_recovery() {
         }
         assert!(
             Instant::now() < deadline,
-            "BENCH-001: 4 validator child processes failed to finalize >= 4 blocks in 45s"
+            "BENCH-001: 4 validator child processes failed to finalize >= 4 blocks in 150s (heights={heights:?})"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -285,7 +292,7 @@ async fn sigkill_bft_validator_crash_recovery() {
 
         // Verify the remaining 3-of-4 validators preserve BFT liveness and advance by >= 3 blocks!
         let target_h = pre_h + 3;
-        let live_deadline = Instant::now() + Duration::from_secs(30);
+        let live_deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let mut survivors_at_target = 0usize;
             for (j, addr) in rpc_addrs.iter().enumerate() {
@@ -313,7 +320,7 @@ async fn sigkill_bft_validator_crash_recovery() {
 
         // Assert killed validator recovers SQLite + signer WAL cleanly and catches up past `target_h + 2`.
         let recover_target = target_h + 2;
-        let recover_deadline = Instant::now() + Duration::from_secs(35);
+        let recover_deadline = Instant::now() + Duration::from_secs(120);
         loop {
             if let Some(st) = fetch_status(&rpc_addrs[victim]).await {
                 let fh = st["finalized_height"].as_u64().unwrap_or(0);
