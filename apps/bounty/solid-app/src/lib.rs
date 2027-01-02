@@ -18,6 +18,7 @@ pub mod crypto;
 pub mod mcp_admin;
 pub mod mcp_researcher;
 pub mod mldsa65_fast;
+pub mod notify;
 pub mod nova;
 pub mod oauth;
 pub mod profiles;

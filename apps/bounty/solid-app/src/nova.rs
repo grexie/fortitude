@@ -1153,6 +1153,7 @@ fn unavailable_assessment(
     status: &str,
     model_id: &str,
     region: &str,
+    reported_severity: Option<String>,
     err: String,
 ) -> AiAssessment {
     AiAssessment {
@@ -1164,7 +1165,7 @@ fn unavailable_assessment(
         phase: phase.to_string(),
         assessed_at_ms: runtime::now_ms(),
         ai_summary: None,
-        reported_severity: None,
+        reported_severity,
         assessed_severity: None,
         agreement: None,
         confidence: None,
@@ -1221,6 +1222,7 @@ pub fn assess_report_nonblocking(
             "unavailable",
             &default_model,
             &default_region,
+            None,
             "AI triage is not configured or disabled".into(),
         );
         let _ = save_assessment(&a);
@@ -1234,6 +1236,7 @@ pub fn assess_report_nonblocking(
             "unavailable",
             &cfg.model_id,
             &cfg.region,
+            None,
             "PGP-armored report cannot be pre-assessed server-side; manual offline triage required"
                 .into(),
         );
@@ -1243,25 +1246,28 @@ pub fn assess_report_nonblocking(
 
     let (seq, anchor_ts_ms, batch_index, report_status) = resolve_report_order_metadata(report_id);
 
-    let result = (|| -> Result<(AiAssessment, SanitizedSubmission), (String, String)> {
+    let result = (|| -> Result<(AiAssessment, SanitizedSubmission), (String, Option<String>, String)> {
         let raw_blob = get_encrypted_blob(encrypted_blob_key, SCHEMA_REPORT_BLOB)
-            .map_err(|e| ("unavailable".to_string(), e))?
-            .ok_or_else(|| ("unavailable".to_string(), "encrypted blob missing".to_string()))?;
+            .map_err(|e| ("unavailable".to_string(), None, e))?
+            .ok_or_else(|| ("unavailable".to_string(), None, "encrypted blob missing".to_string()))?;
         let env: PqEnvelope = serde_json::from_slice(&raw_blob)
-            .map_err(|e| ("unavailable".to_string(), format!("corrupt PQ envelope: {e}")))?;
-        let pq_ring = PqTriageKeyring::load().map_err(|e| ("unavailable".to_string(), e))?;
+            .map_err(|e| ("unavailable".to_string(), None, format!("corrupt PQ envelope: {e}")))?;
+        let pq_ring = PqTriageKeyring::load().map_err(|e| ("unavailable".to_string(), None, e))?;
         // Decrypt strictly in ephemeral Zeroizing memory — NEVER logged or persisted!
         let plaintext = Zeroizing::new(
             pq_ring
                 .decrypt_envelope(&env)
-                .map_err(|e| ("unavailable".to_string(), format!("PQ decrypt failed: {e}")))?,
+                .map_err(|e| ("unavailable".to_string(), None, format!("PQ decrypt failed: {e}")))?,
         );
         let sanitized = extract_sanitized_submission(&plaintext);
+        let rep_sev_opt = Some(sanitized.reported_severity.clone());
 
         // Call 1 (Isolated Single-Report Triage): ZERO prior findings ledger enters this prompt!
-        let sub_nonce = runtime::random_hex(16).map_err(|e| ("pending".to_string(), e))?;
+        let sub_nonce =
+            runtime::random_hex(16).map_err(|e| ("pending".to_string(), rep_sev_opt.clone(), e))?;
         let triage_payload = build_nova_triage_payload(&sanitized, phase, &sub_nonce);
-        let triage_resp_body = send_bedrock_converse_call(&cfg, &triage_payload)?;
+        let triage_resp_body = send_bedrock_converse_call(&cfg, &triage_payload)
+            .map_err(|(st, msg)| (st, rep_sev_opt.clone(), msg))?;
         let empty_prior: HashSet<String> = HashSet::new();
         let mut parsed = parse_nova_converse_response(
             &triage_resp_body,
@@ -1272,7 +1278,7 @@ pub fn assess_report_nonblocking(
             &sanitized.reported_severity,
             &empty_prior,
         )
-        .map_err(|e| ("unavailable".to_string(), e))?;
+        .map_err(|e| ("unavailable".to_string(), rep_sev_opt.clone(), e))?;
 
         // Call 2 (Admin-Only Duplicate Detection): compares ONLY compact summary against strictly
         // earlier non-spam ledger entries; never feeds back into researcher `ai_summary`/`rationale`.
@@ -1291,8 +1297,10 @@ pub fn assess_report_nonblocking(
             parsed.duplicate_of_report_ids = Vec::new();
             parsed.duplicate_reasoning = Some("No earlier findings in ledger.".to_string());
         } else {
-            let dup_sub_nonce = runtime::random_hex(16).map_err(|e| ("pending".to_string(), e))?;
-            let dup_prior_nonce = runtime::random_hex(16).map_err(|e| ("pending".to_string(), e))?;
+            let dup_sub_nonce = runtime::random_hex(16)
+                .map_err(|e| ("pending".to_string(), rep_sev_opt.clone(), e))?;
+            let dup_prior_nonce = runtime::random_hex(16)
+                .map_err(|e| ("pending".to_string(), rep_sev_opt.clone(), e))?;
             let dup_payload = build_nova_duplicate_payload(
                 &sanitized,
                 parsed.compacted_summary.as_deref().unwrap_or(""),
@@ -1350,8 +1358,8 @@ pub fn assess_report_nonblocking(
             }
             a
         }
-        Err((st, msg)) => {
-            unavailable_assessment(report_id, phase, &st, &cfg.model_id, &cfg.region, msg)
+        Err((st, rep_sev, msg)) => {
+            unavailable_assessment(report_id, phase, &st, &cfg.model_id, &cfg.region, rep_sev, msg)
         }
     };
     let _ = save_assessment(&assessment);

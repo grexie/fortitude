@@ -16,13 +16,16 @@ mounts = []
 
 [network]
 # Strict allowlist: BlockTSA timestamping, Honeypot passkey approval MCP, Fortitude RPC nodes,
-# and Amazon Bedrock Nova Runtime (advisory pre-triage only). Zero analytics/support script egress.
+# AI triage runtime, and SES notification email. Zero analytics/support script egress.
 allow_egress = [
   "blocktsa.com:443",
   "honeypot.grexie.com:443",
   "rpc.testnet-maranaia.fortitude.grexie.com:443",
   "rpc.mainnet.fortitude.grexie.com:443",
+  "bedrock-runtime.eu-west-1.amazonaws.com:443",
   "bedrock-runtime.eu-west-2.amazonaws.com:443",
   "bedrock-runtime.eu-central-1.amazonaws.com:443",
   "bedrock-runtime.us-east-1.amazonaws.com:443",
+  "email.eu-west-1.amazonaws.com:443",
+  "email.eu-west-2.amazonaws.com:443",
 ]

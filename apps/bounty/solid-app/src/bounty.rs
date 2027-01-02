@@ -883,14 +883,18 @@ pub fn submit_report(account_id: &str, body: &Value) -> Result<Value, BountyErro
     save_report(&rec).map_err(BountyError::Internal)?;
     record_rate_event(account_id, "report", now).map_err(BountyError::Internal)?;
 
-    // Non-blocking advisory Amazon Bedrock Nova pre-triage (strictly stripped of payout/identity,
+    // Non-blocking advisory AI pre-triage (strictly stripped of payout/identity,
     // stored encrypted at rest in TABLE_ADMIN for Grexie Treasury only; never fails submission!).
-    let _ = crate::nova::assess_report_nonblocking(
+    let assessment = crate::nova::assess_report_nonblocking(
         &report_id,
         &rec.phase,
         &rec.encryption_format,
         &rec.encrypted_blob_key,
     );
+
+    // Non-blocking zero-leak notification email to hello@grexie.com (severity & AI triage metadata
+    // only; no report details or prose summary; marked urgent for High/Critical).
+    let _ = crate::notify::send_new_report_email_nonblocking(&rec, &assessment);
 
     let receipt = build_researcher_receipt(account_id, &report_id)?;
     Ok(json!({

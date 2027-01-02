@@ -152,6 +152,7 @@ fn setup_test_env() {
     runtime::set_test_clock_ms(Some(1_800_000_000_000)); // fixed 2027 UTC timestamp
     runtime::set_test_env("BOUNTY_DEV_EPHEMERAL_KEYS", Some("1"));
     runtime::set_test_env("BOUNTY_PHASE", Some("pre-mainnet"));
+    runtime::set_test_env("BOUNTY_NOTIFY_ENABLED", Some("0"));
 }
 
 fn make_mldsa65_keypair(seed_byte: u8) -> (FastSigner, PublicAMatrix, String) {
@@ -4649,4 +4650,382 @@ fn oauth21_rotating_refresh_token_downscoping_replay_and_revocation() {
         "refresh_token": adm_refresh,
     }))
     .is_err());
+}
+
+// ============================================================================
+// 20. Zero-Leak SES New-Report Notification Emails & High/Critical Urgency
+// ============================================================================
+
+#[test]
+fn bounty_new_report_ses_notification_zero_leak_and_urgency() {
+    setup_test_env();
+    // Test default-enabled production notification path (BOUNTY_NOTIFY_ENABLED unset).
+    runtime::set_test_env("BOUNTY_NOTIFY_ENABLED", None);
+    runtime::set_test_env("BOUNTY_AWS_ACCESS_KEY_ID", Some("AKIATESTNOTIFY123"));
+    runtime::set_test_env("BOUNTY_AWS_SECRET_ACCESS_KEY", Some("test-ses-secret-xyz"));
+    runtime::set_test_env("BOUNTY_AWS_REGION", Some("eu-west-1"));
+    runtime::set_test_env("BOUNTY_NOVA_MODEL_ID", Some("eu.amazon.nova-pro-v1:0"));
+
+    let (acc_id, _, _) = register_test_researcher(188);
+    let (_, _, payout_addr) = make_mldsa65_keypair(189);
+
+    let make_custom_report = |severity: &str, title: &str, finding: &str, seed: u8| -> Value {
+        let pq_ring = PqTriageKeyring::load().unwrap();
+        let active_pub = pq_ring.active_key().public_key();
+        let content_salt = [seed; 32];
+        let payee_salt = [seed.wrapping_add(1); 32];
+        let report_salt = [seed.wrapping_add(2); 32];
+        let (amend_signer, _, _) = make_mldsa65_keypair(seed.wrapping_add(3));
+
+        let full_plaintext = json!({
+            "title": title,
+            "severity": severity,
+            "component": "SECRET_COMPONENT_FORT_CONSENSUS",
+            "version": "v0.9.5",
+            "finding": finding,
+            "reproduction_steps": "SECRET_REPRO_STEPS_999",
+            "impact": "SECRET_IMPACT_DRAIN_VAULT",
+            "content_salt": hex::encode(content_salt),
+            "payout_address": payout_addr,
+            "payee_salt": hex::encode(payee_salt),
+        });
+        let env =
+            encrypt_pq_v1(&active_pub, &serde_json::to_vec(&full_plaintext).unwrap()).unwrap();
+        let env_val = serde_json::to_value(&env).unwrap();
+        let canonical_blob = serde_json::to_vec(&env).unwrap();
+
+        let blob_sha3 = sha3_256(&canonical_blob);
+        let content_comm =
+            compute_content_commitment(finding.as_bytes(), &content_salt, &blob_sha3).unwrap();
+        let payee_comm = compute_payee_commitment(&payout_addr, &payee_salt);
+        let amend_hash = compute_amendment_key_hash(&amend_signer.pk).unwrap();
+        let report_comm = compute_report_commitment(
+            0,
+            &content_comm,
+            &payee_comm,
+            &amend_hash,
+            &report_salt,
+        );
+        json!({
+            "encrypted_report": env_val,
+            "platform_version": "v0.9.5",
+            "content_commitment": hex::encode(content_comm),
+            "payee_commitment": hex::encode(payee_comm),
+            "amendment_key_hash": hex::encode(amend_hash),
+            "salt": hex::encode(report_salt),
+            "report_commitment": hex::encode(report_comm),
+        })
+    };
+
+    let assert_zero_leak_and_clean_copy = |ses_json: &Value, raw_str: &str, payout: &str, acc: &str| {
+        assert_eq!(ses_json["FromEmailAddress"], crate::notify::DEFAULT_SES_FROM);
+        assert_eq!(
+            ses_json["Destination"]["ToAddresses"],
+            json!([crate::notify::DEFAULT_NOTIFY_EMAIL])
+        );
+        let subject = ses_json["Content"]["Simple"]["Subject"]["Data"]
+            .as_str()
+            .unwrap();
+        let text = ses_json["Content"]["Simple"]["Body"]["Text"]["Data"]
+            .as_str()
+            .unwrap();
+        let html = ses_json["Content"]["Simple"]["Body"]["Html"]["Data"]
+            .as_str()
+            .unwrap();
+
+        for s in [subject, text, html] {
+            for ch in ['·', '•', '—', '–'] {
+                assert!(!s.contains(ch), "disallowed typography `{ch}` in email: {s}");
+            }
+        }
+        let lower = raw_str.to_ascii_lowercase();
+        for forbidden in [
+            "secret_title_",
+            "secret_finding_",
+            "secret_component_fort_consensus",
+            "secret_repro_steps_999",
+            "secret_impact_drain_vault",
+            "secret_ai_summary_prose",
+            "secret_rationale_prose",
+            "secret_compacted_ledger_prose",
+            "secret_dup_reasoning_prose",
+            "secret_admin_check_step",
+            "brpt_prior_secret_id",
+            "bedrock",
+            "nova",
+            "amazon",
+            "aws",
+            "model_id",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "ZERO-LEAK VIOLATION in SES payload: found `{forbidden}` in {raw_str}"
+            );
+        }
+        assert!(!raw_str.contains(payout), "payout address leaked in email");
+        assert!(!raw_str.contains(acc), "researcher account_id leaked in email");
+    };
+
+    // 1. Medium report (reported=medium, assessed=medium) -> NON-URGENT email (no [URGENT], no priority Headers)
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<(String, String)>, Vec<u8>)>::new()));
+    let cap_clone = captured.clone();
+    runtime::set_mock_http(move |method, url, hdrs, body| {
+        if url.contains("bedrock-runtime.eu-west-1.amazonaws.com") {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: serde_json::to_vec(&json!({
+                    "output": {
+                        "message": {
+                            "content": [{
+                                "text": serde_json::to_string(&json!({
+                                    "ai_summary": "SECRET_AI_SUMMARY_PROSE for medium bug",
+                                    "reported_severity": "medium",
+                                    "assessed_severity": "medium",
+                                    "agreement": "agrees",
+                                    "confidence": 82,
+                                    "prompt_injection_suspected": false,
+                                    "rationale": "SECRET_RATIONALE_PROSE for medium bug",
+                                    "verification_checks": ["SECRET_ADMIN_CHECK_STEP"],
+                                    "compacted_summary": "SECRET_COMPACTED_LEDGER_PROSE"
+                                })).unwrap()
+                            }]
+                        }
+                    }
+                }))
+                .unwrap(),
+            });
+        }
+        if url == "https://email.eu-west-1.amazonaws.com/v2/email/outbound-emails" {
+            assert_eq!(method, "POST");
+            cap_clone.lock().unwrap().push((
+                url.to_string(),
+                hdrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                body.unwrap_or(&[]).to_vec(),
+            ));
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: br#"{"MessageId":"ses-msg-medium-1"}"#.to_vec(),
+            });
+        }
+        Err(format!("unexpected URL: {url}"))
+    });
+
+    let p_med = make_custom_report(
+        "medium",
+        "SECRET_TITLE_MEDIUM_BUG",
+        "SECRET_FINDING_MEDIUM_POC",
+        40,
+    );
+    let sub_med = bounty::submit_report(&acc_id, &p_med).unwrap();
+    let rid_med = sub_med["report_id"].as_str().unwrap().to_string();
+
+    {
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let (_, hdrs, body) = &calls[0];
+        let auth_hdr = hdrs
+            .iter()
+            .find(|(k, _)| k == "authorization")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(auth_hdr.starts_with("AWS4-HMAC-SHA256 Credential=AKIATESTNOTIFY123/"));
+        assert!(auth_hdr.contains("/eu-west-1/ses/aws4_request"));
+        let raw_str = String::from_utf8_lossy(body);
+        let ses_json: Value = serde_json::from_slice(body).unwrap();
+        assert_zero_leak_and_clean_copy(&ses_json, &raw_str, &payout_addr, &acc_id);
+
+        let subj = ses_json["Content"]["Simple"]["Subject"]["Data"].as_str().unwrap();
+        assert!(!subj.contains("[URGENT]"), "medium report must not be urgent: {subj}");
+        assert!(subj.contains(&rid_med));
+        assert!(subj.contains("Medium"));
+        assert!(
+            ses_json["Content"]["Simple"].get("Headers").is_none(),
+            "medium report must not set urgent priority headers"
+        );
+        let text = ses_json["Content"]["Simple"]["Body"]["Text"]["Data"].as_str().unwrap();
+        assert!(text.contains("Reported Severity: Medium"));
+        assert!(text.contains("Assessed Severity: Medium"));
+        assert!(text.contains("Agreement: Agrees"));
+        assert!(text.contains("Confidence: 82%"));
+        assert!(text.contains("Platform Version: v0.9.5"));
+    }
+
+    // 2. Medium reported severity UPGRADED by AI to Critical -> URGENT email with priority Headers!
+    captured.lock().unwrap().clear();
+    let cap_clone2 = captured.clone();
+    let rid_med_for_mock = rid_med.clone();
+    runtime::set_mock_http(move |_method, url, hdrs, body| {
+        if url.contains("bedrock-runtime.eu-west-1.amazonaws.com") {
+            let req = String::from_utf8_lossy(body.unwrap_or(&[]));
+            if req.contains("prior_findings_history") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({
+                        "output": {
+                            "message": {
+                                "content": [{
+                                    "text": serde_json::to_string(&json!({
+                                        "duplicate_status": "possible_duplicate",
+                                        "duplicate_of_report_ids": [rid_med_for_mock],
+                                        "duplicate_reasoning": "SECRET_DUP_REASONING_PROSE"
+                                    })).unwrap()
+                                }]
+                            }
+                        }
+                    }))
+                    .unwrap(),
+                });
+            }
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: serde_json::to_vec(&json!({
+                    "output": {
+                        "message": {
+                            "content": [{
+                                "text": serde_json::to_string(&json!({
+                                    "ai_summary": "SECRET_AI_SUMMARY_PROSE critical minting",
+                                    "reported_severity": "medium",
+                                    "assessed_severity": "critical",
+                                    "agreement": "upgrade",
+                                    "confidence": 96,
+                                    "prompt_injection_suspected": false,
+                                    "rationale": "SECRET_RATIONALE_PROSE critical",
+                                    "verification_checks": ["SECRET_ADMIN_CHECK_STEP"],
+                                    "compacted_summary": "SECRET_COMPACTED_LEDGER_PROSE"
+                                })).unwrap()
+                            }]
+                        }
+                    }
+                }))
+                .unwrap(),
+            });
+        }
+        if url == "https://email.eu-west-1.amazonaws.com/v2/email/outbound-emails" {
+            cap_clone2.lock().unwrap().push((
+                url.to_string(),
+                hdrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                body.unwrap_or(&[]).to_vec(),
+            ));
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: br#"{"MessageId":"ses-msg-crit-2"}"#.to_vec(),
+            });
+        }
+        Err(format!("unexpected URL: {url}"))
+    });
+
+    runtime::advance_test_clock_ms(2_000);
+    let p_crit = make_custom_report(
+        "medium",
+        "SECRET_TITLE_CRIT_UPGRADE",
+        "SECRET_FINDING_CRIT_UPGRADE_POC",
+        50,
+    );
+    let sub_crit = bounty::submit_report(&acc_id, &p_crit).unwrap();
+    let rid_crit = sub_crit["report_id"].as_str().unwrap().to_string();
+
+    {
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let raw_str = String::from_utf8_lossy(&calls[0].2);
+        let ses_json: Value = serde_json::from_slice(&calls[0].2).unwrap();
+        assert_zero_leak_and_clean_copy(&ses_json, &raw_str, &payout_addr, &acc_id);
+
+        let subj = ses_json["Content"]["Simple"]["Subject"]["Data"].as_str().unwrap();
+        assert!(subj.starts_with("[URGENT] "), "critical upgrade must be [URGENT]: {subj}");
+        assert!(subj.contains(&rid_crit));
+        assert!(subj.contains("Critical"));
+        assert_eq!(
+            ses_json["Content"]["Simple"]["Headers"],
+            json!([
+                { "Name": "X-Priority", "Value": "1 (Highest)" },
+                { "Name": "Importance", "Value": "high" }
+            ])
+        );
+        let text = ses_json["Content"]["Simple"]["Body"]["Text"]["Data"].as_str().unwrap();
+        assert!(text.contains("URGENT:"));
+        assert!(text.contains("Reported Severity: Medium"));
+        assert!(text.contains("Assessed Severity: Critical"));
+        assert!(text.contains("Duplicate Check: Possible duplicate"));
+        assert!(
+            !raw_str.contains(&rid_med),
+            "prior duplicate_of_report_ids MUST NEVER leak in email"
+        );
+    }
+
+    // 3. High reported severity during AI outage (Bedrock 503) -> STILL URGENT email!
+    //    AND SES returning HTTP 503 MUST fail open (submit_report still succeeds!).
+    captured.lock().unwrap().clear();
+    let cap_clone3 = captured.clone();
+    runtime::set_mock_http(move |_method, url, hdrs, body| {
+        if url.contains("bedrock-runtime.eu-west-1.amazonaws.com") {
+            return Ok(HttpResponse {
+                status: 503,
+                headers: vec![],
+                body: b"Bedrock temporarily down".to_vec(),
+            });
+        }
+        if url == "https://email.eu-west-1.amazonaws.com/v2/email/outbound-emails" {
+            cap_clone3.lock().unwrap().push((
+                url.to_string(),
+                hdrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                body.unwrap_or(&[]).to_vec(),
+            ));
+            return Ok(HttpResponse {
+                status: 503,
+                headers: vec![],
+                body: b"SES throttled".to_vec(),
+            });
+        }
+        Err(format!("unexpected URL: {url}"))
+    });
+
+    runtime::advance_test_clock_ms(2_000);
+    let p_high = make_custom_report(
+        "high",
+        "SECRET_TITLE_HIGH_OUTAGE",
+        "SECRET_FINDING_HIGH_OUTAGE_POC",
+        60,
+    );
+    let sub_high = bounty::submit_report(&acc_id, &p_high).unwrap();
+    let rid_high = sub_high["report_id"].as_str().unwrap().to_string();
+
+    {
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let raw_str = String::from_utf8_lossy(&calls[0].2);
+        let ses_json: Value = serde_json::from_slice(&calls[0].2).unwrap();
+        assert_zero_leak_and_clean_copy(&ses_json, &raw_str, &payout_addr, &acc_id);
+
+        let subj = ses_json["Content"]["Simple"]["Subject"]["Data"].as_str().unwrap();
+        assert!(
+            subj.starts_with("[URGENT] "),
+            "high reported severity during AI outage must still be [URGENT]: {subj}"
+        );
+        assert!(subj.contains(&rid_high));
+        assert!(subj.contains("High"));
+        assert_eq!(
+            ses_json["Content"]["Simple"]["Headers"],
+            json!([
+                { "Name": "X-Priority", "Value": "1 (Highest)" },
+                { "Name": "Importance", "Value": "high" }
+            ])
+        );
+        let text = ses_json["Content"]["Simple"]["Body"]["Text"]["Data"].as_str().unwrap();
+        assert!(text.contains("Reported Severity: High"));
+        assert!(text.contains("Assessed Severity: Pending"));
+        assert!(text.contains("Status: Pending"));
+    }
+
+    // 4. Opt-out switches (`BOUNTY_NOTIFY_ENABLED=0` and `BOUNTY_NOTIFY_EMAIL=none`) disable sending
+    runtime::set_test_env("BOUNTY_NOTIFY_ENABLED", Some("0"));
+    assert!(crate::notify::NotifyConfig::load_if_enabled().is_none());
+    runtime::set_test_env("BOUNTY_NOTIFY_ENABLED", None);
+    runtime::set_test_env("BOUNTY_NOTIFY_EMAIL", Some("none"));
+    assert!(crate::notify::NotifyConfig::load_if_enabled().is_none());
 }
