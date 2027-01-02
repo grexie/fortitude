@@ -2,8 +2,8 @@
 
 - **Category:** Core / Smart Contract Language & Compiler
 - **Lifecycle:** Active-Testnet (`Chain 4314`) / Planned-Mainnet (`Chain 4134`)
-- **Protocol-Baseline:** `v0.9.4` / Protocol `V17`
-- **Status:** Active (`v0.9.4`)
+- **Protocol-Baseline:** `v0.9.5` / Protocol `V18`
+- **Status:** Active (`v0.9.5`)
 - **File Extensions:** `.for` (Forlica) and `.sol` (Solidity `0.8.x` with bidirectional `.for` ↔ `.sol` imports & inline Yul `assembly { ... }`)
 - **Compiler Binary:** `forc >= 0.9.4` (`crates/forc`; supports native Solid VM `tag40` (`ft1...` Base36) contract+chain checksum verification, `bytes40`, distinct 32B `address`, host-backed `tload`/`tstore`, `custody.emitSealedOutput` `1,813` B `FIP-118` envelopes, big-endian `bytes32`, exact non-power-of-2 integer widths, `FTL2ST02` domain binding, and `ValRep::I32`/early-return/UDVT/reproducibility hardening)
 - **Target Runtime:** Fortitude Deterministic Integer-Only Chain Mode (`fort:contract@0.1.0`, WASI Preview 2 Component Model)

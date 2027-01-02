@@ -5,7 +5,7 @@
 - **Public Analog:** `FRC-20` / `ERC-20` (upgraded to full zero-knowledge privacy with shielded sub-maps)
 - **FRC-165 Interface ID:** `0x8aca7b37`
 - **Requires:** `FIP-114` Level 2 (`FTL2ST02` automatic `(chain_id, this.address)` domain binding in `v0.9.0` / V17; `MAX_L2_PROOF_BYTES = 262,144`)
-- **Status:** Active Reference (`v0.9.0` — `examples/forlica/FRC34.for`)
+- **Status:** Active Reference (`v0.9.5` — `examples/forlica/FRC34.for`)
 - **Normative Conventions:** The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`, `RECOMMENDED`, `MAY`, and `OPTIONAL` in this document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174).
 
 ## Abstract

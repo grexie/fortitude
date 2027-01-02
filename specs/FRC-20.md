@@ -4,8 +4,8 @@
 - **Category:** Application / Token Standard
 - **Ethereum Analog:** ERC-20 (`uint256`, enhanced with checksummed contract-scoped `tag40` (`ft1...` Base36) ownership, SVG `iconUrl()`, and FIP-4 SHA3-256 selectors)
 - **FRC-165 Interface ID:** `0x4b0d7034` (`IFRC20`), `0x5c766278` (`IFRC20Push`), `0xad537fe0` (`IFRC20Receiver`)
-- **Protocol-Baseline:** `v0.9.4` / Protocol `V17`
-- **Status:** Final (`v0.9.4` / Protocol `V17` — native `tag40` checksummed contract-scoped identity, non-custodial unfreezable base token + `IFRC20Push` / `IFRC20Receiver` push-callback standard)
+- **Protocol-Baseline:** `v0.9.5` / Protocol `V18`
+- **Status:** Final (`v0.9.5` / Protocol `V18` — native `tag40` checksummed contract-scoped identity, non-custodial unfreezable base token + `IFRC20Push` / `IFRC20Receiver` push-callback standard)
 - **Normative Conventions:** The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`, `RECOMMENDED`, `MAY`, and `OPTIONAL` in this document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174).
 
 ## Abstract
@@ -22,7 +22,7 @@
 ## Canonical Forlica Interfaces (`IFRC20`, `IFRC20Receiver`, `IFRC20Push`)
 
 ```solidity
-pragma forlica ^0.9.4;
+pragma forlica ^0.9.5;
 
 interface IFRC20 {
     event Transfer(tag40 indexed from, tag40 indexed to, uint256 value);
