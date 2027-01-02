@@ -79,7 +79,9 @@ pub struct AiAssessment {
     pub report_id: String,
     pub status: String, // "completed" | "pending" | "unavailable"
     pub advisory_only: bool,
+    #[serde(default, skip_serializing)]
     pub model_id: String,
+    #[serde(default, skip_serializing)]
     pub region: String,
     pub phase: String,
     pub assessed_at_ms: u64,
@@ -769,7 +771,7 @@ fn normalize_assessed_severity(raw: &str) -> Result<&'static str, String> {
         "low" => Ok("low"),
         "informational" | "info" => Ok("informational"),
         "invalid_or_out_of_scope" | "invalid" | "out_of_scope" => Ok("invalid_or_out_of_scope"),
-        other => Err(format!("invalid assessed_severity `{other}` from Nova")),
+        other => Err(format!("invalid assessed_severity `{other}` from AI")),
     }
 }
 
@@ -812,11 +814,11 @@ fn band_for_assessed(phase: &str, assessed: &str) -> [u64; 2] {
 
 fn extract_converse_json_object(resp_body: &[u8]) -> Result<Value, String> {
     let outer: Value = serde_json::from_slice(resp_body)
-        .map_err(|e| format!("invalid Bedrock Converse JSON: {e}"))?;
+        .map_err(|e| format!("invalid AI triage JSON response: {e}"))?;
     let content_arr = outer
         .pointer("/output/message/content")
         .and_then(Value::as_array)
-        .ok_or_else(|| "Bedrock response missing output.message.content".to_string())?;
+        .ok_or_else(|| "AI triage response missing content".to_string())?;
 
     for block in content_arr {
         if let Some(tool_input) = block.pointer("/toolUse/input") {
@@ -846,7 +848,7 @@ fn extract_converse_json_object(resp_body: &[u8]) -> Result<Value, String> {
         }
     }
 
-    Err("Nova output did not contain a valid JSON object".to_string())
+    Err("AI output did not contain a valid JSON object".to_string())
 }
 
 /// Parses Bedrock Converse JSON output for Call 1 (isolated single-report triage).
@@ -879,7 +881,7 @@ pub fn parse_nova_converse_response(
     let assessed_raw = obj
         .get("assessed_severity")
         .and_then(Value::as_str)
-        .ok_or_else(|| "Nova JSON missing assessed_severity".to_string())?;
+        .ok_or_else(|| "AI response missing assessed_severity".to_string())?;
     let assessed_sev = normalize_assessed_severity(assessed_raw)?;
 
     let agreement = match obj.get("agreement").and_then(Value::as_str) {
@@ -1093,18 +1095,18 @@ fn send_bedrock_converse_call(cfg: &NovaConfig, payload: &Value) -> Result<Vec<u
         512 * 1024,
         Some(15_000),
     )
-    .map_err(|e| ("pending".to_string(), format!("Bedrock request failed: {e}")))?;
+    .map_err(|e| ("pending".to_string(), format!("AI triage request failed: {e}")))?;
 
     if resp.status == 429 || resp.status >= 500 {
         return Err((
             "pending".to_string(),
-            format!("Bedrock transient HTTP {}", resp.status),
+            format!("AI triage transient HTTP {}", resp.status),
         ));
     }
     if !(200..300).contains(&resp.status) {
         return Err((
             "unavailable".to_string(),
-            format!("Bedrock returned HTTP {}", resp.status),
+            format!("AI triage returned HTTP {}", resp.status),
         ));
     }
     Ok(resp.body)
@@ -1219,7 +1221,7 @@ pub fn assess_report_nonblocking(
             "unavailable",
             &default_model,
             &default_region,
-            "Amazon Bedrock Nova is not configured or disabled".into(),
+            "AI triage is not configured or disabled".into(),
         );
         let _ = save_assessment(&a);
         return a;

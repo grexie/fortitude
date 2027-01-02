@@ -2126,6 +2126,43 @@ fn nova_sigv4_signing_privacy_stripping_parsing_and_nonblocking_reassess() {
     });
     let admin_ov_j: Value = serde_json::from_slice(&admin_ov.body).unwrap();
     assert_eq!(admin_ov_j["reports"][0]["ai_assessment"]["assessed_severity"], "high");
+
+    // Verify ZERO AI vendor/model/region names leak into admin responses, error responses, or MCP tool descriptions
+    let mcp_tools_resp = dispatch_request(AppRequest {
+        method: "POST".into(),
+        path: "/mcp".into(),
+        query: String::new(),
+        headers: vec![("authorization".into(), format!("Bearer {admin_tok}"))],
+        body: serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .unwrap(),
+    });
+    assert_eq!(mcp_tools_resp.status, 200);
+    let admin_ov_lower = String::from_utf8_lossy(&admin_ov.body).to_ascii_lowercase();
+    let reassess_lower = String::from_utf8_lossy(&reassess_resp.body).to_ascii_lowercase();
+    let pending_lower = serde_json::to_string(&pending_ai).unwrap().to_ascii_lowercase();
+    let admin_tools_lower = json!(crate::mcp_admin::admin_tools_schema_vec())
+        .to_string()
+        .to_ascii_lowercase();
+    let mcp_tools_lower = String::from_utf8_lossy(&mcp_tools_resp.body).to_ascii_lowercase();
+    for (label, txt) in [
+        ("admin_overview", &admin_ov_lower),
+        ("reassess_resp", &reassess_lower),
+        ("pending_ai", &pending_lower),
+        ("admin_tools", &admin_tools_lower),
+        ("mcp_tools", &mcp_tools_lower),
+    ] {
+        for forbidden in ["bedrock", "nova", "amazon", "aws", "model_id", "\"region\""] {
+            assert!(
+                !txt.contains(forbidden),
+                "AI vendor/model metadata `{forbidden}` leaked in `{label}`!"
+            );
+        }
+    }
 }
 
 // ============================================================================

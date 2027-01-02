@@ -167,8 +167,6 @@ export interface AiAssessment {
   report_id: string;
   status: "completed" | "pending" | "unavailable";
   advisory_only: boolean;
-  model_id: string;
-  region: string;
   phase: string;
   assessed_at_ms: number;
   ai_summary: string | null;

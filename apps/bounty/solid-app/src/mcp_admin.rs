@@ -273,7 +273,7 @@ fn admin_tools_schema() -> Value {
         },
         {
             "name": "bounty_list_reports",
-            "description": "List all submitted disclosures for Grexie Treasury triage, enriched with each report's encrypted-at-rest advisory AWS Bedrock Nova severity assessment.",
+            "description": "List all submitted disclosures for Grexie Treasury triage, enriched with each report's encrypted-at-rest advisory AI severity assessment.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
